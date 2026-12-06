@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: fmt
+            shell: default
+            run: cargo fmt --all --check
+          - name: lint
+            shell: default
+            run: cargo lint
+          - name: test
+            shell: default
+            run: cargo test --workspace --locked
+          - name: msrv
+            shell: msrv
+            run: cargo check -p editor_core --all-targets --locked
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.shell }}
+      # Same dev shell as `direnv`/`nix develop` locally, so CI runs the local toolchain.
+      - run: nix develop .#${{ matrix.shell }} --command ${{ matrix.run }}

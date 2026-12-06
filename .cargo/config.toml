@@ -1,0 +1,3 @@
+# Shared by local development and CI (.github/workflows/ci.yml).
+[alias]
+lint = "clippy --workspace --all-targets --locked -- -D warnings"
