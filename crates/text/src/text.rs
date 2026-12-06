@@ -2977,6 +2977,38 @@ impl BufferSnapshot {
             debug_ranges.insert(key, ranges, format!("{value:?}").into());
         });
     }
+
+    /// Returns the number of undo operations recorded for `edit_id`.
+    pub fn undo_count(&self, edit_id: clock::Lamport) -> u32 {
+        self.undo_map.undo_count(edit_id)
+    }
+
+    /// Returns `true` if `edit_id` is currently undone in this snapshot.
+    pub fn is_undone(&self, edit_id: clock::Lamport) -> bool {
+        self.undo_map.is_undone(edit_id)
+    }
+
+    /// Builds a CRDT `EditOperation` anchored at `self.version()` for the given edits
+    /// without mutating this snapshot. Intended for external actors (e.g. `ReplicaId::AGENT`)
+    /// producing concurrent operations against an earlier disk snapshot.
+    pub fn create_edit_operation<I, S, T>(
+        &self,
+        edits: I,
+        timestamp: clock::Lamport,
+    ) -> EditOperation
+    where
+        I: IntoIterator<Item = (Range<S>, T)>,
+        S: ToOffset,
+        T: Into<Arc<str>>,
+    {
+        let mut scratch = self.clone();
+        let edits: Vec<_> = edits
+            .into_iter()
+            .map(|(range, new_text)| (range.to_offset(&scratch), new_text.into()))
+            .collect();
+        let (edit_op, _) = scratch.apply_edit_internal(edits, timestamp);
+        edit_op
+    }
 }
 
 /// A chunk of fragments accumulated by [`FragmentBuilder`]. `Tree` chunks are
