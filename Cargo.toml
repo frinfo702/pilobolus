@@ -9,14 +9,17 @@ members = [
     "crates/sum_tree",
     "crates/rope",
     "crates/text",
+    "crates/editor_core",
 ]
 
 [workspace.package]
 edition = "2024"
 publish = false
+license = "GPL-3.0-or-later"
 
 # Lint config for the vendored Zed crates, copied from Zed's `[workspace.lints]` at the
-# commit above so upstream code is checked the way upstream checks it.
+# commit above so upstream code is checked the way upstream checks it. `editor_core` does
+# not inherit it; see its own `[lints]`.
 [workspace.lints.rust]
 unexpected_cfgs = { level = "allow" }
 
@@ -38,6 +41,7 @@ nonminimal_bool = "allow"
 clock = { path = "crates/clock" }
 sum_tree = { path = "crates/sum_tree" }
 rope = { path = "crates/rope" }
+text = { path = "crates/text" }
 
 # External crates (GPUI-free minimal set)
 anyhow = "1.0"
@@ -53,6 +57,7 @@ rayon = "1.10"
 regex = { version = "1.11", default-features = false, features = ["std", "perf"] }
 rustc-hash = "2.1"
 serde = { version = "1.0", features = ["derive", "rc"] }
+similar = "2.7"
 smallvec = { version = "1.13", features = ["union", "const_new"] }
 unicode-segmentation = "1.12"
 
