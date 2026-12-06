@@ -8,12 +8,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(test)]
-#[ctor::ctor(unsafe)]
-fn init_logger() {
-    zlog::init_test();
-}
-
 #[test]
 fn test_edit() {
     let mut buffer = Buffer::new(ReplicaId::LOCAL, BufferId::new(1).unwrap(), "abc");
@@ -167,8 +161,14 @@ fn test_point_for_row_and_column_from_external_source() {
     assert_eq!(snapshot.point_from_external_input(1, 3), Point::new(1, 3));
 }
 
-#[gpui::test(iterations = 100)]
-fn test_random_edits(mut rng: StdRng) {
+#[test]
+fn test_random_edits() {
+    for seed in 0..100u64 {
+        test_random_edits_iter(StdRng::seed_from_u64(seed));
+    }
+}
+
+fn test_random_edits_iter(mut rng: StdRng) {
     let operations = env::var("OPERATIONS")
         .map(|i| i.parse().expect("invalid `OPERATIONS` variable"))
         .unwrap_or(10);
@@ -910,8 +910,14 @@ fn test_edit_partially_intersecting_a_deleted_fragment() {
     assert_eq!(buffer.text(), "abfgh");
 }
 
-#[gpui::test(iterations = 100)]
-fn test_random_concurrent_edits(mut rng: StdRng) {
+#[test]
+fn test_random_concurrent_edits() {
+    for seed in 0..100u64 {
+        test_random_concurrent_edits_iter(StdRng::seed_from_u64(seed));
+    }
+}
+
+fn test_random_concurrent_edits_iter(mut rng: StdRng) {
     let peers = env::var("PEERS")
         .map(|i| i.parse().expect("invalid `PEERS` variable"))
         .unwrap_or(5);

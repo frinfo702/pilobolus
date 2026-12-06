@@ -1,7 +1,7 @@
 use std::fmt::Debug;
 
 use clock::ReplicaId;
-use collections::BTreeMap;
+use std::collections::BTreeMap;
 
 pub struct Network<T: Clone, R: rand::Rng> {
     inboxes: BTreeMap<ReplicaId, Vec<Envelope<T>>>,

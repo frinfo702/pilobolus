@@ -6,7 +6,30 @@ use rand::rngs::StdRng;
 use rope::{Point, Rope};
 use std::hint::black_box;
 use sum_tree::Bias;
-use util::RandomCharIter;
+
+struct RandomCharIter<'a, R: rand::Rng>(&'a mut R);
+
+impl<'a, R: rand::Rng> RandomCharIter<'a, R> {
+    fn new(rng: &'a mut R) -> Self {
+        Self(rng)
+    }
+}
+
+impl<R: rand::Rng> Iterator for RandomCharIter<'_, R> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let char = match self.0.random_range(0..=100) {
+            0..=20 => '\n',
+            21..=30 => ' ',
+            31..=35 => '\t',
+            36..=80 => self.0.random_range(b'a'..=b'z') as char,
+            81..=90 => ['é', 'α', '日', '語', '✅'][self.0.random_range(0..5)],
+            _ => ['🏀', '🍐', '🏳', '😀', '🦀'][self.0.random_range(0..5)],
+        };
+        Some(char)
+    }
+}
 
 /// Returns a biased random string whose UTF-8 length is close to but no more than `len` bytes.
 ///

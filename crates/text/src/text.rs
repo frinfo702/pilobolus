@@ -14,12 +14,22 @@ pub use anchor::*;
 use anyhow::{Context as _, Result};
 use clock::Lamport;
 pub use clock::ReplicaId;
-use collections::{HashMap, HashSet};
-use gpui_util::debug_panic;
 use locator::Locator;
 use operation_queue::OperationQueue;
 pub use patch::Patch;
 use postage::{oneshot, prelude::*};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+
+#[allow(unused_macros)]
+macro_rules! debug_panic {
+    ( $($fmt_arg:tt)* ) => {
+        if cfg!(debug_assertions) {
+            panic!( $($fmt_arg)* );
+        } else {
+            log::error!( $($fmt_arg)* );
+        }
+    };
+}
 
 use regex::Regex;
 pub use rope::*;
@@ -43,7 +53,55 @@ use sum_tree::{Dimensions, FilterCursor, SumTree, Summary, TreeMap, TreeSet};
 use undo_map::UndoMap;
 
 #[cfg(any(test, feature = "test-support"))]
-use util::RandomCharIter;
+pub mod test_support {
+    pub struct RandomCharIter<'a, R: rand::Rng>(&'a mut R);
+
+    impl<'a, R: rand::Rng> RandomCharIter<'a, R> {
+        pub fn new(rng: &'a mut R) -> Self {
+            Self(rng)
+        }
+    }
+
+    impl<R: rand::Rng> Iterator for RandomCharIter<'_, R> {
+        type Item = char;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            let char = match self.0.random_range(0..=100) {
+                0..=20 => '\n',
+                21..=30 => ' ',
+                31..=35 => '\t',
+                36..=80 => self.0.random_range(b'a'..=b'z') as char,
+                81..=90 => ['é', 'α', '日', '語', '✅'][self.0.random_range(0..5)],
+                _ => ['🏀', '🍐', '🏳', '😀', '🦀'][self.0.random_range(0..5)],
+            };
+            Some(char)
+        }
+    }
+
+    pub fn marked_text_ranges(
+        marked_string: &str,
+        _include_newlines: bool,
+    ) -> (String, Vec<std::ops::Range<usize>>) {
+        let mut text = String::with_capacity(marked_string.len());
+        let mut ranges = Vec::new();
+        let mut start = None;
+        for ch in marked_string.chars() {
+            match ch {
+                '«' => start = Some(text.len()),
+                '»' => {
+                    if let Some(s) = start.take() {
+                        ranges.push(s..text.len());
+                    }
+                }
+                _ => text.push(ch),
+            }
+        }
+        (text, ranges)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+use test_support::RandomCharIter;
 
 static LINE_SEPARATORS_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\r\n|\r").expect("Failed to create LINE_SEPARATORS_REGEX"));
@@ -1685,7 +1743,7 @@ impl Buffer {
     #[track_caller]
     pub fn edits_for_marked_text(&self, marked_string: &str) -> Vec<(Range<usize>, String)> {
         let old_text = self.text();
-        let (new_text, mut ranges) = util::test::marked_text_ranges(marked_string, false);
+        let (new_text, mut ranges) = test_support::marked_text_ranges(marked_string, false);
         if ranges.is_empty() {
             ranges.push(0..new_text.len());
         }
@@ -3814,7 +3872,7 @@ pub mod debug {
     impl Key {
         fn new<K: Hash + 'static>(key: &K) -> Self {
             let type_id = TypeId::of::<K>();
-            let mut hasher = collections::FxHasher::default();
+            let mut hasher = rustc_hash::FxHasher::default();
             key.hash(&mut hasher);
             Key {
                 type_id,

@@ -12,7 +12,18 @@ use std::{
     str,
 };
 use sum_tree::{Bias, Dimension, Dimensions, SumTree};
-use ztracing::instrument;
+
+#[allow(unused_macros)]
+macro_rules! debug_panic {
+    ( $($fmt_arg:tt)* ) => {
+        if cfg!(debug_assertions) {
+            panic!( $($fmt_arg)* );
+        } else {
+            log::error!( $($fmt_arg)* );
+        }
+    };
+}
+pub(crate) use debug_panic;
 
 pub use chunk::{Chunk, ChunkSlice};
 pub use offset_utf16::OffsetUtf16;
@@ -451,7 +462,6 @@ impl Rope {
             })
     }
 
-    #[instrument(skip_all)]
     pub fn point_to_offset(&self, point: Point) -> usize {
         if point >= self.summary().lines {
             return self.summary().len;
@@ -1720,11 +1730,29 @@ mod tests {
     use Bias::{Left, Right};
     use rand::prelude::*;
     use std::{cmp::Ordering, env, io::Read};
-    use util::RandomCharIter;
 
-    #[ctor::ctor(unsafe)]
-    fn init_logger() {
-        zlog::init_test();
+    pub(crate) struct RandomCharIter<'a, R: rand::Rng>(&'a mut R);
+
+    impl<'a, R: rand::Rng> RandomCharIter<'a, R> {
+        pub(crate) fn new(rng: &'a mut R) -> Self {
+            Self(rng)
+        }
+    }
+
+    impl<R: rand::Rng> Iterator for RandomCharIter<'_, R> {
+        type Item = char;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            let char = match self.0.random_range(0..=100) {
+                0..=20 => '\n',
+                21..=30 => ' ',
+                31..=35 => '\t',
+                36..=80 => self.0.random_range(b'a'..=b'z') as char,
+                81..=90 => ['é', 'α', '日', '語', '✅'][self.0.random_range(0..5)],
+                _ => ['🏀', '🍐', '🏳', '😀', '🦀'][self.0.random_range(0..5)],
+            };
+            Some(char)
+        }
     }
 
     #[test]
@@ -1910,8 +1938,14 @@ mod tests {
         assert_eq!(lines.next(), None);
     }
 
-    #[gpui::test(iterations = 100)]
-    fn test_random_rope(mut rng: StdRng) {
+    #[test]
+    fn test_random_rope() {
+        for seed in 0..100u64 {
+            test_random_rope_iter(StdRng::seed_from_u64(seed));
+        }
+    }
+
+    fn test_random_rope_iter(mut rng: StdRng) {
         let operations = env::var("OPERATIONS")
             .map(|i| i.parse().expect("invalid `OPERATIONS` variable"))
             .unwrap_or(10);
@@ -2441,8 +2475,14 @@ mod tests {
         assert_eq!(rope.len(), 5);
     }
 
-    #[gpui::test(iterations = 50)]
-    fn test_push_front_random(mut rng: StdRng) {
+    #[test]
+    fn test_push_front_random() {
+        for seed in 0..50u64 {
+            test_push_front_random_iter(StdRng::seed_from_u64(seed));
+        }
+    }
+
+    fn test_push_front_random_iter(mut rng: StdRng) {
         let initial_len = rng.random_range(0..=64);
         let initial_text: String = RandomCharIter::new(&mut rng).take(initial_len).collect();
         let mut rope = Rope::from(initial_text.as_str());
@@ -2500,8 +2540,14 @@ mod tests {
         }
     }
 
-    #[gpui::test(iterations = 50)]
-    fn test_push_front_large_prefix(mut rng: StdRng) {
+    #[test]
+    fn test_push_front_large_prefix() {
+        for seed in 0..50u64 {
+            test_push_front_large_prefix_iter(StdRng::seed_from_u64(seed));
+        }
+    }
+
+    fn test_push_front_large_prefix_iter(mut rng: StdRng) {
         let initial_len = rng.random_range(0..=32);
         let initial_text: String = RandomCharIter::new(&mut rng).take(initial_len).collect();
         let mut rope = Rope::from(initial_text.as_str());

@@ -1,9 +1,14 @@
+use crate::debug_panic;
 use crate::{OffsetUtf16, Point, PointUtf16, TextSummary, Unclipped};
-use gpui_util::{debug_panic, is_utf8_char_boundary};
 use heapless::String as ArrayString;
 use std::{cmp, ops::Range};
 use sum_tree::Bias;
 use unicode_segmentation::GraphemeCursor;
+
+#[inline(always)]
+const fn is_utf8_char_boundary(b: u8) -> bool {
+    (b as i8) >= -0x40
+}
 
 #[cfg(not(all(test, not(rust_analyzer))))]
 pub(crate) type Bitmap = u128;
@@ -821,12 +826,19 @@ fn nth_set_bit_u64(v: u64, mut n: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::RandomCharIter;
     use rand::prelude::*;
-    use util::RandomCharIter;
 
-    #[gpui::test(iterations = 100)]
-    fn test_random_chunks(mut rng: StdRng) {
-        let text = random_string_with_utf8_len(&mut rng, MAX_BASE);
+    #[test]
+    fn test_random_chunks() {
+        for seed in 0..100u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            test_random_chunks_iter(&mut rng);
+        }
+    }
+
+    fn test_random_chunks_iter(rng: &mut StdRng) {
+        let text = random_string_with_utf8_len(rng, MAX_BASE);
         log::info!("Chunk: {:?}", text);
         let chunk = Chunk::new(&text);
         verify_chunk(chunk.as_slice(), &text);
@@ -855,24 +867,35 @@ mod tests {
         }
     }
 
-    #[gpui::test(iterations = 100)]
-    fn test_split_chunk_slice(mut rng: StdRng) {
-        let text = &random_string_with_utf8_len(&mut rng, MAX_BASE);
+    #[test]
+    fn test_split_chunk_slice() {
+        for seed in 0..100u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            test_split_chunk_slice_iter(&mut rng);
+        }
+    }
+
+    fn test_split_chunk_slice_iter(rng: &mut StdRng) {
+        let text = &random_string_with_utf8_len(rng, MAX_BASE);
         let chunk = Chunk::new(text);
-        let offset = char_offsets_with_end(text)
-            .into_iter()
-            .choose(&mut rng)
-            .unwrap();
+        let offset = char_offsets_with_end(text).into_iter().choose(rng).unwrap();
         let (a, b) = chunk.as_slice().split_at(offset);
         let (a_str, b_str) = text.split_at(offset);
         verify_chunk(a, a_str);
         verify_chunk(b, b_str);
     }
 
-    #[gpui::test(iterations = 1000)]
-    fn test_nth_set_bit_random(mut rng: StdRng) {
+    #[test]
+    fn test_nth_set_bit_random() {
+        for seed in 0..1000u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            test_nth_set_bit_random_iter(&mut rng);
+        }
+    }
+
+    fn test_nth_set_bit_random_iter(rng: &mut StdRng) {
         let set_count = rng.random_range(0..=128);
-        let mut set_bits = (0..128).choose_multiple(&mut rng, set_count);
+        let mut set_bits = (0..128).choose_multiple(rng, set_count);
         set_bits.sort();
         let mut n = 0;
         for ix in set_bits.iter().copied() {
@@ -905,12 +928,19 @@ mod tests {
         str
     }
 
-    #[gpui::test(iterations = 1000)]
-    fn test_append_random_strings(mut rng: StdRng) {
+    #[test]
+    fn test_append_random_strings() {
+        for seed in 0..1000u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            test_append_random_strings_iter(&mut rng);
+        }
+    }
+
+    fn test_append_random_strings_iter(rng: &mut StdRng) {
         let len1 = rng.random_range(0..=MAX_BASE);
         let len2 = rng.random_range(0..=MAX_BASE).saturating_sub(len1);
-        let str1 = random_string_with_utf8_len(&mut rng, len1);
-        let str2 = random_string_with_utf8_len(&mut rng, len2);
+        let str1 = random_string_with_utf8_len(rng, len1);
+        let str2 = random_string_with_utf8_len(rng, len2);
         let mut chunk1 = Chunk::new(&str1);
         let chunk2 = Chunk::new(&str2);
         let char_offsets = char_offsets_with_end(&str2);
@@ -921,12 +951,19 @@ mod tests {
         verify_chunk(chunk1.as_slice(), &(str1 + &str2[start_offset..end_offset]));
     }
 
-    #[gpui::test(iterations = 1000)]
-    fn test_prepend_random_strings(mut rng: StdRng) {
+    #[test]
+    fn test_prepend_random_strings() {
+        for seed in 0..1000u64 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            test_prepend_random_strings_iter(&mut rng);
+        }
+    }
+
+    fn test_prepend_random_strings_iter(rng: &mut StdRng) {
         let len1 = rng.random_range(0..=MAX_BASE);
         let len2 = rng.random_range(0..=MAX_BASE).saturating_sub(len1);
-        let str1 = random_string_with_utf8_len(&mut rng, len1);
-        let str2 = random_string_with_utf8_len(&mut rng, len2);
+        let str1 = random_string_with_utf8_len(rng, len1);
+        let str2 = random_string_with_utf8_len(rng, len2);
         let mut chunk1 = Chunk::new(&str1);
         let chunk2 = Chunk::new(&str2);
         let char_offsets = char_offsets_with_end(&str2);
@@ -1232,7 +1269,7 @@ mod tests {
         assert_eq!(chunk.tabs().collect::<Vec<_>>(), expected_tab_positions);
     }
 
-    #[gpui::test]
+    #[test]
     fn test_point_utf16_to_offset_clips_to_correct_absolute_offset() {
         let text = "abc\nde";
         let chunk = Chunk::new(text);

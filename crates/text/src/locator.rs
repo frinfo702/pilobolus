@@ -118,8 +118,14 @@ mod tests {
     use rand::prelude::*;
     use std::mem;
 
-    #[gpui::test(iterations = 100)]
-    fn test_locators(mut rng: StdRng) {
+    #[test]
+    fn test_locators() {
+        for seed in 0..100u64 {
+            test_locators_iter(StdRng::seed_from_u64(seed));
+        }
+    }
+
+    fn test_locators_iter(mut rng: StdRng) {
         let mut lhs = Default::default();
         let mut rhs = Default::default();
         while lhs == rhs {

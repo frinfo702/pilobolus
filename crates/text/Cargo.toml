@@ -13,27 +13,21 @@ path = "src/text.rs"
 doctest = false
 
 [features]
-test-support = ["rand", "dep:util", "util/test-support"]
+test-support = ["dep:rand"]
 
 [dependencies]
 anyhow.workspace = true
 clock.workspace = true
-collections.workspace = true
-gpui_util.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 postage.workspace = true
 rand = { workspace = true, optional = true }
 regex.workspace = true
 rope.workspace = true
+rustc-hash.workspace = true
 smallvec.workspace = true
 sum_tree.workspace = true
-util = { workspace = true, optional = true }
 
 [dev-dependencies]
-collections = { workspace = true, features = ["test-support"] }
-ctor.workspace = true
-gpui = { workspace = true, features = ["test-support"] }
 rand.workspace = true
-util = { workspace = true, features = ["test-support"] }
-zlog.workspace = true
+sum_tree = { workspace = true, features = ["test-support"] }
