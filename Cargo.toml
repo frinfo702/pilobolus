@@ -1,4 +1,4 @@
-# Galaxy Editor workspace (Phase 1)
+# Pilobolus workspace (Phase 1)
 # Upstream Zed crates (`clock`, `sum_tree`, `rope`, `text`) extracted from
 # zed-industries/zed @ 344bcda06a42124147911e689684d48a8853ef6b
 
@@ -13,7 +13,7 @@ members = [
     "crates/editor_core",
     "crates/editor_server",
     "crates/editor_tui",
-    "crates/galaxy",
+    "crates/pilobolus",
 ]
 
 [workspace.package]

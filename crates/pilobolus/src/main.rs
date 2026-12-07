@@ -1,10 +1,10 @@
-//! `gx` — Galaxy Editor CLI client and headless workspace server binary.
+//! `pb` — Pilobolus CLI client and headless workspace server binary.
 
 use anyhow::{Context, Result, bail};
 use editor_protocol::{ServerMessage, ViewportSize, WriterEndpoint, read_frame};
 use editor_server::{UnixSocketServer, WorkspaceServer};
 use editor_tui::{ClientAction, RawTerminalGuard, TuiClient};
-use galaxy::{connect_or_spawn_unix_stream, default_socket_path};
+use pilobolus::{connect_or_spawn_unix_stream, default_socket_path};
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -34,7 +34,7 @@ fn parse_args() -> Result<Option<CliArgs>> {
                 return Ok(None);
             }
             "-V" | "--version" => {
-                println!("gx {}", env!("CARGO_PKG_VERSION"));
+                println!("pb {}", env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             }
             "--server" => {
@@ -68,10 +68,10 @@ fn parse_args() -> Result<Option<CliArgs>> {
 
 fn print_usage() {
     println!(
-        "gx — Galaxy Editor\n\n\
+        "pb — Pilobolus\n\n\
          USAGE:\n    \
-         gx [--socket <path>] [file]\n    \
-         gx --server [--socket <path>]\n\n\
+         pb [--socket <path>] [file]\n    \
+         pb --server [--socket <path>]\n\n\
          KEYBINDINGS:\n    \
          Helix modal bindings (Normal / Select / Insert)\n    \
          Ctrl+S   Save current file\n    \
@@ -105,7 +105,7 @@ fn run_client(socket_path: &Path, file: Option<PathBuf>) -> Result<()> {
 
     let _raw_guard = RawTerminalGuard::enter()?;
     let mut current_size = RawTerminalGuard::current_size().unwrap_or(ViewportSize::new(80, 24));
-    client.start_session("gx", file.as_deref().map(absolutize), current_size)?;
+    client.start_session("pb", file.as_deref().map(absolutize), current_size)?;
 
     let (tx, rx) = mpsc::channel::<UiEvent>();
 

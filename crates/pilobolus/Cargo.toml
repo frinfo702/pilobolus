@@ -1,5 +1,5 @@
 [package]
-name = "galaxy"
+name = "pilobolus"
 version = "0.1.0"
 edition.workspace = true
 publish.workspace = true
@@ -7,7 +7,7 @@ license.workspace = true
 rust-version = "1.91"
 
 [[bin]]
-name = "gx"
+name = "pb"
 path = "src/main.rs"
 
 [[bench]]

@@ -123,7 +123,7 @@ impl UnixSocketServer {
                 if let Err(err) =
                     handle_client_stream(stream, server, active_streams, shutdown, socket_path)
                 {
-                    eprintln!("galaxy server client stream ended with error: {err:#}");
+                    eprintln!("pilobolus server client stream ended with error: {err:#}");
                 }
             }));
         }

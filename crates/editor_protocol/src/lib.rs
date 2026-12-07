@@ -1,5 +1,5 @@
 //! Wire protocol, normalized input events, and shared display-width/layout geometry
-//! connecting Galaxy Editor's headless server and terminal/GUI view clients.
+//! connecting Pilobolus's headless server and terminal/GUI view clients.
 
 pub mod codec;
 pub mod input;

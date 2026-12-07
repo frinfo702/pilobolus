@@ -1,4 +1,4 @@
-//! Core headless editing engine, command algebra, and dialect frontends for Galaxy Editor.
+//! Core headless editing engine, command algebra, and dialect frontends for Pilobolus.
 //!
 //! Built directly on Zed's GPUI-free `clock`, `sum_tree`, `rope`, and `text` foundation crates.
 

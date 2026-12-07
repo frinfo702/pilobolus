@@ -1,4 +1,4 @@
-//! Thin `gx` CLI runtime helpers and deterministic in-memory E2E verification harness.
+//! Thin `pb` CLI runtime helpers and deterministic in-memory E2E verification harness.
 
 use anyhow::{Context, Result};
 use editor_protocol::{
@@ -96,7 +96,7 @@ impl E2eHarness {
     }
 
     /// Feeds raw terminal bytes (Kitty `CSI u`, CSI arrows, bracketed paste, UTF-8) through
-    /// [`TuiClient::on_stdin`] — the exact same path `gx` runs on live stdin.
+    /// [`TuiClient::on_stdin`] — the exact same path `pb` runs on live stdin.
     pub fn feed_raw_terminal_input(&mut self, bytes: &[u8]) -> Result<()> {
         let _ = self.client.on_stdin(bytes)?;
         self.pump()?;
@@ -252,12 +252,12 @@ impl E2eHarness {
 }
 
 /// Computes the deterministic per-workspace Unix domain socket path inside a private (`0700`)
-/// per-user runtime directory: `$XDG_RUNTIME_DIR/galaxy` when set, else `/tmp/galaxy-<uid>`.
+/// per-user runtime directory: `$XDG_RUNTIME_DIR/pilobolus` when set, else `/tmp/pilobolus-<uid>`.
 ///
 /// `$TMPDIR` is deliberately ignored. It names a process's scratch space, and tools rewrite
 /// it: a Nix dev shell entered through direnv sets its own. Following it would give one
 /// workspace a different socket, and so a second server holding the same files, depending
-/// on which shell `gx` was started from. tmux ignores `$TMPDIR` for the same reason.
+/// on which shell `pb` was started from. tmux ignores `$TMPDIR` for the same reason.
 pub fn default_socket_path(workspace_dir: &Path) -> Result<PathBuf> {
     let xdg = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|val| !val.is_empty())
@@ -281,8 +281,8 @@ pub fn resolve_socket_path_with_xdg(
 
     let uid = rustix::process::getuid().as_raw();
     let runtime_dir = match xdg_runtime_dir {
-        Some(dir) if dir.is_absolute() => dir.join("galaxy"),
-        _ => Path::new("/tmp").join(format!("galaxy-{uid}")),
+        Some(dir) if dir.is_absolute() => dir.join("pilobolus"),
+        _ => Path::new("/tmp").join(format!("pilobolus-{uid}")),
     };
     ensure_private_dir(&runtime_dir, uid)?;
     Ok(runtime_dir.join(format!("{hash:016x}.sock")))
@@ -333,7 +333,7 @@ fn ensure_private_dir(dir: &Path, uid: u32) -> Result<()> {
     Ok(())
 }
 
-/// Connects to an existing headless server on `socket_path` or spawns `gx --server` in the background,
+/// Connects to an existing headless server on `socket_path` or spawns `pb --server` in the background,
 /// returning the raw [`UnixStream`].
 pub fn connect_or_spawn_unix_stream(socket_path: &Path) -> Result<UnixStream> {
     if let Ok(stream) = UnixStream::connect(socket_path) {
@@ -349,7 +349,7 @@ pub fn connect_or_spawn_unix_stream(socket_path: &Path) -> Result<UnixStream> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .context("failed to spawn background galaxy server")?;
+        .context("failed to spawn background pilobolus server")?;
 
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
@@ -361,18 +361,18 @@ pub fn connect_or_spawn_unix_stream(socket_path: &Path) -> Result<UnixStream> {
             if let Ok(stream) = UnixStream::connect(socket_path) {
                 return Ok(stream);
             }
-            anyhow::bail!("background galaxy server exited early with status {status}");
+            anyhow::bail!("background pilobolus server exited early with status {status}");
         }
         thread::sleep(Duration::from_millis(2));
     }
 
     anyhow::bail!(
-        "timed out waiting for galaxy server socket at {}",
+        "timed out waiting for pilobolus server socket at {}",
         socket_path.display()
     )
 }
 
-/// Connects to an existing headless server on `socket_path` or spawns `gx --server` in the background.
+/// Connects to an existing headless server on `socket_path` or spawns `pb --server` in the background.
 pub fn connect_or_spawn_server(
     socket_path: &Path,
 ) -> Result<StreamEndpoint<UnixStream, UnixStream>> {

@@ -3,7 +3,7 @@ use editor_protocol::{
 };
 use editor_server::{UnixSocketServer, WorkspaceServer, connect_unix};
 use editor_tui::{CellKind, ClientAction, CursorShape, Theme, TuiClient, VirtualTerminal};
-use galaxy::E2eHarness;
+use pilobolus::E2eHarness;
 use proptest::prelude::*;
 use std::fmt::Write as _;
 use std::fs;
@@ -363,19 +363,19 @@ fn test_default_socket_path_creates_private_runtime_dir() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = TempDir::new().unwrap();
-    let xdg_sock = galaxy::resolve_socket_path_with_xdg(dir.path(), Some(dir.path())).unwrap();
+    let xdg_sock = pilobolus::resolve_socket_path_with_xdg(dir.path(), Some(dir.path())).unwrap();
     let xdg_parent = xdg_sock.parent().unwrap();
-    assert_eq!(xdg_parent, dir.path().join("galaxy"));
+    assert_eq!(xdg_parent, dir.path().join("pilobolus"));
     let xdg_meta = fs::symlink_metadata(xdg_parent).unwrap();
     assert!(!xdg_meta.file_type().is_symlink() && xdg_meta.is_dir());
     assert_eq!(xdg_meta.permissions().mode() & 0o777, 0o700);
 
     // Without XDG_RUNTIME_DIR the socket goes under /tmp whatever $TMPDIR says, so a shell
     // that rewrites $TMPDIR (a Nix dev shell, which CI runs in) reaches the same server.
-    let fallback_sock = galaxy::resolve_socket_path_with_xdg(dir.path(), None).unwrap();
+    let fallback_sock = pilobolus::resolve_socket_path_with_xdg(dir.path(), None).unwrap();
     let fb_parent = fallback_sock.parent().unwrap();
     let uid = rustix::process::getuid().as_raw();
-    assert_eq!(fb_parent, Path::new(&format!("/tmp/galaxy-{uid}")));
+    assert_eq!(fb_parent, Path::new(&format!("/tmp/pilobolus-{uid}")));
     let fb_meta = fs::symlink_metadata(fb_parent).unwrap();
     assert!(!fb_meta.file_type().is_symlink() && fb_meta.is_dir());
     assert_eq!(fb_meta.permissions().mode() & 0o777, 0o700);
@@ -529,7 +529,7 @@ fn test_e2e_unix_socket_single_view_guard_and_reattach_after_detach() {
     let dir = TempDir::new().unwrap();
     let file_path = dir.path().join("single_view.txt");
     fs::write(&file_path, "first line\nsecond line\n").unwrap();
-    let sock_path = dir.path().join("gx.sock");
+    let sock_path = dir.path().join("pb.sock");
 
     let srv = UnixSocketServer::bind(&sock_path, WorkspaceServer::new()).unwrap();
     let handle = srv.spawn();
