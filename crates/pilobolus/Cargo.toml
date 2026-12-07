@@ -18,6 +18,10 @@ harness = false
 name = "phase2_benchmark"
 harness = false
 
+[[bench]]
+name = "phase3_benchmark"
+harness = false
+
 [dependencies]
 anyhow.workspace = true
 editor_core.workspace = true
