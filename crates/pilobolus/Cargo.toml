@@ -35,6 +35,8 @@ editor_server.workspace = true
 editor_tui.workspace = true
 env_logger.workspace = true
 rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

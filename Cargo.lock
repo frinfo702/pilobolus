@@ -1088,6 +1088,7 @@ dependencies = [
  "env_logger",
  "proptest",
  "rustix",
+ "serde",
  "serde_json",
  "tempfile",
 ]

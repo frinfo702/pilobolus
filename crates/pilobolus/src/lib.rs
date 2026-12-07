@@ -1,5 +1,7 @@
 //! Thin `pb` CLI runtime helpers and deterministic in-memory E2E verification harness.
 
+pub mod query_cli;
+
 use anyhow::{Context, Result};
 use editor_core::LanguageId;
 use editor_protocol::{

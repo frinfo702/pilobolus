@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail};
 use editor_protocol::{ServerMessage, ViewportSize, WriterEndpoint, read_frame};
 use editor_server::{
-    ConfigPaths, EditorConfig, LUACATS_DEFINITIONS, UnixSocketServer, WorkspaceServer,
+    ConfigPaths, EditorConfig, LUACATS_DEFINITIONS, Services, UnixSocketServer, WorkspaceServer,
     load_config_with_cache,
 };
 use editor_tui::{ClientAction, RawTerminalGuard, TuiClient};
@@ -111,7 +111,8 @@ fn print_usage() {
          pb [--socket <path>] [--config <path>] [file]\n    \
          pb --server [--socket <path>] [--config <path>]\n    \
          pb --log-path [--socket <path>]\n    \
-         pb --print-luacats\n\n\
+         pb --print-luacats\n    \
+         pb query [--json] <symbol|def|refs|grep|deps|status|messages|...> (see pb query --help)\n\n\
          LOGGING:\n    \
          The server logs one line per protocol message. A server that pb starts\n    \
          writes to the file `pb --log-path` prints, so `tail -f \"$(pb --log-path)\"`\n    \
@@ -218,7 +219,7 @@ fn run_client(socket_path: &Path, config_path: Option<&Path>, file: Option<PathB
     Ok(())
 }
 
-fn run_server(socket_path: &Path, config_path: Option<&Path>) -> Result<()> {
+fn run_server(socket_path: &Path, config_path: Option<&Path>, root: PathBuf) -> Result<()> {
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("info,editor_server=debug"),
     )
@@ -241,15 +242,55 @@ fn run_server(socket_path: &Path, config_path: Option<&Path>) -> Result<()> {
             EditorConfig::default()
         }
     };
-    let server = UnixSocketServer::bind(
+    let server = UnixSocketServer::bind_with_services(
         socket_path,
         WorkspaceServer::with_config(config, Some(paths)),
+        Services::new(Some(root)),
     )?;
     server.run()
 }
 
+/// `pb query …`: exits 0 with results, 1 without, 2 on errors.
+fn run_query_command(args: impl Iterator<Item = String>) -> ! {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let code = match query_main(args, &cwd) {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(e) => {
+            eprintln!("pb query: {e:#}");
+            2
+        }
+    };
+    std::process::exit(code)
+}
+
+fn query_main(args: impl Iterator<Item = String>, cwd: &Path) -> Result<bool> {
+    use pilobolus::query_cli::{QUERY_USAGE, parse_query_args, run_query, write_reply};
+    let Some(q) = parse_query_args(args, cwd)? else {
+        println!("{QUERY_USAGE}");
+        return Ok(true);
+    };
+    let root = detect_workspace_root(cwd);
+    let socket_path = match q.socket_path {
+        Some(p) => p,
+        None => default_socket_path(&root)?,
+    };
+    let cache_base = editor_index::paths::cache_base();
+    let (reply, _) = run_query(&socket_path, &root, &cache_base, &q.query)?;
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    let n = write_reply(&mut out, &reply, q.json, cwd)?;
+    std::io::Write::flush(&mut out)?;
+    Ok(n > 0)
+}
+
 fn main() -> Result<()> {
-    let Some(cli) = parse_args(std::env::args().skip(1))? else {
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().map(String::as_str) == Some("query") {
+        args.next();
+        run_query_command(args);
+    }
+    let Some(cli) = parse_args(args)? else {
         return Ok(());
     };
     if matches!(cli.mode, ModeArg::PrintLuaCats) {
@@ -266,7 +307,7 @@ fn main() -> Result<()> {
 
     match cli.mode {
         ModeArg::Client { file } => run_client(&socket_path, cli.config_path.as_deref(), file),
-        ModeArg::Server => run_server(&socket_path, cli.config_path.as_deref()),
+        ModeArg::Server => run_server(&socket_path, cli.config_path.as_deref(), workspace_root),
         ModeArg::LogPath => {
             println!("{}", pilobolus::server_log_path(&socket_path).display());
             Ok(())
