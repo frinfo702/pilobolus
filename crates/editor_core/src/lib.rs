@@ -15,7 +15,7 @@ pub use command::{
     MoveBehavior, SelectionTransform, SyntaxNodeKind, SyntaxProvider, TextObject, TextObjectScope,
     VimMotionOp, VimWordTarget, WordKind,
 };
-pub use dialect::{Dialect, HelixDialect};
+pub use dialect::{Dialect, HelixDialect, VimDialect, create_dialect};
 pub use document::{Document, RegisterBank, RegisterValue, ViewContext};
 pub use input::{KeyCode, KeyEvent, Modifiers, parse_key_notation};
 pub use selection::{AnchoredSelection, SelectionRange, SelectionSet};
