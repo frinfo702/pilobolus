@@ -1,7 +1,5 @@
 use editor_core::LanguageId;
-use editor_protocol::{
-    ClientMessage, KeyCode, KeyEvent, MessageSender, SpanKind, TextPoint, ViewportSize,
-};
+use editor_protocol::{ClientMessage, KeyCode, KeyEvent, MessageSender, TextPoint, ViewportSize};
 use editor_server::{
     ConfigDialect, ConfigPaths, EditorConfig, SyntaxSectionConfig, ThemeSectionConfig,
     UiSectionConfig, UnixSocketServer, WorkspaceServer, connect_unix, eval_lua_config,
@@ -176,7 +174,6 @@ fn test_e2e_syntax_colors_on_virtual_terminal_and_disable_toggles() {
         theme.text
     );
     h_off.assert_all_full_redraw_equivalence().unwrap();
-    let _ = SpanKind::Keyword;
 }
 
 #[test]
