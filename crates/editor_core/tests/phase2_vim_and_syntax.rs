@@ -64,6 +64,7 @@ fn fresh_parse(lang: LanguageId, src: &str) -> tree_sitter::Tree {
         LanguageId::Lua => tree_sitter_lua::LANGUAGE.into(),
         LanguageId::Toml => tree_sitter_toml_ng::LANGUAGE.into(),
         LanguageId::Json => tree_sitter_json::LANGUAGE.into(),
+        LanguageId::Python => tree_sitter_python::LANGUAGE.into(),
     };
     parser.set_language(&ts_lang).unwrap();
     parser.parse(src, None).unwrap()
@@ -99,7 +100,7 @@ fn incremental_treesitter_matches_fresh_parse_across_edits_multicursor_undo_and_
     assert!(doc.redo_actor(Actor::Human));
     assert_tree_matches_fresh_parse(&mut doc, LanguageId::Rust);
 
-    // 2. Lua, TOML, JSON incremental edits
+    // 2. Lua, TOML, JSON, Python incremental edits
     for (lang, src, keys) in [
         (
             LanguageId::Lua,
@@ -115,6 +116,11 @@ fn incremental_treesitter_matches_fresh_parse_across_edits_multicursor_undo_and_
             LanguageId::Json,
             "{\"items\": [1, 2, 3], \"ok\": true}\n",
             "f1a, 9<esc>",
+        ),
+        (
+            LanguageId::Python,
+            "def add(a, b):\n    return a + b\n",
+            "jwwi1 + <esc>",
         ),
     ] {
         let mut d = Document::new(src);

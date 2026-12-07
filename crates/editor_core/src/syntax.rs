@@ -13,13 +13,14 @@ use tree_sitter::{
     TextProvider, Tree,
 };
 
-/// Supported built-in Tree-sitter languages in Phase 2.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+/// Supported built-in Tree-sitter languages.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum LanguageId {
     Rust,
     Lua,
     Toml,
     Json,
+    Python,
 }
 
 impl LanguageId {
@@ -31,18 +32,68 @@ impl LanguageId {
             "lua" => Some(Self::Lua),
             "toml" => Some(Self::Toml),
             "json" | "jsonl" => Some(Self::Json),
+            "py" | "pyi" => Some(Self::Python),
             _ => None,
         }
     }
 
-    /// Parses a language identifier by name (`"rust"`, `"lua"`, `"toml"`, `"json"`).
+    /// Parses a language identifier by name (`"rust"`, `"lua"`, `"toml"`, `"json"`, `"python"`).
     pub fn from_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "rust" | "rs" => Some(Self::Rust),
             "lua" => Some(Self::Lua),
             "toml" => Some(Self::Toml),
             "json" => Some(Self::Json),
+            "python" | "py" => Some(Self::Python),
             _ => None,
+        }
+    }
+
+    /// Every built-in language, in a stable order.
+    pub const ALL: [Self; 5] = [Self::Rust, Self::Lua, Self::Toml, Self::Json, Self::Python];
+
+    /// The lowercase name used in configuration (`lsp.servers.<name>`) and query output.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::Lua => "lua",
+            Self::Toml => "toml",
+            Self::Json => "json",
+            Self::Python => "python",
+        }
+    }
+
+    /// The LSP `languageId` for `textDocument/didOpen`.
+    pub fn lsp_language_id(self) -> &'static str {
+        self.name()
+    }
+
+    /// The Tree-sitter grammar.
+    pub fn tree_sitter_language(self) -> Language {
+        self.grammar().language.clone()
+    }
+
+    /// The `tags.scm` query: `@definition.*` / `@reference.*` captures around a `@name`.
+    ///
+    /// `None` for languages without symbols (TOML, JSON). Rust's upstream query leaves out
+    /// constants, statics and trait method signatures, so a few patterns are appended.
+    pub fn tags_query(self) -> Option<&'static str> {
+        match self {
+            Self::Rust => Some(RUST_TAGS_QUERY.as_str()),
+            Self::Lua => Some(tree_sitter_lua::TAGS_QUERY),
+            Self::Python => Some(tree_sitter_python::TAGS_QUERY),
+            Self::Toml | Self::Json => None,
+        }
+    }
+
+    /// A query whose `@import` captures name the modules a file depends on (`use`, `mod`,
+    /// `require`, `import`). The capture's text is the module path as written.
+    pub fn imports_query(self) -> Option<&'static str> {
+        match self {
+            Self::Rust => Some(RUST_IMPORTS_QUERY),
+            Self::Lua => Some(LUA_IMPORTS_QUERY),
+            Self::Python => Some(PYTHON_IMPORTS_QUERY),
+            Self::Toml | Self::Json => None,
         }
     }
 
@@ -52,6 +103,7 @@ impl LanguageId {
             Self::Lua => &LUA_GRAMMAR,
             Self::Toml => &TOML_GRAMMAR,
             Self::Json => &JSON_GRAMMAR,
+            Self::Python => &PYTHON_GRAMMAR,
         }
     }
 }
@@ -151,6 +203,45 @@ static JSON_GRAMMAR: LazyLock<LanguageGrammar> = LazyLock::new(|| {
         tree_sitter_json::HIGHLIGHTS_QUERY,
     )
 });
+
+static PYTHON_GRAMMAR: LazyLock<LanguageGrammar> = LazyLock::new(|| {
+    LanguageGrammar::new(
+        tree_sitter_python::LANGUAGE.into(),
+        tree_sitter_python::HIGHLIGHTS_QUERY,
+    )
+});
+
+static RUST_TAGS_QUERY: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{}\n{}",
+        tree_sitter_rust::TAGS_QUERY,
+        r#"
+(const_item name: (identifier) @name) @definition.constant
+(static_item name: (identifier) @name) @definition.constant
+(trait_item body: (declaration_list
+    (function_signature_item name: (identifier) @name) @definition.method))
+(enum_variant name: (identifier) @name) @definition.variant
+"#
+    )
+});
+
+const RUST_IMPORTS_QUERY: &str = r#"
+(use_declaration argument: (_) @import)
+(mod_item name: (identifier) @import !body)
+"#;
+
+const LUA_IMPORTS_QUERY: &str = r#"
+(function_call
+  name: (identifier) @_fn
+  arguments: (arguments . (string content: (string_content) @import))
+  (#eq? @_fn "require"))
+"#;
+
+const PYTHON_IMPORTS_QUERY: &str = r#"
+(import_statement name: (dotted_name) @import)
+(import_statement name: (aliased_import name: (dotted_name) @import))
+(import_from_statement module_name: (_) @import)
+"#;
 
 /// Buffers larger than this skip Tree-sitter entirely.
 // ponytail: whole-file cutoff; the PRD's 10–100 MB tier wants viewport-only parsing instead.
@@ -700,6 +791,33 @@ fn is_syntax_kind(lang: LanguageId, node: Node<'_>, kind: SyntaxNodeKind) -> boo
         ),
         (LanguageId::Lua, SyntaxNodeKind::Comment) => k == "comment",
 
+        (LanguageId::Python, SyntaxNodeKind::Function) => {
+            matches!(k, "function_definition" | "lambda")
+        }
+        (LanguageId::Python, SyntaxNodeKind::Parameter) => {
+            node.is_named()
+                && node
+                    .parent()
+                    .is_some_and(|p| matches!(p.kind(), "parameters" | "argument_list"))
+        }
+        (LanguageId::Python, SyntaxNodeKind::Block) => {
+            matches!(k, "block" | "dictionary" | "list" | "tuple" | "set")
+        }
+        (LanguageId::Python, SyntaxNodeKind::Type) => k == "class_definition",
+        (LanguageId::Python, SyntaxNodeKind::Statement) => matches!(
+            k,
+            "expression_statement"
+                | "return_statement"
+                | "if_statement"
+                | "for_statement"
+                | "while_statement"
+                | "with_statement"
+                | "try_statement"
+                | "import_statement"
+                | "import_from_statement"
+        ),
+        (LanguageId::Python, SyntaxNodeKind::Comment) => k == "comment",
+
         (LanguageId::Toml, SyntaxNodeKind::Block) => {
             matches!(
                 k,
@@ -911,5 +1029,30 @@ mod tests {
         let job = syn.take_parse_job(&rope).unwrap();
         assert!(syn.finish_parse(job.run()));
         assert!(syn.tree().is_some());
+    }
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::*;
+
+    #[test]
+    fn every_tags_and_imports_query_compiles_against_its_grammar() {
+        for lang in LanguageId::ALL {
+            let ts = lang.tree_sitter_language();
+            for src in [lang.tags_query(), lang.imports_query()]
+                .into_iter()
+                .flatten()
+            {
+                if let Err(e) = Query::new(&ts, src) {
+                    panic!("{} query failed: {e}", lang.name());
+                }
+            }
+        }
+        assert_eq!(
+            LanguageId::from_path(Path::new("a/b.py")),
+            Some(LanguageId::Python)
+        );
+        assert_eq!(LanguageId::from_name("python"), Some(LanguageId::Python));
     }
 }
