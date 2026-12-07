@@ -518,6 +518,10 @@ fn test_e2e_client_revision_gap_triggers_full_resync() {
         selections: vec![],
         prompt: None,
         status_message: None,
+        picker: None,
+        popup: None,
+        indicators: Vec::new(),
+        read_only: false,
     }));
     let action = h.inject_server_message(skipped).unwrap();
     assert_eq!(action, ClientAction::Continue);
