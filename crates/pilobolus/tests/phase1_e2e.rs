@@ -513,6 +513,8 @@ fn test_e2e_client_revision_gap_triggers_full_resync() {
             insert: vec![VisibleLine::plain("corrupt")],
         }],
         selections: vec![],
+        prompt: None,
+        status_message: None,
     }));
     let action = h.inject_server_message(skipped).unwrap();
     assert_eq!(action, ClientAction::Continue);
@@ -525,22 +527,22 @@ fn test_e2e_client_revision_gap_triggers_full_resync() {
 }
 
 #[test]
-fn test_e2e_unix_socket_single_view_guard_and_reattach_after_detach() {
+fn test_e2e_unix_socket_multi_view_broadcast_and_reattach_after_detach() {
     let dir = TempDir::new().unwrap();
-    let file_path = dir.path().join("single_view.txt");
+    let file_path = dir.path().join("multi_view.txt");
     fs::write(&file_path, "first line\nsecond line\n").unwrap();
     let sock_path = dir.path().join("pb.sock");
 
     let srv = UnixSocketServer::bind(&sock_path, WorkspaceServer::new()).unwrap();
     let handle = srv.spawn();
 
-    // Client 1 opens the file over Unix socket using TuiClient::start_session + recv_until_rendered
+    // Client 1 opens the file over Unix socket
     let mut c1 = TuiClient::new(connect_unix(&sock_path).unwrap());
-    let mut vt1 = VirtualTerminal::new(32, 8);
+    let mut vt1 = VirtualTerminal::new(36, 8);
     c1.start_session(
         "c1",
         Some(file_path.to_string_lossy().into_owned()),
-        ViewportSize::new(32, 8),
+        ViewportSize::new(36, 8),
     )
     .unwrap();
     assert_eq!(
@@ -548,21 +550,21 @@ fn test_e2e_unix_socket_single_view_guard_and_reattach_after_detach() {
         ClientAction::Rendered
     );
 
-    // Client 2 attempting to attach to the SAME document while c1 is active is rejected cleanly.
-    let mut c2_rejected = TuiClient::new(connect_unix(&sock_path).unwrap());
-    let mut vt2_rej = VirtualTerminal::new(32, 8);
-    c2_rejected
-        .start_session(
-            "c2",
-            Some(file_path.to_string_lossy().into_owned()),
-            ViewportSize::new(32, 8),
-        )
-        .unwrap();
-    let err = c2_rejected.recv_until_rendered(&mut vt2_rej).unwrap_err();
-    assert!(err.to_string().contains("already has an active view"));
-    drop(c2_rejected);
+    // Client 2 attaches to the SAME document concurrently (Phase 2 multi-pane support)
+    let mut c2 = TuiClient::new(connect_unix(&sock_path).unwrap());
+    let mut vt2 = VirtualTerminal::new(36, 8);
+    c2.start_session(
+        "c2",
+        Some(file_path.to_string_lossy().into_owned()),
+        ViewportSize::new(36, 8),
+    )
+    .unwrap();
+    assert_eq!(
+        c2.recv_until_rendered(&mut vt2).unwrap(),
+        ClientAction::Rendered
+    );
 
-    // Client 1 inserts text, saves with Ctrl+S, and quits with Ctrl+Q (detaching view)
+    // Client 1 inserts "ok " and exits Insert mode -> Client 2 receives live broadcast updates!
     c1.on_stdin(b"iok \x1b").unwrap();
     for _ in 0..5 {
         assert_eq!(
@@ -570,46 +572,52 @@ fn test_e2e_unix_socket_single_view_guard_and_reattach_after_detach() {
             ClientAction::Rendered
         );
     }
-    assert!(c1.view_state().unwrap().dirty);
-    assert_eq!(vt1.cursor_shape(), CursorShape::Block);
+    for _ in 0..3 {
+        assert_eq!(
+            c2.recv_until_rendered(&mut vt2).unwrap(),
+            ClientAction::Rendered
+        );
+    }
+    assert!(vt2.grid().plain_lines()[0].contains("ok first line"));
+    assert!(c2.view_state().unwrap().dirty);
 
+    // Client 1 saves with Ctrl+S -> both clients clear `[+]` dirty flag
     assert_eq!(c1.on_stdin(b"\x13").unwrap(), ClientAction::Continue);
     assert_eq!(
         c1.recv_until_rendered(&mut vt1).unwrap(),
         ClientAction::Rendered
     );
+    assert_eq!(
+        c2.recv_until_rendered(&mut vt2).unwrap(),
+        ClientAction::Rendered
+    );
     assert!(!c1.view_state().unwrap().dirty);
+    assert!(!c2.view_state().unwrap().dirty);
     assert_eq!(
         fs::read_to_string(&file_path).unwrap(),
         "ok first line\nsecond line\n"
     );
 
+    // Client 1 quits with Ctrl+Q; Client 2 remains attached and Client 3 can also attach
     assert_eq!(c1.on_stdin(b"\x11").unwrap(), ClientAction::Quit);
     drop(c1);
 
-    // Client 3 can now attach once client 1's disconnect/detach completes on the server thread.
-    let mut c3 = None;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while std::time::Instant::now() < deadline {
-        let mut candidate = TuiClient::new(connect_unix(&sock_path).unwrap());
-        let mut vt3 = VirtualTerminal::new(32, 8);
-        candidate
-            .start_session(
-                "c3",
-                Some(file_path.to_string_lossy().into_owned()),
-                ViewportSize::new(32, 8),
-            )
-            .unwrap();
-        if candidate.recv_until_rendered(&mut vt3).is_ok() {
-            assert!(vt3.grid().plain_lines()[0].contains("ok first line"));
-            assert_eq!(vt3.cursor_shape(), CursorShape::Block);
-            c3 = Some((candidate, vt3));
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    let (mut c3, _vt3) = c3.expect("c3 should attach after c1 detached");
+    let mut c3 = TuiClient::new(connect_unix(&sock_path).unwrap());
+    let mut vt3 = VirtualTerminal::new(36, 8);
+    c3.start_session(
+        "c3",
+        Some(file_path.to_string_lossy().into_owned()),
+        ViewportSize::new(36, 8),
+    )
+    .unwrap();
+    assert_eq!(
+        c3.recv_until_rendered(&mut vt3).unwrap(),
+        ClientAction::Rendered
+    );
+    assert!(vt3.grid().plain_lines()[0].contains("ok first line"));
+    assert_eq!(vt3.cursor_shape(), CursorShape::Block);
 
+    drop(c2);
     use editor_protocol::MessageSender;
     c3.endpoint_mut().send(&ClientMessage::Shutdown).unwrap();
     drop(c3);

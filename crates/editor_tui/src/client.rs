@@ -6,11 +6,12 @@ use crate::renderer::AnsiRenderer;
 use crate::style::{CellStyle, CursorShape, Theme};
 use anyhow::{Result, bail};
 use editor_protocol::{
-    ClientMessage, DocumentId, InputEvent, KeyCode, LinePatchOp, MemoryEndpoint, MessageReceiver,
-    MessageSender, Mode, Modifiers, PROTOCOL_VERSION, SemanticSpan, ServerMessage, SpanKind,
-    TAB_WIDTH, TextPoint, ViewDiff, ViewId, ViewSelection, ViewportSize, ViewportState,
-    VisibleLine, byte_col_to_visual_pos, editor_rows, grapheme_clusters, gutter_width,
-    has_statusline, sanitize_grapheme_for_display, text_area_width, wrap_line,
+    ClientMessage, DocumentId, InputEvent, KeyCode, LayoutOptions, LinePatchOp, MemoryEndpoint,
+    MessageReceiver, MessageSender, Mode, Modifiers, PROTOCOL_VERSION, PromptView, SemanticSpan,
+    ServerMessage, SpanKind, TAB_WIDTH, TextPoint, ViewDiff, ViewId, ViewSelection, ViewportSize,
+    ViewportState, VisibleLine, byte_col_to_visual_pos_with_tab, editor_rows_for,
+    grapheme_clusters, gutter_width_for, has_statusline_for, sanitize_grapheme_for_display,
+    str_display_width_with_tab, text_area_width_for, wrap_line_with_tab,
 };
 use std::io::Write;
 
@@ -36,6 +37,10 @@ pub struct ClientViewState {
     pub title: String,
     pub visible_lines: Vec<VisibleLine>,
     pub selections: Vec<ViewSelection>,
+    pub layout: LayoutOptions,
+    pub syntax_colors: bool,
+    pub prompt: Option<PromptView>,
+    pub status_message: Option<String>,
     pub status_error: Option<String>,
 }
 
@@ -58,6 +63,10 @@ impl ClientViewState {
             title: String::new(),
             visible_lines: Vec::new(),
             selections: Vec::new(),
+            layout: LayoutOptions::default(),
+            syntax_colors: true,
+            prompt: None,
+            status_message: None,
             status_error: None,
         }
     }
@@ -115,6 +124,8 @@ impl ClientViewState {
         }
         self.visible_lines = next_lines;
         self.selections = diff.selections;
+        self.prompt = diff.prompt;
+        self.status_message = diff.status_message;
         self.status_error = None;
         Ok(())
     }
@@ -125,9 +136,10 @@ impl ClientViewState {
         let h = self.viewport.size.height.max(1);
         let mut grid = ScreenGrid::new(w, h);
 
-        let ed_rows = editor_rows(h);
-        let gutter_w = gutter_width(self.viewport.total_lines, w);
-        let text_w = text_area_width(self.viewport.total_lines, w);
+        let ed_rows = editor_rows_for(h, self.layout.statusline);
+        let gutter_w = gutter_width_for(self.viewport.total_lines, w, self.layout.line_numbers);
+        let text_w = text_area_width_for(self.viewport.total_lines, w, self.layout.line_numbers);
+        let tab_size = u32::from(self.layout.tab_width.max(1));
 
         let primary_sel = self.selections.iter().find(|s| s.is_primary).copied();
         let primary_line = primary_sel.map(|s| s.cursor.line);
@@ -144,7 +156,7 @@ impl ClientViewState {
                 break;
             }
             let logical_line = self.viewport.top_line + vis_idx as u32;
-            let wrapped = wrap_line(&line.text, text_w);
+            let wrapped = wrap_line_with_tab(&line.text, text_w, tab_size);
             let skip_rows = if vis_idx == 0 {
                 usize::from(self.viewport.sub_line_row_offset)
             } else {
@@ -166,7 +178,15 @@ impl ClientViewState {
                     };
                     if sub_row == 0 {
                         let num_w = usize::from(gutter_w - 1);
-                        let label = format!("{:>width$} ", logical_line + 1, width = num_w);
+                        let display_num = if self.layout.relative_line_numbers {
+                            match primary_line {
+                                Some(p) if p != logical_line => logical_line.abs_diff(p),
+                                _ => logical_line + 1,
+                            }
+                        } else {
+                            logical_line + 1
+                        };
+                        let label = format!("{display_num:>num_w$} ");
                         write_clipped_text(&mut grid, screen_row, 0, gutter_w, &label, g_style);
                     } else {
                         grid.fill_rect(screen_row, 0, gutter_w, 1, g_style);
@@ -208,8 +228,12 @@ impl ClientViewState {
                 if let Some(prim) = primary_sel
                     && prim.cursor.line == logical_line
                 {
-                    let (c_sub, c_col) =
-                        byte_col_to_visual_pos(&line.text, prim.cursor.column_byte, text_w);
+                    let (c_sub, c_col) = byte_col_to_visual_pos_with_tab(
+                        &line.text,
+                        prim.cursor.column_byte,
+                        text_w,
+                        tab_size,
+                    );
                     if usize::from(c_sub) == sub_row {
                         let abs_col = (gutter_w + c_col).min(w - 1);
                         grid.cursor_pos = Some((screen_row, abs_col));
@@ -226,15 +250,31 @@ impl ClientViewState {
             screen_row += 1;
         }
 
-        // Statusline on the bottom row when viewport height >= 2
-        if has_statusline(h) {
-            self.render_statusline(&mut grid, h - 1, primary_sel, theme);
-        }
-
         grid.cursor_shape = match self.mode {
             Mode::Insert => CursorShape::Bar,
             Mode::Normal | Mode::Select => CursorShape::Block,
         };
+
+        // Active command (`:`) or search (`/`) prompt takes precedence on the bottom row.
+        if let Some(prompt) = &self.prompt
+            && h >= 2
+        {
+            let row = h - 1;
+            grid.fill_rect(row, 0, w, 1, theme.statusline);
+            let mut full = String::with_capacity(1 + prompt.input.len());
+            full.push(prompt.prefix);
+            full.push_str(&prompt.input);
+            write_clipped_text(&mut grid, row, 0, w, &full, theme.statusline);
+            let byte_end = prompt
+                .input
+                .floor_char_boundary((prompt.cursor_byte as usize).min(prompt.input.len()));
+            let prefix_disp =
+                str_display_width_with_tab(&prompt.input[..byte_end], tab_size) as u16 + 1;
+            grid.cursor_pos = Some((row, prefix_disp.min(w - 1)));
+            grid.cursor_shape = CursorShape::Bar;
+        } else if has_statusline_for(h, self.layout.statusline) {
+            self.render_statusline(&mut grid, h - 1, primary_sel, theme);
+        }
 
         grid
     }
@@ -264,13 +304,19 @@ impl ClientViewState {
         theme: &Theme,
     ) -> CellStyle {
         let mut style = theme.text;
+        let mut has_external = false;
 
         for span in spans {
             if span.end_byte > byte_start && span.start_byte < byte_end {
-                match span.kind {
-                    SpanKind::ExternalEdit => style = theme.external_edit,
+                if span.kind == SpanKind::ExternalEdit {
+                    has_external = true;
+                } else if let Some(s) = theme.style_for_span(span.kind, self.syntax_colors) {
+                    style = s;
                 }
             }
+        }
+        if has_external {
+            style = theme.external_edit;
         }
 
         let pos = TextPoint::new(line, byte_start);
@@ -345,12 +391,15 @@ impl ClientViewState {
             return;
         }
 
-        let title = if self.title.is_empty() {
+        let title = if let Some(msg) = &self.status_message {
+            msg.as_str()
+        } else if self.title.is_empty() {
             "[scratch]"
         } else {
             &self.title
         };
 
+        let tab_size = u32::from(self.layout.tab_width.max(1));
         let mut right = String::new();
         if self.dirty {
             right.push_str(" [+]");
@@ -371,12 +420,12 @@ impl ClientViewState {
                     let b = line.text.floor_char_boundary(
                         (sel.cursor.column_byte as usize).min(line.text.len()),
                     );
-                    editor_protocol::str_display_width(&line.text[..b]) + 1
+                    str_display_width_with_tab(&line.text[..b], tab_size) + 1
                 });
             right.push_str(&format!(" {}:{} ", sel.cursor.line + 1, disp_col));
         }
 
-        let right_w = editor_protocol::str_display_width(&right) as u16;
+        let right_w = str_display_width_with_tab(&right, tab_size) as u16;
         let rem = w.saturating_sub(col);
         let title_col = col.saturating_add(1).min(w);
         let avail_title = w.saturating_sub(title_col).saturating_sub(right_w);
@@ -446,6 +495,8 @@ pub struct TuiClient<S> {
     view_state: Option<ClientViewState>,
     renderer: AnsiRenderer,
     theme: Theme,
+    layout: LayoutOptions,
+    syntax_colors: bool,
     next_seq: u64,
     pending_full_sync: bool,
     exited: bool,
@@ -460,10 +511,20 @@ impl<S> TuiClient<S> {
             view_state: None,
             renderer: AnsiRenderer::new(),
             theme: Theme::default(),
+            layout: LayoutOptions::default(),
+            syntax_colors: true,
             next_seq: 1,
             pending_full_sync: false,
             exited: false,
         }
+    }
+
+    pub fn layout(&self) -> LayoutOptions {
+        self.layout
+    }
+
+    pub fn syntax_colors(&self) -> bool {
+        self.syntax_colors
     }
 
     pub fn view_state(&self) -> Option<&ClientViewState> {
@@ -622,6 +683,19 @@ where
                 }
                 Ok(ClientAction::Continue)
             }
+            ServerMessage::ClientConfig(cfg) => {
+                self.theme = Theme::from_wire(&cfg.theme);
+                self.layout = cfg.layout;
+                self.syntax_colors = cfg.syntax_colors;
+                if let Some(state) = self.view_state.as_mut() {
+                    state.layout = self.layout;
+                    state.syntax_colors = self.syntax_colors;
+                    let grid = state.render_grid(&self.theme);
+                    self.renderer.render_frame(&grid, force_full_render, out)?;
+                    return Ok(ClientAction::Rendered);
+                }
+                Ok(ClientAction::Continue)
+            }
             ServerMessage::ViewAttached {
                 view_id,
                 document_id,
@@ -630,15 +704,26 @@ where
                     .view_state
                     .as_ref()
                     .map_or(self.initial_size, |v| v.viewport.size);
-                self.view_state = Some(ClientViewState::empty(view_id, document_id, default_size));
+                let mut state = ClientViewState::empty(view_id, document_id, default_size);
+                state.layout = self.layout;
+                state.syntax_colors = self.syntax_colors;
+                self.view_state = Some(state);
                 self.pending_full_sync = false;
                 Ok(ClientAction::Continue)
+            }
+            ServerMessage::ViewDetached { .. } => {
+                self.exited = true;
+                Ok(ClientAction::Quit)
             }
             ServerMessage::ViewUpdate(diff) => {
                 let is_full = diff.is_full;
                 let vid = diff.view_id;
                 let state = self.view_state.get_or_insert_with(|| {
-                    ClientViewState::empty(diff.view_id, diff.document_id, diff.viewport.size)
+                    let mut s =
+                        ClientViewState::empty(diff.view_id, diff.document_id, diff.viewport.size);
+                    s.layout = self.layout;
+                    s.syntax_colors = self.syntax_colors;
+                    s
                 });
 
                 if !is_full && self.pending_full_sync {

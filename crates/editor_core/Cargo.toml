@@ -18,6 +18,11 @@ similar.workspace = true
 smallvec.workspace = true
 sum_tree.workspace = true
 text.workspace = true
+tree-sitter.workspace = true
+tree-sitter-json.workspace = true
+tree-sitter-lua.workspace = true
+tree-sitter-rust.workspace = true
+tree-sitter-toml-ng.workspace = true
 unicode-segmentation.workspace = true
 
 [dev-dependencies]

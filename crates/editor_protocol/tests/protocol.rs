@@ -1,10 +1,13 @@
 use editor_protocol::parse_key_notation;
 use editor_protocol::{
-    ClientMessage, DocumentId, InputEvent, KeyCode, KeyEvent, LinePatchOp, MAX_FRAME_BYTES,
-    MessageReceiver, MessageSender, Mode, Modifiers, PROTOCOL_VERSION, ServerMessage, TextPoint,
-    ViewDiff, ViewId, ViewSelection, ViewportSize, ViewportState, VisibleLine,
-    byte_col_to_visual_pos, grapheme_display_width, memory_transport_pair, read_frame,
-    sanitize_grapheme_for_display, str_display_width, wrap_line, write_frame,
+    ClientConfigSpec, ClientMessage, DocumentId, InputEvent, KeyCode, KeyEvent, LayoutOptions,
+    LinePatchOp, MAX_FRAME_BYTES, MessageReceiver, MessageSender, Mode, Modifiers,
+    PROTOCOL_VERSION, PromptView, ServerMessage, SpanKind, TextPoint, ThemeWireSpec, ViewDiff,
+    ViewId, ViewSelection, ViewportSize, ViewportState, VisibleLine, WireCellStyle, WireColor,
+    byte_col_to_visual_pos, grapheme_display_width, grapheme_display_width_with_tab,
+    gutter_width_for, memory_transport_pair, read_frame, sanitize_grapheme_for_display,
+    str_display_width, str_display_width_with_tab, text_area_width_for, wrap_line,
+    wrap_line_with_tab, write_frame,
 };
 use proptest::prelude::*;
 use std::io::Cursor;
@@ -111,6 +114,8 @@ fn frame_codec_round_trips_and_rejects_oversized_frames() {
             cursor: TextPoint::new(0, 0),
             is_primary: true,
         }],
+        prompt: None,
+        status_message: None,
     }));
 
     let mut wire = Vec::new();
@@ -234,9 +239,90 @@ fn messages_summarize_on_one_line() {
             },
         ],
         selections: Vec::new(),
+        prompt: None,
+        status_message: None,
     }));
     assert_eq!(
         update.to_string(),
         "update view-2 rev=9 ack=4 delta lines=-3/+3 top=3 total=40 mode=Insert sels=0 dirty"
     );
+}
+
+#[test]
+fn layout_options_and_tab_width_up_to_16() {
+    let opts = LayoutOptions {
+        line_numbers: false,
+        relative_line_numbers: false,
+        statusline: false,
+        tab_width: 16,
+    };
+    assert_eq!(gutter_width_for(100, 40, opts.line_numbers), 0);
+    assert_eq!(text_area_width_for(100, 40, opts.line_numbers), 40);
+    assert_eq!(grapheme_display_width_with_tab("\t", 0, 16), 16);
+    assert_eq!(grapheme_display_width_with_tab("\t", 3, 16), 13);
+    assert_eq!(str_display_width_with_tab("\ta", 16), 17);
+
+    let rows = wrap_line_with_tab("\ta", 18, 16);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].cells[0].width, 16);
+    assert_eq!(rows[0].cells[1].col, 16);
+
+    let wrapped = wrap_line_with_tab("\tabc", 18, 16);
+    assert_eq!(wrapped.len(), 2);
+    assert_eq!(wrapped[1].cells[0].display, "c");
+}
+
+#[test]
+fn phase2_protocol_messages_round_trip() {
+    let cfg = ServerMessage::ClientConfig(Box::new(ClientConfigSpec {
+        layout: LayoutOptions {
+            line_numbers: true,
+            relative_line_numbers: true,
+            statusline: true,
+            tab_width: 2,
+        },
+        syntax_colors: true,
+        theme: ThemeWireSpec {
+            keyword: Some(WireCellStyle {
+                fg: Some(WireColor::Rgb(200, 100, 50)),
+                bold: Some(true),
+                ..WireCellStyle::default()
+            }),
+            ..ThemeWireSpec::default()
+        },
+    }));
+    let detached = ServerMessage::ViewDetached { view_id: ViewId(9) };
+    let prompt_diff = ServerMessage::ViewUpdate(Box::new(ViewDiff {
+        view_id: ViewId(9),
+        document_id: DocumentId(2),
+        revision: 3,
+        ack_seq: 1,
+        is_full: false,
+        viewport: ViewportState {
+            top_line: 0,
+            sub_line_row_offset: 0,
+            total_lines: 1,
+            size: ViewportSize::new(40, 10),
+        },
+        mode: Mode::Normal,
+        dirty: false,
+        has_external_edits: false,
+        title: None,
+        line_ops: Vec::new(),
+        selections: Vec::new(),
+        prompt: Some(PromptView {
+            prefix: ':',
+            input: "wq".to_owned(),
+            cursor_byte: 2,
+        }),
+        status_message: Some("written".to_owned()),
+    }));
+
+    for msg in [cfg, detached, prompt_diff] {
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &msg).unwrap();
+        let decoded: Option<ServerMessage> = read_frame(&mut Cursor::new(wire)).unwrap();
+        assert_eq!(decoded, Some(msg));
+    }
+    let _ = SpanKind::Keyword;
 }

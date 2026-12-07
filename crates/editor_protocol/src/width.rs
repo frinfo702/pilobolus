@@ -10,7 +10,7 @@ use unicode_segmentation::UnicodeSegmentation;
 /// Standard terminal tab stop interval used across core, server, and TUI.
 pub const TAB_WIDTH: u32 = 4;
 
-const SPACES: &str = "        ";
+const SPACES: &str = "                ";
 
 /// Computes the display-cell advance for a `\t` at 0-based `col` with `tab_size`.
 #[inline]
@@ -166,19 +166,31 @@ pub fn sanitize_grapheme_for_display(
     (Cow::Borrowed(grapheme), width)
 }
 
+/// Returns the terminal display-cell width of a single extended grapheme cluster at 0-based
+/// `col` using `tab_size` tab stops.
+#[inline]
+pub fn grapheme_display_width_with_tab(grapheme: &str, col: u32, tab_size: u32) -> u32 {
+    u32::from(sanitize_grapheme_for_display(grapheme, col, tab_size).1)
+}
+
 /// Returns the terminal display-cell width of a single extended grapheme cluster at 0-based `col`.
 #[inline]
 pub fn grapheme_display_width(grapheme: &str, col: u32) -> u32 {
-    u32::from(sanitize_grapheme_for_display(grapheme, col, TAB_WIDTH).1)
+    grapheme_display_width_with_tab(grapheme, col, TAB_WIDTH)
+}
+
+/// Returns the total terminal display-cell width of `s` starting at column 0 using `tab_size`.
+pub fn str_display_width_with_tab(s: &str, tab_size: u32) -> u32 {
+    let mut col = 0u32;
+    for g in UnicodeSegmentation::graphemes(s, true) {
+        col = col.saturating_add(grapheme_display_width_with_tab(g, col, tab_size));
+    }
+    col
 }
 
 /// Returns the total terminal display-cell width of `s` starting at column 0.
 pub fn str_display_width(s: &str) -> u32 {
-    let mut col = 0u32;
-    for g in UnicodeSegmentation::graphemes(s, true) {
-        col = col.saturating_add(grapheme_display_width(g, col));
-    }
-    col
+    str_display_width_with_tab(s, TAB_WIDTH)
 }
 
 /// Iterates over extended grapheme clusters in `s`.

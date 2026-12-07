@@ -8,15 +8,19 @@
 
 use crate::command::{
     Actor, CaseMode, Command, Direction, EditCommand, HistoryCommand, Mode, MoveBehavior,
-    SelectionTransform, SyntaxProvider, TextObject,
+    SelectionTransform, SyntaxProvider, TextObject, VimWordTarget,
 };
 use crate::grapheme::{
-    WordMotion, char_is_line_ending, display_column, find_char_offset, find_matching_bracket,
-    line_content_range, next_grapheme_boundary, nth_next_grapheme_boundary,
-    nth_prev_grapheme_boundary, offset_at_display_column_covering, paragraph_text_object,
-    prev_grapheme_boundary, surrounding_pair_text_object, word_move_step, word_text_object,
+    WordMotion, char_is_line_ending, display_column_with_tab, find_char_offset,
+    find_matching_bracket, line_content_range, move_paragraph_offset, next_grapheme_boundary,
+    nth_next_grapheme_boundary, nth_prev_grapheme_boundary,
+    offset_at_display_column_covering_with_tab, paragraph_text_object, prev_grapheme_boundary,
+    search_literal_next, surrounding_pair_text_object, vim_word_motion_offset, word_move_step,
+    word_text_object,
 };
 use crate::selection::{AnchoredSelection, SelectionRange, SelectionSet};
+use crate::syntax::{DocumentSyntax, LanguageId, ParseJob, ParsedTree, SyntaxOptions};
+use editor_protocol::{SemanticSpan, TAB_WIDTH};
 use rope::{Point, Rope};
 use rustc_hash::FxHashMap;
 use similar::{DiffOp, TextDiff};
@@ -26,11 +30,101 @@ use std::sync::Arc;
 use std::time::Duration;
 use sum_tree::Bias;
 use text::{
-    Buffer, BufferId, BufferSnapshot, LineEnding, Operation, ReplicaId, TextDimension,
-    TransactionId,
+    Buffer, BufferId, BufferSnapshot, LineEnding, Operation, ReplicaId, Subscription,
+    TextDimension, TransactionId,
 };
 
 type SelectionCheckpoint = (SmallVec<[AnchoredSelection; 1]>, usize);
+
+/// Stored contents and shape of a register.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RegisterValue {
+    pub values: Vec<String>,
+    pub linewise: bool,
+}
+
+/// Workspace-wide register bank shared across views (including the `'/'` search register).
+#[derive(Clone, Debug, Default)]
+pub struct RegisterBank {
+    registers: FxHashMap<char, RegisterValue>,
+}
+
+impl RegisterBank {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, register: char) -> Option<&RegisterValue> {
+        if register == '_' {
+            return None;
+        }
+        self.registers.get(&register)
+    }
+
+    pub fn values(&self, register: char) -> Option<&[String]> {
+        self.get(register).map(|v| v.values.as_slice())
+    }
+
+    pub fn set(&mut self, register: char, values: Vec<String>, linewise: bool) {
+        if register == '_' {
+            return;
+        }
+        self.registers
+            .insert(register, RegisterValue { values, linewise });
+    }
+
+    pub fn search_pattern(&self) -> Option<&str> {
+        self.registers
+            .get(&'/')
+            .and_then(|v| v.values.first())
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn set_search_pattern(&mut self, query: impl Into<String>) {
+        self.registers.insert(
+            '/',
+            RegisterValue {
+                values: vec![query.into()],
+                linewise: false,
+            },
+        );
+    }
+}
+
+/// Per-view cursor, mode, and transaction-grouping context isolated from shared [`Document`] text.
+#[derive(Clone, Debug)]
+pub struct ViewContext {
+    anchored_selections: SmallVec<[AnchoredSelection; 1]>,
+    primary_index: usize,
+    mode: Mode,
+    open_tx_depth: u32,
+    active_tx_id: Option<TransactionId>,
+    pending_tx_pre_selections: Option<SelectionCheckpoint>,
+    syntax_expansion_stack: Vec<SelectionSet>,
+}
+
+impl ViewContext {
+    fn from_snapshot(snapshot: &BufferSnapshot) -> Self {
+        let initial_sel =
+            SelectionSet::point(0).ensure_invariants(snapshot.as_rope(), Mode::Normal);
+        let (anchored_selections, primary_index) = initial_sel.into_anchored(snapshot);
+        Self {
+            anchored_selections,
+            primary_index,
+            mode: Mode::Normal,
+            open_tx_depth: 0,
+            active_tx_id: None,
+            pending_tx_pre_selections: None,
+            syntax_expansion_stack: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+}
 
 #[derive(Clone, Debug)]
 struct ExternalTransaction {
@@ -41,15 +135,15 @@ struct ExternalTransaction {
 /// A headless CRDT document with multi-cursor selections and actor-isolated undo/redo.
 pub struct Document {
     buffer: Buffer,
-    anchored_selections: SmallVec<[AnchoredSelection; 1]>,
-    primary_index: usize,
-    mode: Mode,
-    registers: FxHashMap<char, Vec<String>>,
+    default_view: ViewContext,
+    default_registers: RegisterBank,
     syntax: Option<Arc<dyn SyntaxProvider>>,
+    doc_syntax: DocumentSyntax,
+    syntax_sub: Subscription<usize>,
+    tab_width: u8,
+    insert_spaces: bool,
 
     // Human modal transaction tracking
-    open_tx_depth: u32,
-    pending_tx_pre_selections: Option<SelectionCheckpoint>,
     human_undo_selections: FxHashMap<TransactionId, (SelectionCheckpoint, SelectionCheckpoint)>,
     /// Set by a human undo; the next committed transaction clears the buffer's redo stack.
     human_redo_pending: bool,
@@ -70,23 +164,23 @@ impl Document {
         // Disable wall-clock transaction auto-grouping so modal command/insert
         // session boundaries control Undo granularity deterministically.
         buffer.set_group_interval(Duration::ZERO);
+        let syntax_sub = buffer.subscribe();
         let disk_buffer = buffer.branch();
 
-        let initial_sel = SelectionSet::point(0).ensure_invariants(buffer.as_rope(), Mode::Normal);
-        let (anchored_selections, primary_index) = initial_sel.into_anchored(buffer.snapshot());
+        let default_view = ViewContext::from_snapshot(buffer.snapshot());
 
         let mut external_clock = clock::Lamport::new(ReplicaId::AGENT);
         external_clock.observe(buffer.lamport_clock);
 
         Self {
             buffer,
-            anchored_selections,
-            primary_index,
-            mode: Mode::Normal,
-            registers: FxHashMap::default(),
+            default_view,
+            default_registers: RegisterBank::new(),
             syntax: None,
-            open_tx_depth: 0,
-            pending_tx_pre_selections: None,
+            doc_syntax: DocumentSyntax::new(SyntaxOptions::default()),
+            syntax_sub,
+            tab_width: TAB_WIDTH as u8,
+            insert_spaces: true,
             human_undo_selections: FxHashMap::default(),
             human_redo_pending: false,
             disk_buffer,
@@ -100,6 +194,91 @@ impl Document {
 
     pub fn set_syntax_provider(&mut self, provider: Option<Arc<dyn SyntaxProvider>>) {
         self.syntax = provider;
+    }
+
+    /// Sets the Tree-sitter language for syntax highlighting and AST selection.
+    ///
+    /// The tree is built by the next [`Self::take_parse_job`] (or [`Self::parse_syntax_now`]).
+    pub fn set_language(&mut self, language: Option<LanguageId>) {
+        self.doc_syntax.set_language(language);
+    }
+
+    #[inline]
+    pub fn language(&self) -> Option<LanguageId> {
+        self.doc_syntax.language()
+    }
+
+    /// Updates Tree-sitter syntax enable/disable toggles.
+    pub fn set_syntax_options(&mut self, options: SyntaxOptions) {
+        self.doc_syntax.set_options(options);
+    }
+
+    /// Hands out a reparse of the current text when the syntax tree is stale.
+    ///
+    /// Edits never parse inline; run the job anywhere (typically a background thread) and pass
+    /// the result to [`Self::finish_parse`].
+    pub fn take_parse_job(&mut self) -> Option<ParseJob> {
+        self.doc_syntax.take_parse_job(self.buffer.as_rope())
+    }
+
+    /// Installs a finished parse. Returns `false` when the result is obsolete.
+    pub fn finish_parse(&mut self, parsed: ParsedTree) -> bool {
+        self.doc_syntax.finish_parse(parsed)
+    }
+
+    /// Takes back a parse job that will never run; see [`DocumentSyntax::cancel_parse`].
+    pub fn cancel_parse(&mut self, job: ParseJob) {
+        self.doc_syntax.cancel_parse(job);
+    }
+
+    /// Brings the syntax tree up to date on the calling thread (tests and tools).
+    pub fn parse_syntax_now(&mut self) {
+        while let Some(job) = self.take_parse_job() {
+            self.finish_parse(job.run());
+        }
+    }
+
+    #[inline]
+    pub fn syntax_options(&self) -> SyntaxOptions {
+        self.doc_syntax.options()
+    }
+
+    #[inline]
+    pub fn syntax_tree(&self) -> Option<&tree_sitter::Tree> {
+        self.doc_syntax.tree()
+    }
+
+    /// Computes viewport-scoped syntax highlight spans for logical lines `start_line..end_line`.
+    pub fn highlight_lines(&self, start_line: u32, end_line: u32) -> Vec<Vec<SemanticSpan>> {
+        self.doc_syntax
+            .highlight_lines(self.buffer.as_rope(), start_line, end_line)
+    }
+
+    fn needs_syntax_sync(&self) -> bool {
+        self.doc_syntax.options().enabled && self.doc_syntax.language().is_some()
+    }
+
+    fn sync_syntax_after_mutation(&mut self, old_rope: Option<Rope>) {
+        let patch = self.syntax_sub.consume();
+        if let Some(old_rope) = old_rope {
+            self.doc_syntax
+                .apply_patch(&old_rope, self.buffer.as_rope(), patch.edits());
+        }
+    }
+
+    pub fn set_tab_config(&mut self, tab_width: u8, insert_spaces: bool) {
+        self.tab_width = tab_width.clamp(1, 16);
+        self.insert_spaces = insert_spaces;
+    }
+
+    #[inline]
+    pub fn tab_width(&self) -> u8 {
+        self.tab_width
+    }
+
+    #[inline]
+    pub fn insert_spaces(&self) -> bool {
+        self.insert_spaces
     }
 
     #[inline]
@@ -119,7 +298,7 @@ impl Document {
 
     #[inline]
     pub fn mode(&self) -> Mode {
-        self.mode
+        self.default_view.mode
     }
 
     #[inline]
@@ -151,57 +330,152 @@ impl Document {
         self.disk_buffer = self.buffer.branch();
     }
 
-    /// Returns the resolved, invariant-checked human selections against the current snapshot.
-    pub fn selections(&self) -> SelectionSet {
+    /// Creates a fresh [`ViewContext`] starting at the document's last active cursor in Normal mode.
+    pub fn new_view_context(&self) -> ViewContext {
+        let mut ctx = ViewContext {
+            anchored_selections: self.default_view.anchored_selections.clone(),
+            primary_index: self.default_view.primary_index,
+            mode: Mode::Normal,
+            open_tx_depth: 0,
+            active_tx_id: None,
+            pending_tx_pre_selections: None,
+            syntax_expansion_stack: Vec::new(),
+        };
+        let resolved = self.selections_for(&ctx);
+        let (anchored, primary) = resolved.into_anchored(self.buffer.snapshot());
+        ctx.anchored_selections = anchored;
+        ctx.primary_index = primary;
+        ctx
+    }
+
+    /// Closes an external [`ViewContext`], committing any open transaction and remembering its
+    /// final cursor position as the document's default checkpoint for subsequent attaches.
+    pub fn close_view_context(&mut self, ctx: &mut ViewContext) {
+        while ctx.open_tx_depth > 0 {
+            self.apply_history_command_for(ctx, HistoryCommand::CommitTransaction);
+        }
+        ctx.mode = Mode::Normal;
+        ctx.syntax_expansion_stack.clear();
+        self.reconcile_selections_for(ctx);
+        self.default_view.anchored_selections = ctx.anchored_selections.clone();
+        self.default_view.primary_index = ctx.primary_index;
+        self.default_view.mode = Mode::Normal;
+    }
+
+    /// Returns the resolved, invariant-checked selections for `ctx` against the current snapshot.
+    pub fn selections_for(&self, ctx: &ViewContext) -> SelectionSet {
         SelectionSet::from_anchored(
-            &self.anchored_selections,
-            self.primary_index,
+            &ctx.anchored_selections,
+            ctx.primary_index,
             self.buffer.snapshot(),
-            self.mode,
+            ctx.mode,
         )
     }
 
+    /// Returns the resolved, invariant-checked human selections against the current snapshot.
+    pub fn selections(&self) -> SelectionSet {
+        self.selections_for(&self.default_view)
+    }
+
     pub fn register_values(&self, register: char) -> Option<&[String]> {
-        self.registers.get(&register).map(Vec::as_slice)
+        self.default_registers.values(register)
+    }
+
+    /// Executes a single command on `ctx` using `registers`.
+    pub fn execute_for(
+        &mut self,
+        ctx: &mut ViewContext,
+        registers: &mut RegisterBank,
+        cmd: Command,
+    ) {
+        match cmd {
+            Command::SetMode(mode) => {
+                ctx.mode = mode;
+                self.reconcile_selections_for(ctx);
+            }
+            Command::Select(transform) => {
+                self.apply_selection_transform_for(ctx, registers, transform)
+            }
+            Command::Edit(edit) => self.apply_edit_command_for(ctx, registers, edit),
+            Command::History(hist) => self.apply_history_command_for(ctx, hist),
+        }
+    }
+
+    /// Executes a sequence of commands on `ctx` using `registers`.
+    pub fn execute_all_for(
+        &mut self,
+        ctx: &mut ViewContext,
+        registers: &mut RegisterBank,
+        cmds: impl IntoIterator<Item = Command>,
+    ) {
+        for cmd in cmds {
+            self.execute_for(ctx, registers, cmd);
+        }
     }
 
     /// Executes a single command from the common command algebra.
     pub fn execute(&mut self, cmd: Command) {
-        match cmd {
-            Command::SetMode(mode) => {
-                self.mode = mode;
-                self.reconcile_selections();
-            }
-            Command::Select(transform) => self.apply_selection_transform(transform),
-            Command::Edit(edit) => self.apply_edit_command(edit),
-            Command::History(hist) => self.apply_history_command(hist),
-        }
+        let mut ctx = std::mem::replace(
+            &mut self.default_view,
+            ViewContext::from_snapshot(self.buffer.snapshot()),
+        );
+        let mut regs = std::mem::take(&mut self.default_registers);
+        self.execute_for(&mut ctx, &mut regs, cmd);
+        self.default_view = ctx;
+        self.default_registers = regs;
     }
 
     /// Executes a sequence of commands in order.
     pub fn execute_all(&mut self, cmds: impl IntoIterator<Item = Command>) {
-        for cmd in cmds {
-            self.execute(cmd);
-        }
+        let mut ctx = std::mem::replace(
+            &mut self.default_view,
+            ViewContext::from_snapshot(self.buffer.snapshot()),
+        );
+        let mut regs = std::mem::take(&mut self.default_registers);
+        self.execute_all_for(&mut ctx, &mut regs, cmds);
+        self.default_view = ctx;
+        self.default_registers = regs;
     }
 
-    fn set_selections(&mut self, set: SelectionSet) {
-        let checked = set.ensure_invariants(self.buffer.as_rope(), self.mode);
+    fn set_selections_for(&self, ctx: &mut ViewContext, set: SelectionSet) {
+        let checked = set.ensure_invariants(self.buffer.as_rope(), ctx.mode);
         let (anchored, primary) = checked.into_anchored(self.buffer.snapshot());
-        self.anchored_selections = anchored;
-        self.primary_index = primary;
+        ctx.anchored_selections = anchored;
+        ctx.primary_index = primary;
     }
 
-    fn reconcile_selections(&mut self) {
-        let resolved = self.selections();
+    fn reconcile_selections_for(&self, ctx: &mut ViewContext) {
+        let resolved = self.selections_for(ctx);
         let (anchored, primary) = resolved.into_anchored(self.buffer.snapshot());
-        self.anchored_selections = anchored;
-        self.primary_index = primary;
+        ctx.anchored_selections = anchored;
+        ctx.primary_index = primary;
     }
 
-    fn apply_selection_transform(&mut self, transform: SelectionTransform) {
+    fn reconcile_default_view(&mut self) {
+        let resolved = self.selections_for(&self.default_view);
+        let (anchored, primary) = resolved.into_anchored(self.buffer.snapshot());
+        self.default_view.anchored_selections = anchored;
+        self.default_view.primary_index = primary;
+    }
+
+    fn apply_selection_transform_for(
+        &self,
+        ctx: &mut ViewContext,
+        registers: &RegisterBank,
+        transform: SelectionTransform,
+    ) {
+        if !matches!(
+            transform,
+            SelectionTransform::ExpandSyntax | SelectionTransform::ShrinkSyntax
+        ) {
+            ctx.syntax_expansion_stack.clear();
+        }
         let rope = self.buffer.as_rope();
-        let current = self.selections();
+        let current = self.selections_for(ctx);
+        let prev = current.clone();
+        let is_expand = matches!(transform, SelectionTransform::ExpandSyntax);
+        let is_shrink = matches!(transform, SelectionTransform::ShrinkSyntax);
+        let tab_size = u32::from(self.tab_width.max(1));
         let next = match transform {
             SelectionTransform::MoveGrapheme {
                 dir,
@@ -237,15 +511,19 @@ impl Document {
                 current.transform(|r| {
                     let cur = r.cursor(rope);
                     let row = rope.offset_to_point(cur).row;
-                    let goal_col = r.goal_column.unwrap_or_else(|| display_column(rope, cur));
+                    let goal_col = r
+                        .goal_column
+                        .unwrap_or_else(|| display_column_with_tab(rope, cur, tab_size));
                     let target_row = match dir {
                         Direction::Forward => row.saturating_add(count).min(max_row),
                         Direction::Backward => row.saturating_sub(count),
                     };
                     let (line_start, line_end) = line_content_range(rope, target_row);
-                    let raw_target = offset_at_display_column_covering(rope, target_row, goal_col)
-                        .unwrap_or(line_end);
-                    let target = if self.mode != Mode::Insert
+                    let raw_target = offset_at_display_column_covering_with_tab(
+                        rope, target_row, goal_col, tab_size,
+                    )
+                    .unwrap_or(line_end);
+                    let target = if ctx.mode != Mode::Insert
                         && raw_target == line_end
                         && line_end > line_start
                     {
@@ -285,15 +563,21 @@ impl Document {
             SelectionTransform::GotoLineStart { behavior } => {
                 let extend = behavior == MoveBehavior::Extend;
                 current.transform(|r| {
-                    let row = rope.offset_to_point(r.cursor(rope)).row;
+                    let cur = r.cursor(rope);
+                    let row = rope.offset_to_point(cur).row;
                     let start = line_content_range(rope, row).0;
-                    r.put_cursor(rope, start, extend)
+                    if extend && ctx.mode == Mode::Insert && r.is_empty() {
+                        SelectionRange::new(cur, start)
+                    } else {
+                        r.put_cursor(rope, start, extend)
+                    }
                 })
             }
             SelectionTransform::GotoFirstNonBlank { behavior } => {
                 let extend = behavior == MoveBehavior::Extend;
                 current.transform(|r| {
-                    let row = rope.offset_to_point(r.cursor(rope)).row;
+                    let cur = r.cursor(rope);
+                    let row = rope.offset_to_point(cur).row;
                     let (start, end) = line_content_range(rope, row);
                     let mut pos = start;
                     for ch in rope.chunks_in_range(start..end).flat_map(str::chars) {
@@ -308,7 +592,11 @@ impl Document {
                     } else {
                         pos
                     };
-                    r.put_cursor(rope, target, extend)
+                    if extend && ctx.mode == Mode::Insert && r.is_empty() {
+                        SelectionRange::new(cur, target)
+                    } else {
+                        r.put_cursor(rope, target, extend)
+                    }
                 })
             }
             SelectionTransform::GotoLineEnd { behavior } => {
@@ -321,7 +609,11 @@ impl Document {
                     } else {
                         end
                     };
-                    r.put_cursor(rope, target, extend)
+                    if end == start && extend && ctx.mode == Mode::Insert && r.is_empty() {
+                        SelectionRange::point(start)
+                    } else {
+                        r.put_cursor(rope, target, extend)
+                    }
                 })
             }
             SelectionTransform::GotoLine {
@@ -360,7 +652,15 @@ impl Document {
                     if let Some(target) =
                         find_char_offset(rope, cur, ch, dir, inclusive, count as usize)
                     {
-                        r.put_cursor(rope, target, extend)
+                        if extend
+                            && ctx.mode == Mode::Insert
+                            && r.is_empty()
+                            && dir == Direction::Backward
+                        {
+                            SelectionRange::new(cur, target)
+                        } else {
+                            r.put_cursor(rope, target, extend)
+                        }
                     } else {
                         r
                     }
@@ -413,6 +713,7 @@ impl Document {
             }
             SelectionTransform::TextObject { object, scope } => {
                 let syntax = self.syntax.as_deref();
+                let doc_syntax = &self.doc_syntax;
                 current.transform(|r| {
                     let cur = r.cursor(rope);
                     let found = match object {
@@ -423,6 +724,7 @@ impl Document {
                         TextObject::Paragraph => paragraph_text_object(rope, cur, scope),
                         TextObject::Syntax(kind) => syntax
                             .and_then(|s| s.syntax_object_range(rope, cur, kind, scope))
+                            .or_else(|| doc_syntax.syntax_object_range(rope, cur, kind, scope))
                             .map(|range| (range.start, range.end)),
                     };
                     if let Some((s, e)) = found {
@@ -434,9 +736,11 @@ impl Document {
             }
             SelectionTransform::ExpandSyntax => {
                 let syntax = self.syntax.as_deref();
+                let doc_syntax = &self.doc_syntax;
                 current.transform(|r| {
-                    if let Some(range) =
-                        syntax.and_then(|s| s.expand_syntax_selection(rope, r.from()..r.to()))
+                    if let Some(range) = syntax
+                        .and_then(|s| s.expand_syntax_selection(rope, r.from()..r.to()))
+                        .or_else(|| doc_syntax.expand_syntax_selection(r.from()..r.to()))
                     {
                         SelectionRange::new(range.start, range.end)
                     } else {
@@ -446,9 +750,11 @@ impl Document {
             }
             SelectionTransform::ShrinkSyntax => {
                 let syntax = self.syntax.as_deref();
+                let doc_syntax = &self.doc_syntax;
                 current.transform(|r| {
-                    if let Some(range) =
-                        syntax.and_then(|s| s.shrink_syntax_selection(rope, r.from()..r.to()))
+                    if let Some(range) = syntax
+                        .and_then(|s| s.shrink_syntax_selection(rope, r.from()..r.to()))
+                        .or_else(|| doc_syntax.shrink_syntax_selection(r.from()..r.to()))
                     {
                         SelectionRange::new(range.start, range.end)
                     } else {
@@ -486,8 +792,8 @@ impl Document {
                     };
                     let a_row = rope.offset_to_point(anchor_end).row;
                     let h_row = rope.offset_to_point(head_end).row;
-                    let a_col = display_column(rope, anchor_end);
-                    let h_col = display_column(rope, head_end);
+                    let a_col = display_column_with_tab(rope, anchor_end, tab_size);
+                    let h_col = display_column_with_tab(rope, head_end, tab_size);
                     let height = a_row.abs_diff(h_row) + 1;
                     let mut added = 0;
                     let mut shift = height;
@@ -505,8 +811,8 @@ impl Document {
                         };
                         shift = shift.saturating_add(height);
                         let (Some(new_a), Some(new_h)) = (
-                            offset_at_display_column_covering(rope, ar, a_col),
-                            offset_at_display_column_covering(rope, hr, h_col),
+                            offset_at_display_column_covering_with_tab(rope, ar, a_col, tab_size),
+                            offset_at_display_column_covering_with_tab(rope, hr, h_col, tab_size),
                         ) else {
                             continue;
                         };
@@ -540,8 +846,190 @@ impl Document {
                 }
                 out.into_iter()
             }),
+            SelectionTransform::MoveGraphemeOnLine {
+                dir,
+                count,
+                behavior,
+                clamp_before_eol,
+            } => {
+                let extend = behavior == MoveBehavior::Extend;
+                current.transform(|r| {
+                    let cur = r.cursor(rope);
+                    let row = rope.offset_to_point(cur).row;
+                    let (line_start, line_end) = line_content_range(rope, row);
+                    let max_offset = if clamp_before_eol && line_end > line_start {
+                        prev_grapheme_boundary(rope, line_end)
+                    } else {
+                        line_end
+                    };
+                    let mut target = cur;
+                    for _ in 0..count {
+                        match dir {
+                            Direction::Forward => {
+                                if target < max_offset {
+                                    target = next_grapheme_boundary(rope, target).min(max_offset);
+                                } else {
+                                    break;
+                                }
+                            }
+                            Direction::Backward => {
+                                if target > line_start {
+                                    target = prev_grapheme_boundary(rope, target).max(line_start);
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if extend && ctx.mode == Mode::Insert && r.is_empty() {
+                        SelectionRange::new(cur, target)
+                    } else {
+                        r.put_cursor(rope, target, extend)
+                    }
+                })
+            }
+            SelectionTransform::VimWordMotion {
+                motion,
+                kind,
+                count,
+                op_scope,
+                behavior,
+            } => {
+                let extend = behavior == MoveBehavior::Extend;
+                current.transform(|r| {
+                    let cur = r.cursor(rope);
+                    let target =
+                        vim_word_motion_offset(rope, cur, motion, kind, count as usize, op_scope);
+                    if op_scope.is_some() {
+                        match motion {
+                            VimWordTarget::NextStart | VimWordTarget::NextEnd => {
+                                SelectionRange::new(cur, target.max(cur))
+                            }
+                            VimWordTarget::PrevStart => SelectionRange::new(target.min(cur), cur),
+                            VimWordTarget::PrevEnd => {
+                                let end = if target < cur && cur < rope.len() {
+                                    next_grapheme_boundary(rope, cur)
+                                } else {
+                                    cur
+                                };
+                                SelectionRange::new(target.min(cur), end)
+                            }
+                        }
+                    } else {
+                        r.put_cursor(rope, target, extend)
+                    }
+                })
+            }
+            SelectionTransform::SelectLineRange { dir, count } => {
+                let max_row = rope.max_point().row;
+                let line_offset = |row: u32| {
+                    if row > max_row {
+                        rope.len()
+                    } else {
+                        rope.point_to_offset(Point::new(row, 0))
+                    }
+                };
+                current.transform(|r| {
+                    let row = rope.offset_to_point(r.cursor(rope)).row;
+                    let (start_row, end_row) = match dir {
+                        Direction::Forward => {
+                            let Some(target) = row.checked_add(count) else {
+                                return SelectionRange::point(r.cursor(rope));
+                            };
+                            if target > max_row {
+                                return SelectionRange::point(r.cursor(rope));
+                            }
+                            (row, target)
+                        }
+                        Direction::Backward => {
+                            let Some(target) = row.checked_sub(count) else {
+                                return SelectionRange::point(r.cursor(rope));
+                            };
+                            (target, row)
+                        }
+                    };
+                    SelectionRange::new(line_offset(start_row), line_offset(end_row + 1))
+                })
+            }
+            SelectionTransform::EnsureLinewiseSelection => {
+                let max_row = rope.max_point().row;
+                let line_offset = |row: u32| {
+                    if row > max_row {
+                        rope.len()
+                    } else {
+                        rope.point_to_offset(Point::new(row, 0))
+                    }
+                };
+                current.transform(|r| {
+                    if r.anchor <= r.head {
+                        let a_row = rope.offset_to_point(r.anchor).row;
+                        let h_end = if r.is_empty() {
+                            r.head
+                        } else {
+                            prev_grapheme_boundary(rope, r.head)
+                        };
+                        let h_row = rope.offset_to_point(h_end).row;
+                        SelectionRange::new(line_offset(a_row), line_offset(h_row + 1))
+                    } else {
+                        let a_end = prev_grapheme_boundary(rope, r.anchor);
+                        let a_row = rope.offset_to_point(a_end).row;
+                        let h_row = rope.offset_to_point(r.head).row;
+                        SelectionRange::new(line_offset(a_row + 1), line_offset(h_row))
+                    }
+                })
+            }
+            SelectionTransform::MoveParagraph {
+                dir,
+                count,
+                behavior,
+            } => {
+                let extend = behavior == MoveBehavior::Extend;
+                current.transform(|r| {
+                    let cur = r.cursor(rope);
+                    let target = move_paragraph_offset(rope, cur, dir, count as usize);
+                    if extend && ctx.mode == Mode::Insert && r.is_empty() {
+                        SelectionRange::new(cur, target)
+                    } else {
+                        r.put_cursor(rope, target, extend)
+                    }
+                })
+            }
+            SelectionTransform::SearchNext {
+                dir,
+                count,
+                behavior,
+            } => {
+                let Some(query) = registers.search_pattern() else {
+                    return;
+                };
+                let extend = behavior == MoveBehavior::Extend;
+                current.transform(|r| {
+                    let cur = r.cursor(rope);
+                    let Some((start, end)) =
+                        search_literal_next(rope, cur, query, dir, count as usize)
+                    else {
+                        return r;
+                    };
+                    if extend && ctx.mode == Mode::Insert && r.is_empty() {
+                        SelectionRange::new(cur, start)
+                    } else if extend {
+                        r.put_cursor(rope, start, true)
+                    } else {
+                        SelectionRange::new(start, end)
+                    }
+                })
+            }
         };
-        self.set_selections(next);
+        if is_expand && next != prev {
+            ctx.syntax_expansion_stack.push(prev);
+        } else if is_shrink
+            && let Some(prev) = ctx.syntax_expansion_stack.pop()
+            && prev.ranges().iter().all(|r| r.to() <= rope.len())
+        {
+            self.set_selections_for(ctx, prev);
+            return;
+        }
+        self.set_selections_for(ctx, next);
     }
 
     fn apply_word_motion(
@@ -573,8 +1061,14 @@ impl Document {
         })
     }
 
-    fn apply_edit_command(&mut self, edit: EditCommand) {
-        let current = self.selections();
+    fn apply_edit_command_for(
+        &mut self,
+        ctx: &mut ViewContext,
+        registers: &mut RegisterBank,
+        edit: EditCommand,
+    ) {
+        ctx.syntax_expansion_stack.clear();
+        let current = self.selections_for(ctx);
         let rope = self.buffer.as_rope();
 
         match edit {
@@ -591,13 +1085,41 @@ impl Document {
                     post.push(SelectionRange::point(new_pos));
                     delta += text.len() as isize - r.len() as isize;
                 }
-                self.commit_human_edits(
+                self.commit_human_edits_for(
+                    ctx,
                     edits,
                     SelectionSet::new(post.into(), current.primary_index()),
                 );
             }
             EditCommand::InsertNewline => {
-                self.apply_edit_command(EditCommand::InsertText("\n".to_owned()));
+                self.apply_edit_command_for(
+                    ctx,
+                    registers,
+                    EditCommand::InsertText("\n".to_owned()),
+                );
+            }
+            EditCommand::InsertTab => {
+                let tab_size = u32::from(self.tab_width.max(1));
+                let mut edits: Vec<(Range<usize>, String)> = Vec::with_capacity(current.len());
+                let mut post = Vec::with_capacity(current.len());
+                let mut delta: isize = 0;
+                for r in current.ranges() {
+                    let text = if self.insert_spaces {
+                        let col = display_column_with_tab(rope, r.from(), tab_size);
+                        " ".repeat((tab_size - col % tab_size) as usize)
+                    } else {
+                        "\t".to_owned()
+                    };
+                    let new_pos = (r.from() as isize + delta + text.len() as isize) as usize;
+                    post.push(SelectionRange::point(new_pos));
+                    delta += text.len() as isize - r.len() as isize;
+                    edits.push((r.from()..r.to(), text));
+                }
+                self.commit_human_edits_for(
+                    ctx,
+                    edits,
+                    SelectionSet::new(post.into(), current.primary_index()),
+                );
             }
             EditCommand::DeleteBackward { count } => {
                 let deletions = current.ranges().iter().map(|r| {
@@ -607,7 +1129,7 @@ impl Document {
                         r.from()..r.to()
                     }
                 });
-                self.commit_deletions(deletions.collect(), current.primary_index());
+                self.commit_deletions_for(ctx, deletions.collect(), current.primary_index());
             }
             EditCommand::DeleteForward { count } => {
                 let deletions = current.ranges().iter().map(|r| {
@@ -617,19 +1139,28 @@ impl Document {
                         r.from()..r.to()
                     }
                 });
-                self.commit_deletions(deletions.collect(), current.primary_index());
+                self.commit_deletions_for(ctx, deletions.collect(), current.primary_index());
             }
             EditCommand::DeleteSelection { register } => {
-                if let Some(reg) = register {
+                let has_non_empty = current.ranges().iter().any(|r| !r.is_empty());
+                if let Some(reg) = register
+                    && has_non_empty
+                {
                     let yanked: Vec<String> = current
                         .ranges()
                         .iter()
                         .map(|r| rope.chunks_in_range(r.from()..r.to()).collect())
                         .collect();
-                    self.registers.insert(reg, yanked);
+                    registers.set(reg, yanked, false);
                 }
                 let deletions = current.ranges().iter().map(|r| r.from()..r.to());
-                self.commit_deletions(deletions.collect(), current.primary_index());
+                self.commit_deletions_for(ctx, deletions.collect(), current.primary_index());
+            }
+            EditCommand::DeleteSelectionLinewise { register } => {
+                self.delete_lines_for(ctx, registers, &current, register, false);
+            }
+            EditCommand::ChangeSelectionLinewise { register } => {
+                self.delete_lines_for(ctx, registers, &current, register, true);
             }
             EditCommand::ReplaceWithChar(ch) => {
                 // Replace each grapheme cluster with `ch`, keeping line endings so a
@@ -662,44 +1193,152 @@ impl Document {
                         edits.push((r.from()..r.to(), replacement));
                     }
                 }
-                self.commit_human_edits(edits, SelectionSet::new(post, current.primary_index()));
+                self.commit_human_edits_for(
+                    ctx,
+                    edits,
+                    SelectionSet::new(post, current.primary_index()),
+                );
+            }
+            EditCommand::ReplaceCharsAtCursor { ch, count } => {
+                let count = count.max(1) as usize;
+                let shift = |offset: usize, delta: isize| {
+                    offset
+                        .checked_add_signed(delta)
+                        .expect("selections are sorted and disjoint")
+                };
+                let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+                let mut post = SmallVec::<[SelectionRange; 1]>::new();
+                let mut delta: isize = 0;
+                for r in current.ranges() {
+                    let cur = r.cursor(rope);
+                    let line_end = line_content_range(rope, rope.offset_to_point(cur).row).1;
+                    let mut end = cur;
+                    let mut taken = 0;
+                    while taken < count && end < line_end {
+                        end = next_grapheme_boundary(rope, end).min(line_end);
+                        taken += 1;
+                    }
+                    if taken < count {
+                        post.push(SelectionRange::new(
+                            shift(r.anchor, delta),
+                            shift(r.head, delta),
+                        ));
+                        continue;
+                    }
+                    let text = ch.to_string().repeat(count);
+                    post.push(SelectionRange::point(
+                        shift(cur, delta) + text.len() - ch.len_utf8(),
+                    ));
+                    delta += text.len() as isize - (end - cur) as isize;
+                    edits.push((cur..end, text));
+                }
+                self.commit_human_edits_for(
+                    ctx,
+                    edits,
+                    SelectionSet::new(post, current.primary_index()),
+                );
             }
             EditCommand::Yank { register } => {
-                let yanked: Vec<String> = current
-                    .ranges()
-                    .iter()
-                    .map(|r| rope.chunks_in_range(r.from()..r.to()).collect())
-                    .collect();
-                self.registers.insert(register, yanked);
+                if current.ranges().iter().any(|r| !r.is_empty()) {
+                    let yanked: Vec<String> = current
+                        .ranges()
+                        .iter()
+                        .map(|r| rope.chunks_in_range(r.from()..r.to()).collect())
+                        .collect();
+                    registers.set(register, yanked, false);
+                }
+            }
+            EditCommand::YankLinewise { register } => {
+                if current.ranges().iter().any(|r| !r.is_empty()) {
+                    let yanked: Vec<String> = current
+                        .ranges()
+                        .iter()
+                        .map(|r| rope.chunks_in_range(r.from()..r.to()).collect())
+                        .collect();
+                    registers.set(register, yanked, true);
+                }
             }
             EditCommand::Paste {
                 direction,
                 register,
                 count,
             } => {
-                let Some(values) = self.registers.get(&register).cloned() else {
+                let Some(entry) = registers.get(register).cloned() else {
                     return;
                 };
-                if values.is_empty() {
+                if entry.values.is_empty() {
                     return;
                 }
                 let mut edits: Vec<(Range<usize>, Arc<str>)> = Vec::new();
                 let mut post = SmallVec::<[SelectionRange; 1]>::new();
                 let mut delta: isize = 0;
-                for (ix, r) in current.ranges().iter().enumerate() {
-                    let val = &values[ix % values.len()];
-                    let repeated = val.repeat(count.max(1) as usize);
-                    let rep_len = repeated.len();
-                    let insert_at = match direction {
-                        Direction::Forward => r.to(),
-                        Direction::Backward => r.from(),
-                    };
-                    let new_start = (insert_at as isize + delta) as usize;
-                    edits.push((insert_at..insert_at, Arc::from(repeated)));
-                    post.push(SelectionRange::new(new_start, new_start + rep_len));
-                    delta += rep_len as isize;
+                if entry.linewise {
+                    let max_row = rope.max_point().row;
+                    for (ix, r) in current.ranges().iter().enumerate() {
+                        let val = &entry.values[ix % entry.values.len()];
+                        let content = val.strip_suffix('\n').unwrap_or(val.as_str());
+                        let unit_nl = format!("{content}\n");
+                        let row = rope.offset_to_point(r.cursor(rope)).row;
+                        let (insert_at, payload, cursor_offset_in_payload) = match direction {
+                            Direction::Forward => {
+                                if row < max_row {
+                                    let pos = rope.point_to_offset(Point::new(row + 1, 0));
+                                    let rep = unit_nl.repeat(count.max(1) as usize);
+                                    let lead = first_non_blank_in_str(content);
+                                    (pos, rep, lead)
+                                } else {
+                                    let pos = rope.len();
+                                    let need_prefix_nl =
+                                        pos > 0 && rope.reversed_chars_at(pos).next() != Some('\n');
+                                    let mut rep = String::new();
+                                    if need_prefix_nl {
+                                        rep.push('\n');
+                                    }
+                                    for i in 0..count.max(1) {
+                                        if i > 0 {
+                                            rep.push('\n');
+                                        }
+                                        rep.push_str(content);
+                                    }
+                                    if !need_prefix_nl {
+                                        rep.push('\n');
+                                    }
+                                    let lead = usize::from(need_prefix_nl)
+                                        + first_non_blank_in_str(content);
+                                    (pos, rep, lead)
+                                }
+                            }
+                            Direction::Backward => {
+                                let pos = rope.point_to_offset(Point::new(row, 0));
+                                let rep = unit_nl.repeat(count.max(1) as usize);
+                                let lead = first_non_blank_in_str(content);
+                                (pos, rep, lead)
+                            }
+                        };
+                        let rep_len = payload.len();
+                        let new_cursor =
+                            (insert_at as isize + delta) as usize + cursor_offset_in_payload;
+                        edits.push((insert_at..insert_at, Arc::from(payload)));
+                        post.push(SelectionRange::point(new_cursor));
+                        delta += rep_len as isize;
+                    }
+                } else {
+                    for (ix, r) in current.ranges().iter().enumerate() {
+                        let val = &entry.values[ix % entry.values.len()];
+                        let repeated = val.repeat(count.max(1) as usize);
+                        let rep_len = repeated.len();
+                        let insert_at = match direction {
+                            Direction::Forward => r.to(),
+                            Direction::Backward => r.from(),
+                        };
+                        let new_start = (insert_at as isize + delta) as usize;
+                        edits.push((insert_at..insert_at, Arc::from(repeated)));
+                        post.push(SelectionRange::new(new_start, new_start + rep_len));
+                        delta += rep_len as isize;
+                    }
                 }
-                self.commit_human_edits_arc(
+                self.commit_human_edits_arc_for(
+                    ctx,
                     edits,
                     SelectionSet::new(post, current.primary_index()),
                 );
@@ -732,10 +1371,19 @@ impl Document {
                     let new_cursor = insert_at + prior_inserts + cursor_shift;
                     post.push(SelectionRange::point(new_cursor));
                 }
-                self.commit_human_edits(edits, SelectionSet::new(post, current.primary_index()));
+                self.commit_human_edits_for(
+                    ctx,
+                    edits,
+                    SelectionSet::new(post, current.primary_index()),
+                );
             }
             EditCommand::Indent { count } => {
-                let indent_str = "    ".repeat(count.max(1) as usize);
+                let indent_unit = if self.insert_spaces {
+                    " ".repeat(usize::from(self.tab_width.max(1)))
+                } else {
+                    "\t".to_owned()
+                };
+                let indent_str = indent_unit.repeat(count.max(1) as usize);
                 let mut rows = Vec::new();
                 for r in current.ranges() {
                     let start_row = rope.offset_to_point(r.from()).row;
@@ -758,10 +1406,10 @@ impl Document {
                         (off..off, Arc::from(indent_str.as_str()))
                     })
                     .collect();
-                self.commit_human_edits_preserve_anchors(edits);
+                self.commit_human_edits_preserve_anchors_for(ctx, edits);
             }
             EditCommand::Outdent { count } => {
-                let max_remove = (count.max(1) * 4) as usize;
+                let max_remove = (count.max(1) * u32::from(self.tab_width.max(1))) as usize;
                 let mut rows = Vec::new();
                 for r in current.ranges() {
                     let start_row = rope.offset_to_point(r.from()).row;
@@ -795,7 +1443,7 @@ impl Document {
                         edits.push((start..start + remove_bytes, ""));
                     }
                 }
-                self.commit_human_edits_preserve_anchors(edits);
+                self.commit_human_edits_preserve_anchors_for(ctx, edits);
             }
             EditCommand::JoinLines => {
                 let max_row = rope.max_point().row;
@@ -839,7 +1487,7 @@ impl Document {
                         edits.push((line_end..ws, " "));
                     }
                 }
-                self.commit_human_edits_preserve_anchors(edits);
+                self.commit_human_edits_preserve_anchors_for(ctx, edits);
             }
             EditCommand::SwitchCase { mode } => {
                 let mut edits: Vec<(Range<usize>, Arc<str>)> = Vec::new();
@@ -867,16 +1515,67 @@ impl Document {
                         .collect();
                     edits.push((r.from()..r.to(), Arc::from(converted)));
                 }
-                self.commit_human_edits_preserve_anchors(edits);
+                self.commit_human_edits_preserve_anchors_for(ctx, edits);
             }
         }
+    }
+
+    /// Deletes the selected whole lines, yanking them linewise into `register`.
+    ///
+    /// `keep_last_line_break` leaves one empty line behind, as Vim's linewise change does;
+    /// otherwise deleting the final line (which has no line break) also removes the line break
+    /// before it so no empty line is left over.
+    fn delete_lines_for(
+        &mut self,
+        ctx: &mut ViewContext,
+        registers: &mut RegisterBank,
+        current: &SelectionSet,
+        register: Option<char>,
+        keep_last_line_break: bool,
+    ) {
+        let rope = self.buffer.as_rope();
+        if let Some(reg) = register
+            && current.ranges().iter().any(|r| !r.is_empty())
+        {
+            let yanked: Vec<String> = current
+                .ranges()
+                .iter()
+                .map(|r| rope.chunks_in_range(r.from()..r.to()).collect())
+                .collect();
+            registers.set(reg, yanked, true);
+        }
+        let mut deletions: SmallVec<[Range<usize>; 1]> = SmallVec::new();
+        for r in current.ranges() {
+            let (from, to) = (r.from(), r.to());
+            let ends_with_line_break = to > from && rope.reversed_chars_at(to).next() == Some('\n');
+            let range = if keep_last_line_break && ends_with_line_break {
+                from..to - 1
+            } else if !keep_last_line_break
+                && from < to
+                && to == rope.len()
+                && from > 0
+                && !ends_with_line_break
+                && rope.reversed_chars_at(from).next() == Some('\n')
+            {
+                (from - 1)..to
+            } else {
+                from..to
+            };
+            deletions.push(range);
+        }
+        self.commit_deletions_for(ctx, deletions, current.primary_index());
     }
 
     /// Deletes one range per selection (sorted by start) and leaves a cursor at the
     /// post-edit position of each range's start. Ranges overlap when a delete count exceeds
     /// the gap between neighbouring cursors; they are merged into the disjoint edit list
     /// `Buffer::edit` requires.
-    fn commit_deletions(&mut self, deletions: SmallVec<[Range<usize>; 1]>, primary_index: usize) {
+    fn commit_deletions_for(
+        &mut self,
+        ctx: &mut ViewContext,
+        deletions: SmallVec<[Range<usize>; 1]>,
+        primary_index: usize,
+    ) {
         let mut merged: Vec<Range<usize>> = Vec::with_capacity(deletions.len());
         for d in &deletions {
             match merged.last_mut() {
@@ -905,63 +1604,107 @@ impl Document {
             .filter(|m| !m.is_empty())
             .map(|m| (m, ""))
             .collect();
-        self.commit_human_edits(edits, SelectionSet::new(post, primary_index));
+        self.commit_human_edits_for(ctx, edits, SelectionSet::new(post, primary_index));
     }
 
-    fn commit_human_edits<T: Into<Arc<str>>>(
+    fn commit_human_edits_for<T: Into<Arc<str>>>(
         &mut self,
+        ctx: &mut ViewContext,
         edits: Vec<(Range<usize>, T)>,
         post_selections: SelectionSet,
     ) {
-        self.commit_human_edits_arc(
+        self.commit_human_edits_arc_for(
+            ctx,
             edits.into_iter().map(|(r, t)| (r, t.into())).collect(),
             post_selections,
         );
     }
 
-    fn commit_human_edits_arc(
+    fn commit_human_edits_arc_for(
         &mut self,
+        ctx: &mut ViewContext,
         edits: Vec<(Range<usize>, Arc<str>)>,
         post_selections: SelectionSet,
     ) {
         if edits.is_empty() {
-            self.set_selections(post_selections);
+            self.set_selections_for(ctx, post_selections);
             return;
         }
-        let pre = (self.anchored_selections.clone(), self.primary_index);
-        let implicit_tx = self.open_tx_depth == 0;
-        if implicit_tx {
-            self.buffer.start_transaction();
-        }
+        let pre = (ctx.anchored_selections.clone(), ctx.primary_index);
+        let old_rope = self
+            .needs_syntax_sync()
+            .then(|| self.buffer.as_rope().clone());
+        self.buffer.start_transaction();
         self.buffer.edit(edits);
-        self.set_selections(post_selections);
-        if implicit_tx && let Some((tx_id, _)) = self.buffer.end_transaction() {
-            self.record_human_transaction(tx_id, pre);
+        self.set_selections_for(ctx, post_selections);
+        if let Some((tx_id, _)) = self.buffer.end_transaction() {
+            self.finish_human_transaction_for(ctx, tx_id, pre);
         }
+        self.sync_syntax_after_mutation(old_rope);
     }
 
-    fn commit_human_edits_preserve_anchors<T: Into<Arc<str>>>(
+    fn commit_human_edits_preserve_anchors_for<T: Into<Arc<str>>>(
         &mut self,
+        ctx: &mut ViewContext,
         edits: Vec<(Range<usize>, T)>,
     ) {
         if edits.is_empty() {
             return;
         }
-        let pre = (self.anchored_selections.clone(), self.primary_index);
-        let implicit_tx = self.open_tx_depth == 0;
-        if implicit_tx {
-            self.buffer.start_transaction();
-        }
+        let pre = (ctx.anchored_selections.clone(), ctx.primary_index);
+        let old_rope = self
+            .needs_syntax_sync()
+            .then(|| self.buffer.as_rope().clone());
+        self.buffer.start_transaction();
         self.buffer.edit(edits);
-        self.reconcile_selections();
-        if implicit_tx && let Some((tx_id, _)) = self.buffer.end_transaction() {
-            self.record_human_transaction(tx_id, pre);
+        self.reconcile_selections_for(ctx);
+        if let Some((tx_id, _)) = self.buffer.end_transaction() {
+            self.finish_human_transaction_for(ctx, tx_id, pre);
+        }
+        self.sync_syntax_after_mutation(old_rope);
+    }
+
+    fn finish_human_transaction_for(
+        &mut self,
+        ctx: &mut ViewContext,
+        tx_id: TransactionId,
+        pre: SelectionCheckpoint,
+    ) {
+        self.buffer.finalize_last_transaction();
+        if ctx.open_tx_depth > 0 {
+            if let Some(parent_tx) = ctx.active_tx_id
+                && self.buffer.get_transaction(parent_tx).is_some()
+            {
+                self.buffer.merge_transactions(tx_id, parent_tx);
+                let post = (ctx.anchored_selections.clone(), ctx.primary_index);
+                if let Some(entry) = self.human_undo_selections.get_mut(&parent_tx) {
+                    entry.1 = post;
+                }
+                return;
+            }
+            let tx_pre = ctx.pending_tx_pre_selections.take().unwrap_or(pre);
+            ctx.active_tx_id = Some(tx_id);
+            self.record_human_transaction_checkpoint(
+                tx_id,
+                tx_pre,
+                (ctx.anchored_selections.clone(), ctx.primary_index),
+            );
+        } else {
+            self.record_human_transaction_checkpoint(
+                tx_id,
+                pre,
+                (ctx.anchored_selections.clone(), ctx.primary_index),
+            );
         }
     }
 
-    /// Finalizes a committed human transaction and stores its selection checkpoints.
-    fn record_human_transaction(&mut self, tx_id: TransactionId, pre: SelectionCheckpoint) {
-        self.buffer.finalize_last_transaction();
+    /// Stores pre/post selection checkpoints for a finalized human transaction.
+    fn record_human_transaction_checkpoint(
+        &mut self,
+        tx_id: TransactionId,
+        pre: SelectionCheckpoint,
+        post: SelectionCheckpoint,
+    ) {
         if self.human_redo_pending {
             // A new transaction after an undo discards the buffer's redo stack; drop the
             // checkpoints of those transactions so the map tracks only live history.
@@ -970,46 +1713,39 @@ impl Document {
             self.human_undo_selections
                 .retain(|id, _| buffer.get_transaction(*id).is_some());
         }
-        let post = (self.anchored_selections.clone(), self.primary_index);
         self.human_undo_selections.insert(tx_id, (pre, post));
     }
 
-    fn apply_history_command(&mut self, cmd: HistoryCommand) {
+    fn apply_history_command_for(&mut self, ctx: &mut ViewContext, cmd: HistoryCommand) {
         match cmd {
             HistoryCommand::BeginTransaction => {
-                if self.open_tx_depth == 0 {
-                    self.pending_tx_pre_selections =
-                        Some((self.anchored_selections.clone(), self.primary_index));
+                if ctx.open_tx_depth == 0 {
+                    ctx.pending_tx_pre_selections =
+                        Some((ctx.anchored_selections.clone(), ctx.primary_index));
+                    ctx.active_tx_id = None;
                 }
-                self.buffer.start_transaction();
-                self.open_tx_depth += 1;
+                ctx.open_tx_depth += 1;
             }
             HistoryCommand::CommitTransaction => {
-                if self.open_tx_depth == 0 {
+                if ctx.open_tx_depth == 0 {
                     return;
                 }
-                self.open_tx_depth -= 1;
-                if self.open_tx_depth == 0 {
-                    let pre = self.pending_tx_pre_selections.take();
-                    if let Some((tx_id, _)) = self.buffer.end_transaction()
-                        && let Some(pre) = pre
-                    {
-                        self.record_human_transaction(tx_id, pre);
-                    }
-                } else {
-                    self.buffer.end_transaction();
+                ctx.open_tx_depth -= 1;
+                if ctx.open_tx_depth == 0 {
+                    ctx.active_tx_id = None;
+                    ctx.pending_tx_pre_selections = None;
                 }
             }
             HistoryCommand::Undo { actor, count } => {
                 for _ in 0..count {
-                    if !self.undo_actor(actor) {
+                    if !self.undo_actor_for(ctx, actor) {
                         break;
                     }
                 }
             }
             HistoryCommand::Redo { actor, count } => {
                 for _ in 0..count {
-                    if !self.redo_actor(actor) {
+                    if !self.redo_actor_for(ctx, actor) {
                         break;
                     }
                 }
@@ -1017,27 +1753,27 @@ impl Document {
         }
     }
 
-    /// Undoes the most recent transaction belonging exclusively to `actor`.
-    ///
-    /// Undoing [`Actor::External`] never reverts human edits or mutates the human undo stack,
-    /// and undoing [`Actor::Human`] never reverts external edits.
-    pub fn undo_actor(&mut self, actor: Actor) -> bool {
+    /// Undoes the most recent transaction belonging exclusively to `actor` on `ctx`.
+    pub fn undo_actor_for(&mut self, ctx: &mut ViewContext, actor: Actor) -> bool {
+        ctx.syntax_expansion_stack.clear();
         match actor {
             Actor::Human => {
-                if self.open_tx_depth > 0 {
-                    while self.open_tx_depth > 0 {
-                        self.apply_history_command(HistoryCommand::CommitTransaction);
-                    }
+                while ctx.open_tx_depth > 0 {
+                    self.apply_history_command_for(ctx, HistoryCommand::CommitTransaction);
                 }
+                let old_rope = self
+                    .needs_syntax_sync()
+                    .then(|| self.buffer.as_rope().clone());
                 if let Some((tx_id, _)) = self.buffer.undo() {
                     self.human_redo_pending = true;
                     if let Some(((pre_sel, pre_primary), _)) =
                         self.human_undo_selections.get(&tx_id).cloned()
                     {
-                        self.anchored_selections = pre_sel;
-                        self.primary_index = pre_primary;
+                        ctx.anchored_selections = pre_sel;
+                        ctx.primary_index = pre_primary;
                     }
-                    self.reconcile_selections();
+                    self.reconcile_selections_for(ctx);
+                    self.sync_syntax_after_mutation(old_rope);
                     true
                 } else {
                     false
@@ -1047,6 +1783,9 @@ impl Document {
                 let Some(tx) = self.external_undo_stack.pop() else {
                     return false;
                 };
+                let old_rope = self
+                    .needs_syntax_sync()
+                    .then(|| self.buffer.as_rope().clone());
                 let mut counts = rustc_hash::FxHashMap::default();
                 for &edit_id in &tx.edit_ids {
                     let next_count = self.buffer.snapshot().undo_count(edit_id).saturating_add(1);
@@ -1054,24 +1793,30 @@ impl Document {
                 }
                 self.buffer.undo_operations(counts);
                 self.external_redo_stack.push(tx);
-                self.reconcile_selections();
+                self.reconcile_selections_for(ctx);
+                self.sync_syntax_after_mutation(old_rope);
                 true
             }
         }
     }
 
-    /// Redoes the most recently undone transaction belonging exclusively to `actor`.
-    pub fn redo_actor(&mut self, actor: Actor) -> bool {
+    /// Redoes the most recently undone transaction belonging exclusively to `actor` on `ctx`.
+    pub fn redo_actor_for(&mut self, ctx: &mut ViewContext, actor: Actor) -> bool {
+        ctx.syntax_expansion_stack.clear();
         match actor {
             Actor::Human => {
+                let old_rope = self
+                    .needs_syntax_sync()
+                    .then(|| self.buffer.as_rope().clone());
                 if let Some((tx_id, _)) = self.buffer.redo() {
                     if let Some((_, (post_sel, post_primary))) =
                         self.human_undo_selections.get(&tx_id).cloned()
                     {
-                        self.anchored_selections = post_sel;
-                        self.primary_index = post_primary;
+                        ctx.anchored_selections = post_sel;
+                        ctx.primary_index = post_primary;
                     }
-                    self.reconcile_selections();
+                    self.reconcile_selections_for(ctx);
+                    self.sync_syntax_after_mutation(old_rope);
                     true
                 } else {
                     false
@@ -1081,6 +1826,9 @@ impl Document {
                 let Some(tx) = self.external_redo_stack.pop() else {
                     return false;
                 };
+                let old_rope = self
+                    .needs_syntax_sync()
+                    .then(|| self.buffer.as_rope().clone());
                 let mut counts = rustc_hash::FxHashMap::default();
                 for &edit_id in &tx.edit_ids {
                     let next_count = self.buffer.snapshot().undo_count(edit_id).saturating_add(1);
@@ -1088,10 +1836,36 @@ impl Document {
                 }
                 self.buffer.undo_operations(counts);
                 self.external_undo_stack.push(tx);
-                self.reconcile_selections();
+                self.reconcile_selections_for(ctx);
+                self.sync_syntax_after_mutation(old_rope);
                 true
             }
         }
+    }
+
+    /// Undoes the most recent transaction belonging exclusively to `actor`.
+    ///
+    /// Undoing [`Actor::External`] never reverts human edits or mutates the human undo stack,
+    /// and undoing [`Actor::Human`] never reverts external edits.
+    pub fn undo_actor(&mut self, actor: Actor) -> bool {
+        let mut ctx = std::mem::replace(
+            &mut self.default_view,
+            ViewContext::from_snapshot(self.buffer.snapshot()),
+        );
+        let res = self.undo_actor_for(&mut ctx, actor);
+        self.default_view = ctx;
+        res
+    }
+
+    /// Redoes the most recently undone transaction belonging exclusively to `actor`.
+    pub fn redo_actor(&mut self, actor: Actor) -> bool {
+        let mut ctx = std::mem::replace(
+            &mut self.default_view,
+            ViewContext::from_snapshot(self.buffer.snapshot()),
+        );
+        let res = self.redo_actor_for(&mut ctx, actor);
+        self.default_view = ctx;
+        res
     }
 
     /// Applies concurrent edits authored by [`Actor::External`] (`ReplicaId::AGENT`) anchored
@@ -1152,6 +1926,9 @@ impl Document {
         if edits.is_empty() {
             return None;
         }
+        let old_rope = self
+            .needs_syntax_sync()
+            .then(|| self.buffer.as_rope().clone());
         self.external_clock.observe(self.buffer.lamport_clock);
         let timestamp = self.external_clock.tick();
         let edit_op = base_snapshot.create_edit_operation(edits, timestamp);
@@ -1165,7 +1942,8 @@ impl Document {
         });
         self.external_redo_stack.clear();
         self.unreviewed_external_edits.push(timestamp);
-        self.reconcile_selections();
+        self.reconcile_default_view();
+        self.sync_syntax_after_mutation(old_rope);
         Some(tx_id)
     }
 
@@ -1189,6 +1967,9 @@ impl Document {
         if hunks.is_empty() {
             return None;
         }
+        let old_rope = self
+            .needs_syntax_sync()
+            .then(|| self.buffer.as_rope().clone());
         self.external_clock.observe(self.buffer.lamport_clock);
         let timestamp = self.external_clock.tick();
         let edit_op = self
@@ -1207,7 +1988,8 @@ impl Document {
         });
         self.external_redo_stack.clear();
         self.unreviewed_external_edits.push(timestamp);
-        self.reconcile_selections();
+        self.reconcile_default_view();
+        self.sync_syntax_after_mutation(old_rope);
         Some(tx_id)
     }
 
@@ -1367,4 +2149,16 @@ fn trim_common_affixes(old: &str, new: &str) -> (Range<usize>, Range<usize>) {
     }
 
     (prefix..(old.len() - suffix), prefix..(new.len() - suffix))
+}
+
+fn first_non_blank_in_str(line: &str) -> usize {
+    let mut off = 0usize;
+    for c in line.chars() {
+        if c.is_whitespace() && !char_is_line_ending(c) {
+            off += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    off
 }

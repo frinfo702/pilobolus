@@ -11,8 +11,11 @@ anyhow.workspace = true
 editor_core.workspace = true
 editor_protocol.workspace = true
 log.workspace = true
+mlua.workspace = true
 rope.workspace = true
 rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 similar.workspace = true
 text.workspace = true
 

@@ -4,7 +4,8 @@
 //! boundaries. Fast paths avoid heap allocation for ASCII text while falling back to
 //! `unicode_segmentation::GraphemeCursor` for multi-byte sequences, combining marks, and ZWJ emoji.
 
-use crate::command::{Direction, TextObjectScope, WordKind};
+use crate::command::{Direction, TextObjectScope, VimMotionOp, VimWordTarget, WordKind};
+use editor_protocol::{TAB_WIDTH, grapheme_display_width_with_tab};
 use rope::{Point, Rope};
 use sum_tree::Bias;
 use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
@@ -240,6 +241,7 @@ fn grapheme_width_at_range(
     rope: &Rope,
     range: std::ops::Range<usize>,
     col: u32,
+    tab_size: u32,
     scratch: &mut String,
 ) -> u32 {
     let mut chunks = rope.chunks_in_range(range);
@@ -251,37 +253,47 @@ fn grapheme_width_at_range(
         for rest in chunks {
             scratch.push_str(rest);
         }
-        editor_protocol::grapheme_display_width(scratch, col)
+        grapheme_display_width_with_tab(scratch, col, tab_size)
     } else {
-        editor_protocol::grapheme_display_width(first, col)
+        grapheme_display_width_with_tab(first, col, tab_size)
     }
 }
 
-/// Returns the terminal display-cell column of `offset` within its line.
-pub fn display_column(rope: &Rope, offset: usize) -> u32 {
+/// Returns the terminal display-cell column of `offset` within its line using `tab_size`.
+pub fn display_column_with_tab(rope: &Rope, offset: usize, tab_size: u32) -> u32 {
     let line_start = offset - rope.offset_to_point(offset).column as usize;
     let mut col = 0u32;
     let mut pos = line_start;
     let mut scratch = String::new();
     while pos < offset {
         let next = next_grapheme_boundary(rope, pos).min(offset);
-        let w = grapheme_width_at_range(rope, pos..next, col, &mut scratch);
+        let w = grapheme_width_at_range(rope, pos..next, col, tab_size, &mut scratch);
         col = col.saturating_add(w);
         pos = next;
     }
     col
 }
 
-/// Returns the byte offset on `row` whose grapheme covers display-cell `target_col`,
-/// returning `Some(line_end)` when `target_col` equals the line's total display width,
+/// Returns the terminal display-cell column of `offset` within its line.
+pub fn display_column(rope: &Rope, offset: usize) -> u32 {
+    display_column_with_tab(rope, offset, TAB_WIDTH)
+}
+
+/// Returns the byte offset on `row` whose grapheme covers display-cell `target_col` with
+/// `tab_size`, returning `Some(line_end)` when `target_col` equals the line's total display width,
 /// or `None` when the line is strictly narrower than `target_col`.
-pub fn offset_at_display_column_covering(rope: &Rope, row: u32, target_col: u32) -> Option<usize> {
+pub fn offset_at_display_column_covering_with_tab(
+    rope: &Rope,
+    row: u32,
+    target_col: u32,
+    tab_size: u32,
+) -> Option<usize> {
     let (mut pos, end) = line_content_range(rope, row);
     let mut col = 0u32;
     let mut scratch = String::new();
     while pos < end {
         let next = next_grapheme_boundary(rope, pos).min(end);
-        let w = grapheme_width_at_range(rope, pos..next, col, &mut scratch);
+        let w = grapheme_width_at_range(rope, pos..next, col, tab_size, &mut scratch);
         if target_col < col.saturating_add(w) {
             return Some(pos);
         }
@@ -289,6 +301,13 @@ pub fn offset_at_display_column_covering(rope: &Rope, row: u32, target_col: u32)
         pos = next;
     }
     if target_col == col { Some(end) } else { None }
+}
+
+/// Returns the byte offset on `row` whose grapheme covers display-cell `target_col`,
+/// returning `Some(line_end)` when `target_col` equals the line's total display width,
+/// or `None` when the line is strictly narrower than `target_col`.
+pub fn offset_at_display_column_covering(rope: &Rope, row: u32, target_col: u32) -> Option<usize> {
+    offset_at_display_column_covering_with_tab(rope, row, target_col, TAB_WIDTH)
 }
 
 /// Target mode for Helix-style word movement.
@@ -765,4 +784,347 @@ pub fn paragraph_text_object(
     }
 
     Some((start, end))
+}
+
+#[inline]
+fn vim_same_word_group(kind: WordKind, ch: char) -> u8 {
+    match categorize_char(ch) {
+        CharClass::LineBreak => 0,
+        CharClass::Whitespace => 1,
+        CharClass::Word => 2,
+        CharClass::Punctuation => match kind {
+            WordKind::Word => 3,
+            WordKind::LongWord => 2,
+        },
+    }
+}
+
+/// Computes the destination byte offset for Vim word motions (`w`/`W`/`e`/`E`/`b`/`B`/`ge`/`gE`).
+///
+/// When `op_scope` is `Some(_)`, returns the exclusive end byte offset (for forward motions) or
+/// inclusive start byte offset (for backward motions) covering the operated text range:
+/// - `dw` stops at the end of the current line instead of deleting `\n` into the next line.
+/// - `cw` on non-whitespace behaves like `ce` (preserving trailing spaces).
+/// - `de`/`ce`/`ye` include the target word-end grapheme.
+pub fn vim_word_motion_offset(
+    rope: &Rope,
+    cursor_offset: usize,
+    motion: VimWordTarget,
+    kind: WordKind,
+    count: usize,
+    op_scope: Option<VimMotionOp>,
+) -> usize {
+    let count = count.max(1);
+    let len = rope.len();
+    if len == 0 {
+        return 0;
+    }
+    let mut pos = cursor_offset.min(len);
+
+    // Vim `cw` / `cW` on non-whitespace maps to `ce` / `cE`.
+    if op_scope == Some(VimMotionOp::Change)
+        && motion == VimWordTarget::NextStart
+        && let Some(ch) = rope.chars_at(pos).next()
+        && !ch.is_whitespace()
+    {
+        return vim_word_motion_offset(rope, pos, VimWordTarget::NextEnd, kind, count, op_scope);
+    }
+
+    match motion {
+        VimWordTarget::NextStart => {
+            for step in 0..count {
+                if pos >= len {
+                    break;
+                }
+                let start_row = rope.offset_to_point(pos).row;
+                let mut cur = pos;
+                let mut chars = rope.chars_at(cur);
+                let Some(first) = chars.next() else {
+                    break;
+                };
+                if first == '\n' {
+                    cur += 1;
+                    // On a blank line, `dw` stops at `\n` if this is the final step; otherwise enter next line.
+                    if op_scope.is_some() && step + 1 == count {
+                        pos = cur;
+                        break;
+                    }
+                    // Skip leading horizontal whitespace on the new line (stop if new line is empty).
+                    for c in rope.chars_at(cur) {
+                        if c.is_whitespace() && !char_is_line_ending(c) {
+                            cur += c.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    pos = cur;
+                    continue;
+                }
+
+                let first_group = vim_same_word_group(kind, first);
+                if first_group >= 2 {
+                    for c in rope.chars_at(cur) {
+                        if vim_same_word_group(kind, c) == first_group {
+                            cur += c.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                // Skip horizontal whitespace on the current line.
+                for c in rope.chars_at(cur) {
+                    if c.is_whitespace() && !char_is_line_ending(c) {
+                        cur += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+
+                let is_eol = rope.chars_at(cur).next().is_some_and(char_is_line_ending);
+                if is_eol {
+                    // For `dw` / `yw` / `cw` on the last word of a line, stop before the newline.
+                    if op_scope.is_some() && step + 1 == count {
+                        let (_, line_end) = line_content_range(rope, start_row);
+                        pos = line_end;
+                        break;
+                    }
+                    // Cross line boundary and skip leading horizontal whitespace (unless empty line).
+                    if let Some(nl) = rope.chars_at(cur).next() {
+                        cur += nl.len_utf8();
+                        for c in rope.chars_at(cur) {
+                            if c.is_whitespace() && !char_is_line_ending(c) {
+                                cur += c.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                pos = cur;
+            }
+            if op_scope.is_none() && pos == len && len > 0 {
+                pos = prev_grapheme_boundary(rope, len);
+            }
+            pos
+        }
+        VimWordTarget::NextEnd => {
+            for _ in 0..count {
+                if pos >= len {
+                    break;
+                }
+                // Always advance at least one grapheme past current position to locate next word end.
+                let mut cur = next_grapheme_boundary(rope, pos);
+                while cur < len {
+                    let Some(c) = rope.chars_at(cur).next() else {
+                        break;
+                    };
+                    if c.is_whitespace() {
+                        cur += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if cur >= len {
+                    pos = prev_grapheme_boundary(rope, len);
+                    break;
+                }
+                let group = rope
+                    .chars_at(cur)
+                    .next()
+                    .map_or(0, |c| vim_same_word_group(kind, c));
+                let mut end_of_word = cur;
+                for c in rope.chars_at(cur) {
+                    if vim_same_word_group(kind, c) == group {
+                        end_of_word += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                pos = prev_grapheme_boundary(rope, end_of_word);
+            }
+            if op_scope.is_some() && pos < len {
+                next_grapheme_boundary(rope, pos)
+            } else {
+                pos
+            }
+        }
+        VimWordTarget::PrevStart => {
+            for _ in 0..count {
+                if pos == 0 {
+                    break;
+                }
+                let mut cur = pos;
+                // Skip whitespace backward (staying at empty line if we hit `\n\n`? Standard Vim skips whitespace).
+                while cur > 0 {
+                    let Some(c) = rope.reversed_chars_at(cur).next() else {
+                        break;
+                    };
+                    if c.is_whitespace() {
+                        cur -= c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if cur == 0 {
+                    pos = 0;
+                    break;
+                }
+                let group = rope
+                    .reversed_chars_at(cur)
+                    .next()
+                    .map_or(0, |c| vim_same_word_group(kind, c));
+                for c in rope.reversed_chars_at(cur) {
+                    if vim_same_word_group(kind, c) == group {
+                        cur -= c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                pos = cur;
+            }
+            pos
+        }
+        VimWordTarget::PrevEnd => {
+            for _ in 0..count {
+                if pos == 0 {
+                    break;
+                }
+                let mut cur = pos;
+                // If inside a word (previous char has same group as current char), skip to start of current word first.
+                if let (Some(prev_c), Some(cur_c)) = (
+                    rope.reversed_chars_at(cur).next(),
+                    rope.chars_at(cur).next(),
+                ) && !prev_c.is_whitespace()
+                    && !cur_c.is_whitespace()
+                    && vim_same_word_group(kind, prev_c) == vim_same_word_group(kind, cur_c)
+                {
+                    let group = vim_same_word_group(kind, cur_c);
+                    for c in rope.reversed_chars_at(cur) {
+                        if vim_same_word_group(kind, c) == group {
+                            cur -= c.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                // Skip any whitespace before that word.
+                while cur > 0 {
+                    let Some(c) = rope.reversed_chars_at(cur).next() else {
+                        break;
+                    };
+                    if c.is_whitespace() {
+                        cur -= c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                pos = if cur == 0 {
+                    0
+                } else {
+                    prev_grapheme_boundary(rope, cur)
+                };
+            }
+            pos
+        }
+    }
+}
+
+/// Moves backward or forward by `count` paragraph (blank-line) boundaries (`{` / `}`).
+pub fn move_paragraph_offset(
+    rope: &Rope,
+    cursor_offset: usize,
+    dir: Direction,
+    count: usize,
+) -> usize {
+    let max_row = rope.max_point().row;
+    let is_blank = |r: u32| -> bool {
+        let (s, e) = line_content_range(rope, r);
+        rope.chunks_in_range(s..e)
+            .flat_map(str::chars)
+            .all(|c| c.is_whitespace() && !char_is_line_ending(c))
+    };
+
+    let mut row = rope.offset_to_point(cursor_offset.min(rope.len())).row;
+    for _ in 0..count.max(1) {
+        match dir {
+            Direction::Forward => {
+                while row < max_row && is_blank(row) {
+                    row += 1;
+                }
+                while row < max_row && !is_blank(row) {
+                    row += 1;
+                }
+                if row == max_row && !is_blank(row) {
+                    return rope.len();
+                }
+            }
+            Direction::Backward => {
+                if row == 0 {
+                    return 0;
+                }
+                while row > 0 && is_blank(row) {
+                    row -= 1;
+                }
+                while row > 0 && !is_blank(row) {
+                    row -= 1;
+                }
+                if row == 0 && !is_blank(0) {
+                    return 0;
+                }
+            }
+        }
+    }
+    line_content_range(rope, row).0
+}
+
+/// Finds the `count`-th literal occurrence of `query` from `cursor_offset` with wrap-around.
+pub fn search_literal_next(
+    rope: &Rope,
+    cursor_offset: usize,
+    query: &str,
+    dir: Direction,
+    count: usize,
+) -> Option<(usize, usize)> {
+    if query.is_empty() || rope.is_empty() {
+        return None;
+    }
+    // ponytail: copies the rope per search (O(n), ~ms at 10 MB, same order as the scan itself);
+    // search rope chunks with a query-length overlap if this shows up in profiles.
+    let text = rope.to_string();
+    let count = count.max(1);
+    let mut pos = cursor_offset.min(text.len());
+
+    match dir {
+        Direction::Forward => {
+            let mut found = None;
+            for _ in 0..count {
+                let start = if pos < text.len() {
+                    next_grapheme_boundary(rope, pos)
+                } else {
+                    0
+                };
+                let rel = text[start..]
+                    .find(query)
+                    .map(|idx| start + idx)
+                    .or_else(|| text.find(query));
+                let idx = rel?;
+                found = Some((idx, idx + query.len()));
+                pos = idx;
+            }
+            found
+        }
+        Direction::Backward => {
+            let mut found = None;
+            for _ in 0..count {
+                let search_end = pos.min(text.len());
+                let rel = text[..search_end]
+                    .rfind(query)
+                    .or_else(|| text.rfind(query));
+                let idx = rel?;
+                found = Some((idx, idx + query.len()));
+                pos = idx;
+            }
+            found
+        }
+    }
 }

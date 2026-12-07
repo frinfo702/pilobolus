@@ -1,11 +1,12 @@
 //! Semantic, cell-grid-free view protocol between the headless server and view clients.
 
 use crate::input::{InputEvent, Mode};
+use crate::layout::LayoutOptions;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Wire protocol version negotiated during `Hello` / `Welcome`.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Stable client view identifier assigned by the server.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
@@ -68,6 +69,128 @@ pub struct ViewSelection {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 pub enum SpanKind {
     ExternalEdit,
+    Keyword,
+    Function,
+    Type,
+    String,
+    Number,
+    Comment,
+    Constant,
+    Operator,
+    Variable,
+    Property,
+    Attribute,
+    Punctuation,
+}
+
+/// Wire color specification for theme customization.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub enum WireColor {
+    #[default]
+    Default,
+    Ansi(u8),
+    Ansi256(u8),
+    Rgb(u8, u8, u8),
+}
+
+/// Partial cell style override transmitted over the protocol.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct WireCellStyle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg: Option<WireColor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg: Option<WireColor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bold: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dim: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub italic: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underline: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverse: Option<bool>,
+}
+
+/// Theme overrides sent from server configuration to view clients.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct ThemeWireSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<WireCellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gutter: Option<WireCellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gutter_active: Option<WireCellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eof_tilde: Option<WireCellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_primary: Option<WireCellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_secondary: Option<WireCellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_secondary: Option<WireCellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_edit: Option<WireCellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statusline: Option<WireCellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statusline_normal: Option<WireCellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statusline_select: Option<WireCellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statusline_insert: Option<WireCellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statusline_error: Option<WireCellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyword: Option<WireCellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<WireCellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_name: Option<WireCellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub string: Option<WireCellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<WireCellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<WireCellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constant: Option<WireCellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<WireCellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variable: Option<WireCellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property: Option<WireCellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribute: Option<WireCellStyle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub punctuation: Option<WireCellStyle>,
+}
+
+/// Client-side rendering options synced from server configuration.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct ClientConfigSpec {
+    pub layout: LayoutOptions,
+    pub syntax_colors: bool,
+    pub theme: ThemeWireSpec,
+}
+
+impl Default for ClientConfigSpec {
+    fn default() -> Self {
+        Self {
+            layout: LayoutOptions::default(),
+            syntax_colors: true,
+            theme: ThemeWireSpec::default(),
+        }
+    }
+}
+
+/// Active statusline command (`:`) or search (`/`) prompt state.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PromptView {
+    pub prefix: char,
+    pub input: String,
+    pub cursor_byte: u32,
 }
 
 /// Byte-offset span within a single [`VisibleLine`]'s `text`.
@@ -128,6 +251,10 @@ pub struct ViewDiff {
     pub title: Option<String>,
     pub line_ops: Vec<LinePatchOp>,
     pub selections: Vec<ViewSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<PromptView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_message: Option<String>,
 }
 
 /// Messages sent from a view client to the headless server.
@@ -168,9 +295,13 @@ pub enum ServerMessage {
     Welcome {
         protocol_version: u32,
     },
+    ClientConfig(Box<ClientConfigSpec>),
     ViewAttached {
         view_id: ViewId,
         document_id: DocumentId,
+    },
+    ViewDetached {
+        view_id: ViewId,
     },
     ViewUpdate(Box<ViewDiff>),
     Saved {
@@ -224,10 +355,20 @@ impl fmt::Display for ServerMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Welcome { protocol_version } => write!(f, "welcome protocol={protocol_version}"),
+            Self::ClientConfig(cfg) => write!(
+                f,
+                "client-config tab={} numbers={} rel={} status={} syntax_colors={}",
+                cfg.layout.tab_width,
+                cfg.layout.line_numbers,
+                cfg.layout.relative_line_numbers,
+                cfg.layout.statusline,
+                cfg.syntax_colors,
+            ),
             Self::ViewAttached {
                 view_id,
                 document_id,
             } => write!(f, "attached {view_id} {document_id}"),
+            Self::ViewDetached { view_id } => write!(f, "detached {view_id}"),
             Self::ViewUpdate(d) => {
                 let (deleted, inserted) = d.line_ops.iter().fold((0, 0), |(del, ins), op| {
                     let LinePatchOp::Splice {
