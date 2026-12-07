@@ -3,7 +3,7 @@
 
 use crate::config::{ConfigPaths, EditorConfig, load_config_with_cache};
 use crate::diff::compute_line_ops;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use editor_core::{
     Actor, Command, Dialect, DialectKind, Direction, Document, EditCommand, HistoryCommand,
     KeyCode, LanguageId, Mode, Modifiers, MoveBehavior, ParseJob, ParsedTree, RegisterBank,
@@ -500,6 +500,13 @@ impl WorkspaceServer {
 
     fn bind_document_path(&mut self, doc_id: DocumentId, path: &Path) -> Result<PathBuf> {
         let canonical = canonicalize_or_normalize(path);
+        // Two documents on one file would make the save merge and the watcher's routing
+        // ambiguous, and dropping either would unbind the other's path.
+        if let Some(&other) = self.path_index.get(&canonical)
+            && other != doc_id
+        {
+            bail!("{} is already open in another buffer", canonical.display());
+        }
         let title = canonical
             .file_name()
             .and_then(|n| n.to_str())
@@ -1846,6 +1853,33 @@ mod tests {
 
         type_keys(&mut server, vid, &format!(":w {}<ret>", dst.display()));
         assert_eq!(std::fs::read_to_string(&dst).unwrap(), "mine\n");
+    }
+
+    #[test]
+    fn save_as_refuses_a_file_open_in_another_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, "a\n").unwrap();
+        std::fs::write(&b, "b\n").unwrap();
+        let mut server = WorkspaceServer::new();
+        let va = attach_file(&mut server, &a);
+        let vb = attach_file(&mut server, &b);
+        let doc_a = server.view_document(va).unwrap();
+
+        type_keys(&mut server, vb, &format!(":w {}<ret>", a.display()));
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\n");
+
+        // Dropping b's buffer leaves a.txt bound to its own document.
+        type_keys(
+            &mut server,
+            vb,
+            &format!(":e! {}<ret>", dir.path().join("c.txt").display()),
+        );
+        assert_eq!(
+            server.disk_watch_target(&a).map(|t| t.document_id),
+            Some(doc_a)
+        );
     }
 
     #[test]
