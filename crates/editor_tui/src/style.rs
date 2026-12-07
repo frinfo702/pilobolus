@@ -142,6 +142,16 @@ pub struct Theme {
     pub property: CellStyle,
     pub attribute: CellStyle,
     pub punctuation: CellStyle,
+    pub diagnostic_error: CellStyle,
+    pub diagnostic_warning: CellStyle,
+    pub diagnostic_info: CellStyle,
+    pub diagnostic_hint: CellStyle,
+    pub picker: CellStyle,
+    pub picker_border: CellStyle,
+    pub picker_selected: CellStyle,
+    pub picker_detail: CellStyle,
+    pub popup: CellStyle,
+    pub indicator_busy: CellStyle,
 }
 
 impl Default for Theme {
@@ -171,6 +181,20 @@ impl Default for Theme {
             property: CellStyle::new(Color::Ansi(6), Color::Default, CellAttrs::NONE),
             attribute: CellStyle::new(Color::Ansi(3), Color::Default, CellAttrs::NONE),
             punctuation: CellStyle::default(),
+            diagnostic_error: CellStyle::new(Color::Ansi(1), Color::Default, CellAttrs::UNDERLINE),
+            diagnostic_warning: CellStyle::new(
+                Color::Ansi(3),
+                Color::Default,
+                CellAttrs::UNDERLINE,
+            ),
+            diagnostic_info: CellStyle::new(Color::Ansi(4), Color::Default, CellAttrs::UNDERLINE),
+            diagnostic_hint: CellStyle::new(Color::Ansi(6), Color::Default, CellAttrs::UNDERLINE),
+            picker: CellStyle::new(Color::Default, Color::Ansi(0), CellAttrs::NONE),
+            picker_border: CellStyle::new(Color::Ansi(8), Color::Ansi(0), CellAttrs::NONE),
+            picker_selected: CellStyle::new(Color::Default, Color::Ansi(4), CellAttrs::BOLD),
+            picker_detail: CellStyle::new(Color::Ansi(8), Color::Ansi(0), CellAttrs::NONE),
+            popup: CellStyle::new(Color::Default, Color::Ansi(0), CellAttrs::NONE),
+            indicator_busy: CellStyle::new(Color::Ansi(3), Color::Ansi(8), CellAttrs::NONE),
         }
     }
 }
@@ -209,6 +233,17 @@ impl Theme {
         apply(&mut theme.attribute, &spec.attribute);
         apply(&mut theme.punctuation, &spec.punctuation);
         theme
+    }
+
+    /// The style a diagnostic of `severity` lays over a cell: its color and an underline,
+    /// keeping the cell's background.
+    pub fn diagnostic(&self, severity: editor_protocol::Severity) -> CellStyle {
+        match severity {
+            editor_protocol::Severity::Error => self.diagnostic_error,
+            editor_protocol::Severity::Warning => self.diagnostic_warning,
+            editor_protocol::Severity::Info => self.diagnostic_info,
+            editor_protocol::Severity::Hint => self.diagnostic_hint,
+        }
     }
 
     /// Resolves the cell style for `kind`, respecting the `syntax_colors` toggle.
