@@ -209,7 +209,14 @@ fn run_fs_watcher(
             rx.recv().ok()
         } else {
             let budget = MAX_WATCH_BATCH_DELAY.saturating_sub(batch_started.elapsed());
-            match rx.recv_timeout(debounce.min(budget)) {
+            // A queued message makes `recv_timeout` return at once even with no budget left,
+            // so a steady stream of events would hold the batch forever without this check.
+            let received = if budget.is_zero() {
+                Err(mpsc::RecvTimeoutError::Timeout)
+            } else {
+                rx.recv_timeout(debounce.min(budget))
+            };
+            match received {
                 Ok(msg) => Some(msg),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     ingest_changed_files(server, peers, syntax_jobs, pending.drain());
