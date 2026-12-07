@@ -1988,6 +1988,12 @@ impl Document {
         Some(tx_id)
     }
 
+    /// Returns `true` if the buffer holds operations it cannot apply yet. External writes are
+    /// built so this never happens; tests use it to check that.
+    pub fn has_deferred_ops(&self) -> bool {
+        self.buffer.deferred_ops_len() > 0
+    }
+
     pub fn external_undo_depth(&self) -> usize {
         self.external_undo_stack.len()
     }

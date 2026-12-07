@@ -7,7 +7,9 @@ use editor_protocol::{
     MessageSender, ServerMessage, StreamEndpoint, ViewId, ViewportSize, memory_transport_pair,
     parse_key_notation,
 };
-use editor_server::{ConfigPaths, EditorConfig, ServerConnection, WorkspaceServer, connect_unix};
+use editor_server::{
+    ConfigPaths, EditorConfig, ServerConnection, WorkspaceServer, connect_unix, read_disk_text,
+};
 use editor_tui::{
     AnsiRenderer, ClientAction, ClientViewState, ScreenGrid, TuiClient, VirtualTerminal,
 };
@@ -440,6 +442,28 @@ impl MultiPaneHarness {
         }
         self.pump()?;
         Ok(())
+    }
+
+    /// Does what the file watcher does when `path` changes: reads it and merges it into the
+    /// open document bound to it. Returns whether anything was merged.
+    pub fn ingest_file(&mut self, path: &Path) -> Result<bool> {
+        let Some(target) = self.server.disk_watch_target(path) else {
+            return Ok(false);
+        };
+        let Some(text) = read_disk_text(path) else {
+            return Ok(false);
+        };
+        let diffs = self.server.ingest_disk_change(target, &text);
+        let merged = !diffs.is_empty();
+        for diff in diffs {
+            send_to_view(
+                &mut self.panes,
+                diff.view_id,
+                &ServerMessage::ViewUpdate(Box::new(diff)),
+            )?;
+        }
+        self.pump()?;
+        Ok(merged)
     }
 
     pub fn undo_external(&mut self, doc_id: DocumentId) -> Result<()> {

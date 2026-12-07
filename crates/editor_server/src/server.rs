@@ -1103,8 +1103,51 @@ impl WorkspaceServer {
                 self.reply_view_diff(view_id)
             }
             "reload" => self.handle_config_reload(view_id),
+            "ext" => self.handle_external_history(view_id, arg),
             other => HandleOutcome::error(Some(view_id), format!("unknown command: {other}")),
         }
+    }
+
+    /// `:ext undo` / `:ext redo`: steps back or forward through the writes other programs made
+    /// to the view's file, leaving the human's edits and undo history alone. Like any undo it
+    /// changes only the buffer; `:w` writes it.
+    fn handle_external_history(&mut self, view_id: ViewId, arg: Option<&str>) -> HandleOutcome {
+        let redo = match arg {
+            Some("undo") => false,
+            Some("redo") => true,
+            _ => return HandleOutcome::error(Some(view_id), "usage: :ext <undo|redo>"),
+        };
+        let Some(view) = self.views.get_mut(&view_id) else {
+            return HandleOutcome::error(Some(view_id), format!("unknown view {view_id}"));
+        };
+        let doc_id = view.document_id;
+        let Some(managed) = self.documents.get_mut(&doc_id) else {
+            return HandleOutcome::error(Some(view_id), format!("unknown document {doc_id}"));
+        };
+        let changed = if redo {
+            managed
+                .doc
+                .redo_actor_for(&mut view.view_ctx, Actor::External)
+        } else {
+            managed
+                .doc
+                .undo_actor_for(&mut view.view_ctx, Actor::External)
+        };
+        view.status_message = Some(
+            match (redo, changed) {
+                (false, true) => "undid an outside write",
+                (false, false) => "no outside write to undo",
+                (true, true) => "redid an outside write",
+                (true, false) => "no outside write to redo",
+            }
+            .to_owned(),
+        );
+        let mut outcome = self.reply_view_diff(view_id);
+        if changed {
+            let others = self.broadcasts_for_other_views(doc_id, view_id);
+            outcome.broadcasts.extend(others);
+        }
+        outcome
     }
 
     fn handle_config_reload(&mut self, view_id: ViewId) -> HandleOutcome {

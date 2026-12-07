@@ -304,6 +304,10 @@ enum FuzzStep {
     Keys(String),
     ExternalAppend(String),
     ExternalReplaceLine0(String),
+    /// An agent rewrites the last line of the file on disk.
+    DiskWriteLastLine(String),
+    /// The human saves: the disk snapshot catches up with the buffer.
+    Save,
     UndoHuman,
     RedoHuman,
     UndoExternal,
@@ -330,6 +334,8 @@ fn fuzz_step_strategy() -> impl Strategy<Value = FuzzStep> {
         .prop_map(FuzzStep::Keys),
         "[a-z]{1,6}".prop_map(FuzzStep::ExternalAppend),
         "[a-z]{1,6}".prop_map(FuzzStep::ExternalReplaceLine0),
+        "[a-z]{1,6}".prop_map(FuzzStep::DiskWriteLastLine),
+        Just(FuzzStep::Save),
         Just(FuzzStep::UndoHuman),
         Just(FuzzStep::RedoHuman),
         Just(FuzzStep::UndoExternal),
@@ -361,6 +367,18 @@ proptest! {
                     let new_text = format!("{s}{rest}");
                     doc.apply_external_text_diff(&stale_snapshot, &new_text);
                 }
+                FuzzStep::DiskWriteLastLine(s) => {
+                    let disk = doc.disk_text();
+                    let head = disk.rfind('\n').map_or("", |p| &disk[..=p]);
+                    doc.apply_external_disk_write(&format!("{head}{s}"));
+                }
+                FuzzStep::Save => {
+                    if helix.mode() == Mode::Insert {
+                        run_keys(&mut doc, &mut helix, "<esc>");
+                    }
+                    doc.reset_disk_snapshot_to_buffer();
+                    prop_assert!(!doc.is_dirty());
+                }
                 FuzzStep::UndoHuman => {
                     if helix.mode() == Mode::Insert {
                         run_keys(&mut doc, &mut helix, "<esc>");
@@ -381,6 +399,9 @@ proptest! {
             if idx % 5 == 0 {
                 stale_snapshot = doc.snapshot().clone();
             }
+
+            // Every external operation applies at once: none waits on a version it lacks.
+            prop_assert!(!doc.has_deferred_ops());
 
             // Verify selection invariants on every step
             let text = doc.text();
@@ -581,4 +602,38 @@ fn test_pending_states_ignore_ctrl_and_alt_chords() {
     // The register prefix was aborted, so a plain yank still targets `"`.
     run_keys(&mut doc, &mut helix, "y");
     assert_eq!(doc.register_values('"'), Some(&["a".to_owned()][..]));
+}
+
+#[test]
+fn test_human_undo_skips_external_disk_writes() {
+    let mut doc = Document::new("one\ntwo\n");
+    let mut helix = HelixDialect::new();
+    run_keys(&mut doc, &mut helix, "jA // mine<esc>");
+    doc.apply_external_disk_write("ONE\ntwo\n")
+        .expect("agent write");
+    assert_eq!(doc.text(), "ONE\ntwo // mine\n");
+
+    // `u` takes back the human's edit and nothing else; a second `u` has nothing left.
+    assert!(doc.undo_actor(Actor::Human));
+    assert_eq!(doc.text(), "ONE\ntwo\n");
+    assert!(!doc.undo_actor(Actor::Human));
+    assert_eq!(doc.text(), "ONE\ntwo\n");
+    assert!(doc.redo_actor(Actor::Human));
+    assert_eq!(doc.text(), "ONE\ntwo // mine\n");
+}
+
+#[test]
+fn test_disk_write_after_external_undo_applies_at_once() {
+    let mut doc = Document::new("a\nb\n");
+    doc.apply_external_disk_write("A\nb\n")
+        .expect("first write");
+    assert!(doc.undo_actor(Actor::External));
+    assert_eq!(doc.text(), "a\nb\n");
+
+    // The agent writes again on top of what it last wrote; its undone line stays undone.
+    doc.apply_external_disk_write("A\nB\n")
+        .expect("second write");
+    assert!(!doc.has_deferred_ops());
+    assert_eq!(doc.text(), "a\nB\n");
+    assert_eq!(doc.disk_text(), "A\nB\n");
 }
