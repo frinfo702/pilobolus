@@ -5,4 +5,5 @@ pub mod lang;
 pub mod names;
 pub mod paths;
 pub mod segment;
+pub mod store;
 pub mod trigram;
