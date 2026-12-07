@@ -182,3 +182,81 @@ pub enum ServerMessage {
     },
     ShutdownAck,
 }
+
+/// One-line summary for logs. Pasted text is shown by length only; `{:?}` has the full message.
+impl fmt::Display for ClientMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hello {
+                protocol_version,
+                client_name,
+            } => write!(f, "hello client={client_name} protocol={protocol_version}"),
+            Self::AttachView { document, size } => write!(
+                f,
+                "attach doc={} size={}x{}",
+                document.as_deref().unwrap_or("<scratch>"),
+                size.width,
+                size.height
+            ),
+            Self::Input {
+                view_id,
+                seq,
+                event: InputEvent::Key(key),
+            } => write!(f, "key {view_id} seq={seq} {key}"),
+            Self::Input {
+                view_id,
+                seq,
+                event: InputEvent::Paste(text),
+            } => write!(f, "paste {view_id} seq={seq} bytes={}", text.len()),
+            Self::Resize { view_id, size } => {
+                write!(f, "resize {view_id} size={}x{}", size.width, size.height)
+            }
+            Self::RequestFullSync { view_id } => write!(f, "full-sync {view_id}"),
+            Self::Save { view_id } => write!(f, "save {view_id}"),
+            Self::DetachView { view_id } => write!(f, "detach {view_id}"),
+            Self::Shutdown => f.write_str("shutdown"),
+        }
+    }
+}
+
+/// One-line summary for logs. Line contents are left out; `{:?}` has the full message.
+impl fmt::Display for ServerMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Welcome { protocol_version } => write!(f, "welcome protocol={protocol_version}"),
+            Self::ViewAttached {
+                view_id,
+                document_id,
+            } => write!(f, "attached {view_id} {document_id}"),
+            Self::ViewUpdate(d) => {
+                let (deleted, inserted) = d.line_ops.iter().fold((0, 0), |(del, ins), op| {
+                    let LinePatchOp::Splice {
+                        delete_count,
+                        insert,
+                        ..
+                    } = op;
+                    (del + delete_count, ins + insert.len())
+                });
+                write!(
+                    f,
+                    "update {} rev={} ack={} {} lines=-{deleted}/+{inserted} top={} total={} mode={:?} sels={}{}",
+                    d.view_id,
+                    d.revision,
+                    d.ack_seq,
+                    if d.is_full { "full" } else { "delta" },
+                    d.viewport.top_line,
+                    d.viewport.total_lines,
+                    d.mode,
+                    d.selections.len(),
+                    if d.dirty { " dirty" } else { "" },
+                )
+            }
+            Self::Saved { document_id } => write!(f, "saved {document_id}"),
+            Self::Error { view_id, message } => match view_id {
+                Some(v) => write!(f, "error {v}: {message}"),
+                None => write!(f, "error: {message}"),
+            },
+            Self::ShutdownAck => f.write_str("shutdown-ack"),
+        }
+    }
+}

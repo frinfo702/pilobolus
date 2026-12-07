@@ -120,6 +120,59 @@ impl KeyEvent {
     }
 }
 
+/// Writes the key in [`parse_key_notation`] syntax (`a`, `<esc>`, `<C-s>`, `<lt>`), so a key
+/// sequence copied from a server log can be pasted into a test. Two cases do not parse back:
+/// `SUPER` is written as `D-`, and control characters are written escaped.
+impl std::fmt::Display for KeyEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let base = match self.code {
+            KeyCode::Char('<') => "lt",
+            KeyCode::Char('>') => "gt",
+            KeyCode::Char(' ') => "space",
+            KeyCode::Char(c) if self.modifiers.is_empty() => return write_key_char(f, c),
+            KeyCode::Char(_) => "",
+            KeyCode::Enter => "ret",
+            KeyCode::Escape => "esc",
+            KeyCode::Backspace => "bs",
+            KeyCode::Delete => "del",
+            KeyCode::Tab => "tab",
+            KeyCode::Up => "up",
+            KeyCode::Down => "down",
+            KeyCode::Left => "left",
+            KeyCode::Right => "right",
+            KeyCode::Home => "home",
+            KeyCode::End => "end",
+            KeyCode::PageUp => "pageup",
+            KeyCode::PageDown => "pagedown",
+        };
+        f.write_str("<")?;
+        for (flag, prefix) in [
+            (Modifiers::CTRL, "C-"),
+            (Modifiers::ALT, "A-"),
+            (Modifiers::SHIFT, "S-"),
+            (Modifiers::SUPER, "D-"),
+        ] {
+            if self.modifiers.contains(flag) {
+                f.write_str(prefix)?;
+            }
+        }
+        match self.code {
+            KeyCode::Char(c) if base.is_empty() => write_key_char(f, c)?,
+            _ => f.write_str(base)?,
+        }
+        f.write_str(">")
+    }
+}
+
+/// Writes `c` as is, or escaped if it is a control character, which would break the log line.
+fn write_key_char(f: &mut std::fmt::Formatter<'_>, c: char) -> std::fmt::Result {
+    if c.is_control() {
+        write!(f, "{}", c.escape_default())
+    } else {
+        write!(f, "{c}")
+    }
+}
+
 /// Normalized input event sent from view clients to the headless server.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum InputEvent {

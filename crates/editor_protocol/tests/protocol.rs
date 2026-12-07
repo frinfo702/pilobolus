@@ -1,3 +1,4 @@
+use editor_protocol::parse_key_notation;
 use editor_protocol::{
     ClientMessage, DocumentId, InputEvent, KeyCode, KeyEvent, LinePatchOp, MAX_FRAME_BYTES,
     MessageReceiver, MessageSender, Mode, Modifiers, PROTOCOL_VERSION, ServerMessage, TextPoint,
@@ -5,6 +6,7 @@ use editor_protocol::{
     byte_col_to_visual_pos, grapheme_display_width, memory_transport_pair, read_frame,
     sanitize_grapheme_for_display, str_display_width, wrap_line, write_frame,
 };
+use proptest::prelude::*;
 use std::io::Cursor;
 
 #[test]
@@ -131,4 +133,110 @@ fn frame_codec_round_trips_and_rejects_oversized_frames() {
     write_frame(&mut key_wire, &key).unwrap();
     let decoded_key: Option<InputEvent> = read_frame(&mut Cursor::new(key_wire)).unwrap();
     assert_eq!(decoded_key, Some(key));
+}
+
+fn key_code_strategy() -> impl Strategy<Value = KeyCode> {
+    prop_oneof![
+        any::<char>()
+            .prop_filter("control chars are logged escaped", |c| !c.is_control())
+            .prop_map(KeyCode::Char),
+        prop::sample::select(vec![
+            KeyCode::Enter,
+            KeyCode::Escape,
+            KeyCode::Backspace,
+            KeyCode::Delete,
+            KeyCode::Tab,
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+        ]),
+    ]
+}
+
+proptest! {
+    /// A key sequence copied from a server log parses back to the same keys.
+    #[test]
+    fn key_display_round_trips_through_notation(
+        keys in prop::collection::vec(
+            (key_code_strategy(), any::<(bool, bool, bool)>()).prop_map(|(code, (c, a, s))| {
+                let mut mods = Modifiers::NONE;
+                if c { mods = mods | Modifiers::CTRL; }
+                if a { mods = mods | Modifiers::ALT; }
+                if s { mods = mods | Modifiers::SHIFT; }
+                KeyEvent::new(code, mods)
+            }),
+            0..8,
+        )
+    ) {
+        let logged: String = keys.iter().map(ToString::to_string).collect();
+        prop_assert_eq!(parse_key_notation(&logged).unwrap(), keys, "logged as {:?}", logged);
+    }
+}
+
+#[test]
+fn messages_summarize_on_one_line() {
+    let key = ClientMessage::Input {
+        view_id: ViewId(1),
+        seq: 7,
+        event: InputEvent::Key(KeyEvent::ctrl('s')),
+    };
+    assert_eq!(key.to_string(), "key view-1 seq=7 <C-s>");
+
+    let paste = ClientMessage::Input {
+        view_id: ViewId(1),
+        seq: 8,
+        event: InputEvent::Paste("line one\nline two".into()),
+    };
+    assert_eq!(paste.to_string(), "paste view-1 seq=8 bytes=17");
+
+    let error = ServerMessage::Error {
+        view_id: None,
+        message: "boom".into(),
+    };
+    assert_eq!(error.to_string(), "error: boom");
+
+    // A control character keeps its modifiers and is escaped so the log line stays whole.
+    let ctrl_control = KeyEvent::new(KeyCode::Char('\u{1}'), Modifiers::CTRL);
+    assert_eq!(ctrl_control.to_string(), "<C-\\u{1}>");
+
+    // Line counts add up across every splice in the update.
+    let update = ServerMessage::ViewUpdate(Box::new(ViewDiff {
+        view_id: ViewId(2),
+        document_id: DocumentId(1),
+        revision: 9,
+        ack_seq: 4,
+        is_full: false,
+        viewport: ViewportState {
+            top_line: 3,
+            sub_line_row_offset: 0,
+            total_lines: 40,
+            size: ViewportSize::new(80, 24),
+        },
+        mode: Mode::Insert,
+        dirty: true,
+        has_external_edits: false,
+        title: None,
+        line_ops: vec![
+            LinePatchOp::Splice {
+                index: 0,
+                delete_count: 1,
+                insert: vec![VisibleLine::plain("a"), VisibleLine::plain("b")],
+            },
+            LinePatchOp::Splice {
+                index: 5,
+                delete_count: 2,
+                insert: vec![VisibleLine::plain("c")],
+            },
+        ],
+        selections: Vec::new(),
+    }));
+    assert_eq!(
+        update.to_string(),
+        "update view-2 rev=9 ack=4 delta lines=-3/+3 top=3 total=40 mode=Insert sels=0 dirty"
+    );
 }
