@@ -224,7 +224,7 @@ struct LogInner {
     cap: usize,
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
@@ -248,6 +248,18 @@ impl MessageLog {
             .sink
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
+    }
+
+    /// Passes an event other than a message (a capture record) to the sink.
+    pub fn emit(&self, event: Event) {
+        if let Some(sink) = self
+            .sink
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            sink(event);
+        }
     }
 
     /// Records a message, logs it, and passes it to the sink.

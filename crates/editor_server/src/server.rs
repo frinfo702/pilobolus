@@ -4,6 +4,8 @@
 use crate::config::{ConfigPaths, EditorConfig, load_config_with_cache};
 use crate::services::{Job, MessageLog, OpenDoc, QueryContext};
 
+#[path = "capture.rs"]
+mod capture;
 #[path = "lsp_sync.rs"]
 mod lsp_sync;
 #[path = "nav.rs"]
@@ -198,6 +200,7 @@ pub struct WorkspaceServer {
     watch_changes: Vec<WatchChange>,
     messages: Arc<MessageLog>,
     next_query_token: u64,
+    capture: capture::CaptureStore,
     lsp: lsp_sync::LspTracking,
     workspace_root: Option<PathBuf>,
     indicators: Vec<StatusIndicator>,
@@ -229,6 +232,7 @@ impl WorkspaceServer {
             watch_changes: Vec::new(),
             messages: Arc::new(MessageLog::new(2000)),
             next_query_token: 0,
+            capture: capture::CaptureStore::default(),
             lsp: lsp_sync::LspTracking::default(),
             workspace_root: None,
             indicators: Vec::new(),
@@ -322,16 +326,9 @@ impl WorkspaceServer {
         Ok(out)
     }
 
-    /// The working directory of the command whose output holds `row` of `doc_id`.
-    fn output_cwd_at(&self, _doc_id: DocumentId, _row: u32) -> Option<PathBuf> {
-        None
-    }
-
-    /// `[p` / `]p`: moves to the previous / next command in captured output.
-    fn move_to_prompt(&mut self, view_id: ViewId, _doc_id: DocumentId, _at: Point, _forward: bool) {
-        if let Some(view) = self.views.get_mut(&view_id) {
-            view.status_message = Some("no command prompts in this buffer".to_owned());
-        }
+    /// The values in a register (`"` is the default one).
+    pub fn register_values(&self, register: char) -> Option<&[String]> {
+        self.registers.values(register)
     }
 
     /// Shares the message history with the services (which keep it).
@@ -359,7 +356,7 @@ impl WorkspaceServer {
                     })
                 })
                 .collect(),
-            capture: None,
+            capture: self.capture_status(),
         }
     }
 
@@ -923,9 +920,7 @@ impl WorkspaceServer {
                 );
                 HandleOutcome::none()
             }
-            ClientMessage::Capture(_) => {
-                HandleOutcome::error(None, "command capture is not available")
-            }
+            ClientMessage::Capture(ev) => self.handle_capture(ev),
             ClientMessage::LspRequest {
                 id,
                 path,
@@ -1072,7 +1067,22 @@ impl WorkspaceServer {
 
             match event {
                 InputEvent::Key(key) => {
-                    let cmds = view.dialect.on_key(key);
+                    let mut cmds = view.dialect.on_key(key);
+                    if managed.read_only {
+                        let before = cmds.len();
+                        cmds.retain(|c| match c {
+                            Command::Edit(
+                                EditCommand::Yank { .. } | EditCommand::YankLinewise { .. },
+                            ) => true,
+                            Command::Edit(_) | Command::History(_) => false,
+                            Command::SetMode(m) => *m != Mode::Insert,
+                            _ => true,
+                        });
+                        if cmds.len() != before {
+                            view.dialect.reset();
+                            view.status_message = Some(format!("{} is read-only", managed.title));
+                        }
+                    }
                     let (navs, cmds): (Vec<Command>, Vec<Command>) = cmds
                         .into_iter()
                         .partition(|c| matches!(c, Command::Navigate(_)));
@@ -1083,6 +1093,9 @@ impl WorkspaceServer {
                         Command::Navigate(n) => Some(n),
                         _ => None,
                     }));
+                }
+                InputEvent::Paste(_) if managed.read_only => {
+                    view.status_message = Some(format!("{} is read-only", managed.title));
                 }
                 InputEvent::Paste(text) => {
                     if !text.is_empty() {
@@ -1370,6 +1383,7 @@ impl WorkspaceServer {
                 self.reply_view_diff(view_id)
             }
             "reload" => self.handle_config_reload(view_id),
+            "output" | "capture" => self.show_capture(view_id),
             "ext" => self.handle_external_history(view_id, arg),
             other => HandleOutcome::error(Some(view_id), format!("unknown command: {other}")),
         }
