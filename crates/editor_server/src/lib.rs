@@ -1,11 +1,17 @@
 //! Headless editor server managing CRDT documents, view scroll windows, incremental
 //! `ViewDiff` emission, and Unix domain socket connections.
 
+pub mod config;
 pub mod connection;
 pub mod diff;
 pub mod ipc;
 pub mod server;
 
+pub use config::{
+    ConfigDialect, ConfigLoadKind, ConfigPaths, EditorConfig, EditorSectionConfig,
+    LUACATS_DEFINITIONS, SyntaxSectionConfig, ThemeSectionConfig, UiSectionConfig, eval_lua_config,
+    load_config_with_cache,
+};
 pub use connection::ServerConnection;
 pub use diff::compute_line_ops;
 pub use ipc::{UnixSocketServer, UnixSocketServerHandle, connect_unix};

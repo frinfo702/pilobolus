@@ -1,0 +1,789 @@
+//! Lua configuration evaluator, schema validation, LuaCATS definitions, and JSON cache.
+//!
+//! Human-edited config lives in `init.lua`. On first load or modification, Pilobolus evaluates
+//! `init.lua` inside a sandboxed Lua 5.4 VM (no `io`/`os`/`package`/`debug`, 16 MiB memory cap,
+//! 1M-instruction limit), validates every field against the schema, and writes an internal JSON
+//! snapshot. Subsequent startups hit the JSON cache without starting the Lua VM.
+
+use anyhow::{Context, Result, bail};
+use editor_core::{DialectKind, SyntaxOptions};
+use editor_protocol::{ClientConfigSpec, LayoutOptions, ThemeWireSpec, WireCellStyle, WireColor};
+use mlua::{HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Value, VmState};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::UNIX_EPOCH;
+
+const CONFIG_CACHE_SCHEMA_VERSION: u32 = 1;
+const LUA_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+const LUA_INSTRUCTION_LIMIT: u64 = 1_000_000;
+
+/// Built-in LuaCATS (`---@meta`) type definitions for `init.lua` autocompletion and diagnostics.
+pub const LUACATS_DEFINITIONS: &str = r##"---@meta pilobolus
+
+---@alias PilobolusDialect "helix" | "vim"
+
+---@class PilobolusStyleTable
+---@field fg? string Foreground color (`"default"`, `"red"`, `"bright_blue"`, `"ansi:4"`, `"ansi256:120"`, `"#rrggbb"`)
+---@field bg? string Background color
+---@field bold? boolean
+---@field dim? boolean
+---@field italic? boolean
+---@field underline? boolean
+---@field reverse? boolean
+
+---@alias PilobolusStyle string | PilobolusStyleTable
+
+---@class PilobolusEditorConfig
+---@field tab_width? integer Tab stop width in `1..=16` (default `4`)
+---@field insert_spaces? boolean Indent with spaces instead of tabs (default `true`)
+
+---@class PilobolusSyntaxConfig
+---@field enabled? boolean Master toggle for Tree-sitter parsing; `false` skips parsing completely (default `true`)
+---@field highlight? boolean Enable viewport-scoped Tree-sitter syntax highlighting (default `true`)
+---@field selection? boolean Enable Tree-sitter AST text objects and expand/shrink selection (default `true`)
+
+---@class PilobolusUiConfig
+---@field line_numbers? boolean Show line-number gutter (default `true`)
+---@field relative_line_numbers? boolean Show relative line numbers on non-cursor lines (default `false`)
+---@field statusline? boolean Show bottom statusline (default `true`)
+
+---@class PilobolusThemeConfig
+---@field syntax_colors? boolean Apply theme syntax colors in the terminal client (default `true`)
+---@field text? PilobolusStyle
+---@field gutter? PilobolusStyle
+---@field gutter_active? PilobolusStyle
+---@field eof_tilde? PilobolusStyle
+---@field selection_primary? PilobolusStyle
+---@field selection_secondary? PilobolusStyle
+---@field cursor_secondary? PilobolusStyle
+---@field external_edit? PilobolusStyle
+---@field statusline? PilobolusStyle
+---@field statusline_normal? PilobolusStyle
+---@field statusline_select? PilobolusStyle
+---@field statusline_insert? PilobolusStyle
+---@field statusline_error? PilobolusStyle
+---@field keyword? PilobolusStyle
+---@field function? PilobolusStyle
+---@field type_name? PilobolusStyle
+---@field string? PilobolusStyle
+---@field number? PilobolusStyle
+---@field comment? PilobolusStyle
+---@field constant? PilobolusStyle
+---@field operator? PilobolusStyle
+---@field variable? PilobolusStyle
+---@field property? PilobolusStyle
+---@field attribute? PilobolusStyle
+---@field punctuation? PilobolusStyle
+
+---@class PilobolusConfig
+---@field dialect? PilobolusDialect Active modal keybinding dialect (`"helix"` or `"vim"`, default `"helix"`)
+---@field editor? PilobolusEditorConfig
+---@field syntax? PilobolusSyntaxConfig
+---@field ui? PilobolusUiConfig
+---@field theme? PilobolusThemeConfig
+
+---@class PilobolusApi
+---@field config PilobolusConfig
+---@field setup fun(opts: PilobolusConfig)
+
+---@type PilobolusApi
+pb = {}
+"##;
+
+/// Keybinding dialect choice in configuration.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConfigDialect {
+    #[default]
+    Helix,
+    Vim,
+}
+
+impl From<ConfigDialect> for DialectKind {
+    fn from(value: ConfigDialect) -> Self {
+        match value {
+            ConfigDialect::Helix => Self::Helix,
+            ConfigDialect::Vim => Self::Vim,
+        }
+    }
+}
+
+/// `[editor]` configuration section.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct EditorSectionConfig {
+    pub tab_width: u8,
+    pub insert_spaces: bool,
+}
+
+impl Default for EditorSectionConfig {
+    fn default() -> Self {
+        Self {
+            tab_width: 4,
+            insert_spaces: true,
+        }
+    }
+}
+
+/// `[syntax]` configuration section.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SyntaxSectionConfig {
+    pub enabled: bool,
+    pub highlight: bool,
+    pub selection: bool,
+}
+
+impl Default for SyntaxSectionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            highlight: true,
+            selection: true,
+        }
+    }
+}
+
+impl From<SyntaxSectionConfig> for SyntaxOptions {
+    fn from(value: SyntaxSectionConfig) -> Self {
+        Self {
+            enabled: value.enabled,
+            highlight: value.highlight,
+            selection: value.selection,
+        }
+    }
+}
+
+/// `[ui]` configuration section.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct UiSectionConfig {
+    pub line_numbers: bool,
+    pub relative_line_numbers: bool,
+    pub statusline: bool,
+}
+
+impl Default for UiSectionConfig {
+    fn default() -> Self {
+        Self {
+            line_numbers: true,
+            relative_line_numbers: false,
+            statusline: true,
+        }
+    }
+}
+
+/// Style table accepted by `theme.*` fields in `init.lua`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct StyleTableConfig {
+    pub fg: Option<String>,
+    pub bg: Option<String>,
+    pub bold: Option<bool>,
+    pub dim: Option<bool>,
+    pub italic: Option<bool>,
+    pub underline: Option<bool>,
+    pub reverse: Option<bool>,
+}
+
+/// Either a shorthand color string (`"magenta"`, `"#ff8800"`) or a style table.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StyleInput {
+    Color(String),
+    Table(StyleTableConfig),
+}
+
+impl StyleInput {
+    fn to_wire(&self, field: &str) -> Result<WireCellStyle> {
+        match self {
+            Self::Color(c) => Ok(WireCellStyle {
+                fg: Some(parse_color(c).with_context(|| format!("invalid theme.{field} color"))?),
+                ..WireCellStyle::default()
+            }),
+            Self::Table(t) => Ok(WireCellStyle {
+                fg: t
+                    .fg
+                    .as_deref()
+                    .map(|c| {
+                        parse_color(c).with_context(|| format!("invalid theme.{field}.fg color"))
+                    })
+                    .transpose()?,
+                bg: t
+                    .bg
+                    .as_deref()
+                    .map(|c| {
+                        parse_color(c).with_context(|| format!("invalid theme.{field}.bg color"))
+                    })
+                    .transpose()?,
+                bold: t.bold,
+                dim: t.dim,
+                italic: t.italic,
+                underline: t.underline,
+                reverse: t.reverse,
+            }),
+        }
+    }
+}
+
+/// `[theme]` configuration section.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ThemeSectionConfig {
+    pub syntax_colors: bool,
+    pub text: Option<StyleInput>,
+    pub gutter: Option<StyleInput>,
+    pub gutter_active: Option<StyleInput>,
+    pub eof_tilde: Option<StyleInput>,
+    pub selection_primary: Option<StyleInput>,
+    pub selection_secondary: Option<StyleInput>,
+    pub cursor_secondary: Option<StyleInput>,
+    pub external_edit: Option<StyleInput>,
+    pub statusline: Option<StyleInput>,
+    pub statusline_normal: Option<StyleInput>,
+    pub statusline_select: Option<StyleInput>,
+    pub statusline_insert: Option<StyleInput>,
+    pub statusline_error: Option<StyleInput>,
+    pub keyword: Option<StyleInput>,
+    pub function: Option<StyleInput>,
+    pub type_name: Option<StyleInput>,
+    pub string: Option<StyleInput>,
+    pub number: Option<StyleInput>,
+    pub comment: Option<StyleInput>,
+    pub constant: Option<StyleInput>,
+    pub operator: Option<StyleInput>,
+    pub variable: Option<StyleInput>,
+    pub property: Option<StyleInput>,
+    pub attribute: Option<StyleInput>,
+    pub punctuation: Option<StyleInput>,
+}
+
+impl Default for ThemeSectionConfig {
+    fn default() -> Self {
+        Self {
+            syntax_colors: true,
+            text: None,
+            gutter: None,
+            gutter_active: None,
+            eof_tilde: None,
+            selection_primary: None,
+            selection_secondary: None,
+            cursor_secondary: None,
+            external_edit: None,
+            statusline: None,
+            statusline_normal: None,
+            statusline_select: None,
+            statusline_insert: None,
+            statusline_error: None,
+            keyword: None,
+            function: None,
+            type_name: None,
+            string: None,
+            number: None,
+            comment: None,
+            constant: None,
+            operator: None,
+            variable: None,
+            property: None,
+            attribute: None,
+            punctuation: None,
+        }
+    }
+}
+
+impl ThemeSectionConfig {
+    pub fn to_wire_spec(&self) -> Result<ThemeWireSpec> {
+        let conv = |opt: &Option<StyleInput>, name: &str| -> Result<Option<WireCellStyle>> {
+            opt.as_ref().map(|s| s.to_wire(name)).transpose()
+        };
+        Ok(ThemeWireSpec {
+            text: conv(&self.text, "text")?,
+            gutter: conv(&self.gutter, "gutter")?,
+            gutter_active: conv(&self.gutter_active, "gutter_active")?,
+            eof_tilde: conv(&self.eof_tilde, "eof_tilde")?,
+            selection_primary: conv(&self.selection_primary, "selection_primary")?,
+            selection_secondary: conv(&self.selection_secondary, "selection_secondary")?,
+            cursor_secondary: conv(&self.cursor_secondary, "cursor_secondary")?,
+            external_edit: conv(&self.external_edit, "external_edit")?,
+            statusline: conv(&self.statusline, "statusline")?,
+            statusline_normal: conv(&self.statusline_normal, "statusline_normal")?,
+            statusline_select: conv(&self.statusline_select, "statusline_select")?,
+            statusline_insert: conv(&self.statusline_insert, "statusline_insert")?,
+            statusline_error: conv(&self.statusline_error, "statusline_error")?,
+            keyword: conv(&self.keyword, "keyword")?,
+            function: conv(&self.function, "function")?,
+            type_name: conv(&self.type_name, "type_name")?,
+            string: conv(&self.string, "string")?,
+            number: conv(&self.number, "number")?,
+            comment: conv(&self.comment, "comment")?,
+            constant: conv(&self.constant, "constant")?,
+            operator: conv(&self.operator, "operator")?,
+            variable: conv(&self.variable, "variable")?,
+            property: conv(&self.property, "property")?,
+            attribute: conv(&self.attribute, "attribute")?,
+            punctuation: conv(&self.punctuation, "punctuation")?,
+        })
+    }
+}
+
+/// Top-level validated Pilobolus configuration schema.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct EditorConfig {
+    pub dialect: ConfigDialect,
+    pub editor: EditorSectionConfig,
+    pub syntax: SyntaxSectionConfig,
+    pub ui: UiSectionConfig,
+    pub theme: ThemeSectionConfig,
+}
+
+impl EditorConfig {
+    /// Validates semantic constraints not expressed by field types alone.
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=16).contains(&self.editor.tab_width) {
+            bail!(
+                "editor.tab_width must be in 1..=16, got {}",
+                self.editor.tab_width
+            );
+        }
+        let _ = self.theme.to_wire_spec()?;
+        Ok(())
+    }
+
+    /// Converts UI, tab-width, and theme settings into the client wire specification.
+    pub fn to_client_spec(&self) -> Result<ClientConfigSpec> {
+        Ok(ClientConfigSpec {
+            layout: LayoutOptions {
+                line_numbers: self.ui.line_numbers,
+                relative_line_numbers: self.ui.relative_line_numbers,
+                statusline: self.ui.statusline,
+                tab_width: self.editor.tab_width,
+            },
+            syntax_colors: self.theme.syntax_colors,
+            theme: self.theme.to_wire_spec()?,
+        })
+    }
+}
+
+/// Parses a color specification string (`"default"`, `"red"`, `"ansi:4"`, `"ansi256:120"`, `"#rrggbb"`).
+pub fn parse_color(raw: &str) -> Result<WireColor> {
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("default") {
+        return Ok(WireColor::Default);
+    }
+    if let Some(hex) = s.strip_prefix('#') {
+        if hex.len() != 6 {
+            bail!("hex color {s:?} must have 6 hex digits (#rrggbb)");
+        }
+        let r = u8::from_str_radix(&hex[0..2], 16)
+            .with_context(|| format!("invalid hex color {s:?}"))?;
+        let g = u8::from_str_radix(&hex[2..4], 16)
+            .with_context(|| format!("invalid hex color {s:?}"))?;
+        let b = u8::from_str_radix(&hex[4..6], 16)
+            .with_context(|| format!("invalid hex color {s:?}"))?;
+        return Ok(WireColor::Rgb(r, g, b));
+    }
+    if let Some(rest) = s.strip_prefix("ansi:") {
+        let idx: u8 = rest
+            .parse()
+            .with_context(|| format!("invalid ansi color index {s:?}"))?;
+        if idx > 15 {
+            bail!("ansi color index must be 0..=15, got {idx}");
+        }
+        return Ok(WireColor::Ansi(idx));
+    }
+    if let Some(rest) = s.strip_prefix("ansi256:") {
+        let idx: u8 = rest
+            .parse()
+            .with_context(|| format!("invalid ansi256 color index {s:?}"))?;
+        return Ok(WireColor::Ansi256(idx));
+    }
+    let ansi = match s.to_ascii_lowercase().as_str() {
+        "black" => 0,
+        "red" => 1,
+        "green" => 2,
+        "yellow" => 3,
+        "blue" => 4,
+        "magenta" => 5,
+        "cyan" => 6,
+        "white" => 7,
+        "bright_black" | "gray" | "grey" => 8,
+        "bright_red" => 9,
+        "bright_green" => 10,
+        "bright_yellow" => 11,
+        "bright_blue" => 12,
+        "bright_magenta" => 13,
+        "bright_cyan" => 14,
+        "bright_white" => 15,
+        _ => bail!("unknown color {s:?}"),
+    };
+    Ok(WireColor::Ansi(ansi))
+}
+
+/// Evaluates `init.lua` source inside a sandboxed Lua 5.4 VM and validates the resulting schema.
+pub fn eval_lua_config(source: &str) -> Result<EditorConfig> {
+    let stdlib = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8;
+    let lua = Lua::new_with(stdlib, LuaOptions::default())
+        .map_err(|e| anyhow::anyhow!("failed to initialize sandboxed Lua VM: {e}"))?;
+    lua.set_memory_limit(LUA_MEMORY_LIMIT_BYTES)
+        .map_err(|e| anyhow::anyhow!("failed to set Lua memory limit: {e}"))?;
+
+    let steps = AtomicU64::new(0);
+    lua.set_hook(
+        HookTriggers::new().every_nth_instruction(10_000),
+        move |_lua, _debug| {
+            let total = steps.fetch_add(10_000, Ordering::Relaxed) + 10_000;
+            if total > LUA_INSTRUCTION_LIMIT {
+                Err(mlua::Error::RuntimeError(format!(
+                    "lua config exceeded instruction limit ({LUA_INSTRUCTION_LIMIT})"
+                )))
+            } else {
+                Ok(VmState::Continue)
+            }
+        },
+    )
+    .map_err(|e| anyhow::anyhow!("failed to install Lua instruction hook: {e}"))?;
+
+    // The base library is always loaded: its file loaders read arbitrary paths, and `print`
+    // writes to the process's stdout, which may be the editor's terminal.
+    for name in ["dofile", "loadfile", "load", "require", "print"] {
+        lua.globals()
+            .set(name, Value::Nil)
+            .map_err(|e| anyhow::anyhow!("failed to remove {name} from Lua globals: {e}"))?;
+    }
+
+    // Expose `pb = { config = {}, setup = function(opts) pb.config = opts end }`
+    let pb = lua
+        .create_table()
+        .map_err(|e| anyhow::anyhow!("failed to create pb table: {e}"))?;
+    let initial_cfg = lua
+        .create_table()
+        .map_err(|e| anyhow::anyhow!("failed to create pb.config table: {e}"))?;
+    pb.set("config", initial_cfg)
+        .map_err(|e| anyhow::anyhow!("failed to set pb.config: {e}"))?;
+    let setup_fn = lua
+        .create_function(|lua_ctx, opts: Value| {
+            let pb_tbl: mlua::Table = lua_ctx.globals().get("pb")?;
+            pb_tbl.set("config", opts)?;
+            Ok(())
+        })
+        .map_err(|e| anyhow::anyhow!("failed to create pb.setup: {e}"))?;
+    pb.set("setup", setup_fn)
+        .map_err(|e| anyhow::anyhow!("failed to set pb.setup: {e}"))?;
+    lua.globals()
+        .set("pb", pb)
+        .map_err(|e| anyhow::anyhow!("failed to register pb global: {e}"))?;
+
+    let ret: Value = lua
+        .load(source)
+        .set_name("init.lua")
+        .eval()
+        .map_err(|e| anyhow::anyhow!("lua config error: {e}"))?;
+
+    let cfg_val = match ret {
+        Value::Nil => {
+            let pb_tbl: mlua::Table = lua
+                .globals()
+                .get("pb")
+                .map_err(|e| anyhow::anyhow!("missing pb global: {e}"))?;
+            pb_tbl
+                .get::<Value>("config")
+                .map_err(|e| anyhow::anyhow!("missing pb.config: {e}"))?
+        }
+        other => other,
+    };
+
+    let config = match cfg_val {
+        Value::Nil => EditorConfig::default(),
+        Value::Table(tbl) => {
+            if tbl.is_empty() {
+                EditorConfig::default()
+            } else {
+                lua.from_value::<EditorConfig>(Value::Table(tbl))
+                    .map_err(|e| anyhow::anyhow!("invalid config schema: {e}"))?
+            }
+        }
+        other => bail!("config must return a table, got {}", other.type_name()),
+    };
+
+    config.validate()?;
+    Ok(config)
+}
+
+/// Resolved filesystem paths for config, JSON cache, and generated LuaCATS definitions.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfigPaths {
+    pub config_path: PathBuf,
+    pub cache_file: PathBuf,
+    pub luacats_file: PathBuf,
+}
+
+impl ConfigPaths {
+    /// Resolves config and cache paths from `explicit_config` or XDG / `$HOME` defaults.
+    pub fn resolve(explicit_config: Option<&Path>) -> Result<Self> {
+        let config_path = match explicit_config {
+            Some(p) => {
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    std::env::current_dir()
+                        .unwrap_or_else(|_| PathBuf::from("."))
+                        .join(p)
+                }
+            }
+            None => {
+                let base = std::env::var_os("XDG_CONFIG_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        std::env::var_os("HOME")
+                            .filter(|v| !v.is_empty())
+                            .map(|h| PathBuf::from(h).join(".config"))
+                    })
+                    .unwrap_or_else(|| PathBuf::from("."));
+                base.join("pilobolus").join("init.lua")
+            }
+        };
+
+        let cache_dir = std::env::var_os("XDG_CACHE_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".cache"))
+            })
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join("pilobolus");
+
+        Ok(Self::from_explicit(config_path, cache_dir))
+    }
+
+    /// Builds deterministic paths from an explicit `config_path` and `cache_dir` (ideal for tests).
+    pub fn from_explicit(config_path: PathBuf, cache_dir: PathBuf) -> Self {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in config_path.as_os_str().as_encoded_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        Self {
+            config_path,
+            cache_file: cache_dir.join(format!("config-{hash:016x}.json")),
+            luacats_file: cache_dir.join("luacats").join("pilobolus.lua"),
+        }
+    }
+}
+
+/// How [`load_config_with_cache`] obtained the returned [`EditorConfig`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConfigLoadKind {
+    Default,
+    CacheHit,
+    EvaluatedLua,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ConfigCacheEnvelope {
+    schema_version: u32,
+    source_path: String,
+    mtime_sec: u64,
+    mtime_nsec: u32,
+    size_bytes: u64,
+    config: EditorConfig,
+}
+
+fn file_fingerprint(meta: &std::fs::Metadata) -> Result<(u64, u32, u64)> {
+    let modified = meta
+        .modified()
+        .context("failed to read config modification time")?;
+    let dur = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
+    Ok((dur.as_secs(), dur.subsec_nanos(), meta.len()))
+}
+
+/// Loads config using the fast JSON snapshot cache when `init.lua` is unchanged, falling back
+/// to sandboxed Lua evaluation and regenerating the JSON snapshot + LuaCATS file on cache miss.
+pub fn load_config_with_cache(paths: &ConfigPaths) -> Result<(EditorConfig, ConfigLoadKind)> {
+    let meta = match std::fs::metadata(&paths.config_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((EditorConfig::default(), ConfigLoadKind::Default));
+        }
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("failed to stat {}", paths.config_path.display()));
+        }
+    };
+
+    let source_path = paths.config_path.to_string_lossy().into_owned();
+    let (mtime_sec, mtime_nsec, size_bytes) = file_fingerprint(&meta)?;
+
+    if let Ok(raw_cache) = std::fs::read(&paths.cache_file)
+        && let Ok(env) = serde_json::from_slice::<ConfigCacheEnvelope>(&raw_cache)
+        && env.schema_version == CONFIG_CACHE_SCHEMA_VERSION
+        && env.source_path == source_path
+        && env.mtime_sec == mtime_sec
+        && env.mtime_nsec == mtime_nsec
+        && env.size_bytes == size_bytes
+        && env.config.validate().is_ok()
+    {
+        return Ok((env.config, ConfigLoadKind::CacheHit));
+    }
+
+    let lua_src = std::fs::read_to_string(&paths.config_path)
+        .with_context(|| format!("failed to read {}", paths.config_path.display()))?;
+    let config = eval_lua_config(&lua_src)?;
+
+    let env = ConfigCacheEnvelope {
+        schema_version: CONFIG_CACHE_SCHEMA_VERSION,
+        source_path,
+        mtime_sec,
+        mtime_nsec,
+        size_bytes,
+        config: config.clone(),
+    };
+
+    // Best-effort atomic cache & LuaCATS write (read-only cache dir shouldn't block editor startup).
+    let _ = write_cache_and_luacats(paths, &env);
+
+    Ok((config, ConfigLoadKind::EvaluatedLua))
+}
+
+fn write_cache_and_luacats(paths: &ConfigPaths, env: &ConfigCacheEnvelope) -> Result<()> {
+    if let Some(parent) = paths.cache_file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_vec(env)?;
+    let tmp_path = paths
+        .cache_file
+        .with_extension(format!("json.tmp.{}", std::process::id()));
+    write_private_file(&tmp_path, &json)?;
+    std::fs::rename(&tmp_path, &paths.cache_file)?;
+
+    if let Some(lc_parent) = paths.luacats_file.parent() {
+        std::fs::create_dir_all(lc_parent)?;
+    }
+    if std::fs::read_to_string(&paths.luacats_file).ok().as_deref() != Some(LUACATS_DEFINITIONS) {
+        let lc_tmp = paths
+            .luacats_file
+            .with_extension(format!("lua.tmp.{}", std::process::id()));
+        write_private_file(&lc_tmp, LUACATS_DEFINITIONS.as_bytes())?;
+        std::fs::rename(&lc_tmp, &paths.luacats_file)?;
+    }
+    Ok(())
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let _ = std::fs::remove_file(path);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn lua_config_supports_return_and_pb_setup_and_empty() {
+        let empty = eval_lua_config("return {}").unwrap();
+        assert_eq!(empty, EditorConfig::default());
+
+        let returned = eval_lua_config(
+            r##"
+            return {
+                dialect = "vim",
+                editor = { tab_width = 2, insert_spaces = false },
+                syntax = { enabled = true, highlight = false, selection = true },
+                ui = { line_numbers = true, relative_line_numbers = true, statusline = true },
+                theme = {
+                    syntax_colors = true,
+                    keyword = { fg = "#ff55aa", bold = true },
+                    comment = "bright_black",
+                },
+            }
+            "##,
+        )
+        .unwrap();
+        assert_eq!(returned.dialect, ConfigDialect::Vim);
+        assert_eq!(returned.editor.tab_width, 2);
+        assert!(!returned.editor.insert_spaces);
+        assert!(!returned.syntax.highlight);
+        assert!(returned.ui.relative_line_numbers);
+
+        let via_setup = eval_lua_config(
+            r#"
+            pb.setup({
+                dialect = "vim",
+                ui = { relative_line_numbers = true },
+            })
+            "#,
+        )
+        .unwrap();
+        assert_eq!(via_setup.dialect, ConfigDialect::Vim);
+        assert!(via_setup.ui.relative_line_numbers);
+    }
+
+    #[test]
+    fn lua_sandbox_blocks_io_os_and_infinite_loops_and_unknown_fields() {
+        assert!(eval_lua_config("io.open('/etc/passwd')").is_err());
+        assert!(eval_lua_config("os.execute('echo hi')").is_err());
+        assert!(eval_lua_config("return load('return {}')()").is_err());
+        assert!(
+            eval_lua_config(
+                "assert(dofile == nil and loadfile == nil and require == nil and print == nil) return {}"
+            )
+            .is_ok()
+        );
+        assert!(eval_lua_config("while true do end").is_err());
+        assert!(eval_lua_config("return { unknown_key = 123 }").is_err());
+        assert!(eval_lua_config("return { editor = { tab_width = 99 } }").is_err());
+        assert!(eval_lua_config("return { theme = { keyword = 'not_a_color' } }").is_err());
+    }
+
+    #[test]
+    fn config_cache_hits_without_re_evaluating_lua_and_invalidates_on_change() {
+        let dir = TempDir::new().unwrap();
+        let config_path = dir.path().join("init.lua");
+        let cache_dir = dir.path().join("cache");
+        let paths = ConfigPaths::from_explicit(config_path.clone(), cache_dir);
+
+        // Missing init.lua yields default
+        let (cfg0, kind0) = load_config_with_cache(&paths).unwrap();
+        assert_eq!(kind0, ConfigLoadKind::Default);
+        assert_eq!(cfg0, EditorConfig::default());
+
+        // Write valid init.lua -> EvaluatedLua, writes JSON cache + LuaCATS
+        std::fs::write(&config_path, "return { dialect = 'vim' }").unwrap();
+        let (cfg1, kind1) = load_config_with_cache(&paths).unwrap();
+        assert_eq!(kind1, ConfigLoadKind::EvaluatedLua);
+        assert_eq!(cfg1.dialect, ConfigDialect::Vim);
+        assert!(paths.cache_file.exists());
+        assert!(paths.luacats_file.exists());
+
+        // Second load with unchanged mtime/size -> CacheHit
+        let (cfg2, kind2) = load_config_with_cache(&paths).unwrap();
+        assert_eq!(kind2, ConfigLoadKind::CacheHit);
+        assert_eq!(cfg2.dialect, ConfigDialect::Vim);
+
+        // Update init.lua (different length -> fingerprint invalidates immediately)
+        std::fs::write(
+            &config_path,
+            "return { dialect = 'helix', editor = { tab_width = 8 } }",
+        )
+        .unwrap();
+        let (cfg3, kind3) = load_config_with_cache(&paths).unwrap();
+        assert_eq!(kind3, ConfigLoadKind::EvaluatedLua);
+        assert_eq!(cfg3.dialect, ConfigDialect::Helix);
+        assert_eq!(cfg3.editor.tab_width, 8);
+    }
+}
