@@ -432,6 +432,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "editor_lsp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "editor_protocol",
+ "log",
+ "rope",
+ "rustc-hash",
+ "serde_json",
+ "tempfile",
+ "text",
+]
+
+[[package]]
 name = "editor_protocol"
 version = "0.1.0"
 dependencies = [

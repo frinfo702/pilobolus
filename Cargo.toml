@@ -12,6 +12,7 @@ members = [
     "crates/editor_protocol",
     "crates/editor_core",
     "crates/editor_index",
+    "crates/editor_lsp",
     "crates/editor_server",
     "crates/editor_tui",
     "crates/pilobolus",
@@ -50,6 +51,7 @@ text = { path = "crates/text" }
 editor_protocol = { path = "crates/editor_protocol" }
 editor_core = { path = "crates/editor_core" }
 editor_index = { path = "crates/editor_index" }
+editor_lsp = { path = "crates/editor_lsp" }
 editor_server = { path = "crates/editor_server" }
 editor_tui = { path = "crates/editor_tui" }
 
