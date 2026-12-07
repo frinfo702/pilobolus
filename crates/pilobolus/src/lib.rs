@@ -1,14 +1,15 @@
 //! Thin `pb` CLI runtime helpers and deterministic in-memory E2E verification harness.
 
 use anyhow::{Context, Result};
+use editor_core::LanguageId;
 use editor_protocol::{
     ClientMessage, DocumentId, InputEvent, KeyEvent, MemoryEndpoint, MessageReceiver,
     MessageSender, ServerMessage, StreamEndpoint, ViewId, ViewportSize, memory_transport_pair,
     parse_key_notation,
 };
-use editor_server::{ServerConnection, WorkspaceServer, connect_unix};
+use editor_server::{ConfigPaths, EditorConfig, ServerConnection, WorkspaceServer, connect_unix};
 use editor_tui::{
-    AnsiRenderer, ClientAction, ClientViewState, ScreenGrid, Theme, TuiClient, VirtualTerminal,
+    AnsiRenderer, ClientAction, ClientViewState, ScreenGrid, TuiClient, VirtualTerminal,
 };
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -71,6 +72,10 @@ impl E2eHarness {
         let mut frames = 0usize;
         while self.conn.endpoint_mut().has_pending() || self.client.endpoint_mut().has_pending() {
             self.conn.process_pending(&mut self.server)?;
+            // The live server parses on a worker thread; here parsing finishes before rendering.
+            for (_, update) in self.server.parse_syntax_now() {
+                self.conn.endpoint_mut().send(&update)?;
+            }
             frames += self.client.drain_and_render(false, &mut self.vt)?;
         }
         Ok(frames)
@@ -120,7 +125,7 @@ impl E2eHarness {
 
     /// Simulates an external coding agent rewriting the file on disk concurrently.
     pub fn external_write(&mut self, new_disk_text: &str) -> Result<()> {
-        if let Some(diff) = self.server.apply_external_write(self.doc_id, new_disk_text) {
+        for diff in self.server.apply_external_write(self.doc_id, new_disk_text) {
             self.conn.push_view_diff(diff)?;
         }
         self.pump()?;
@@ -129,7 +134,7 @@ impl E2eHarness {
 
     /// Undoes the last external-actor transaction and renders the diff.
     pub fn undo_external(&mut self) -> Result<()> {
-        if let Some(diff) = self.server.undo_external(self.doc_id) {
+        for diff in self.server.undo_external(self.doc_id) {
             self.conn.push_view_diff(diff)?;
         }
         self.pump()?;
@@ -138,7 +143,7 @@ impl E2eHarness {
 
     /// Redoes the last undone external-actor transaction and renders the diff.
     pub fn redo_external(&mut self) -> Result<()> {
-        if let Some(diff) = self.server.redo_external(self.doc_id) {
+        for diff in self.server.redo_external(self.doc_id) {
             self.conn.push_view_diff(diff)?;
         }
         self.pump()?;
@@ -214,41 +219,323 @@ impl E2eHarness {
     /// Differential UI invariant: verifies that incremental `ViewDiff` + incremental `AnsiRenderer`
     /// state matches a clean full redraw from scratch cell-for-cell (including styles & cursor).
     pub fn assert_full_redraw_equivalence(&self) -> Result<()> {
-        let live_grid = self.vt.grid();
-        live_grid.assert_invariants();
-        assert!(
-            !self.vt.in_synchronized_update(),
-            "synchronized update mode (DECSET 2026) was left open after frame"
-        );
-
-        let full_diff = self.server.full_view_diff(self.view_id())?;
-        let size = full_diff.viewport.size;
-        let mut fresh_state =
-            ClientViewState::empty(full_diff.view_id, full_diff.document_id, size);
-        fresh_state.apply_diff(full_diff)?;
-
-        assert_eq!(
+        assert_view_equivalence(
+            &self.server,
+            self.view_id(),
+            &self.client,
             self.client_state(),
-            &fresh_state,
-            "incremental ClientViewState diverged from fresh full sync"
-        );
+            &self.vt,
+        )
+    }
+}
 
-        let fresh_grid = fresh_state.render_grid(&Theme::default());
-        let mut fresh_vt = VirtualTerminal::new(size.width, size.height);
-        let mut fresh_renderer = AnsiRenderer::new();
-        fresh_renderer.render_frame(&fresh_grid, true, &mut fresh_vt)?;
+fn assert_view_equivalence(
+    server: &WorkspaceServer,
+    view_id: ViewId,
+    client: &TuiClient<MemoryEndpoint>,
+    live_state: &ClientViewState,
+    live_vt: &VirtualTerminal,
+) -> Result<()> {
+    let live_grid = live_vt.grid();
+    live_grid.assert_invariants();
+    assert!(
+        !live_vt.in_synchronized_update(),
+        "synchronized update mode (DECSET 2026) was left open after frame"
+    );
 
-        assert_eq!(
-            live_grid,
-            fresh_vt.grid(),
-            "incremental VirtualTerminal grid diverged from fresh full redraw:\nLIVE:\n{}\nFRESH:\n{}",
-            live_grid.framed_snapshot(),
-            fresh_vt.grid().framed_snapshot()
-        );
-        assert_eq!(self.vt.cursor(), fresh_vt.cursor());
-        assert_eq!(self.vt.cursor_shape(), fresh_vt.cursor_shape());
+    let full_diff = server.full_view_diff(view_id)?;
+    let size = full_diff.viewport.size;
+    let mut fresh_state = ClientViewState::empty(full_diff.view_id, full_diff.document_id, size);
+    fresh_state.layout = client.layout();
+    fresh_state.syntax_colors = client.syntax_colors();
+    fresh_state.apply_diff(full_diff)?;
+
+    assert_eq!(
+        live_state, &fresh_state,
+        "incremental ClientViewState diverged from fresh full sync"
+    );
+
+    let fresh_grid = fresh_state.render_grid(client.theme());
+    let mut fresh_vt = VirtualTerminal::new(size.width, size.height);
+    let mut fresh_renderer = AnsiRenderer::new();
+    fresh_renderer.render_frame(&fresh_grid, true, &mut fresh_vt)?;
+
+    assert_eq!(
+        live_grid,
+        fresh_vt.grid(),
+        "incremental VirtualTerminal grid diverged from fresh full redraw:\nLIVE:\n{}\nFRESH:\n{}",
+        live_grid.framed_snapshot(),
+        fresh_vt.grid().framed_snapshot()
+    );
+    assert_eq!(live_vt.cursor(), fresh_vt.cursor());
+    assert_eq!(live_vt.cursor_shape(), fresh_vt.cursor_shape());
+    Ok(())
+}
+
+struct PaneEndpoint {
+    /// The server-side view this pane owns, recorded when the server attaches it (before the
+    /// client has read `ViewAttached`), like the socket server's peer registry.
+    view_id: Option<ViewId>,
+    conn: ServerConnection<MemoryEndpoint>,
+    client: TuiClient<MemoryEndpoint>,
+    vt: VirtualTerminal,
+    closed: bool,
+}
+
+/// Deterministic multi-pane E2E harness connecting `N` in-memory view clients to a single
+/// [`WorkspaceServer`], routing direct replies and live multi-pane broadcasts without PTYs.
+pub struct MultiPaneHarness {
+    server: WorkspaceServer,
+    panes: Vec<PaneEndpoint>,
+}
+
+impl MultiPaneHarness {
+    pub fn new() -> Self {
+        Self::with_config(EditorConfig::default(), None)
+    }
+
+    pub fn with_config(config: EditorConfig, config_paths: Option<ConfigPaths>) -> Self {
+        Self {
+            server: WorkspaceServer::with_config(config, config_paths),
+            panes: Vec::new(),
+        }
+    }
+
+    pub fn open_scratch_document(&mut self, initial_text: &str) -> DocumentId {
+        self.server.open_scratch_document(initial_text)
+    }
+
+    pub fn set_document_language(&mut self, doc_id: DocumentId, language: Option<LanguageId>) {
+        self.server.set_document_language(doc_id, language);
+    }
+
+    pub fn add_pane(&mut self, document: Option<String>, width: u16, height: u16) -> Result<usize> {
+        let (client_end, server_end) = memory_transport_pair();
+        let conn = ServerConnection::new(server_end);
+        let mut client = TuiClient::new(client_end);
+        let vt = VirtualTerminal::new(width, height);
+        client.start_session(
+            &format!("pane-{}", self.panes.len() + 1),
+            document,
+            ViewportSize::new(width, height),
+        )?;
+        let idx = self.panes.len();
+        self.panes.push(PaneEndpoint {
+            view_id: None,
+            conn,
+            client,
+            vt,
+            closed: false,
+        });
+        self.pump()?;
+        Ok(idx)
+    }
+
+    pub fn pump(&mut self) -> Result<()> {
+        loop {
+            let mut progressed = false;
+
+            for i in 0..self.panes.len() {
+                if self.panes[i].closed {
+                    continue;
+                }
+                while self.panes[i].conn.endpoint_mut().has_pending() {
+                    if let Some(outcome) = self.panes[i].conn.step_one(&mut self.server)? {
+                        progressed = true;
+                        if let Some(vid) = outcome.attached_view {
+                            self.panes[i].view_id = Some(vid);
+                        }
+                        if outcome.detached_view.is_some() {
+                            self.panes[i].view_id = None;
+                        }
+                        for (target_vid, msg) in outcome.broadcasts {
+                            send_to_view(&mut self.panes, target_vid, &msg)?;
+                        }
+                        for msg in outcome.global_broadcasts {
+                            for p in &mut self.panes {
+                                if !p.closed {
+                                    p.conn.endpoint_mut().send(&msg)?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // The live server parses on a worker thread; here parsing finishes before rendering.
+            for (target_vid, update) in self.server.parse_syntax_now() {
+                progressed = true;
+                send_to_view(&mut self.panes, target_vid, &update)?;
+            }
+
+            for pane in &mut self.panes {
+                if pane.closed {
+                    continue;
+                }
+                while pane.client.endpoint_mut().has_pending() {
+                    progressed = true;
+                    if let Some(ClientAction::Quit) = pane.client.recv_once(false, &mut pane.vt)? {
+                        pane.closed = true;
+                        break;
+                    }
+                }
+            }
+
+            if !progressed {
+                break;
+            }
+        }
         Ok(())
     }
+
+    pub fn press_keys(&mut self, pane: usize, notation: &str) -> Result<()> {
+        for key in parse_key_notation(notation)? {
+            self.send_key(pane, key)?;
+        }
+        Ok(())
+    }
+
+    pub fn send_key(&mut self, pane: usize, key: KeyEvent) -> Result<()> {
+        if self.panes[pane]
+            .client
+            .on_input_event(InputEvent::Key(key))?
+            == ClientAction::Quit
+        {
+            self.panes[pane].closed = true;
+        }
+        self.pump()?;
+        Ok(())
+    }
+
+    pub fn feed_raw(&mut self, pane: usize, bytes: &[u8]) -> Result<()> {
+        if self.panes[pane].client.on_stdin(bytes)? == ClientAction::Quit {
+            self.panes[pane].closed = true;
+        }
+        self.pump()?;
+        Ok(())
+    }
+
+    pub fn resize(&mut self, pane: usize, width: u16, height: u16) -> Result<()> {
+        self.panes[pane].vt.resize(width, height);
+        self.panes[pane]
+            .client
+            .on_resize(ViewportSize::new(width, height))?;
+        self.pump()?;
+        Ok(())
+    }
+
+    pub fn save(&mut self, pane: usize) -> Result<()> {
+        self.panes[pane].client.send_save()?;
+        self.pump()?;
+        Ok(())
+    }
+
+    pub fn external_write(&mut self, doc_id: DocumentId, new_disk_text: &str) -> Result<()> {
+        for diff in self.server.apply_external_write(doc_id, new_disk_text) {
+            send_to_view(
+                &mut self.panes,
+                diff.view_id,
+                &ServerMessage::ViewUpdate(Box::new(diff)),
+            )?;
+        }
+        self.pump()?;
+        Ok(())
+    }
+
+    pub fn undo_external(&mut self, doc_id: DocumentId) -> Result<()> {
+        for diff in self.server.undo_external(doc_id) {
+            send_to_view(
+                &mut self.panes,
+                diff.view_id,
+                &ServerMessage::ViewUpdate(Box::new(diff)),
+            )?;
+        }
+        self.pump()?;
+        Ok(())
+    }
+
+    pub fn server(&self) -> &WorkspaceServer {
+        &self.server
+    }
+
+    pub fn buffer_text(&self, doc_id: DocumentId) -> String {
+        self.server
+            .document_text(doc_id)
+            .expect("harness document exists")
+    }
+
+    pub fn pane_screen(&self, pane: usize) -> &ScreenGrid {
+        self.panes[pane].vt.grid()
+    }
+
+    pub fn pane_vt(&self, pane: usize) -> &VirtualTerminal {
+        &self.panes[pane].vt
+    }
+
+    pub fn pane_client_state(&self, pane: usize) -> &ClientViewState {
+        self.panes[pane]
+            .client
+            .view_state()
+            .expect("pane view state initialized")
+    }
+
+    pub fn pane_closed(&self, pane: usize) -> bool {
+        self.panes[pane].closed
+    }
+
+    pub fn pane_view_id(&self, pane: usize) -> ViewId {
+        self.panes[pane]
+            .client
+            .view_id()
+            .expect("pane attached view")
+    }
+
+    pub fn assert_all_full_redraw_equivalence(&self) -> Result<()> {
+        for pane in &self.panes {
+            if pane.closed {
+                continue;
+            }
+            let Some(vid) = pane.client.view_id() else {
+                continue;
+            };
+            let Some(state) = pane.client.view_state() else {
+                continue;
+            };
+            if state.status_error.is_some() {
+                continue;
+            }
+            assert_view_equivalence(&self.server, vid, &pane.client, state, &pane.vt)?;
+        }
+        Ok(())
+    }
+}
+
+fn send_to_view(panes: &mut [PaneEndpoint], view_id: ViewId, msg: &ServerMessage) -> Result<()> {
+    if let Some(pane) = panes
+        .iter_mut()
+        .find(|p| !p.closed && p.view_id == Some(view_id))
+    {
+        pane.conn.endpoint_mut().send(msg)?;
+    }
+    Ok(())
+}
+
+impl Default for MultiPaneHarness {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Detects the workspace root by walking `start` ancestors for `.git` or `.jj`, falling back
+/// to `start` itself if none is found.
+pub fn detect_workspace_root(start: &Path) -> PathBuf {
+    let base = std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    for ancestor in base.ancestors() {
+        if ancestor.join(".git").exists() || ancestor.join(".jj").exists() {
+            return ancestor.to_path_buf();
+        }
+    }
+    base
 }
 
 /// Computes the deterministic per-workspace Unix domain socket path inside a private (`0700`)
@@ -336,6 +623,15 @@ fn ensure_private_dir(dir: &Path, uid: u32) -> Result<()> {
 /// Connects to an existing headless server on `socket_path` or spawns `pb --server` in the background,
 /// returning the raw [`UnixStream`].
 pub fn connect_or_spawn_unix_stream(socket_path: &Path) -> Result<UnixStream> {
+    connect_or_spawn_unix_stream_with_config(socket_path, None)
+}
+
+/// Connects to an existing headless server on `socket_path` or spawns `pb --server` in the
+/// background (forwarding `--config <path>` when given).
+pub fn connect_or_spawn_unix_stream_with_config(
+    socket_path: &Path,
+    config_path: Option<&Path>,
+) -> Result<UnixStream> {
     if let Ok(stream) = UnixStream::connect(socket_path) {
         return Ok(stream);
     }
@@ -347,10 +643,12 @@ pub fn connect_or_spawn_unix_stream(socket_path: &Path) -> Result<UnixStream> {
     // can wipe the winner's first lines. Open it from the server with O_APPEND if that bites.
     let log = create_server_log(&server_log_path(socket_path))
         .map_or_else(|_| Stdio::null(), Stdio::from);
-    let mut child = Command::new(exe)
-        .arg("--server")
-        .arg("--socket")
-        .arg(socket_path)
+    let mut cmd = Command::new(exe);
+    cmd.arg("--server").arg("--socket").arg(socket_path);
+    if let Some(cfg) = config_path {
+        cmd.arg("--config").arg(cfg);
+    }
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log)

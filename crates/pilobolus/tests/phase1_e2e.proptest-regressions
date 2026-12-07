@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 9cf726b1df75310dce4c4590d1b57c39e0bcbf68a43538d5b82c074110f2d5a1 # shrinks to init_w = 4, init_h = 3, steps = [Resize(44, 12), Resize(44, 12)]
+cc b3e80df297881b844c3c581cfa36c4473069d73f62428b75a963737f56ab6d61 # shrinks to init_w = 4, init_h = 6, steps = [ExternalRewrite("b"), Keys("w"), RawInput([105, 27, 91, 50, 48, 48, 126, 112, 97, 10, 115, 116, 27, 91, 50, 48, 49, 126, 27, 91, 50, 55, 117]), Keys("%"), RawInput([105, 27, 91, 50, 48, 48, 126, 112, 97, 10, 115, 116, 27, 91, 50, 48, 49, 126, 27, 91, 50, 55, 117])]

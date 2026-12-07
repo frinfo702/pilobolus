@@ -2,9 +2,14 @@
 
 use anyhow::{Context, Result, bail};
 use editor_protocol::{ServerMessage, ViewportSize, WriterEndpoint, read_frame};
-use editor_server::{UnixSocketServer, WorkspaceServer};
+use editor_server::{
+    ConfigPaths, EditorConfig, LUACATS_DEFINITIONS, UnixSocketServer, WorkspaceServer,
+    load_config_with_cache,
+};
 use editor_tui::{ClientAction, RawTerminalGuard, TuiClient};
-use pilobolus::{connect_or_spawn_unix_stream, default_socket_path};
+use pilobolus::{
+    connect_or_spawn_unix_stream_with_config, default_socket_path, detect_workspace_root,
+};
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -15,17 +20,21 @@ enum ModeArg {
     Client { file: Option<PathBuf> },
     Server,
     LogPath,
+    PrintLuaCats,
 }
 
 struct CliArgs {
     mode: ModeArg,
     socket_path: Option<PathBuf>,
+    config_path: Option<PathBuf>,
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<CliArgs>> {
     let mut is_server = false;
     let mut is_log_path = false;
+    let mut is_print_luacats = false;
     let mut socket_path: Option<PathBuf> = None;
+    let mut config_path: Option<PathBuf> = None;
     let mut file: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
@@ -44,11 +53,20 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<CliArgs>>
             "--log-path" => {
                 is_log_path = true;
             }
+            "--print-luacats" => {
+                is_print_luacats = true;
+            }
             "--socket" => {
                 let val = args
                     .next()
                     .ok_or_else(|| anyhow::anyhow!("--socket requires a path argument"))?;
                 socket_path = Some(PathBuf::from(val));
+            }
+            "--config" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--config requires a path argument"))?;
+                config_path = Some(PathBuf::from(val));
             }
             flag if flag.starts_with('-') => {
                 bail!("unknown option: {flag}");
@@ -62,33 +80,46 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<CliArgs>>
         }
     }
 
-    let mode = match (is_server, is_log_path, file) {
-        (false, false, file) => ModeArg::Client { file },
-        (true, false, None) => ModeArg::Server,
-        (false, true, None) => ModeArg::LogPath,
-        (true, true, _) => bail!("--server and --log-path cannot be combined"),
-        (_, _, Some(path)) => bail!(
-            "--server and --log-path take no file, got {}",
+    let flag_count =
+        usize::from(is_server) + usize::from(is_log_path) + usize::from(is_print_luacats);
+    if flag_count > 1 {
+        bail!("--server, --log-path, and --print-luacats cannot be combined");
+    }
+
+    let mode = match (is_server, is_log_path, is_print_luacats, file) {
+        (false, false, false, file) => ModeArg::Client { file },
+        (true, false, false, None) => ModeArg::Server,
+        (false, true, false, None) => ModeArg::LogPath,
+        (false, false, true, None) => ModeArg::PrintLuaCats,
+        (_, _, _, Some(path)) => bail!(
+            "--server, --log-path, and --print-luacats take no file, got {}",
             path.display()
         ),
+        (_, _, _, None) => bail!("conflicting server/utility flags"),
     };
-    Ok(Some(CliArgs { mode, socket_path }))
+    Ok(Some(CliArgs {
+        mode,
+        socket_path,
+        config_path,
+    }))
 }
 
 fn print_usage() {
     println!(
         "pb — Pilobolus\n\n\
          USAGE:\n    \
-         pb [--socket <path>] [file]\n    \
-         pb --server [--socket <path>]\n    \
-         pb --log-path [--socket <path>]\n\n\
+         pb [--socket <path>] [--config <path>] [file]\n    \
+         pb --server [--socket <path>] [--config <path>]\n    \
+         pb --log-path [--socket <path>]\n    \
+         pb --print-luacats\n\n\
          LOGGING:\n    \
          The server logs one line per protocol message. A server that pb starts\n    \
          writes to the file `pb --log-path` prints, so `tail -f \"$(pb --log-path)\"`\n    \
          follows it; `pb --server` writes to stderr. RUST_LOG sets the level\n    \
          (default info,editor_server=debug; trace adds full messages).\n\n\
          KEYBINDINGS:\n    \
-         Helix modal bindings (Normal / Select / Insert)\n    \
+         Helix / Vim modal bindings (`dialect = \"helix\" | \"vim\"` in init.lua)\n    \
+         : /      Command and search prompts (in Normal mode)\n    \
          Ctrl+S   Save current file\n    \
          Ctrl+Q   Detach and exit"
     );
@@ -111,10 +142,10 @@ fn absolutize(path: &Path) -> String {
     }
 }
 
-fn run_client(socket_path: &Path, file: Option<PathBuf>) -> Result<()> {
+fn run_client(socket_path: &Path, config_path: Option<&Path>, file: Option<PathBuf>) -> Result<()> {
     // Establish/spawn server connection before switching terminal to raw mode so startup
     // errors print normally.
-    let stream = connect_or_spawn_unix_stream(socket_path)?;
+    let stream = connect_or_spawn_unix_stream_with_config(socket_path, config_path)?;
     let reader_stream = stream.try_clone().context("failed to clone UnixStream")?;
     let mut client = TuiClient::new(WriterEndpoint::new(stream));
 
@@ -187,13 +218,33 @@ fn run_client(socket_path: &Path, file: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn run_server(socket_path: &Path) -> Result<()> {
+fn run_server(socket_path: &Path, config_path: Option<&Path>) -> Result<()> {
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("info,editor_server=debug"),
     )
     .format_timestamp_micros()
     .init();
-    let server = UnixSocketServer::bind(socket_path, WorkspaceServer::new())?;
+    let paths = ConfigPaths::resolve(config_path)?;
+    let config = match load_config_with_cache(&paths) {
+        Ok((cfg, kind)) => {
+            eprintln!(
+                "pb-server: loaded config ({kind:?}) from {}",
+                paths.config_path.display()
+            );
+            cfg
+        }
+        Err(err) => {
+            eprintln!(
+                "pb-server: warning: failed to load config {}: {err:#}; falling back to defaults",
+                paths.config_path.display()
+            );
+            EditorConfig::default()
+        }
+    };
+    let server = UnixSocketServer::bind(
+        socket_path,
+        WorkspaceServer::with_config(config, Some(paths)),
+    )?;
     server.run()
 }
 
@@ -201,19 +252,26 @@ fn main() -> Result<()> {
     let Some(cli) = parse_args(std::env::args().skip(1))? else {
         return Ok(());
     };
+    if matches!(cli.mode, ModeArg::PrintLuaCats) {
+        print!("{LUACATS_DEFINITIONS}");
+        return Ok(());
+    }
+
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let workspace_root = detect_workspace_root(&cwd);
     let socket_path = match cli.socket_path {
         Some(p) => p,
-        None => default_socket_path(&cwd)?,
+        None => default_socket_path(&workspace_root)?,
     };
 
     match cli.mode {
-        ModeArg::Client { file } => run_client(&socket_path, file),
-        ModeArg::Server => run_server(&socket_path),
+        ModeArg::Client { file } => run_client(&socket_path, cli.config_path.as_deref(), file),
+        ModeArg::Server => run_server(&socket_path, cli.config_path.as_deref()),
         ModeArg::LogPath => {
             println!("{}", pilobolus::server_log_path(&socket_path).display());
             Ok(())
         }
+        ModeArg::PrintLuaCats => unreachable!(),
     }
 }
 
@@ -239,8 +297,18 @@ mod tests {
             parse(&["--log-path"]).unwrap().unwrap().mode,
             ModeArg::LogPath
         ));
+        assert!(matches!(
+            parse(&["--print-luacats"]).unwrap().unwrap().mode,
+            ModeArg::PrintLuaCats
+        ));
+        let with_cfg = parse(&["--config", "/tmp/init.lua", "notes.txt"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(with_cfg.config_path, Some(PathBuf::from("/tmp/init.lua")));
         assert!(parse(&["--server", "--log-path"]).is_err());
+        assert!(parse(&["--server", "--print-luacats"]).is_err());
         assert!(parse(&["--server", "notes.txt"]).is_err());
         assert!(parse(&["--log-path", "notes.txt"]).is_err());
+        assert!(parse(&["--print-luacats", "notes.txt"]).is_err());
     }
 }

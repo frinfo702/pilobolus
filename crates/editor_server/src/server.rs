@@ -1,16 +1,20 @@
-//! Headless workspace server managing CRDT documents, views, scroll windows, and diffs.
+//! Headless workspace server managing CRDT documents, multi-pane views, syntax highlights,
+//! prompts (`:`, `/`), Lua configuration, and incremental `ViewDiff` emission.
 
+use crate::config::{ConfigPaths, EditorConfig, load_config_with_cache};
 use crate::diff::compute_line_ops;
 use anyhow::{Context, Result, anyhow};
 use editor_core::{
-    Actor, Command, Dialect, Document, EditCommand, HelixDialect, HistoryCommand, KeyCode,
-    KeyEvent, Mode,
+    Actor, Command, Dialect, DialectKind, Direction, Document, EditCommand, HistoryCommand,
+    KeyCode, LanguageId, Mode, Modifiers, MoveBehavior, ParseJob, ParsedTree, RegisterBank,
+    SelectionTransform, SyntaxOptions, ViewContext, create_dialect,
 };
 use editor_protocol::{
-    ClientMessage, DocumentId, InputEvent, LinePatchOp, PROTOCOL_VERSION, SemanticSpan,
-    ServerMessage, SpanKind, TextPoint, ViewDiff, ViewId, ViewSelection, ViewportSize,
-    ViewportState, VisibleLine, byte_col_to_visual_pos, editor_rows, text_area_width,
-    visual_row_count,
+    ClientConfigSpec, ClientMessage, DocumentId, InputEvent, LayoutOptions, LinePatchOp,
+    PROTOCOL_VERSION, PromptView, SemanticSpan, ServerMessage, SpanKind, TextPoint, ViewDiff,
+    ViewId, ViewSelection, ViewportSize, ViewportState, VisibleLine,
+    byte_col_to_visual_pos_with_tab, editor_rows_for, text_area_width_for,
+    visual_row_count_with_tab,
 };
 use rope::{Point, Rope};
 use rustc_hash::FxHashMap;
@@ -30,22 +34,68 @@ struct SentViewSnapshot {
     title: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PromptKind {
+    Command,
+    Search,
+}
+
+impl PromptKind {
+    fn prefix(self) -> char {
+        match self {
+            Self::Command => ':',
+            Self::Search => '/',
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ActivePrompt {
+    kind: PromptKind,
+    input: String,
+    cursor_byte: usize,
+}
+
+impl ActivePrompt {
+    fn new(kind: PromptKind) -> Self {
+        Self {
+            kind,
+            input: String::new(),
+            cursor_byte: 0,
+        }
+    }
+
+    fn to_view(&self) -> PromptView {
+        PromptView {
+            prefix: self.kind.prefix(),
+            input: self.input.clone(),
+            cursor_byte: self.cursor_byte as u32,
+        }
+    }
+}
+
 struct ViewSession {
     id: ViewId,
     document_id: DocumentId,
-    dialect: HelixDialect,
+    view_ctx: ViewContext,
+    dialect_kind: DialectKind,
+    dialect: Box<dyn Dialect>,
     size: ViewportSize,
     top_line: u32,
     sub_line_row_offset: u16,
     revision: u64,
     ack_seq: u64,
     sent_state: Option<SentViewSnapshot>,
+    prompt: Option<ActivePrompt>,
+    status_message: Option<String>,
 }
 
 /// Result of processing a single [`ClientMessage`].
 #[derive(Debug, Default)]
 pub struct HandleOutcome {
     pub direct_replies: Vec<ServerMessage>,
+    pub broadcasts: Vec<(ViewId, ServerMessage)>,
+    pub global_broadcasts: Vec<ServerMessage>,
     pub attached_view: Option<ViewId>,
     pub detached_view: Option<ViewId>,
     pub should_shutdown: bool,
@@ -78,13 +128,16 @@ impl HandleOutcome {
     }
 }
 
-/// Headless single-workspace editor server hosting documents and registered views.
+/// Headless single-workspace editor server hosting documents and concurrent registered views.
 pub struct WorkspaceServer {
     next_doc_id: u64,
     next_view_id: u64,
     documents: FxHashMap<DocumentId, ManagedDocument>,
     path_index: FxHashMap<PathBuf, DocumentId>,
     views: FxHashMap<ViewId, ViewSession>,
+    registers: RegisterBank,
+    config: EditorConfig,
+    config_paths: Option<ConfigPaths>,
 }
 
 impl Default for WorkspaceServer {
@@ -95,12 +148,37 @@ impl Default for WorkspaceServer {
 
 impl WorkspaceServer {
     pub fn new() -> Self {
+        Self::with_config(EditorConfig::default(), None)
+    }
+
+    /// Creates a server pre-loaded with `config` and optional `config_paths` for live `:reload`.
+    pub fn with_config(config: EditorConfig, config_paths: Option<ConfigPaths>) -> Self {
         Self {
             next_doc_id: 1,
             next_view_id: 1,
             documents: FxHashMap::default(),
             path_index: FxHashMap::default(),
             views: FxHashMap::default(),
+            registers: RegisterBank::new(),
+            config,
+            config_paths,
+        }
+    }
+
+    pub fn config(&self) -> &EditorConfig {
+        &self.config
+    }
+
+    pub fn client_config_spec(&self) -> ClientConfigSpec {
+        self.config.to_client_spec().unwrap_or_default()
+    }
+
+    fn layout_options(&self) -> LayoutOptions {
+        LayoutOptions {
+            line_numbers: self.config.ui.line_numbers,
+            relative_line_numbers: self.config.ui.relative_line_numbers,
+            statusline: self.config.ui.statusline,
+            tab_width: self.config.editor.tab_width,
         }
     }
 
@@ -108,16 +186,80 @@ impl WorkspaceServer {
     pub fn open_scratch_document(&mut self, initial_text: impl Into<String>) -> DocumentId {
         let id = DocumentId(self.next_doc_id);
         self.next_doc_id += 1;
+        let mut doc = Document::new(initial_text);
+        doc.set_syntax_options(self.config.syntax.into());
+        doc.set_tab_config(
+            self.config.editor.tab_width,
+            self.config.editor.insert_spaces,
+        );
         self.documents.insert(
             id,
             ManagedDocument {
                 id,
                 path: None,
                 title: "[scratch]".to_owned(),
-                doc: Document::new(initial_text),
+                doc,
             },
         );
         id
+    }
+
+    /// Sets the Tree-sitter language on an already-open document (useful for scratch buffers).
+    pub fn set_document_language(&mut self, doc_id: DocumentId, language: Option<LanguageId>) {
+        if let Some(managed) = self.documents.get_mut(&doc_id) {
+            managed.doc.set_language(language);
+        }
+    }
+
+    /// Hands out a reparse job for every document whose syntax tree is stale.
+    ///
+    /// Run the jobs without holding the server (parsing can take seconds on large or broken
+    /// files) and pass each result to [`Self::finish_syntax_job`].
+    pub fn take_syntax_jobs(&mut self) -> Vec<(DocumentId, ParseJob)> {
+        self.documents
+            .iter_mut()
+            .filter_map(|(&id, managed)| managed.doc.take_parse_job().map(|job| (id, job)))
+            .collect()
+    }
+
+    /// Installs a finished parse and returns refreshed view updates for every pane on `doc_id`.
+    pub fn finish_syntax_job(
+        &mut self,
+        doc_id: DocumentId,
+        parsed: ParsedTree,
+    ) -> Vec<(ViewId, ServerMessage)> {
+        let installed = self
+            .documents
+            .get_mut(&doc_id)
+            .is_some_and(|managed| managed.doc.finish_parse(parsed));
+        if !installed {
+            return Vec::new();
+        }
+        self.build_diffs_for_document(doc_id)
+            .into_iter()
+            .map(|diff| (diff.view_id, ServerMessage::ViewUpdate(Box::new(diff))))
+            .collect()
+    }
+
+    /// Takes back a job from [`Self::take_syntax_jobs`] that could not be run.
+    pub fn cancel_syntax_job(&mut self, doc_id: DocumentId, job: ParseJob) {
+        if let Some(managed) = self.documents.get_mut(&doc_id) {
+            managed.doc.cancel_parse(job);
+        }
+    }
+
+    /// Runs every pending parse on the calling thread (deterministic harnesses and tests).
+    pub fn parse_syntax_now(&mut self) -> Vec<(ViewId, ServerMessage)> {
+        let mut updates = Vec::new();
+        loop {
+            let jobs = self.take_syntax_jobs();
+            if jobs.is_empty() {
+                return updates;
+            }
+            for (doc_id, job) in jobs {
+                updates.extend(self.finish_syntax_job(doc_id, job.run()));
+            }
+        }
     }
 
     /// Opens a file from disk (or creates an empty buffer bound to `path` if it does not exist yet).
@@ -142,13 +284,20 @@ impl WorkspaceServer {
 
         let id = DocumentId(self.next_doc_id);
         self.next_doc_id += 1;
+        let mut doc = Document::new(initial_text);
+        doc.set_syntax_options(self.config.syntax.into());
+        doc.set_tab_config(
+            self.config.editor.tab_width,
+            self.config.editor.insert_spaces,
+        );
+        doc.set_language(LanguageId::from_path(&canonical));
         self.documents.insert(
             id,
             ManagedDocument {
                 id,
                 path: Some(canonical.clone()),
                 title,
-                doc: Document::new(initial_text),
+                doc,
             },
         );
         self.path_index.insert(canonical, id);
@@ -163,6 +312,16 @@ impl WorkspaceServer {
     /// Returns a reference to the underlying [`Document`] if present.
     pub fn document(&self, doc_id: DocumentId) -> Option<&Document> {
         self.documents.get(&doc_id).map(|m| &m.doc)
+    }
+
+    /// Returns the current modal state of `view_id`, if active.
+    pub fn view_mode(&self, view_id: ViewId) -> Option<Mode> {
+        self.views.get(&view_id).map(|v| v.view_ctx.mode())
+    }
+
+    /// Returns the active [`DialectKind`] of `view_id`, if active.
+    pub fn view_dialect_kind(&self, view_id: ViewId) -> Option<DialectKind> {
+        self.views.get(&view_id).map(|v| v.dialect_kind)
     }
 
     /// Saves `doc_id` to its bound file path and updates its CRDT disk branch.
@@ -188,57 +347,106 @@ impl WorkspaceServer {
         Ok(())
     }
 
+    fn bind_document_path(&mut self, doc_id: DocumentId, path: &Path) -> Result<PathBuf> {
+        let canonical = canonicalize_or_normalize(path);
+        let title = canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map_or_else(|| canonical.display().to_string(), str::to_owned);
+        let old_path = {
+            let managed = self
+                .documents
+                .get_mut(&doc_id)
+                .ok_or_else(|| anyhow!("unknown document {doc_id}"))?;
+            let old = managed.path.replace(canonical.clone());
+            managed.title = title;
+            managed.doc.set_language(LanguageId::from_path(&canonical));
+            old
+        };
+        if let Some(old) = old_path {
+            self.path_index.remove(&old);
+        }
+        self.path_index.insert(canonical.clone(), doc_id);
+        Ok(canonical)
+    }
+
+    /// Applies a validated [`EditorConfig`] across all open documents and active views.
+    pub fn apply_config(&mut self, next: EditorConfig) {
+        let dialect_changed = self.config.dialect != next.dialect;
+        let next_dialect = DialectKind::from(next.dialect);
+        let syntax_opts: SyntaxOptions = next.syntax.into();
+        let tab_width = next.editor.tab_width;
+        let insert_spaces = next.editor.insert_spaces;
+        self.config = next;
+
+        for managed in self.documents.values_mut() {
+            managed.doc.set_syntax_options(syntax_opts);
+            managed.doc.set_tab_config(tab_width, insert_spaces);
+        }
+
+        if dialect_changed {
+            let view_ids: Vec<ViewId> = self.views.keys().copied().collect();
+            for vid in view_ids {
+                if let Some(view) = self.views.get_mut(&vid)
+                    && let Some(managed) = self.documents.get_mut(&view.document_id)
+                {
+                    managed.doc.close_view_context(&mut view.view_ctx);
+                    view.dialect_kind = next_dialect;
+                    view.dialect = create_dialect(next_dialect);
+                }
+            }
+        }
+    }
+
     /// Merges an external disk rewrite into `doc_id` under `Actor::External` and returns
-    /// an incremental [`ViewDiff`] update for its attached view, if any.
+    /// incremental [`ViewDiff`] updates for every view attached to `doc_id`.
     pub fn apply_external_write(
         &mut self,
         doc_id: DocumentId,
         new_disk_text: &str,
-    ) -> Option<ViewDiff> {
-        let managed = self.documents.get_mut(&doc_id)?;
-        managed.doc.apply_external_disk_write(new_disk_text)?;
-        self.build_diff_for_document(doc_id)
+    ) -> Vec<ViewDiff> {
+        let Some(managed) = self.documents.get_mut(&doc_id) else {
+            return Vec::new();
+        };
+        if managed
+            .doc
+            .apply_external_disk_write(new_disk_text)
+            .is_none()
+        {
+            return Vec::new();
+        }
+        self.build_diffs_for_document(doc_id)
     }
 
-    /// Undoes the most recent external-actor transaction on `doc_id` and diffs its attached view.
-    pub fn undo_external(&mut self, doc_id: DocumentId) -> Option<ViewDiff> {
-        let managed = self.documents.get_mut(&doc_id)?;
+    /// Undoes the most recent external-actor transaction on `doc_id` and diffs all attached views.
+    pub fn undo_external(&mut self, doc_id: DocumentId) -> Vec<ViewDiff> {
+        let Some(managed) = self.documents.get_mut(&doc_id) else {
+            return Vec::new();
+        };
         if !managed.doc.undo_actor(Actor::External) {
-            return None;
+            return Vec::new();
         }
-        self.build_diff_for_document(doc_id)
+        self.build_diffs_for_document(doc_id)
     }
 
-    /// Redoes the most recently undone external-actor transaction on `doc_id` and diffs its attached view.
-    pub fn redo_external(&mut self, doc_id: DocumentId) -> Option<ViewDiff> {
-        let managed = self.documents.get_mut(&doc_id)?;
+    /// Redoes the most recently undone external-actor transaction on `doc_id` and diffs all attached views.
+    pub fn redo_external(&mut self, doc_id: DocumentId) -> Vec<ViewDiff> {
+        let Some(managed) = self.documents.get_mut(&doc_id) else {
+            return Vec::new();
+        };
         if !managed.doc.redo_actor(Actor::External) {
-            return None;
+            return Vec::new();
         }
-        self.build_diff_for_document(doc_id)
+        self.build_diffs_for_document(doc_id)
     }
 
-    /// Removes an active view session and resets any abandoned modal state / open insert
-    /// transaction back to `Mode::Normal` before the next view attaches.
+    /// Removes an active view session and closes its per-view transaction state cleanly.
     pub fn detach_view(&mut self, view_id: ViewId) -> bool {
         let Some(mut view) = self.views.remove(&view_id) else {
             return false;
         };
         if let Some(managed) = self.documents.get_mut(&view.document_id) {
-            // Bounded exit: a pending prefix in Select mode (e.g. `vg`) can require two Escapes.
-            for _ in 0..4 {
-                if view.dialect.mode() == Mode::Normal {
-                    break;
-                }
-                let cmds = view.dialect.on_key(KeyEvent::key(KeyCode::Escape));
-                managed.doc.execute_all(cmds);
-            }
-            if managed.doc.mode() != Mode::Normal {
-                managed.doc.execute_all([
-                    Command::SetMode(Mode::Normal),
-                    Command::History(HistoryCommand::CommitTransaction),
-                ]);
-            }
+            managed.doc.close_view_context(&mut view.view_ctx);
         }
         true
     }
@@ -264,10 +472,17 @@ impl WorkspaceServer {
             .get(&view.document_id)
             .ok_or_else(|| anyhow!("unknown document {}", view.document_id))?;
 
+        let layout = self.layout_options();
         let mut top_line = view.top_line;
         let mut sub_line_row_offset = view.sub_line_row_offset;
-        let snapshot =
-            compute_view_snapshot(managed, view.size, &mut top_line, &mut sub_line_row_offset);
+        let snapshot = compute_view_snapshot(
+            managed,
+            &view.view_ctx,
+            view.size,
+            layout,
+            &mut top_line,
+            &mut sub_line_row_offset,
+        );
 
         Ok(ViewDiff {
             view_id: view.id,
@@ -281,7 +496,7 @@ impl WorkspaceServer {
                 total_lines: snapshot.total_lines,
                 size: view.size,
             },
-            mode: managed.doc.mode(),
+            mode: view.view_ctx.mode(),
             dirty: managed.doc.is_dirty(),
             has_external_edits: managed.doc.has_unreviewed_external_edits(),
             title: Some(managed.title.clone()),
@@ -291,12 +506,12 @@ impl WorkspaceServer {
                 insert: snapshot.visible_lines,
             }],
             selections: snapshot.selections,
-            prompt: None,
-            status_message: None,
+            prompt: view.prompt.as_ref().map(ActivePrompt::to_view),
+            status_message: view.status_message.clone(),
         })
     }
 
-    /// Processes a single [`ClientMessage`] and produces direct replies for the sender.
+    /// Processes a single [`ClientMessage`] and produces direct replies and multi-pane broadcasts.
     pub fn handle_client_message(&mut self, msg: ClientMessage) -> HandleOutcome {
         match msg {
             ClientMessage::Hello {
@@ -310,9 +525,12 @@ impl WorkspaceServer {
                         ),
                     );
                 }
-                HandleOutcome::reply(ServerMessage::Welcome {
-                    protocol_version: PROTOCOL_VERSION,
-                })
+                HandleOutcome::replies(vec![
+                    ServerMessage::Welcome {
+                        protocol_version: PROTOCOL_VERSION,
+                    },
+                    ServerMessage::ClientConfig(Box::new(self.client_config_spec())),
+                ])
             }
             ClientMessage::AttachView { document, size } => self.handle_attach_view(document, size),
             ClientMessage::Input {
@@ -323,14 +541,10 @@ impl WorkspaceServer {
             ClientMessage::Resize { view_id, size } => self.handle_resize(view_id, size),
             ClientMessage::RequestFullSync { view_id } => self.handle_full_sync(view_id),
             ClientMessage::Save { view_id } => self.handle_save(view_id),
-            ClientMessage::DetachView { view_id } => {
-                // Phase 1 supports a single active client per document and removes sessions
-                // immediately on detach rather than retaining detached ViewSessions.
-                HandleOutcome {
-                    detached_view: self.detach_view(view_id).then_some(view_id),
-                    ..HandleOutcome::default()
-                }
-            }
+            ClientMessage::DetachView { view_id } => HandleOutcome {
+                detached_view: self.detach_view(view_id).then_some(view_id),
+                ..HandleOutcome::default()
+            },
             ClientMessage::Shutdown => HandleOutcome {
                 direct_replies: vec![ServerMessage::ShutdownAck],
                 should_shutdown: true,
@@ -360,18 +574,11 @@ impl WorkspaceServer {
             }
         };
 
-        // Phase 1 keeps mode/selections on Document, so only one active view may attach per doc.
-        if let Some(existing_vid) = self
-            .views
-            .values()
-            .find(|v| v.document_id == doc_id)
-            .map(|v| v.id)
-        {
-            return HandleOutcome::error(
-                None,
-                format!("document {doc_id} already has an active view ({existing_vid})"),
-            );
-        }
+        let Some(managed) = self.documents.get(&doc_id) else {
+            return HandleOutcome::error(None, format!("unknown document {doc_id}"));
+        };
+        let view_ctx = managed.doc.new_view_context();
+        let dialect_kind = DialectKind::from(self.config.dialect);
 
         let vid = ViewId(self.next_view_id);
         self.next_view_id += 1;
@@ -381,13 +588,17 @@ impl WorkspaceServer {
             ViewSession {
                 id: vid,
                 document_id: doc_id,
-                dialect: HelixDialect::new(),
+                view_ctx,
+                dialect_kind,
+                dialect: create_dialect(dialect_kind),
                 size: clamped_size,
                 top_line: 0,
                 sub_line_row_offset: 0,
                 revision: 0,
                 ack_seq: 0,
                 sent_state: None,
+                prompt: None,
+                status_message: None,
             },
         );
 
@@ -414,41 +625,464 @@ impl WorkspaceServer {
             return HandleOutcome::error(Some(view_id), format!("unknown view {view_id}"));
         };
 
-        {
+        // Clear transient status banner on any new input.
+        if let Some(view) = self.views.get_mut(&view_id) {
+            view.ack_seq = seq;
+            view.status_message = None;
+            if view.prompt.is_some() {
+                return self.handle_prompt_input(view_id, event);
+            }
+            if view.dialect.mode() == Mode::Normal
+                && !view.dialect.has_pending_input()
+                && let InputEvent::Key(key) = &event
+                && !key.modifiers.contains(Modifiers::CTRL)
+                && !key.modifiers.contains(Modifiers::ALT)
+            {
+                if key.code == KeyCode::Char(':') {
+                    view.prompt = Some(ActivePrompt::new(PromptKind::Command));
+                    return self.reply_view_diff(view_id);
+                }
+                if key.code == KeyCode::Char('/') {
+                    view.prompt = Some(ActivePrompt::new(PromptKind::Search));
+                    return self.reply_view_diff(view_id);
+                }
+            }
+        }
+
+        let (before_version, before_dirty, before_ext) = {
             let Some(view) = self.views.get_mut(&view_id) else {
                 return HandleOutcome::error(Some(view_id), format!("unknown view {view_id}"));
             };
             let Some(managed) = self.documents.get_mut(&doc_id) else {
                 return HandleOutcome::error(Some(view_id), format!("unknown document {doc_id}"));
             };
-            view.ack_seq = seq;
+            let before_ver = managed.doc.snapshot().version.clone();
+            let before_dirty = managed.doc.is_dirty();
+            let before_ext = managed.doc.has_unreviewed_external_edits();
+
             match event {
                 InputEvent::Key(key) => {
                     let cmds = view.dialect.on_key(key);
-                    managed.doc.execute_all(cmds);
+                    managed
+                        .doc
+                        .execute_all_for(&mut view.view_ctx, &mut self.registers, cmds);
                 }
                 InputEvent::Paste(text) => {
                     if !text.is_empty() {
                         if view.dialect.mode() == Mode::Insert {
-                            managed
-                                .doc
-                                .execute(editor_core::Command::Edit(EditCommand::InsertText(text)));
+                            managed.doc.execute_for(
+                                &mut view.view_ctx,
+                                &mut self.registers,
+                                Command::Edit(EditCommand::InsertText(text)),
+                            );
                         } else {
-                            managed.doc.execute_all([
-                                editor_core::Command::History(HistoryCommand::BeginTransaction),
-                                editor_core::Command::Edit(EditCommand::InsertText(text)),
-                                editor_core::Command::History(HistoryCommand::CommitTransaction),
-                            ]);
+                            managed.doc.execute_all_for(
+                                &mut view.view_ctx,
+                                &mut self.registers,
+                                [
+                                    Command::History(HistoryCommand::BeginTransaction),
+                                    Command::Edit(EditCommand::InsertText(text)),
+                                    Command::History(HistoryCommand::CommitTransaction),
+                                ],
+                            );
                         }
                     }
                 }
             }
+            (before_ver, before_dirty, before_ext)
+        };
+
+        let doc_changed = self.documents.get(&doc_id).is_some_and(|m| {
+            m.doc.snapshot().version != before_version
+                || m.doc.is_dirty() != before_dirty
+                || m.doc.has_unreviewed_external_edits() != before_ext
+        });
+
+        let diff = match self.build_view_diff(view_id) {
+            Ok(d) => d,
+            Err(e) => return HandleOutcome::error(Some(view_id), e.to_string()),
+        };
+        let mut outcome = HandleOutcome::reply(ServerMessage::ViewUpdate(Box::new(diff)));
+        if doc_changed {
+            outcome.broadcasts = self.broadcasts_for_other_views(doc_id, view_id);
+        }
+        outcome
+    }
+
+    fn handle_prompt_input(&mut self, view_id: ViewId, event: InputEvent) -> HandleOutcome {
+        let submitted = {
+            let Some(view) = self.views.get_mut(&view_id) else {
+                return HandleOutcome::error(Some(view_id), format!("unknown view {view_id}"));
+            };
+            let Some(prompt) = view.prompt.as_mut() else {
+                return self.reply_view_diff(view_id);
+            };
+            match event {
+                InputEvent::Paste(text) => {
+                    let single_line = text.replace(['\r', '\n'], " ");
+                    prompt.input.insert_str(prompt.cursor_byte, &single_line);
+                    prompt.cursor_byte += single_line.len();
+                    None
+                }
+                InputEvent::Key(key) => match (key.code, key.modifiers) {
+                    (KeyCode::Escape, _) => {
+                        view.prompt = None;
+                        None
+                    }
+                    (KeyCode::Enter, _) => view.prompt.take(),
+                    (KeyCode::Backspace, _) => {
+                        if prompt.input.is_empty() {
+                            view.prompt = None;
+                        } else if prompt.cursor_byte > 0 {
+                            let prev = prompt.input[..prompt.cursor_byte]
+                                .char_indices()
+                                .next_back()
+                                .map_or(0, |(idx, _)| idx);
+                            prompt.input.drain(prev..prompt.cursor_byte);
+                            prompt.cursor_byte = prev;
+                        }
+                        None
+                    }
+                    (KeyCode::Delete, _) => {
+                        if prompt.cursor_byte < prompt.input.len() {
+                            let next = prompt.input[prompt.cursor_byte..]
+                                .chars()
+                                .next()
+                                .map_or(0, char::len_utf8);
+                            prompt
+                                .input
+                                .drain(prompt.cursor_byte..prompt.cursor_byte + next);
+                        }
+                        None
+                    }
+                    (KeyCode::Left, _) => {
+                        if prompt.cursor_byte > 0 {
+                            prompt.cursor_byte = prompt.input[..prompt.cursor_byte]
+                                .char_indices()
+                                .next_back()
+                                .map_or(0, |(idx, _)| idx);
+                        }
+                        None
+                    }
+                    (KeyCode::Right, _) => {
+                        if prompt.cursor_byte < prompt.input.len() {
+                            let next = prompt.input[prompt.cursor_byte..]
+                                .chars()
+                                .next()
+                                .map_or(0, char::len_utf8);
+                            prompt.cursor_byte += next;
+                        }
+                        None
+                    }
+                    (KeyCode::Home, _) => {
+                        prompt.cursor_byte = 0;
+                        None
+                    }
+                    (KeyCode::End, _) => {
+                        prompt.cursor_byte = prompt.input.len();
+                        None
+                    }
+                    (KeyCode::Char(ch), mods)
+                        if !mods.contains(Modifiers::CTRL) && !mods.contains(Modifiers::ALT) =>
+                    {
+                        prompt.input.insert(prompt.cursor_byte, ch);
+                        prompt.cursor_byte += ch.len_utf8();
+                        None
+                    }
+                    _ => None,
+                },
+            }
+        };
+
+        let Some(prompt) = submitted else {
+            return self.reply_view_diff(view_id);
+        };
+
+        match prompt.kind {
+            PromptKind::Search => self.execute_search_prompt(view_id, &prompt.input),
+            PromptKind::Command => self.execute_command_prompt(view_id, &prompt.input),
+        }
+    }
+
+    fn execute_search_prompt(&mut self, view_id: ViewId, query: &str) -> HandleOutcome {
+        if !query.is_empty() {
+            self.registers.set_search_pattern(query);
+            if let Some(view) = self.views.get_mut(&view_id)
+                && let Some(managed) = self.documents.get_mut(&view.document_id)
+            {
+                managed.doc.execute_for(
+                    &mut view.view_ctx,
+                    &mut self.registers,
+                    Command::Select(SelectionTransform::SearchNext {
+                        dir: Direction::Forward,
+                        count: 1,
+                        behavior: MoveBehavior::Move,
+                    }),
+                );
+                if view.dialect_kind == DialectKind::Vim {
+                    managed.doc.execute_for(
+                        &mut view.view_ctx,
+                        &mut self.registers,
+                        Command::Select(SelectionTransform::PlacePointAtStart),
+                    );
+                }
+            }
+        }
+        self.reply_view_diff(view_id)
+    }
+
+    fn execute_command_prompt(&mut self, view_id: ViewId, raw: &str) -> HandleOutcome {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return self.reply_view_diff(view_id);
         }
 
-        match self.build_view_diff(view_id) {
-            Ok(diff) => HandleOutcome::reply(ServerMessage::ViewUpdate(Box::new(diff))),
-            Err(e) => HandleOutcome::error(Some(view_id), e.to_string()),
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let cmd = parts.next().unwrap_or("");
+        let arg = parts.next().map(str::trim).filter(|s| !s.is_empty());
+
+        match cmd {
+            "w" | "write" => {
+                let Some(doc_id) = self.views.get(&view_id).map(|v| v.document_id) else {
+                    return HandleOutcome::error(Some(view_id), format!("unknown view {view_id}"));
+                };
+                if let Some(target_path) = arg
+                    && let Err(e) = self.bind_document_path(doc_id, Path::new(target_path))
+                {
+                    return HandleOutcome::error(Some(view_id), e.to_string());
+                }
+                self.finish_save_for_view(view_id, doc_id, false)
+            }
+            "q" | "quit" => {
+                if self.abandons_unsaved_changes(view_id) {
+                    return HandleOutcome::error(
+                        Some(view_id),
+                        "unsaved changes (add ! to override)",
+                    );
+                }
+                self.detach_view(view_id);
+                HandleOutcome {
+                    direct_replies: vec![ServerMessage::ViewDetached { view_id }],
+                    detached_view: Some(view_id),
+                    ..HandleOutcome::default()
+                }
+            }
+            "q!" | "quit!" => {
+                self.detach_view(view_id);
+                HandleOutcome {
+                    direct_replies: vec![ServerMessage::ViewDetached { view_id }],
+                    detached_view: Some(view_id),
+                    ..HandleOutcome::default()
+                }
+            }
+            "wq" | "x" => {
+                let Some(doc_id) = self.views.get(&view_id).map(|v| v.document_id) else {
+                    return HandleOutcome::error(Some(view_id), format!("unknown view {view_id}"));
+                };
+                if let Some(target_path) = arg
+                    && let Err(e) = self.bind_document_path(doc_id, Path::new(target_path))
+                {
+                    return HandleOutcome::error(Some(view_id), e.to_string());
+                }
+                self.finish_save_for_view(view_id, doc_id, true)
+            }
+            "e" | "edit" | "e!" | "edit!" => {
+                let Some(path_str) = arg else {
+                    return HandleOutcome::error(Some(view_id), "usage: :e <path>");
+                };
+                let discard_old = self.abandons_unsaved_changes(view_id);
+                if discard_old && !cmd.ends_with('!') {
+                    return HandleOutcome::error(
+                        Some(view_id),
+                        "unsaved changes (add ! to override)",
+                    );
+                }
+                let new_doc_id = match self.open_file(Path::new(path_str)) {
+                    Ok(id) => id,
+                    Err(e) => return HandleOutcome::error(Some(view_id), e.to_string()),
+                };
+                let new_ctx = match self.documents.get(&new_doc_id) {
+                    Some(m) => m.doc.new_view_context(),
+                    None => return HandleOutcome::error(Some(view_id), "failed to open document"),
+                };
+                if let Some(view) = self.views.get_mut(&view_id) {
+                    let old_doc_id = view.document_id;
+                    if old_doc_id != new_doc_id
+                        && let Some(old_doc) = self.documents.get_mut(&old_doc_id)
+                    {
+                        old_doc.doc.close_view_context(&mut view.view_ctx);
+                    }
+                    view.document_id = new_doc_id;
+                    view.view_ctx = new_ctx;
+                    view.dialect.reset();
+                    view.top_line = 0;
+                    view.sub_line_row_offset = 0;
+                    view.sent_state = None;
+                    // `:e!` throws the unsaved changes away; the next `:e` rereads the file.
+                    // ponytail: `:e! <same file>` keeps the dirty buffer; a revert-from-disk
+                    // command is the place for that.
+                    if discard_old && old_doc_id != new_doc_id {
+                        self.documents.remove(&old_doc_id);
+                        self.path_index.retain(|_, id| *id != old_doc_id);
+                    }
+                }
+                self.reply_view_diff(view_id)
+            }
+            "dialect" => {
+                let target_kind = match arg {
+                    Some("helix") => DialectKind::Helix,
+                    Some("vim") => DialectKind::Vim,
+                    _ => return HandleOutcome::error(Some(view_id), "usage: :dialect <helix|vim>"),
+                };
+                if let Some(view) = self.views.get_mut(&view_id) {
+                    if let Some(managed) = self.documents.get_mut(&view.document_id) {
+                        managed.doc.close_view_context(&mut view.view_ctx);
+                    }
+                    view.dialect_kind = target_kind;
+                    view.dialect = create_dialect(target_kind);
+                    view.status_message = Some(format!(
+                        "dialect: {}",
+                        match target_kind {
+                            DialectKind::Helix => "helix",
+                            DialectKind::Vim => "vim",
+                        }
+                    ));
+                }
+                self.reply_view_diff(view_id)
+            }
+            "reload" => self.handle_config_reload(view_id),
+            other => HandleOutcome::error(Some(view_id), format!("unknown command: {other}")),
         }
+    }
+
+    fn handle_config_reload(&mut self, view_id: ViewId) -> HandleOutcome {
+        let Some(paths) = self.config_paths.clone() else {
+            return HandleOutcome::error(Some(view_id), "no config path configured");
+        };
+        match load_config_with_cache(&paths) {
+            Ok((next_cfg, _)) => {
+                self.apply_config(next_cfg);
+                if let Some(view) = self.views.get_mut(&view_id) {
+                    view.status_message = Some("config reloaded".to_owned());
+                }
+                let mut outcome = self.reply_view_diff(view_id);
+                outcome
+                    .global_broadcasts
+                    .push(ServerMessage::ClientConfig(Box::new(
+                        self.client_config_spec(),
+                    )));
+                let all_others: Vec<ViewId> = self
+                    .views
+                    .keys()
+                    .copied()
+                    .filter(|&vid| vid != view_id)
+                    .collect();
+                for vid in all_others {
+                    if let Ok(diff) = self.build_view_diff(vid) {
+                        outcome
+                            .broadcasts
+                            .push((vid, ServerMessage::ViewUpdate(Box::new(diff))));
+                    }
+                }
+                outcome
+            }
+            Err(e) => HandleOutcome::error(Some(view_id), format!("config reload failed: {e}")),
+        }
+    }
+
+    fn finish_save_for_view(
+        &mut self,
+        view_id: ViewId,
+        doc_id: DocumentId,
+        detach_after: bool,
+    ) -> HandleOutcome {
+        if let Err(e) = self.save_document(doc_id) {
+            return HandleOutcome::error(Some(view_id), e.to_string());
+        }
+
+        let saved_is_config = self.config_paths.as_ref().is_some_and(|paths| {
+            self.documents
+                .get(&doc_id)
+                .and_then(|m| m.path.as_ref())
+                .is_some_and(|p| {
+                    *p == canonicalize_or_normalize(&paths.config_path) || *p == paths.config_path
+                })
+        });
+
+        let mut outcome = HandleOutcome::default();
+        outcome.direct_replies.push(ServerMessage::Saved {
+            document_id: doc_id,
+        });
+
+        let mut reload_error: Option<String> = None;
+        if saved_is_config && let Some(paths) = self.config_paths.clone() {
+            match load_config_with_cache(&paths) {
+                Ok((next_cfg, _)) => {
+                    self.apply_config(next_cfg);
+                    outcome
+                        .global_broadcasts
+                        .push(ServerMessage::ClientConfig(Box::new(
+                            self.client_config_spec(),
+                        )));
+                }
+                Err(e) => {
+                    reload_error = Some(format!("config reload failed: {e}"));
+                }
+            }
+        }
+
+        if detach_after {
+            self.detach_view(view_id);
+            outcome
+                .direct_replies
+                .push(ServerMessage::ViewDetached { view_id });
+            outcome.detached_view = Some(view_id);
+        } else {
+            if let Some(view) = self.views.get_mut(&view_id)
+                && reload_error.is_none()
+            {
+                view.status_message = self
+                    .documents
+                    .get(&doc_id)
+                    .map(|m| format!("written {}", m.title));
+            }
+            match self.build_view_diff(view_id) {
+                Ok(diff) => outcome
+                    .direct_replies
+                    .push(ServerMessage::ViewUpdate(Box::new(diff))),
+                Err(e) => return HandleOutcome::error(Some(view_id), e.to_string()),
+            }
+            if let Some(err) = reload_error {
+                outcome.direct_replies.push(ServerMessage::Error {
+                    view_id: Some(view_id),
+                    message: err,
+                });
+            }
+        }
+
+        if saved_is_config
+            && outcome
+                .global_broadcasts
+                .iter()
+                .any(|m| matches!(m, ServerMessage::ClientConfig(_)))
+        {
+            let all_others: Vec<ViewId> = self
+                .views
+                .keys()
+                .copied()
+                .filter(|&vid| vid != view_id)
+                .collect();
+            for vid in all_others {
+                if let Ok(diff) = self.build_view_diff(vid) {
+                    outcome
+                        .broadcasts
+                        .push((vid, ServerMessage::ViewUpdate(Box::new(diff))));
+                }
+            }
+        } else {
+            outcome.broadcasts = self.broadcasts_for_other_views(doc_id, view_id);
+        }
+        outcome
     }
 
     fn handle_resize(&mut self, view_id: ViewId, size: ViewportSize) -> HandleOutcome {
@@ -456,10 +1090,7 @@ impl WorkspaceServer {
             return HandleOutcome::error(Some(view_id), format!("unknown view {view_id}"));
         };
         view.size = ViewportSize::new(size.width.max(1), size.height.max(1));
-        match self.build_view_diff(view_id) {
-            Ok(diff) => HandleOutcome::reply(ServerMessage::ViewUpdate(Box::new(diff))),
-            Err(e) => HandleOutcome::error(Some(view_id), e.to_string()),
-        }
+        self.reply_view_diff(view_id)
     }
 
     fn handle_full_sync(&mut self, view_id: ViewId) -> HandleOutcome {
@@ -467,40 +1098,76 @@ impl WorkspaceServer {
             return HandleOutcome::error(Some(view_id), format!("unknown view {view_id}"));
         };
         view.sent_state = None;
-        match self.build_view_diff(view_id) {
-            Ok(diff) => HandleOutcome::reply(ServerMessage::ViewUpdate(Box::new(diff))),
-            Err(e) => HandleOutcome::error(Some(view_id), e.to_string()),
-        }
+        self.reply_view_diff(view_id)
     }
 
     fn handle_save(&mut self, view_id: ViewId) -> HandleOutcome {
         let Some(doc_id) = self.views.get(&view_id).map(|v| v.document_id) else {
             return HandleOutcome::error(Some(view_id), format!("unknown view {view_id}"));
         };
-        if let Err(e) = self.save_document(doc_id) {
-            return HandleOutcome::error(Some(view_id), e.to_string());
-        }
+        self.finish_save_for_view(view_id, doc_id, false)
+    }
+
+    fn reply_view_diff(&mut self, view_id: ViewId) -> HandleOutcome {
         match self.build_view_diff(view_id) {
-            Ok(diff) => HandleOutcome::replies(vec![
-                ServerMessage::Saved {
-                    document_id: doc_id,
-                },
-                ServerMessage::ViewUpdate(Box::new(diff)),
-            ]),
+            Ok(diff) => HandleOutcome::reply(ServerMessage::ViewUpdate(Box::new(diff))),
             Err(e) => HandleOutcome::error(Some(view_id), e.to_string()),
         }
     }
 
-    fn build_diff_for_document(&mut self, doc_id: DocumentId) -> Option<ViewDiff> {
-        let view_id = self
+    /// True when `view_id` is the last view on a document with unsaved changes, so leaving it
+    /// would strand those changes in a buffer no pane shows.
+    fn abandons_unsaved_changes(&self, view_id: ViewId) -> bool {
+        let Some(doc_id) = self.views.get(&view_id).map(|v| v.document_id) else {
+            return false;
+        };
+        self.documents
+            .get(&doc_id)
+            .is_some_and(|m| m.doc.is_dirty())
+            && !self
+                .views
+                .values()
+                .any(|v| v.document_id == doc_id && v.id != view_id)
+    }
+
+    fn broadcasts_for_other_views(
+        &mut self,
+        doc_id: DocumentId,
+        exclude_view: ViewId,
+    ) -> Vec<(ViewId, ServerMessage)> {
+        let target_ids: Vec<ViewId> = self
             .views
             .values()
-            .find(|v| v.document_id == doc_id)
-            .map(|v| v.id)?;
-        self.build_view_diff(view_id).ok()
+            .filter(|v| v.document_id == doc_id && v.id != exclude_view)
+            .map(|v| v.id)
+            .collect();
+        let mut out = Vec::with_capacity(target_ids.len());
+        for vid in target_ids {
+            if let Ok(diff) = self.build_view_diff(vid) {
+                out.push((vid, ServerMessage::ViewUpdate(Box::new(diff))));
+            }
+        }
+        out
+    }
+
+    fn build_diffs_for_document(&mut self, doc_id: DocumentId) -> Vec<ViewDiff> {
+        let target_ids: Vec<ViewId> = self
+            .views
+            .values()
+            .filter(|v| v.document_id == doc_id)
+            .map(|v| v.id)
+            .collect();
+        let mut diffs = Vec::with_capacity(target_ids.len());
+        for vid in target_ids {
+            if let Ok(diff) = self.build_view_diff(vid) {
+                diffs.push(diff);
+            }
+        }
+        diffs
     }
 
     fn build_view_diff(&mut self, view_id: ViewId) -> Result<ViewDiff> {
+        let layout = self.layout_options();
         let view = self
             .views
             .get_mut(&view_id)
@@ -512,7 +1179,9 @@ impl WorkspaceServer {
 
         let snapshot = compute_view_snapshot(
             managed,
+            &view.view_ctx,
             view.size,
+            layout,
             &mut view.top_line,
             &mut view.sub_line_row_offset,
         );
@@ -552,14 +1221,14 @@ impl WorkspaceServer {
                 total_lines: snapshot.total_lines,
                 size: view.size,
             },
-            mode: managed.doc.mode(),
+            mode: view.view_ctx.mode(),
             dirty: managed.doc.is_dirty(),
             has_external_edits: managed.doc.has_unreviewed_external_edits(),
             title,
             line_ops,
             selections: snapshot.selections,
-            prompt: None,
-            status_message: None,
+            prompt: view.prompt.as_ref().map(ActivePrompt::to_view),
+            status_message: view.status_message.clone(),
         })
     }
 }
@@ -572,17 +1241,20 @@ struct ComputedViewSnapshot {
 
 fn compute_view_snapshot(
     managed: &ManagedDocument,
+    view_ctx: &ViewContext,
     size: ViewportSize,
+    layout: LayoutOptions,
     top_line: &mut u32,
     sub_line_row_offset: &mut u16,
 ) -> ComputedViewSnapshot {
     let doc = &managed.doc;
     let rope = doc.rope();
     let total_lines = rope.max_point().row + 1;
-    let ed_rows = editor_rows(size.height);
-    let text_w = text_area_width(total_lines, size.width);
+    let ed_rows = editor_rows_for(size.height, layout.statusline);
+    let text_w = text_area_width_for(total_lines, size.width, layout.line_numbers);
+    let tab_size = u32::from(layout.tab_width.max(1));
 
-    let sel_set = doc.selections();
+    let sel_set = doc.selections_for(view_ctx);
     let primary_ix = sel_set.primary_index();
     let mut selections = Vec::with_capacity(sel_set.len());
     let mut primary_cursor = TextPoint::new(0, 0);
@@ -608,6 +1280,7 @@ fn compute_view_snapshot(
         rope,
         total_lines,
         text_w,
+        tab_size,
         ed_rows,
         primary_cursor,
         top_line,
@@ -615,27 +1288,32 @@ fn compute_view_snapshot(
         &mut scratch_line,
     );
 
-    let ext_ranges: Vec<Range<Point>> = doc.external_edited_ranges();
-    let mut visible_lines = Vec::new();
+    let mut row_texts: Vec<String> = Vec::new();
     let mut acc_visual_rows: u32 = 0;
     let mut row = *top_line;
     while row < total_lines && acc_visual_rows < u32::from(ed_rows) {
         read_line_string(rope, row, &mut scratch_line);
-        let vrows = visual_row_count(&scratch_line, text_w);
+        let vrows = visual_row_count_with_tab(&scratch_line, text_w, tab_size);
         let shown = if row == *top_line {
             vrows.saturating_sub(u32::from(*sub_line_row_offset))
         } else {
             vrows
         };
         acc_visual_rows = acc_visual_rows.saturating_add(shown);
-
-        let line_len = scratch_line.len() as u32;
-        let spans = spans_for_line(row, line_len, &ext_ranges);
-        visible_lines.push(VisibleLine {
-            text: scratch_line.clone(),
-            spans,
-        });
+        row_texts.push(scratch_line.clone());
         row += 1;
+    }
+
+    let ext_ranges: Vec<Range<Point>> = doc.external_edited_ranges();
+    let syntax_spans_per_line = doc.highlight_lines(*top_line, row);
+
+    let mut visible_lines = Vec::with_capacity(row_texts.len());
+    for (idx, text) in row_texts.into_iter().enumerate() {
+        let logical_row = *top_line + idx as u32;
+        let line_len = text.len() as u32;
+        let mut spans = syntax_spans_per_line.get(idx).cloned().unwrap_or_default();
+        append_external_edit_spans(logical_row, line_len, &ext_ranges, &mut spans);
+        visible_lines.push(VisibleLine { text, spans });
     }
 
     ComputedViewSnapshot {
@@ -666,8 +1344,12 @@ fn read_line_string(rope: &Rope, row: u32, out: &mut String) {
     }
 }
 
-fn spans_for_line(row: u32, line_len: u32, ext_ranges: &[Range<Point>]) -> Vec<SemanticSpan> {
-    let mut spans = Vec::new();
+fn append_external_edit_spans(
+    row: u32,
+    line_len: u32,
+    ext_ranges: &[Range<Point>],
+    spans: &mut Vec<SemanticSpan>,
+) {
     for r in ext_ranges {
         if r.end.row < row || r.start.row > row {
             continue;
@@ -690,7 +1372,6 @@ fn spans_for_line(row: u32, line_len: u32, ext_ranges: &[Range<Point>]) -> Vec<S
             });
         }
     }
-    spans
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -698,6 +1379,7 @@ fn scroll_into_view(
     rope: &Rope,
     total_lines: u32,
     text_w: u16,
+    tab_size: u32,
     ed_rows: u16,
     cursor: TextPoint,
     top_line: &mut u32,
@@ -707,13 +1389,14 @@ fn scroll_into_view(
     let max_line = total_lines.saturating_sub(1);
     *top_line = (*top_line).min(max_line);
     read_line_string(rope, *top_line, scratch);
-    let top_vrows = visual_row_count(scratch, text_w);
+    let top_vrows = visual_row_count_with_tab(scratch, text_w, tab_size);
     if u32::from(*sub_line_row_offset) >= top_vrows {
         *sub_line_row_offset = top_vrows.saturating_sub(1) as u16;
     }
 
     read_line_string(rope, cursor.line, scratch);
-    let (cursor_sub_row, _) = byte_col_to_visual_pos(scratch, cursor.column_byte, text_w);
+    let (cursor_sub_row, _) =
+        byte_col_to_visual_pos_with_tab(scratch, cursor.column_byte, text_w, tab_size);
 
     if cursor.line < *top_line
         || (cursor.line == *top_line && cursor_sub_row < *sub_line_row_offset)
@@ -739,7 +1422,7 @@ fn scroll_into_view(
         let mut r = *top_line;
         while r < cursor.line {
             read_line_string(rope, r, scratch);
-            let cnt = visual_row_count(scratch, text_w);
+            let cnt = visual_row_count_with_tab(scratch, text_w, tab_size);
             let rem_on_r = if r == *top_line {
                 cnt.saturating_sub(u32::from(*sub_line_row_offset))
             } else {
@@ -773,7 +1456,7 @@ fn scroll_into_view(
     while r > 0 {
         r -= 1;
         read_line_string(rope, r, scratch);
-        let cnt = visual_row_count(scratch, text_w);
+        let cnt = visual_row_count_with_tab(scratch, text_w, tab_size);
         if cnt >= rem {
             *top_line = r;
             *sub_line_row_offset = (cnt - rem) as u16;
@@ -788,6 +1471,7 @@ fn scroll_into_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use editor_core::KeyEvent;
 
     fn attach_scratch(server: &mut WorkspaceServer) -> ViewId {
         let out = server.handle_client_message(ClientMessage::AttachView {
@@ -816,7 +1500,7 @@ mod tests {
         send_key(&mut server, vid1, 3, KeyEvent::char('b'));
         send_key(&mut server, vid1, 4, KeyEvent::char('c'));
         assert_eq!(server.document_text(doc_id).as_deref(), Some("abchello"));
-        assert_eq!(server.document(doc_id).expect("doc").mode(), Mode::Insert);
+        assert_eq!(server.view_mode(vid1), Some(Mode::Insert));
 
         let detach = server.handle_client_message(ClientMessage::DetachView { view_id: vid1 });
         assert_eq!(detach.detached_view, Some(vid1));
@@ -855,16 +1539,15 @@ mod tests {
     #[test]
     fn detach_during_select_with_pending_prefix_resets_mode() {
         let mut server = WorkspaceServer::new();
-        let doc_id = server.open_scratch_document("alpha\nbeta");
+        let _doc_id = server.open_scratch_document("alpha\nbeta");
         let vid1 = attach_scratch(&mut server);
 
         send_key(&mut server, vid1, 1, KeyEvent::char('v'));
         send_key(&mut server, vid1, 2, KeyEvent::char('l'));
         send_key(&mut server, vid1, 3, KeyEvent::char('g'));
-        assert_eq!(server.document(doc_id).expect("doc").mode(), Mode::Select);
+        assert_eq!(server.view_mode(vid1), Some(Mode::Select));
 
         assert!(server.detach_view(vid1));
-        assert_eq!(server.document(doc_id).expect("doc").mode(), Mode::Normal);
 
         let reattach = server.handle_client_message(ClientMessage::AttachView {
             document: None,

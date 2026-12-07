@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use editor_protocol::{
     ClientMessage, ServerMessage, StreamEndpoint, ViewId, read_frame, write_frame,
 };
+use rustc_hash::FxHashMap;
 use std::io::BufWriter;
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -17,15 +18,50 @@ use std::time::{Duration, Instant};
 /// Numbers connections for the log, so lines from two clients can be told apart.
 static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
 
-/// Applies one client message to the server and sends its replies on `tx`, keeping
-/// `owned_views` in step so the connection's views are released when it closes.
+#[derive(Default)]
+struct PeerRegistry {
+    by_conn: FxHashMap<u64, mpsc::Sender<ServerMessage>>,
+    by_view: FxHashMap<ViewId, mpsc::Sender<ServerMessage>>,
+}
+
+/// Queues `broadcasts` and `globals` on the peers' channels.
+///
+/// Call it while holding the server lock: each view diff is incremental against the one
+/// built before it, so diffs must reach a view's channel in the order the server built them.
+/// Sends on the unbounded channels never block, so a slow client still stalls only itself.
+fn deliver(
+    peers: &Mutex<PeerRegistry>,
+    broadcasts: &[(ViewId, ServerMessage)],
+    globals: &[ServerMessage],
+) {
+    if broadcasts.is_empty() && globals.is_empty() {
+        return;
+    }
+    let Ok(reg) = peers.lock() else {
+        return;
+    };
+    for msg in globals {
+        for sender in reg.by_conn.values() {
+            let _ = sender.send(msg.clone());
+        }
+    }
+    for (vid, msg) in broadcasts {
+        if let Some(sender) = reg.by_view.get(vid) {
+            let _ = sender.send(msg.clone());
+        }
+    }
+}
+
+/// Applies one client message to the server, queues its replies and multi-pane broadcasts,
+/// and reparses any document whose syntax tree went stale.
 ///
 /// It also logs one line per message in each direction: `conn=N <- ...` for what the client
 /// sent, with the time the server took, and `conn=N -> ...` for each reply. `debug` gives the
-/// one-line summaries, `trace` adds the full messages. Only the server call holds the server
-/// lock, so a log sink that blocks (a paused terminal) stalls this connection alone.
+/// one-line summaries, `trace` adds the full messages. Logging happens after the server lock
+/// is released, so a log sink that blocks (a paused terminal) stalls this connection alone.
 fn process_message(
     server: &Mutex<WorkspaceServer>,
+    peers: &Mutex<PeerRegistry>,
     conn: u64,
     msg: ClientMessage,
     tx: &mpsc::Sender<ServerMessage>,
@@ -39,19 +75,34 @@ fn process_message(
             .map_err(|_| anyhow::anyhow!("server mutex poisoned"))?;
         let started = Instant::now();
         let outcome = srv.handle_client_message(msg);
-        (outcome, started.elapsed())
+        let took = started.elapsed();
+
+        if let Ok(mut reg) = peers.lock() {
+            if let Some(vid) = outcome.attached_view {
+                if !owned_views.contains(&vid) {
+                    owned_views.push(vid);
+                }
+                reg.by_view.insert(vid, tx.clone());
+            }
+            if let Some(vid) = outcome.detached_view {
+                owned_views.retain(|&v| v != vid);
+                reg.by_view.remove(&vid);
+            }
+        }
+        for reply in &outcome.direct_replies {
+            if tx.send(reply.clone()).is_err() {
+                break;
+            }
+        }
+        deliver(peers, &outcome.broadcasts, &outcome.global_broadcasts);
+        // ponytail: parses inline under the lock, so a slow parse stalls every client.
+        let updates = srv.parse_syntax_now();
+        deliver(peers, &updates, &[]);
+        (outcome, took)
     };
+
     if let Some(summary) = summary {
         log::debug!("conn={conn} <- {summary} ({took:?})");
-    }
-
-    if let Some(vid) = outcome.attached_view
-        && !owned_views.contains(&vid)
-    {
-        owned_views.push(vid);
-    }
-    if let Some(vid) = outcome.detached_view {
-        owned_views.retain(|&v| v != vid);
     }
     for reply in &outcome.direct_replies {
         match reply {
@@ -59,14 +110,29 @@ fn process_message(
             _ => log::debug!("conn={conn} -> {reply}"),
         }
         log::trace!("conn={conn} -> {reply:?}");
-        if tx.send(reply.clone()).is_err() {
-            break;
-        }
     }
+    for msg in &outcome.global_broadcasts {
+        log::debug!("global -> {msg}");
+    }
+    for (vid, msg) in &outcome.broadcasts {
+        log::debug!("broadcast {vid} -> {msg}");
+    }
+
     Ok(outcome)
 }
 
-fn cleanup_connection(server: &mut WorkspaceServer, owned_views: Vec<ViewId>) {
+fn cleanup_connection(
+    server: &mut WorkspaceServer,
+    peers: &Mutex<PeerRegistry>,
+    conn: u64,
+    owned_views: Vec<ViewId>,
+) {
+    if let Ok(mut reg) = peers.lock() {
+        reg.by_conn.remove(&conn);
+        for vid in &owned_views {
+            reg.by_view.remove(vid);
+        }
+    }
     for vid in owned_views {
         server.detach_view(vid);
     }
@@ -77,6 +143,7 @@ pub struct UnixSocketServer {
     socket_path: PathBuf,
     listener: UnixListener,
     server: Arc<Mutex<WorkspaceServer>>,
+    peers: Arc<Mutex<PeerRegistry>>,
     active_streams: Arc<Mutex<Vec<UnixStream>>>,
     shutdown: Arc<AtomicBool>,
 }
@@ -114,6 +181,7 @@ impl UnixSocketServer {
             socket_path,
             listener,
             server: Arc::new(Mutex::new(server)),
+            peers: Arc::new(Mutex::new(PeerRegistry::default())),
             active_streams: Arc::new(Mutex::new(Vec::new())),
             shutdown: Arc::new(AtomicBool::new(false)),
         })
@@ -150,6 +218,7 @@ impl UnixSocketServer {
                 list.push(cloned);
             }
             let server = Arc::clone(&self.server);
+            let peers = Arc::clone(&self.peers);
             let active_streams = Arc::clone(&self.active_streams);
             let shutdown = Arc::clone(&self.shutdown);
             let socket_path = self.socket_path.clone();
@@ -160,6 +229,7 @@ impl UnixSocketServer {
                     conn,
                     stream,
                     server,
+                    peers,
                     active_streams,
                     shutdown,
                     socket_path,
@@ -274,6 +344,7 @@ fn handle_client_stream(
     conn: u64,
     stream: UnixStream,
     server: Arc<Mutex<WorkspaceServer>>,
+    peers: Arc<Mutex<PeerRegistry>>,
     active_streams: Arc<Mutex<Vec<UnixStream>>>,
     shutdown: Arc<AtomicBool>,
     socket_path: PathBuf,
@@ -281,6 +352,10 @@ fn handle_client_stream(
     let mut reader = std::io::BufReader::new(stream.try_clone()?);
     let writer_stream = stream;
     let (tx, rx) = mpsc::channel::<ServerMessage>();
+
+    if let Ok(mut reg) = peers.lock() {
+        reg.by_conn.insert(conn, tx.clone());
+    }
 
     let writer_handle = thread::spawn(move || -> Result<()> {
         let mut writer = BufWriter::new(writer_stream);
@@ -297,7 +372,7 @@ fn handle_client_stream(
     let loop_res: Result<()> = (|| {
         while let Some(msg) = read_frame::<_, ClientMessage>(&mut reader)? {
             let should_shutdown =
-                process_message(&server, conn, msg, &tx, &mut owned_views)?.should_shutdown;
+                process_message(&server, &peers, conn, msg, &tx, &mut owned_views)?.should_shutdown;
 
             if should_shutdown {
                 shutdown.store(true, Ordering::Release);
@@ -316,7 +391,7 @@ fn handle_client_stream(
     let released: Vec<String> = owned_views.iter().map(ToString::to_string).collect();
     log::info!("conn={conn} closed, releasing [{}]", released.join(", "));
     if let Ok(mut srv) = server.lock() {
-        cleanup_connection(&mut srv, owned_views);
+        cleanup_connection(&mut srv, &peers, conn, owned_views);
     }
     drop(tx);
     let _ = writer_handle.join();

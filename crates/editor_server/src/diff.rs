@@ -11,48 +11,45 @@ pub fn compute_line_ops(old: &[VisibleLine], new: &[VisibleLine]) -> Vec<LinePat
 
     let diff_ops = capture_diff_slices(Algorithm::Myers, old, new);
     let mut out = Vec::new();
-    let mut delta: isize = 0;
+    // Current position inside the post-splice slice: `lines[..pos]` already equals `new[..pos]`
+    // and `lines[pos..]` holds the remaining suffix of `old`. Tracking `pos` directly avoids
+    // relying on `similar::DiffOp`'s inactive-side indices (`Delete::new_index`, `Insert::old_index`).
+    let mut pos = 0usize;
 
     for op in diff_ops {
         match op {
-            DiffOp::Equal { .. } => {}
-            DiffOp::Delete {
-                old_index, old_len, ..
-            } => {
-                let index = (old_index as isize + delta) as u32;
+            DiffOp::Equal { len, .. } => {
+                pos += len;
+            }
+            DiffOp::Delete { old_len, .. } => {
                 out.push(LinePatchOp::Splice {
-                    index,
+                    index: pos as u32,
                     delete_count: old_len as u32,
                     insert: Vec::new(),
                 });
-                delta -= old_len as isize;
             }
             DiffOp::Insert {
-                old_index,
-                new_index,
-                new_len,
+                new_index, new_len, ..
             } => {
-                let index = (old_index as isize + delta) as u32;
                 out.push(LinePatchOp::Splice {
-                    index,
+                    index: pos as u32,
                     delete_count: 0,
                     insert: new[new_index..new_index + new_len].to_vec(),
                 });
-                delta += new_len as isize;
+                pos += new_len;
             }
             DiffOp::Replace {
-                old_index,
                 old_len,
                 new_index,
                 new_len,
+                ..
             } => {
-                let index = (old_index as isize + delta) as u32;
                 out.push(LinePatchOp::Splice {
-                    index,
+                    index: pos as u32,
                     delete_count: old_len as u32,
                     insert: new[new_index..new_index + new_len].to_vec(),
                 });
-                delta += new_len as isize - old_len as isize;
+                pos += new_len;
             }
         }
     }
@@ -100,6 +97,39 @@ mod tests {
             VisibleLine::plain("B2"),
             VisibleLine::plain("d"),
             VisibleLine::plain("e"),
+        ];
+        let ops = compute_line_ops(&old, &new);
+        let mut patched = old;
+        apply_ops(&mut patched, &ops);
+        assert_eq!(patched, new);
+    }
+
+    #[test]
+    fn splice_ops_handle_duplicate_prefix_insert() {
+        let old = vec![
+            VisibleLine {
+                text: "b".into(),
+                spans: vec![editor_protocol::SemanticSpan {
+                    start_byte: 0,
+                    end_byte: 1,
+                    kind: editor_protocol::SpanKind::ExternalEdit,
+                }],
+            },
+            VisibleLine::plain("pa"),
+            VisibleLine::plain("stbeta"),
+        ];
+        let new = vec![
+            VisibleLine::plain("pa"),
+            VisibleLine {
+                text: "stb".into(),
+                spans: vec![editor_protocol::SemanticSpan {
+                    start_byte: 2,
+                    end_byte: 3,
+                    kind: editor_protocol::SpanKind::ExternalEdit,
+                }],
+            },
+            VisibleLine::plain("pa"),
+            VisibleLine::plain("stbeta"),
         ];
         let ops = compute_line_ops(&old, &new);
         let mut patched = old;
