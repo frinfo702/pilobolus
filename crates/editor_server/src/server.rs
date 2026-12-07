@@ -541,12 +541,16 @@ impl WorkspaceServer {
             managed.doc.set_language(LanguageId::from_path(&canonical));
             old
         };
-        if let Some(old) = old_path {
-            self.path_index.remove(&old);
-            self.unwatch_dir_of(&old);
+        // `:w <its own path>` keeps the binding; unwatching first would drop the directory's
+        // count to zero and make the watcher reinstall the watch and reread every file in it.
+        if old_path.as_ref() != Some(&canonical) {
+            if let Some(old) = old_path {
+                self.path_index.remove(&old);
+                self.unwatch_dir_of(&old);
+            }
+            self.watch_dir_of(&canonical);
+            self.path_index.insert(canonical.clone(), doc_id);
         }
-        self.watch_dir_of(&canonical);
-        self.path_index.insert(canonical.clone(), doc_id);
         Ok(canonical)
     }
 
@@ -1951,6 +1955,20 @@ mod tests {
         // Once the directory exists, saving asks for nothing.
         type_keys(&mut server, vid, ":w<ret>");
         assert_eq!(server.take_watch_changes(), vec![]);
+    }
+
+    #[test]
+    fn save_as_its_own_path_keeps_the_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "a\n").unwrap();
+        let mut server = WorkspaceServer::new();
+        let vid = attach_file(&mut server, &path);
+        let _ = server.take_watch_changes();
+
+        type_keys(&mut server, vid, &format!(":w {}<ret>", path.display()));
+        assert_eq!(server.take_watch_changes(), vec![]);
+        assert!(server.disk_watch_target(&path).is_some());
     }
 
     #[test]
