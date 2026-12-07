@@ -370,10 +370,12 @@ fn test_default_socket_path_creates_private_runtime_dir() {
     assert!(!xdg_meta.file_type().is_symlink() && xdg_meta.is_dir());
     assert_eq!(xdg_meta.permissions().mode() & 0o777, 0o700);
 
+    // Without XDG_RUNTIME_DIR the socket goes under /tmp whatever $TMPDIR says, so a shell
+    // that rewrites $TMPDIR (a Nix dev shell, which CI runs in) reaches the same server.
     let fallback_sock = galaxy::resolve_socket_path_with_xdg(dir.path(), None).unwrap();
     let fb_parent = fallback_sock.parent().unwrap();
-    let fb_name = fb_parent.file_name().unwrap().to_string_lossy();
-    assert!(fb_name.starts_with("galaxy-"));
+    let uid = rustix::process::getuid().as_raw();
+    assert_eq!(fb_parent, Path::new(&format!("/tmp/galaxy-{uid}")));
     let fb_meta = fs::symlink_metadata(fb_parent).unwrap();
     assert!(!fb_meta.file_type().is_symlink() && fb_meta.is_dir());
     assert_eq!(fb_meta.permissions().mode() & 0o777, 0o700);

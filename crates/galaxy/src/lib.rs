@@ -252,7 +252,12 @@ impl E2eHarness {
 }
 
 /// Computes the deterministic per-workspace Unix domain socket path inside a private (`0700`)
-/// per-user runtime directory.
+/// per-user runtime directory: `$XDG_RUNTIME_DIR/galaxy` when set, else `/tmp/galaxy-<uid>`.
+///
+/// `$TMPDIR` is deliberately ignored. It names a process's scratch space, and tools rewrite
+/// it: a Nix dev shell entered through direnv sets its own. Following it would give one
+/// workspace a different socket, and so a second server holding the same files, depending
+/// on which shell `gx` was started from. tmux ignores `$TMPDIR` for the same reason.
 pub fn default_socket_path(workspace_dir: &Path) -> Result<PathBuf> {
     let xdg = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|val| !val.is_empty())
@@ -277,7 +282,7 @@ pub fn resolve_socket_path_with_xdg(
     let uid = rustix::process::getuid().as_raw();
     let runtime_dir = match xdg_runtime_dir {
         Some(dir) if dir.is_absolute() => dir.join("galaxy"),
-        _ => std::env::temp_dir().join(format!("galaxy-{uid}")),
+        _ => Path::new("/tmp").join(format!("galaxy-{uid}")),
     };
     ensure_private_dir(&runtime_dir, uid)?;
     Ok(runtime_dir.join(format!("{hash:016x}.sock")))
