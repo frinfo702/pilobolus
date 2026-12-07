@@ -1,5 +1,6 @@
 //! Unix domain socket listener hosting a [`WorkspaceServer`].
 
+use crate::config::MAX_WATCH_BATCH_DELAY_MS;
 use crate::server::{DiskWatchTarget, HandleOutcome, WatchChange, WorkspaceServer, read_disk_text};
 use anyhow::{Context, Result};
 use editor_core::ParseJob;
@@ -48,7 +49,7 @@ impl Drop for WatcherStopGuard {
 }
 
 /// Longest a burst of file events can hold back ingesting, however long it keeps going.
-const MAX_WATCH_BATCH_DELAY: Duration = Duration::from_millis(250);
+const MAX_WATCH_BATCH_DELAY: Duration = Duration::from_millis(MAX_WATCH_BATCH_DELAY_MS as u64);
 
 /// Queues `broadcasts` and `globals` on the peers' channels.
 ///

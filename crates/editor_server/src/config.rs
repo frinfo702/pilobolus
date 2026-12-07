@@ -18,6 +18,10 @@ const CONFIG_CACHE_SCHEMA_VERSION: u32 = 2;
 const LUA_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 const LUA_INSTRUCTION_LIMIT: u64 = 1_000_000;
 
+/// Longest the file watcher holds a batch of events back, and so the largest useful
+/// `external.debounce_ms`.
+pub(crate) const MAX_WATCH_BATCH_DELAY_MS: u16 = 250;
+
 /// Built-in LuaCATS (`---@meta`) type definitions for `init.lua` autocompletion and diagnostics.
 pub const LUACATS_DEFINITIONS: &str = r##"---@meta pilobolus
 
@@ -50,7 +54,7 @@ pub const LUACATS_DEFINITIONS: &str = r##"---@meta pilobolus
 
 ---@class PilobolusExternalConfig
 ---@field watch? boolean Watch open files and merge writes from other programs into their buffers, keeping unsaved edits (default `true`; takes effect when the server starts)
----@field debounce_ms? integer Wait this long after a file event for more before reading the file, in `0..=1000` (default `20`)
+---@field debounce_ms? integer Wait this long after a file event for more before reading the file, in `0..=250` (default `20`; takes effect when the server starts)
 
 ---@class PilobolusThemeConfig
 ---@field syntax_colors? boolean Apply theme syntax colors in the terminal client (default `true`)
@@ -185,7 +189,8 @@ pub struct ExternalSectionConfig {
     /// Watch open files and merge outside writes into their buffers. Read once, when the
     /// server starts: with it off, the server never starts a watcher.
     pub watch: bool,
-    /// How long to wait after a file event for more before reading the file.
+    /// How long to wait after a file event for more before reading the file, at most
+    /// [`MAX_WATCH_BATCH_DELAY_MS`]. Read once, when the server starts.
     pub debounce_ms: u16,
 }
 
@@ -369,9 +374,9 @@ impl EditorConfig {
                 self.editor.tab_width
             );
         }
-        if self.external.debounce_ms > 1000 {
+        if self.external.debounce_ms > MAX_WATCH_BATCH_DELAY_MS {
             bail!(
-                "external.debounce_ms must be in 0..=1000, got {}",
+                "external.debounce_ms must be in 0..={MAX_WATCH_BATCH_DELAY_MS}, got {}",
                 self.external.debounce_ms
             );
         }
@@ -775,7 +780,8 @@ mod tests {
         assert!(eval_lua_config("while true do end").is_err());
         assert!(eval_lua_config("return { unknown_key = 123 }").is_err());
         assert!(eval_lua_config("return { editor = { tab_width = 99 } }").is_err());
-        assert!(eval_lua_config("return { external = { debounce_ms = 5000 } }").is_err());
+        assert!(eval_lua_config("return { external = { debounce_ms = 251 } }").is_err());
+        assert!(eval_lua_config("return { external = { debounce_ms = 250 } }").is_ok());
         assert!(eval_lua_config("return { theme = { external_edit = 'red' } }").is_err());
         let ext =
             eval_lua_config("return { external = { watch = false, debounce_ms = 50 } }").unwrap();
