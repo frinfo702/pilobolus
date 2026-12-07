@@ -5,9 +5,10 @@ use crate::server::{
     DiskWatchTarget, HandleOutcome, WatchChange, WorkspaceServer, canonicalize_or_normalize,
     read_disk_text,
 };
-use crate::services::{IndexSettings, Job, Services};
+use crate::services::{IndexSettings, Job, MessageLog, Services};
 use anyhow::{Context, Result};
 use editor_core::ParseJob;
+use editor_protocol::MessageLevel;
 use editor_protocol::{
     ClientMessage, DocumentId, Event, ServerMessage, StreamEndpoint, Topic, ViewId, read_frame,
     write_frame,
@@ -38,6 +39,31 @@ fn event_topic(event: &Event) -> Topic {
         Event::Message(_) => Topic::Messages,
         Event::Diagnostics { .. } => Topic::Diagnostics,
         Event::Capture(_) => Topic::Capture,
+    }
+}
+
+/// Language server events, delivered into the server and to subscribers.
+struct LspBridge {
+    server: Arc<Mutex<WorkspaceServer>>,
+    peers: Arc<Mutex<PeerRegistry>>,
+    messages: Arc<MessageLog>,
+}
+
+impl editor_lsp::LspEvents for LspBridge {
+    fn diagnostics(&self, language: &str, d: editor_lsp::FileDiagnostics) {
+        let event = {
+            let Ok(mut srv) = self.server.lock() else {
+                return;
+            };
+            let (updates, event) = srv.set_diagnostics(language, &d);
+            deliver(&self.peers, &updates, &[]);
+            event
+        };
+        deliver_event(&self.peers, event);
+    }
+
+    fn message(&self, level: MessageLevel, source: &str, text: &str, show: bool) {
+        self.messages.post(level, source, text, show);
     }
 }
 
@@ -91,6 +117,27 @@ fn spawn_job(
                         log::debug!("conn={conn} -> {msg} ({:?})", started.elapsed());
                         let _ = reply.send(msg);
                     }
+                    Job::Lsp {
+                        id,
+                        path,
+                        method,
+                        params,
+                    } => {
+                        let msg = match services.lsp_raw(&path, &method, params) {
+                            Ok(result) => ServerMessage::LspResponse {
+                                id,
+                                result: Some(result),
+                                error: None,
+                            },
+                            Err(e) => ServerMessage::LspResponse {
+                                id,
+                                result: None,
+                                error: Some(format!("{e:#}")),
+                            },
+                        };
+                        log::debug!("conn={conn} -> {msg} ({:?})", started.elapsed());
+                        let _ = reply.send(msg);
+                    }
                     Job::View {
                         view,
                         token,
@@ -101,6 +148,7 @@ fn spawn_job(
                         log::debug!("{view} query #{token} done ({:?})", started.elapsed());
                         let Ok(mut srv) = server.lock() else { return };
                         let outcome = srv.finish_view_query(view, token, result);
+                        services.sync_lsp(&mut srv);
                         deliver(&peers, &outcome.broadcasts, &outcome.global_broadcasts);
                         for msg in outcome.direct_replies {
                             let _ = reply.send(msg);
@@ -221,6 +269,7 @@ fn process_message(
             }
         }
         deliver(peers, &outcome.broadcasts, &outcome.global_broadcasts);
+        services.sync_lsp(&mut srv);
         let lost_jobs = queue_syntax_jobs(&mut srv, syntax_jobs);
         forward_watch_changes(&mut srv, watch);
         (outcome, took, lost_jobs)
@@ -325,7 +374,7 @@ fn run_fs_watcher(
             );
         }
         if watch.open_files {
-            ingest_changed_files(server, peers, syntax_jobs, paths.into_iter());
+            ingest_changed_files(server, peers, services, syntax_jobs, paths.into_iter());
         }
     };
     let mut pending: FxHashSet<PathBuf> = FxHashSet::default();
@@ -400,6 +449,7 @@ struct WatchScope {
 fn ingest_changed_files(
     server: &Mutex<WorkspaceServer>,
     peers: &Mutex<PeerRegistry>,
+    services: &Services,
     syntax_jobs: &mpsc::Sender<SyntaxJob>,
     paths: impl Iterator<Item = PathBuf>,
 ) {
@@ -433,6 +483,7 @@ fn ingest_changed_files(
                 continue;
             }
             deliver(peers, &updates, &[]);
+            services.sync_lsp(&mut srv);
             (updates, queue_syntax_jobs(&mut srv, syntax_jobs))
         };
         if lost_jobs > 0 {
@@ -571,6 +622,7 @@ impl UnixSocketServer {
                 .set_sink(Box::new(move |event| deliver_event(&peers, event)));
         }
         self.start_index();
+        self.start_lsp();
         let (syntax_tx, syntax_rx) = mpsc::channel::<SyntaxJob>();
         {
             let server = Arc::clone(&self.server);
@@ -665,6 +717,53 @@ impl UnixSocketServer {
         if let Err(e) = spawned {
             log::error!("cannot start the index: {e}");
         }
+    }
+
+    /// Sets up the language servers when `lsp.enabled` (none starts before a document of its
+    /// language opens) and turns on change tracking for them.
+    fn start_lsp(&self) {
+        let Ok(mut srv) = self.server.lock() else {
+            return;
+        };
+        let cfg = srv.config().lsp.clone();
+        let Some(root) = self.services.root().map(Path::to_path_buf) else {
+            return;
+        };
+        let servers: Vec<editor_lsp::ServerSpec> = cfg
+            .resolved_servers()
+            .into_iter()
+            .map(|s| editor_lsp::ServerSpec {
+                language: s.language,
+                command: s.command,
+                args: s.args,
+                root_markers: s.root_markers,
+                init_options: s.init_options,
+                settings: s.settings,
+            })
+            .collect();
+        if servers.is_empty() {
+            return;
+        }
+        let bridge = Arc::new(LspBridge {
+            server: Arc::clone(&self.server),
+            peers: Arc::clone(&self.peers),
+            messages: Arc::clone(&self.services.messages),
+        });
+        let manager = editor_lsp::LspManager::new(
+            editor_lsp::LspConfig {
+                root,
+                timeout: Duration::from_millis(u64::from(cfg.timeout_ms)),
+                max_restarts: cfg.max_restarts,
+                servers,
+                language_of: Arc::new(|p: &Path| {
+                    editor_core::LanguageId::from_path(p).map(|l| l.name().to_owned())
+                }),
+            },
+            bridge,
+        );
+        self.services.set_lsp(Arc::new(manager));
+        srv.set_lsp_tracking(true);
+        self.services.sync_lsp(&mut srv);
     }
 
     /// Keeps the statusline indicators (index progress, language servers) current: every

@@ -464,6 +464,7 @@ dependencies = [
  "clock",
  "editor_core",
  "editor_index",
+ "editor_lsp",
  "editor_protocol",
  "log",
  "mlua",
@@ -1096,15 +1097,18 @@ dependencies = [
  "criterion",
  "editor_core",
  "editor_index",
+ "editor_lsp",
  "editor_protocol",
  "editor_server",
  "editor_tui",
  "env_logger",
  "proptest",
+ "rope",
  "rustix",
  "serde",
  "serde_json",
  "tempfile",
+ "text",
 ]
 
 [[package]]

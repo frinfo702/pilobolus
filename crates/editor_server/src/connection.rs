@@ -66,6 +66,30 @@ where
                     };
                     self.endpoint.send(&msg)?;
                 }
+                Job::Lsp {
+                    id,
+                    path,
+                    method,
+                    params,
+                } => {
+                    let result = match &self.services {
+                        Some(s) => s.lsp_raw(&path, &method, params),
+                        None => Err(anyhow!("no services")),
+                    };
+                    let msg = match result {
+                        Ok(r) => ServerMessage::LspResponse {
+                            id,
+                            result: Some(r),
+                            error: None,
+                        },
+                        Err(e) => ServerMessage::LspResponse {
+                            id,
+                            result: None,
+                            error: Some(format!("{e:#}")),
+                        },
+                    };
+                    self.endpoint.send(&msg)?;
+                }
                 Job::View {
                     view,
                     token,

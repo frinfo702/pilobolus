@@ -337,6 +337,21 @@ const BUILTIN_LSP_SERVERS: &[(&str, &str, &[&str], &[&str])] = &[
 ];
 
 impl LspSectionConfig {
+    /// Every server to run: the built-in ones and the user's, minus the disabled; none when
+    /// `lsp.enabled` is off.
+    pub fn resolved_servers(&self) -> Vec<ResolvedLspServer> {
+        let mut languages: Vec<&str> = BUILTIN_LSP_SERVERS.iter().map(|(l, ..)| *l).collect();
+        for l in self.servers.keys() {
+            if !languages.contains(&l.as_str()) {
+                languages.push(l);
+            }
+        }
+        languages
+            .into_iter()
+            .filter_map(|l| self.server_for(l))
+            .collect()
+    }
+
     /// The server for `language`, if one is configured or built in and not disabled.
     pub fn server_for(&self, language: &str) -> Option<ResolvedLspServer> {
         if !self.enabled {

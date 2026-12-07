@@ -4,6 +4,8 @@
 use crate::config::{ConfigPaths, EditorConfig, load_config_with_cache};
 use crate::services::{Job, MessageLog, OpenDoc, QueryContext};
 
+#[path = "lsp_sync.rs"]
+mod lsp_sync;
 #[path = "nav.rs"]
 mod nav;
 use crate::diff::compute_line_ops;
@@ -38,6 +40,8 @@ struct ManagedDocument {
     disk_synced: bool,
     /// Rejects edits (captured command output).
     read_only: bool,
+    /// The latest diagnostics language servers sent for it.
+    diagnostics: Vec<lsp_sync::StoredDiagnostic>,
 }
 
 /// A directory the file watcher should start or stop observing.
@@ -194,6 +198,7 @@ pub struct WorkspaceServer {
     watch_changes: Vec<WatchChange>,
     messages: Arc<MessageLog>,
     next_query_token: u64,
+    lsp: lsp_sync::LspTracking,
     workspace_root: Option<PathBuf>,
     indicators: Vec<StatusIndicator>,
 }
@@ -224,6 +229,7 @@ impl WorkspaceServer {
             watch_changes: Vec::new(),
             messages: Arc::new(MessageLog::new(2000)),
             next_query_token: 0,
+            lsp: lsp_sync::LspTracking::default(),
             workspace_root: None,
             indicators: Vec::new(),
         }
@@ -252,6 +258,68 @@ impl WorkspaceServer {
                     .map(|d| (vid, ServerMessage::ViewUpdate(Box::new(d))))
             })
             .collect()
+    }
+
+    /// Applies a plugin's edits (rename, code actions, formatting answers) to the files they
+    /// name, opening those not open yet; nothing is saved. Every range is checked before any
+    /// file changes. Edits land as outside-actor transactions, so the human's undo skips them
+    /// and outside undo takes them back.
+    pub fn apply_plugin_edits(
+        &mut self,
+        edits: &[editor_protocol::FileEdits],
+    ) -> Result<Vec<(ViewId, ServerMessage)>> {
+        let mut planned = Vec::new();
+        for file in edits {
+            let doc_id = self.open_file(Path::new(&file.path))?;
+            let managed = self
+                .documents
+                .get(&doc_id)
+                .ok_or_else(|| anyhow!("{} did not open", file.path))?;
+            if managed.read_only {
+                bail!("{} is read-only", file.path);
+            }
+            let rope = managed.doc.rope();
+            let max = rope.max_point();
+            let offset = |line: u32, col: u32| -> Result<usize> {
+                if line > max.row || col > rope.line_len(line) {
+                    bail!("{}:{}:{} is outside the file", file.path, line + 1, col + 1);
+                }
+                Ok(rope.point_to_offset(Point::new(line, col)))
+            };
+            let ranges = file
+                .edits
+                .iter()
+                .map(|e| {
+                    Ok((
+                        offset(e.line, e.col)?..offset(e.end_line, e.end_col)?,
+                        e.text.clone(),
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            planned.push((doc_id, managed.doc.snapshot().clone(), ranges));
+        }
+        let mut touched = Vec::new();
+        for (doc_id, snapshot, ranges) in planned {
+            if let Some(managed) = self.documents.get_mut(&doc_id) {
+                managed.doc.apply_external_edits(&snapshot, ranges)?;
+                touched.push(doc_id);
+            }
+        }
+        let mut out = Vec::new();
+        for doc_id in touched {
+            let views: Vec<ViewId> = self
+                .views
+                .values()
+                .filter(|v| v.document_id == doc_id)
+                .map(|v| v.id)
+                .collect();
+            for vid in views {
+                if let Ok(diff) = self.build_view_diff(vid) {
+                    out.push((vid, ServerMessage::ViewUpdate(Box::new(diff))));
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// The working directory of the command whose output holds `row` of `doc_id`.
@@ -332,6 +400,7 @@ impl WorkspaceServer {
                 disk_generation: 0,
                 disk_synced: false,
                 read_only: false,
+                diagnostics: Vec::new(),
             },
         );
         id
@@ -434,6 +503,7 @@ impl WorkspaceServer {
                 disk_generation: 0,
                 disk_synced: true,
                 read_only: false,
+                diagnostics: Vec::new(),
             },
         );
         self.watch_dir_of(&canonical);
@@ -593,6 +663,7 @@ impl WorkspaceServer {
         managed.doc.reset_disk_snapshot_to_buffer();
         managed.disk_generation += 1;
         managed.disk_synced = true;
+        self.lsp.note_saved(doc_id);
         // The watcher could not watch the directory while it was missing, and the count says it
         // is watched, so nothing else would ask again.
         if let Some(dir) = created_dir {
@@ -855,19 +926,31 @@ impl WorkspaceServer {
             ClientMessage::Capture(_) => {
                 HandleOutcome::error(None, "command capture is not available")
             }
-            ClientMessage::LspRequest { id, .. } => {
-                HandleOutcome::reply(ServerMessage::LspResponse {
+            ClientMessage::LspRequest {
+                id,
+                path,
+                method,
+                params,
+            } => HandleOutcome {
+                jobs: vec![Job::Lsp {
                     id,
-                    result: None,
-                    error: Some("no language server is running".to_owned()),
-                })
-            }
-            ClientMessage::ApplyEdits { id, .. } => {
-                HandleOutcome::reply(ServerMessage::EditsApplied {
+                    path: PathBuf::from(path),
+                    method,
+                    params,
+                }],
+                ..HandleOutcome::default()
+            },
+            ClientMessage::ApplyEdits { id, edits } => match self.apply_plugin_edits(&edits) {
+                Ok(broadcasts) => HandleOutcome {
+                    direct_replies: vec![ServerMessage::EditsApplied { id, error: None }],
+                    broadcasts,
+                    ..HandleOutcome::default()
+                },
+                Err(e) => HandleOutcome::reply(ServerMessage::EditsApplied {
                     id,
-                    error: Some("not supported".to_owned()),
-                })
-            }
+                    error: Some(format!("{e:#}")),
+                }),
+            },
         }
     }
 
@@ -1688,15 +1771,21 @@ fn compute_view_snapshot(
     }
 
     let syntax_spans_per_line = doc.highlight_lines(*top_line, row);
+    let mut marks = lsp_sync::diagnostic_marks(managed, *top_line, row_texts.len());
 
     let visible_lines = row_texts
         .into_iter()
         .enumerate()
         .map(|(idx, text)| {
-            VisibleLine::with_spans(
+            let mut line = VisibleLine::with_spans(
                 text,
                 syntax_spans_per_line.get(idx).cloned().unwrap_or_default(),
-            )
+            );
+            if let Some((m, g)) = marks.get_mut(idx) {
+                line.marks = std::mem::take(m);
+                line.gutter = *g;
+            }
+            line
         })
         .collect();
 

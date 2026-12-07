@@ -54,6 +54,14 @@ pub enum Job {
         query: Query,
         ctx: QueryContext,
     },
+    /// A plugin's request passed through to the language server covering `path`; the answer
+    /// goes back to the connection as [`editor_protocol::ServerMessage::LspResponse`].
+    Lsp {
+        id: u64,
+        path: PathBuf,
+        method: String,
+        params: serde_json::Value,
+    },
     /// A request the editor itself made for a view (goto, pickers, hover); the answer goes to
     /// [`crate::WorkspaceServer::finish_view_query`].
     View {
@@ -82,6 +90,11 @@ impl std::fmt::Debug for Job {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Query { id, query, .. } => write!(f, "Query #{id} {query:?}"),
+            Self::Lsp {
+                id, path, method, ..
+            } => {
+                write!(f, "Lsp #{id} {method} {}", path.display())
+            }
             Self::View {
                 view,
                 token,
@@ -134,6 +147,66 @@ pub trait LiveSource: Send + Sync {
     fn hover(&self, path: &Path, line: u32, col: u32) -> Option<Result<Vec<String>>>;
     fn workspace_symbols(&self, query: &str) -> Option<Result<Vec<LiveSymbol>>>;
     fn status(&self) -> Vec<LspStatusReport>;
+}
+
+/// Language servers as the live source.
+struct LspLive(Arc<editor_lsp::LspManager>);
+
+fn live_location(l: editor_lsp::Location) -> LiveLocation {
+    LiveLocation {
+        path: l.path,
+        line: l.start.row,
+        col: l.start.column,
+        end_line: l.end.row,
+        end_col: l.end.column,
+    }
+}
+
+fn live_symbol(s: editor_lsp::Symbol) -> LiveSymbol {
+    LiveSymbol {
+        name: s.name,
+        kind: s.kind,
+        location: live_location(s.location),
+    }
+}
+
+impl LiveSource for LspLive {
+    fn locations(
+        &self,
+        kind: NavKind,
+        path: &Path,
+        line: u32,
+        col: u32,
+    ) -> Option<Result<Vec<LiveLocation>>> {
+        let method = match kind {
+            NavKind::Definition => "textDocument/definition",
+            NavKind::TypeDefinition => "textDocument/typeDefinition",
+            NavKind::Implementation => "textDocument/implementation",
+            NavKind::References => "textDocument/references",
+        };
+        let r = self
+            .0
+            .locations(method, path, rope::Point::new(line, col))?;
+        Some(r.map(|ls| ls.into_iter().map(live_location).collect()))
+    }
+
+    fn document_symbols(&self, path: &Path) -> Option<Result<Vec<LiveSymbol>>> {
+        let r = self.0.document_symbols(path)?;
+        Some(r.map(|ss| ss.into_iter().map(live_symbol).collect()))
+    }
+
+    fn hover(&self, path: &Path, line: u32, col: u32) -> Option<Result<Vec<String>>> {
+        self.0.hover(path, rope::Point::new(line, col))
+    }
+
+    fn workspace_symbols(&self, query: &str) -> Option<Result<Vec<LiveSymbol>>> {
+        let r = self.0.workspace_symbols(query)?;
+        Some(r.map(|ss| ss.into_iter().map(live_symbol).collect()))
+    }
+
+    fn status(&self) -> Vec<LspStatusReport> {
+        self.0.status()
+    }
 }
 
 /// Receives events for subscribed clients.
@@ -263,6 +336,7 @@ pub struct Services {
     index_settled: (Mutex<bool>, std::sync::Condvar),
     cache_base: Option<PathBuf>,
     live: RwLock<Option<Arc<dyn LiveSource>>>,
+    lsp: RwLock<Option<Arc<editor_lsp::LspManager>>>,
     pub messages: Arc<MessageLog>,
     overlay_cache: Mutex<FxHashMap<DocumentId, (clock::Global, Arc<OverlayFile>)>>,
 }
@@ -279,6 +353,7 @@ impl Services {
             index_settled: (Mutex::new(false), std::sync::Condvar::new()),
             cache_base: None,
             live: RwLock::new(None),
+            lsp: RwLock::new(None),
             messages: Arc::new(MessageLog::new(2000)),
             overlay_cache: Mutex::new(FxHashMap::default()),
         }
@@ -371,6 +446,53 @@ impl Services {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        let lsp = self
+            .lsp
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(lsp) = lsp {
+            lsp.shutdown();
+        }
+    }
+
+    /// Uses `lsp` for live answers, and as the target of [`Self::sync_lsp`].
+    pub fn set_lsp(&self, lsp: Arc<editor_lsp::LspManager>) {
+        self.set_live(Arc::new(LspLive(Arc::clone(&lsp))));
+        *self
+            .lsp
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lsp);
+    }
+
+    fn lsp(&self) -> Option<Arc<editor_lsp::LspManager>> {
+        self.lsp
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Hands the server's document changes to the language servers. Call it under the server
+    /// lock after each change: it only sends on channels.
+    pub fn sync_lsp(&self, server: &mut crate::WorkspaceServer) {
+        let events = server.take_lsp_sync();
+        if !events.is_empty()
+            && let Some(lsp) = self.lsp()
+        {
+            lsp.sync(events);
+        }
+    }
+
+    /// A plugin's request, passed through as is (positions in the server's encoding).
+    pub fn lsp_raw(
+        &self,
+        path: &Path,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let lsp = self.lsp().context("no language servers are enabled")?;
+        lsp.raw_request(path, method, params)
+            .with_context(|| format!("no language server covers {}", path.display()))?
     }
 
     pub fn set_live(&self, live: Arc<dyn LiveSource>) {
