@@ -190,7 +190,7 @@ pub struct ExternalSectionConfig {
     /// server starts: with it off, the server never starts a watcher.
     pub watch: bool,
     /// How long to wait after a file event for more before reading the file, at most
-    /// [`MAX_WATCH_BATCH_DELAY_MS`]. Read once, when the server starts.
+    /// `MAX_WATCH_BATCH_DELAY_MS`. Read once, when the server starts.
     pub debounce_ms: u16,
 }
 

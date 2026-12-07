@@ -1909,7 +1909,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn file_created_after_opening_under_a_symlink_is_found_by_the_watcher() {
         let dir = tempfile::tempdir().unwrap();
