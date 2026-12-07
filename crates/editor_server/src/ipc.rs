@@ -515,6 +515,7 @@ impl UnixSocketServer {
             services.expect_index();
         }
         server.set_message_log(Arc::clone(&services.messages));
+        server.set_workspace_root(services.root().map(Path::to_path_buf));
         let socket_path = socket_path.as_ref().to_path_buf();
         if let Some(parent) = socket_path.parent()
             && !parent.as_os_str().is_empty()
@@ -579,6 +580,7 @@ impl UnixSocketServer {
             thread::spawn(move || run_syntax_worker(&server, &peers, &syntax_rx));
         }
         let watcher = WatcherStopGuard(self.start_fs_watcher(&syntax_tx));
+        self.start_indicator_poller();
         let mut handles = Vec::new();
         for stream_res in self.listener.incoming() {
             if self.shutdown.load(Ordering::Acquire) {
@@ -654,7 +656,7 @@ impl UnixSocketServer {
             enabled: true,
             exclude: cfg.exclude,
             threads: usize::from(cfg.threads),
-            cache_base: None,
+            cache_base: self.services.cache_base().map(Path::to_path_buf),
         };
         let services = Arc::clone(&self.services);
         let spawned = thread::Builder::new()
@@ -662,6 +664,45 @@ impl UnixSocketServer {
             .spawn(move || services.start_index(&settings));
         if let Err(e) = spawned {
             log::error!("cannot start the index: {e}");
+        }
+    }
+
+    /// Keeps the statusline indicators (index progress, language servers) current: every
+    /// 250 ms while something is busy, every 2 s otherwise. It takes the server lock only when
+    /// an indicator changed, and does nothing at all with the index and LSP off.
+    fn start_indicator_poller(&self) {
+        let enabled = self.server.lock().is_ok_and(|srv| {
+            (srv.config().index.enabled && self.services.root().is_some())
+                || srv.config().lsp.enabled
+        });
+        if !enabled {
+            return;
+        }
+        let server = Arc::clone(&self.server);
+        let peers = Arc::clone(&self.peers);
+        let services = Arc::clone(&self.services);
+        let shutdown = Arc::clone(&self.shutdown);
+        let spawned = thread::Builder::new()
+            .name("pb-indicators".into())
+            .spawn(move || {
+                let mut last = Vec::new();
+                while !shutdown.load(Ordering::Acquire) {
+                    let indicators = services.indicators();
+                    let busy = indicators
+                        .iter()
+                        .any(|i| i.level == editor_protocol::IndicatorLevel::Busy);
+                    if indicators != last {
+                        last.clone_from(&indicators);
+                        if let Ok(mut srv) = server.lock() {
+                            let updates = srv.set_indicators(indicators);
+                            deliver(&peers, &updates, &[]);
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(if busy { 250 } else { 2000 }));
+                }
+            });
+        if let Err(e) = spawned {
+            log::error!("cannot start the indicator poller: {e}");
         }
     }
 

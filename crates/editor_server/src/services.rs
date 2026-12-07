@@ -12,8 +12,8 @@ use editor_index::{
 };
 use editor_protocol::{
     CaptureStatusReport, DepRecord, DepsDirection, DocumentId, EditorMessage, Event,
-    IndexStatusReport, LspStatusReport, MessageLevel, NameMatch, Query, QueryHit, QueryReply,
-    QueryTarget, ResultSource, StatusReport,
+    IndexStatusReport, IndicatorLevel, LspStatusReport, MessageLevel, NameMatch, Query, QueryHit,
+    QueryReply, QueryTarget, ResultSource, StatusIndicator, StatusReport,
 };
 use rope::Rope;
 use rustc_hash::FxHashMap;
@@ -259,6 +259,9 @@ pub struct Services {
     index_owner: Mutex<Option<Index>>,
     index_error: Mutex<Option<String>>,
     index_enabled: bool,
+    /// Set (and notified) once `start_index` has finished, opened or failed.
+    index_settled: (Mutex<bool>, std::sync::Condvar),
+    cache_base: Option<PathBuf>,
     live: RwLock<Option<Arc<dyn LiveSource>>>,
     pub messages: Arc<MessageLog>,
     overlay_cache: Mutex<FxHashMap<DocumentId, (clock::Global, Arc<OverlayFile>)>>,
@@ -273,6 +276,8 @@ impl Services {
             index_owner: Mutex::new(None),
             index_error: Mutex::new(None),
             index_enabled: false,
+            index_settled: (Mutex::new(false), std::sync::Condvar::new()),
+            cache_base: None,
             live: RwLock::new(None),
             messages: Arc::new(MessageLog::new(2000)),
             overlay_cache: Mutex::new(FxHashMap::default()),
@@ -281,6 +286,15 @@ impl Services {
 
     pub fn root(&self) -> Option<&Path> {
         self.root.as_deref()
+    }
+
+    /// Keeps index directories under `base` instead of `$XDG_CACHE_HOME/pilobolus`.
+    pub fn set_cache_base(&mut self, base: PathBuf) {
+        self.cache_base = Some(base);
+    }
+
+    pub fn cache_base(&self) -> Option<&Path> {
+        self.cache_base.as_deref()
     }
 
     /// Marks the index as enabled so queries wait for it rather than report it off.
@@ -326,6 +340,11 @@ impl Services {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(text);
             }
         }
+        let (lock, cvar) = &self.index_settled;
+        *lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        cvar.notify_all();
     }
 
     /// Uses an already open index (harnesses, tests).
@@ -385,6 +404,22 @@ impl Services {
     fn need_index(&self) -> Result<IndexHandle> {
         if let Some(i) = self.index() {
             return Ok(i);
+        }
+        if self.index_enabled {
+            // Opening reads only the previous run's state, so this wait is short; it runs
+            // on a query thread, never the input path.
+            let (lock, cvar) = &self.index_settled;
+            let guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = cvar
+                .wait_timeout_while(guard, std::time::Duration::from_secs(5), |settled| {
+                    !*settled
+                })
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(i) = self.index() {
+                return Ok(i);
+            }
         }
         if let Some(e) = self
             .index_error
@@ -915,6 +950,46 @@ impl Services {
             }
         }
         index.record_edges(edges, replace);
+    }
+
+    /// Statusline indicators: index progress while it works or after it failed, and each
+    /// language server that is starting or has failed (running ones stay quiet).
+    pub fn indicators(&self) -> Vec<StatusIndicator> {
+        let mut out = Vec::new();
+        let status = self.status(&QueryContext::default());
+        if let Some(idx) = &status.index {
+            match idx.state.as_str() {
+                "idle" => {}
+                "failed" => out.push(StatusIndicator {
+                    text: "index".to_owned(),
+                    level: IndicatorLevel::Error,
+                }),
+                state => {
+                    let text = if idx.total > 0 {
+                        format!("index {}%", idx.done * 100 / idx.total.max(1))
+                    } else {
+                        format!("index {state}")
+                    };
+                    out.push(StatusIndicator {
+                        text,
+                        level: IndicatorLevel::Busy,
+                    });
+                }
+            }
+        }
+        for lsp in &status.lsp {
+            let level = match lsp.state.as_str() {
+                "running" | "stopped" => continue,
+                "failed" => IndicatorLevel::Error,
+                _ => IndicatorLevel::Busy,
+            };
+            let name = lsp.command.rsplit('/').next().unwrap_or(&lsp.command);
+            out.push(StatusIndicator {
+                text: name.to_owned(),
+                level,
+            });
+        }
+        out
     }
 
     pub fn status(&self, ctx: &QueryContext) -> StatusReport {
