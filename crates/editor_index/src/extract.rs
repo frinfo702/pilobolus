@@ -58,17 +58,18 @@ pub struct FileData {
     pub lang: Option<String>,
     pub module: Option<String>,
     pub tags: Extracted,
-    /// `(module as written, lookup key, resolved target)` per import, with its line.
+    /// `(module as written, lookup key, relative stem)` per import, with its line. The stem
+    /// (see [`relative_stem`]) is set for imports that name a file next to the importer.
     pub imports: Vec<(String, String, Option<String>, u32)>,
     pub trigrams: Vec<Trigram>,
 }
 
-/// Extracts what the index records for `bytes`, the content of `rel` (relative to `root`).
-/// Binary content yields `tier: None` (not indexed).
+/// Extracts what the index records for `bytes`, the content of `rel`. Binary content yields
+/// `tier: None` (not indexed). Depends on nothing but its arguments, so an incremental update
+/// and a full rebuild record the same thing.
 pub fn extract_file(
     registry: &LanguageRegistry,
     limits: Limits,
-    root: &Path,
     rel: &str,
     bytes: &[u8],
 ) -> FileData {
@@ -98,8 +99,7 @@ pub fn extract_file(
                 .iter()
                 .map(|imp| {
                     let key = import_key(lang.name(), &imp.module);
-                    let target =
-                        resolve_relative(root, rel, lang.name(), &imp.module, imp.relative);
+                    let target = relative_stem(rel, lang.name(), &imp.module, imp.relative);
                     (imp.module.clone(), key, target, imp.line)
                 })
                 .collect();
@@ -156,54 +156,54 @@ pub fn import_key(lang: &str, module: &str) -> String {
     }
 }
 
-/// Resolves imports that name a file relative to the importer (Rust `mod x;`, Python
-/// `from .x import y`) by checking which candidate exists.
-fn resolve_relative(
-    root: &Path,
-    rel: &str,
-    lang: &str,
-    module: &str,
-    relative: bool,
-) -> Option<String> {
+/// For an import that names a file next to the importer (Rust `mod x;`, Python
+/// `from .x import y`), the path of that module without extension (`src/geo/x`); it is matched
+/// against [`module_stem`] of the indexed files when the import is resolved.
+pub fn relative_stem(rel: &str, lang: &str, module: &str, relative: bool) -> Option<String> {
     let dir = Path::new(rel).parent().unwrap_or(Path::new(""));
-    let exists = |cand: &Path| root.join(cand).is_file();
-    let to_rel = |p: std::path::PathBuf| p.to_str().map(|s| s.replace('\\', "/"));
+    let join = |base: &Path, tail: &str| -> Option<String> {
+        let mut out = base.to_str()?.to_owned();
+        for part in tail.split(['.', '/']).filter(|p| !p.is_empty()) {
+            if !out.is_empty() {
+                out.push('/');
+            }
+            out.push_str(part);
+        }
+        Some(out)
+    };
     match lang {
         "rust" if relative => {
             let stem = Path::new(rel).file_stem()?.to_str()?;
-            let base = if matches!(stem, "mod" | "lib" | "main") {
-                dir.to_path_buf()
+            if matches!(stem, "mod" | "lib" | "main") {
+                join(dir, module)
             } else {
-                dir.join(stem)
-            };
-            [
-                base.join(format!("{module}.rs")),
-                base.join(module).join("mod.rs"),
-            ]
-            .into_iter()
-            .find(|c| exists(c))
-            .and_then(to_rel)
+                join(&dir.join(stem), module)
+            }
         }
         "python" if module.starts_with('.') => {
             let dots = module.chars().take_while(|&c| c == '.').count();
-            let mut base = dir.to_path_buf();
+            let mut base = dir;
             for _ in 1..dots {
-                base = base.parent()?.to_path_buf();
+                base = base.parent()?;
             }
-            let tail = &module[dots..];
-            if tail.is_empty() {
-                let init = base.join("__init__.py");
-                return exists(&init).then(|| to_rel(init)).flatten();
-            }
-            let sub: std::path::PathBuf = tail.split('.').collect();
-            let joined = base.join(sub);
-            [joined.with_extension("py"), joined.join("__init__.py")]
-                .into_iter()
-                .find(|c| exists(c))
-                .and_then(to_rel)
+            join(base, &module[dots..]).filter(|s| !s.is_empty())
         }
         _ => None,
     }
+}
+
+/// `rel` without its extension, and without a package entry file name (`src/geo/mod.rs`,
+/// `src/geo.rs` -> `src/geo`; `pkg/__init__.py` -> `pkg`).
+pub fn module_stem(rel: &str) -> String {
+    let no_ext = match rel.rsplit_once('.') {
+        Some((head, ext)) if !ext.contains('/') => head,
+        _ => rel,
+    };
+    ["/mod", "/__init__", "/init"]
+        .iter()
+        .find_map(|suffix| no_ext.strip_suffix(suffix))
+        .unwrap_or(no_ext)
+        .to_owned()
 }
 
 #[cfg(test)]
@@ -228,39 +228,29 @@ mod tests {
     }
 
     #[test]
-    fn relative_imports_resolve_to_existing_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        for p in [
-            "src/lib.rs",
-            "src/geo.rs",
-            "src/geo/shape.rs",
-            "pkg/a.py",
-            "pkg/b.py",
-        ] {
-            std::fs::create_dir_all(root.join(p).parent().unwrap()).unwrap();
-            std::fs::write(root.join(p), "").unwrap();
-        }
+    fn relative_imports_name_a_module_stem() {
         let reg = LanguageRegistry::builtin();
         let lib = extract_file(
             &reg,
             Limits::default(),
-            root,
             "src/lib.rs",
             b"mod geo;\nuse crate::geo::shape::Circle;\n",
         );
-        assert_eq!(lib.imports[0].2.as_deref(), Some("src/geo.rs"));
+        assert_eq!(lib.imports[0].2.as_deref(), Some("src/geo"));
         assert_eq!(lib.imports[1].1, "geo.shape.Circle");
-        let geo = extract_file(&reg, Limits::default(), root, "src/geo.rs", b"mod shape;\n");
-        assert_eq!(geo.imports[0].2.as_deref(), Some("src/geo/shape.rs"));
+        let geo = extract_file(&reg, Limits::default(), "src/geo.rs", b"mod shape;\n");
+        assert_eq!(geo.imports[0].2.as_deref(), Some("src/geo/shape"));
         let a = extract_file(
             &reg,
             Limits::default(),
-            root,
             "pkg/a.py",
-            b"from .b import thing\n",
+            b"from .b import thing\nfrom .. import up\n",
         );
-        assert_eq!(a.imports[0].2.as_deref(), Some("pkg/b.py"));
+        assert_eq!(a.imports[0].2.as_deref(), Some("pkg/b"));
+        assert_eq!(a.imports[1].2, None, "the workspace root is no module");
+        assert_eq!(module_stem("src/geo/mod.rs"), "src/geo");
+        assert_eq!(module_stem("pkg/__init__.py"), "pkg");
+        assert_eq!(module_stem("src/geo.rs"), "src/geo");
     }
 
     #[test]
@@ -270,18 +260,14 @@ mod tests {
             max_full_bytes: 8,
             max_trigram_bytes: 16,
         };
-        let root = Path::new("/nonexistent");
-        let small = extract_file(&reg, limits, root, "a.rs", b"fn f(){}");
+        let small = extract_file(&reg, limits, "a.rs", b"fn f(){}");
         assert_eq!(small.tier, Some(Tier::Full));
         assert_eq!(small.tags.defs.len(), 1);
-        let mid = extract_file(&reg, limits, root, "a.rs", b"fn g(){} fn h(){}");
+        let mid = extract_file(&reg, limits, "a.rs", b"fn g(){} fn h(){}");
         assert_eq!(mid.tier, None);
-        let mid = extract_file(&reg, limits, root, "a.rs", b"fn gg(){}  ");
+        let mid = extract_file(&reg, limits, "a.rs", b"fn gg(){}  ");
         assert_eq!(mid.tier, Some(Tier::TrigramOnly));
         assert!(mid.tags.defs.is_empty() && !mid.trigrams.is_empty());
-        assert_eq!(
-            extract_file(&reg, limits, root, "a.bin", b"ab\0cd").tier,
-            None
-        );
+        assert_eq!(extract_file(&reg, limits, "a.bin", b"ab\0cd").tier, None);
     }
 }

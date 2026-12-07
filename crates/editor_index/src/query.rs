@@ -4,7 +4,7 @@
 //! Every query runs on the calling thread against pooled read connections and the shared
 //! trigram store; none of them waits for the writer.
 
-use crate::extract::{FileData, dotted_path, extract_file};
+use crate::extract::{FileData, dotted_path, extract_file, module_stem};
 use crate::index::IndexHandle;
 use crate::lang::{Span, SymbolKind, TagRole};
 use crate::names::{MatchMode, NameHit, fuzzy_score};
@@ -136,13 +136,7 @@ pub struct Dep {
 impl IndexHandle {
     fn overlay_data<'a>(&self, rel: &str, file: &'a OverlayFile) -> &'a FileData {
         file.data.get_or_init(|| {
-            extract_file(
-                &self.shared.registry,
-                self.shared.limits,
-                &self.shared.root,
-                rel,
-                &file.bytes,
-            )
+            extract_file(&self.shared.registry, self.shared.limits, rel, &file.bytes)
         })
     }
 
@@ -565,7 +559,7 @@ impl IndexHandle {
                     let parts: Vec<&str> = dotted.split('.').collect();
                     let keys: Vec<String> =
                         (0..parts.len()).map(|i| parts[i..].join(".")).collect();
-                    for row in r.importers(&keys, rel)? {
+                    for row in r.importers(&keys, &module_stem(rel))? {
                         if overlay.contains_key(&row.path) {
                             continue;
                         }
@@ -674,11 +668,19 @@ fn match_name(
     }
 }
 
-/// Files an import resolves to: its recorded target, else files whose dotted path ends with
-/// the longest prefix of its key that names a file.
+/// Files an import resolves to: for a relative import, the files whose module stem is the one
+/// recorded; else files whose dotted path ends with the longest prefix of its key that names a
+/// file.
 fn resolve_import(r: &dyn SymbolReader, row: &ImportRow) -> Result<Vec<String>> {
-    if let Some(t) = &row.target {
-        return Ok(vec![t.clone()]);
+    if let Some(stem) = &row.target {
+        let last = stem.rsplit('/').next().unwrap_or(stem);
+        let mut found: Vec<String> = r
+            .files_with_module(last)?
+            .into_iter()
+            .filter(|p| module_stem(p) == *stem && *p != row.path)
+            .collect();
+        found.sort();
+        return Ok(found);
     }
     let parts: Vec<&str> = row.key.split('.').filter(|p| !p.is_empty()).collect();
     for len in (1..=parts.len()).rev() {

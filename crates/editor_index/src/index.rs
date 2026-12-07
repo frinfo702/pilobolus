@@ -1023,13 +1023,7 @@ fn run_job(shared: &Shared, job: Job) -> JobResult {
     {
         return JobResult::Touch(job.rel, mtime_ns);
     }
-    let data = extract_file(
-        &shared.registry,
-        shared.limits,
-        &shared.root,
-        &job.rel,
-        &bytes,
-    );
+    let data = extract_file(&shared.registry, shared.limits, &job.rel, &bytes);
     if data.tier.is_none() {
         return if job.known.is_some() {
             JobResult::Remove(job.rel)
