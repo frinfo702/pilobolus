@@ -392,6 +392,15 @@ impl WorkspaceServer {
         std::mem::take(&mut self.watch_changes)
     }
 
+    /// Returns the files of the open documents directly inside `dir`.
+    pub fn document_paths_in(&self, dir: &Path) -> Vec<PathBuf> {
+        self.path_index
+            .keys()
+            .filter(|p| p.parent() == Some(dir))
+            .cloned()
+            .collect()
+    }
+
     /// Maps a path the file watcher reported to the open document bound to it, if any.
     pub fn disk_watch_target(&self, path: &Path) -> Option<DiskWatchTarget> {
         let doc_id = match self.path_index.get(path) {

@@ -1,12 +1,13 @@
 //! Unix domain socket listener hosting a [`WorkspaceServer`].
 
-use crate::server::{HandleOutcome, WorkspaceServer};
+use crate::server::{DiskWatchTarget, HandleOutcome, WatchChange, WorkspaceServer, read_disk_text};
 use anyhow::{Context, Result};
 use editor_core::ParseJob;
 use editor_protocol::{
     ClientMessage, DocumentId, ServerMessage, StreamEndpoint, ViewId, read_frame, write_frame,
 };
-use rustc_hash::FxHashMap;
+use notify::Watcher as _;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::io::BufWriter;
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -27,6 +28,27 @@ struct PeerRegistry {
 
 /// A reparse handed out by [`WorkspaceServer::take_syntax_jobs`], queued for the syntax worker.
 type SyntaxJob = (DocumentId, ParseJob);
+
+/// Input of the file watcher thread: the server's directory changes and the OS's file events.
+enum WatchMsg {
+    Change(WatchChange),
+    Event(notify::Result<notify::Event>),
+    Stop,
+}
+
+/// Stops the file watcher when the accept loop ends, however it ends.
+struct WatcherStopGuard(Option<mpsc::Sender<WatchMsg>>);
+
+impl Drop for WatcherStopGuard {
+    fn drop(&mut self) {
+        if let Some(watch_tx) = &self.0 {
+            let _ = watch_tx.send(WatchMsg::Stop);
+        }
+    }
+}
+
+/// Longest a burst of file events can hold back ingesting, however long it keeps going.
+const MAX_WATCH_BATCH_DELAY: Duration = Duration::from_millis(250);
 
 /// Queues `broadcasts` and `globals` on the peers' channels.
 ///
@@ -63,10 +85,15 @@ fn deliver(
 /// sent, with the time the server took, and `conn=N -> ...` for each reply. `debug` gives the
 /// one-line summaries, `trace` adds the full messages. Logging happens after the server lock
 /// is released, so a log sink that blocks (a paused terminal) stalls this connection alone.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a connection passes its own handles along with the server's shared ones"
+)]
 fn process_message(
     server: &Mutex<WorkspaceServer>,
     peers: &Mutex<PeerRegistry>,
     syntax_jobs: &mpsc::Sender<SyntaxJob>,
+    watch: Option<&mpsc::Sender<WatchMsg>>,
     conn: u64,
     msg: ClientMessage,
     tx: &mpsc::Sender<ServerMessage>,
@@ -100,14 +127,8 @@ fn process_message(
             }
         }
         deliver(peers, &outcome.broadcasts, &outcome.global_broadcasts);
-        let mut lost_jobs = 0;
-        for job in srv.take_syntax_jobs() {
-            // Only fails once the worker has exited; highlights then stay stale.
-            if let Err(mpsc::SendError((doc_id, job))) = syntax_jobs.send(job) {
-                srv.cancel_syntax_job(doc_id, job);
-                lost_jobs += 1;
-            }
-        }
+        let lost_jobs = queue_syntax_jobs(&mut srv, syntax_jobs);
+        forward_watch_changes(&mut srv, watch);
         (outcome, took, lost_jobs)
     };
     if lost_jobs > 0 {
@@ -132,6 +153,145 @@ fn process_message(
     }
 
     Ok(outcome)
+}
+
+/// Hands the server's stale syntax trees to the syntax worker and returns how many it lost.
+fn queue_syntax_jobs(srv: &mut WorkspaceServer, syntax_jobs: &mpsc::Sender<SyntaxJob>) -> usize {
+    let mut lost_jobs = 0;
+    for job in srv.take_syntax_jobs() {
+        // Only fails once the worker has exited; highlights then stay stale.
+        if let Err(mpsc::SendError((doc_id, job))) = syntax_jobs.send(job) {
+            srv.cancel_syntax_job(doc_id, job);
+            lost_jobs += 1;
+        }
+    }
+    lost_jobs
+}
+
+/// Passes the directories to start or stop watching on to the watcher, if one runs.
+fn forward_watch_changes(srv: &mut WorkspaceServer, watch: Option<&mpsc::Sender<WatchMsg>>) {
+    let changes = srv.take_watch_changes();
+    if let Some(watch) = watch {
+        for change in changes {
+            let _ = watch.send(WatchMsg::Change(change));
+        }
+    }
+}
+
+/// Watches the directories of open files and merges what other programs write into them.
+///
+/// The thread owns the OS watcher. File events are batched until `debounce` passes without a
+/// new one (but no longer than [`MAX_WATCH_BATCH_DELAY`]), since an editor or an agent often
+/// writes a file in several steps. Each changed file is read off the server lock, then merged
+/// under it and its diffs delivered like any other edit.
+fn run_fs_watcher(
+    server: &Mutex<WorkspaceServer>,
+    peers: &Mutex<PeerRegistry>,
+    syntax_jobs: &mpsc::Sender<SyntaxJob>,
+    events_tx: mpsc::Sender<WatchMsg>,
+    rx: &mpsc::Receiver<WatchMsg>,
+    debounce: Duration,
+) {
+    let mut watcher = match notify::recommended_watcher(move |event| {
+        let _ = events_tx.send(WatchMsg::Event(event));
+    }) {
+        Ok(w) => w,
+        Err(e) => {
+            log::error!("file watcher unavailable, outside writes will not be merged: {e}");
+            return;
+        }
+    };
+
+    let mut pending: FxHashSet<std::path::PathBuf> = FxHashSet::default();
+    let mut batch_started = Instant::now();
+    loop {
+        let msg = if pending.is_empty() {
+            rx.recv().ok()
+        } else {
+            let budget = MAX_WATCH_BATCH_DELAY.saturating_sub(batch_started.elapsed());
+            match rx.recv_timeout(debounce.min(budget)) {
+                Ok(msg) => Some(msg),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    ingest_changed_files(server, peers, syntax_jobs, pending.drain());
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => None,
+            }
+        };
+        match msg {
+            None | Some(WatchMsg::Stop) => return,
+            Some(WatchMsg::Change(WatchChange::Watch(dir))) => {
+                log::debug!("watch {}", dir.display());
+                if let Err(e) = watcher.watch(&dir, notify::RecursiveMode::NonRecursive) {
+                    log::warn!("cannot watch {}: {e}", dir.display());
+                    continue;
+                }
+                // A write between opening a file and this watch taking effect raised no
+                // event, so look at the directory's open files once more now.
+                let Ok(srv) = server.lock() else {
+                    return;
+                };
+                if pending.is_empty() {
+                    batch_started = Instant::now();
+                }
+                pending.extend(srv.document_paths_in(&dir));
+            }
+            Some(WatchMsg::Change(WatchChange::Unwatch(dir))) => {
+                let _ = watcher.unwatch(&dir);
+            }
+            Some(WatchMsg::Event(Ok(event))) => {
+                log::trace!("watch <- {:?} {:?}", event.kind, event.paths);
+                if matches!(event.kind, notify::EventKind::Access(_)) {
+                    continue;
+                }
+                if pending.is_empty() {
+                    batch_started = Instant::now();
+                }
+                pending.extend(event.paths);
+            }
+            Some(WatchMsg::Event(Err(e))) => log::warn!("file watcher error: {e}"),
+        }
+    }
+}
+
+/// Merges the current content of each changed path that belongs to an open document.
+fn ingest_changed_files(
+    server: &Mutex<WorkspaceServer>,
+    peers: &Mutex<PeerRegistry>,
+    syntax_jobs: &mpsc::Sender<SyntaxJob>,
+    paths: impl Iterator<Item = std::path::PathBuf>,
+) {
+    let targets: Vec<(std::path::PathBuf, DiskWatchTarget)> = {
+        let Ok(srv) = server.lock() else {
+            return;
+        };
+        paths
+            .filter_map(|p| srv.disk_watch_target(&p).map(|t| (p, t)))
+            .collect()
+    };
+    for (path, target) in targets {
+        // Gone or unreadable: keep the buffer as it is.
+        let Some(text) = read_disk_text(&path) else {
+            continue;
+        };
+        let Ok(mut srv) = server.lock() else {
+            return;
+        };
+        let updates: Vec<(ViewId, ServerMessage)> = srv
+            .ingest_disk_change(target, &text)
+            .into_iter()
+            .map(|diff| (diff.view_id, ServerMessage::ViewUpdate(Box::new(diff))))
+            .collect();
+        if updates.is_empty() {
+            continue;
+        }
+        log::debug!("watch -> merged {}", path.display());
+        for (vid, msg) in &updates {
+            log::debug!("broadcast {vid} -> {msg}");
+        }
+        deliver(peers, &updates, &[]);
+        queue_syntax_jobs(&mut srv, syntax_jobs);
+    }
 }
 
 /// Parses stale documents one job at a time, off the server lock, and pushes the refreshed
@@ -243,6 +403,7 @@ impl UnixSocketServer {
             // multi-second parse during shutdown.
             thread::spawn(move || run_syntax_worker(&server, &peers, &syntax_rx));
         }
+        let watcher = WatcherStopGuard(self.start_fs_watcher(&syntax_tx));
         let mut handles = Vec::new();
         for stream_res in self.listener.incoming() {
             if self.shutdown.load(Ordering::Acquire) {
@@ -265,6 +426,7 @@ impl UnixSocketServer {
             let server = Arc::clone(&self.server);
             let peers = Arc::clone(&self.peers);
             let syntax_tx = syntax_tx.clone();
+            let watch_tx = watcher.0.clone();
             let active_streams = Arc::clone(&self.active_streams);
             let shutdown = Arc::clone(&self.shutdown);
             let socket_path = self.socket_path.clone();
@@ -277,6 +439,7 @@ impl UnixSocketServer {
                     server,
                     peers,
                     syntax_tx,
+                    watch_tx,
                     active_streams,
                     shutdown,
                     socket_path,
@@ -295,8 +458,37 @@ impl UnixSocketServer {
             let _ = h.join();
         }
         drop(syntax_tx);
+        drop(watcher);
         log::info!("shut down");
         Ok(())
+    }
+
+    /// Starts the file watcher if `external.watch` is on, and hands it the directories of the
+    /// documents already open.
+    fn start_fs_watcher(
+        &self,
+        syntax_tx: &mpsc::Sender<SyntaxJob>,
+    ) -> Option<mpsc::Sender<WatchMsg>> {
+        let mut srv = self.server.lock().ok()?;
+        let external = srv.config().external;
+        if !external.watch {
+            let _ = srv.take_watch_changes();
+            return None;
+        }
+        let (watch_tx, watch_rx) = mpsc::channel::<WatchMsg>();
+        forward_watch_changes(&mut srv, Some(&watch_tx));
+        drop(srv);
+
+        let server = Arc::clone(&self.server);
+        let peers = Arc::clone(&self.peers);
+        let syntax_tx = syntax_tx.clone();
+        let events_tx = watch_tx.clone();
+        let debounce = Duration::from_millis(u64::from(external.debounce_ms));
+        // Detached like the syntax worker; `run` sends Stop when it returns.
+        thread::spawn(move || {
+            run_fs_watcher(&server, &peers, &syntax_tx, events_tx, &watch_rx, debounce);
+        });
+        Some(watch_tx)
     }
 
     /// Spawns the server on a background thread and returns a handle that cleans up on drop.
@@ -398,6 +590,7 @@ fn handle_client_stream(
     server: Arc<Mutex<WorkspaceServer>>,
     peers: Arc<Mutex<PeerRegistry>>,
     syntax_tx: mpsc::Sender<SyntaxJob>,
+    watch_tx: Option<mpsc::Sender<WatchMsg>>,
     active_streams: Arc<Mutex<Vec<UnixStream>>>,
     shutdown: Arc<AtomicBool>,
     socket_path: PathBuf,
@@ -428,6 +621,7 @@ fn handle_client_stream(
                 &server,
                 &peers,
                 &syntax_tx,
+                watch_tx.as_ref(),
                 conn,
                 msg,
                 &tx,

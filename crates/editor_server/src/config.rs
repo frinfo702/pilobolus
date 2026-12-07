@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
-const CONFIG_CACHE_SCHEMA_VERSION: u32 = 1;
+const CONFIG_CACHE_SCHEMA_VERSION: u32 = 2;
 const LUA_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 const LUA_INSTRUCTION_LIMIT: u64 = 1_000_000;
 
@@ -48,6 +48,10 @@ pub const LUACATS_DEFINITIONS: &str = r##"---@meta pilobolus
 ---@field relative_line_numbers? boolean Show relative line numbers on non-cursor lines (default `false`)
 ---@field statusline? boolean Show bottom statusline (default `true`)
 
+---@class PilobolusExternalConfig
+---@field watch? boolean Watch open files and merge writes from other programs into their buffers, keeping unsaved edits (default `true`; takes effect when the server starts)
+---@field debounce_ms? integer Wait this long after a file event for more before reading the file, in `0..=1000` (default `20`)
+
 ---@class PilobolusThemeConfig
 ---@field syntax_colors? boolean Apply theme syntax colors in the terminal client (default `true`)
 ---@field text? PilobolusStyle
@@ -80,6 +84,7 @@ pub const LUACATS_DEFINITIONS: &str = r##"---@meta pilobolus
 ---@field editor? PilobolusEditorConfig
 ---@field syntax? PilobolusSyntaxConfig
 ---@field ui? PilobolusUiConfig
+---@field external? PilobolusExternalConfig
 ---@field theme? PilobolusThemeConfig
 
 ---@class PilobolusApi
@@ -169,6 +174,26 @@ impl Default for UiSectionConfig {
             line_numbers: true,
             relative_line_numbers: false,
             statusline: true,
+        }
+    }
+}
+
+/// `[external]` configuration section: files changed by other programs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ExternalSectionConfig {
+    /// Watch open files and merge outside writes into their buffers. Read once, when the
+    /// server starts: with it off, the server never starts a watcher.
+    pub watch: bool,
+    /// How long to wait after a file event for more before reading the file.
+    pub debounce_ms: u16,
+}
+
+impl Default for ExternalSectionConfig {
+    fn default() -> Self {
+        Self {
+            watch: true,
+            debounce_ms: 20,
         }
     }
 }
@@ -331,6 +356,7 @@ pub struct EditorConfig {
     pub editor: EditorSectionConfig,
     pub syntax: SyntaxSectionConfig,
     pub ui: UiSectionConfig,
+    pub external: ExternalSectionConfig,
     pub theme: ThemeSectionConfig,
 }
 
@@ -341,6 +367,12 @@ impl EditorConfig {
             bail!(
                 "editor.tab_width must be in 1..=16, got {}",
                 self.editor.tab_width
+            );
+        }
+        if self.external.debounce_ms > 1000 {
+            bail!(
+                "external.debounce_ms must be in 0..=1000, got {}",
+                self.external.debounce_ms
             );
         }
         let _ = self.theme.to_wire_spec()?;
@@ -743,6 +775,17 @@ mod tests {
         assert!(eval_lua_config("while true do end").is_err());
         assert!(eval_lua_config("return { unknown_key = 123 }").is_err());
         assert!(eval_lua_config("return { editor = { tab_width = 99 } }").is_err());
+        assert!(eval_lua_config("return { external = { debounce_ms = 5000 } }").is_err());
+        assert!(eval_lua_config("return { theme = { external_edit = 'red' } }").is_err());
+        let ext =
+            eval_lua_config("return { external = { watch = false, debounce_ms = 50 } }").unwrap();
+        assert_eq!(
+            ext.external,
+            ExternalSectionConfig {
+                watch: false,
+                debounce_ms: 50
+            }
+        );
         assert!(eval_lua_config("return { theme = { keyword = 'not_a_color' } }").is_err());
     }
 
