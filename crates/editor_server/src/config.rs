@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
-const CONFIG_CACHE_SCHEMA_VERSION: u32 = 2;
+const CONFIG_CACHE_SCHEMA_VERSION: u32 = 3;
 const LUA_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 const LUA_INSTRUCTION_LIMIT: u64 = 1_000_000;
 
@@ -56,6 +56,30 @@ pub const LUACATS_DEFINITIONS: &str = r##"---@meta pilobolus
 ---@field watch? boolean Watch open files and merge writes from other programs into their buffers, keeping unsaved edits (default `true`; takes effect when the server starts)
 ---@field debounce_ms? integer Wait this long after a file event for more before reading the file, in `0..=250` (default `20`; takes effect when the server starts)
 
+---@class PilobolusIndexConfig
+---@field enabled? boolean Index the workspace for symbol, reference, grep and dependency queries; `false` means no scanning, no workspace-wide watching and no index writes (default `true`; takes effect when the server starts)
+---@field exclude? string[] Gitignore-style globs left out of the index, on top of `.gitignore` (default `{}`)
+---@field threads? integer Indexing threads; `0` uses logical cores minus one (default `0`)
+
+---@class PilobolusLspServerConfig
+---@field enabled? boolean Start this server for its language (default `true`)
+---@field command? string Executable, looked up on `PATH` (default: the built-in choice for the language, if any)
+---@field args? string[] Arguments (default: the built-in choice's)
+---@field root_markers? string[] Files or directories that mark a project root, nearest first (default `{".git"}` plus the language's usual ones)
+---@field init_options? table Sent as `initializationOptions`
+---@field settings? table Answered to `workspace/configuration` and sent with `workspace/didChangeConfiguration`
+
+---@class PilobolusLspConfig
+---@field enabled? boolean Start language servers (default `true`)
+---@field timeout_ms? integer Request timeout in `100..=60000` (default `2000`)
+---@field max_restarts? integer Restarts after crashes before a server is given up on, in `0..=20` (default `5`)
+---@field servers? table<string, PilobolusLspServerConfig> Per language (`rust`, `lua`, `python`, …); only commands from this file (or the built-in defaults) are ever run
+
+---@class PilobolusCaptureConfig
+---@field enabled? boolean Accept command captures from `pb shell`, `pb run` and host terminals (default `true`)
+---@field max_records? integer Command records kept, oldest evicted first, in `1..=100000` (default `1000`)
+---@field max_bytes? integer Total output bytes kept, oldest evicted first (default `67108864`)
+
 ---@class PilobolusThemeConfig
 ---@field syntax_colors? boolean Apply theme syntax colors in the terminal client (default `true`)
 ---@field text? PilobolusStyle
@@ -89,6 +113,9 @@ pub const LUACATS_DEFINITIONS: &str = r##"---@meta pilobolus
 ---@field syntax? PilobolusSyntaxConfig
 ---@field ui? PilobolusUiConfig
 ---@field external? PilobolusExternalConfig
+---@field index? PilobolusIndexConfig
+---@field lsp? PilobolusLspConfig
+---@field capture? PilobolusCaptureConfig
 ---@field theme? PilobolusThemeConfig
 
 ---@class PilobolusApi
@@ -199,6 +226,195 @@ impl Default for ExternalSectionConfig {
         Self {
             watch: true,
             debounce_ms: 20,
+        }
+    }
+}
+
+/// `[index]` configuration section: the workspace index.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct IndexSectionConfig {
+    /// Read once, when the server starts: with it off, nothing is scanned, watched or written.
+    pub enabled: bool,
+    pub exclude: Vec<String>,
+    /// `0` means logical cores minus one.
+    pub threads: u16,
+}
+
+impl Default for IndexSectionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            exclude: Vec::new(),
+            threads: 0,
+        }
+    }
+}
+
+/// One language server, under `lsp.servers.<language>`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LspServerConfig {
+    pub enabled: bool,
+    pub command: Option<String>,
+    pub args: Option<Vec<String>>,
+    pub root_markers: Option<Vec<String>>,
+    pub init_options: Option<serde_json::Value>,
+    pub settings: Option<serde_json::Value>,
+}
+
+impl Default for LspServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            command: None,
+            args: None,
+            root_markers: None,
+            init_options: None,
+            settings: None,
+        }
+    }
+}
+
+/// `[lsp]` configuration section: language servers.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LspSectionConfig {
+    pub enabled: bool,
+    pub timeout_ms: u32,
+    pub max_restarts: u32,
+    pub servers: std::collections::BTreeMap<String, LspServerConfig>,
+}
+
+impl Default for LspSectionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            timeout_ms: 2000,
+            max_restarts: 5,
+            servers: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+/// A language server to run: the user's settings over the built-in default for the language.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedLspServer {
+    pub language: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub root_markers: Vec<String>,
+    pub init_options: Option<serde_json::Value>,
+    pub settings: Option<serde_json::Value>,
+}
+
+/// Built-in server choices: `(language, command, args, root markers)`.
+const BUILTIN_LSP_SERVERS: &[(&str, &str, &[&str], &[&str])] = &[
+    (
+        "rust",
+        "rust-analyzer",
+        &[],
+        &["Cargo.toml", "rust-project.json"],
+    ),
+    (
+        "lua",
+        "lua-language-server",
+        &[],
+        &[".luarc.json", ".luarc.jsonc", ".stylua.toml"],
+    ),
+    (
+        "python",
+        "pyright-langserver",
+        &["--stdio"],
+        &[
+            "pyproject.toml",
+            "setup.py",
+            "setup.cfg",
+            "requirements.txt",
+            "pyrightconfig.json",
+        ],
+    ),
+];
+
+impl LspSectionConfig {
+    /// The server for `language`, if one is configured or built in and not disabled.
+    pub fn server_for(&self, language: &str) -> Option<ResolvedLspServer> {
+        if !self.enabled {
+            return None;
+        }
+        let user = self.servers.get(language);
+        if user.is_some_and(|u| !u.enabled) {
+            return None;
+        }
+        let builtin = BUILTIN_LSP_SERVERS
+            .iter()
+            .find(|(lang, ..)| *lang == language);
+        let user_command = user.and_then(|u| u.command.clone());
+        let (command, default_args, default_markers): (String, Vec<String>, Vec<String>) =
+            match (user_command, builtin) {
+                (Some(cmd), Some((_, builtin_cmd, args, markers))) => {
+                    // Keep the built-in arguments only when the command is the built-in one.
+                    let args = if cmd == *builtin_cmd {
+                        args.iter().map(|a| (*a).to_owned()).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (cmd, args, markers.iter().map(|m| (*m).to_owned()).collect())
+                }
+                (Some(cmd), None) => (cmd, Vec::new(), Vec::new()),
+                (None, Some((_, cmd, args, markers))) => (
+                    (*cmd).to_owned(),
+                    args.iter().map(|a| (*a).to_owned()).collect(),
+                    markers.iter().map(|m| (*m).to_owned()).collect(),
+                ),
+                (None, None) => return None,
+            };
+        let mut root_markers = user
+            .and_then(|u| u.root_markers.clone())
+            .unwrap_or(default_markers);
+        if !root_markers.iter().any(|m| m == ".git") {
+            root_markers.push(".git".to_owned());
+        }
+        Some(ResolvedLspServer {
+            language: language.to_owned(),
+            command,
+            args: user.and_then(|u| u.args.clone()).unwrap_or(default_args),
+            root_markers,
+            init_options: user
+                .and_then(|u| u.init_options.clone())
+                .filter(|v| !is_empty_json(v)),
+            settings: user
+                .and_then(|u| u.settings.clone())
+                .filter(|v| !is_empty_json(v)),
+        })
+    }
+}
+
+/// Lua's `{}` arrives as an empty array or object; either means "nothing".
+fn is_empty_json(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => true,
+        serde_json::Value::Array(a) => a.is_empty(),
+        serde_json::Value::Object(o) => o.is_empty(),
+        _ => false,
+    }
+}
+
+/// `[capture]` configuration section: shell command records.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CaptureSectionConfig {
+    pub enabled: bool,
+    pub max_records: u32,
+    pub max_bytes: u64,
+}
+
+impl Default for CaptureSectionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_records: 1000,
+            max_bytes: 64 << 20,
         }
     }
 }
@@ -362,6 +578,9 @@ pub struct EditorConfig {
     pub syntax: SyntaxSectionConfig,
     pub ui: UiSectionConfig,
     pub external: ExternalSectionConfig,
+    pub index: IndexSectionConfig,
+    pub lsp: LspSectionConfig,
+    pub capture: CaptureSectionConfig,
     pub theme: ThemeSectionConfig,
 }
 
@@ -379,6 +598,44 @@ impl EditorConfig {
                 "external.debounce_ms must be in 0..={MAX_WATCH_BATCH_DELAY_MS}, got {}",
                 self.external.debounce_ms
             );
+        }
+        if !(100..=60_000).contains(&self.lsp.timeout_ms) {
+            bail!(
+                "lsp.timeout_ms must be in 100..=60000, got {}",
+                self.lsp.timeout_ms
+            );
+        }
+        if self.lsp.max_restarts > 20 {
+            bail!(
+                "lsp.max_restarts must be in 0..=20, got {}",
+                self.lsp.max_restarts
+            );
+        }
+        for (lang, server) in &self.lsp.servers {
+            if server
+                .command
+                .as_deref()
+                .is_some_and(|c| c.trim().is_empty())
+            {
+                bail!("lsp.servers.{lang}.command must not be empty");
+            }
+        }
+        if !(1..=100_000).contains(&self.capture.max_records) {
+            bail!(
+                "capture.max_records must be in 1..=100000, got {}",
+                self.capture.max_records
+            );
+        }
+        if self.capture.max_bytes < 4096 {
+            bail!(
+                "capture.max_bytes must be at least 4096, got {}",
+                self.capture.max_bytes
+            );
+        }
+        for pattern in &self.index.exclude {
+            if pattern.trim().is_empty() {
+                bail!("index.exclude patterns must not be empty");
+            }
         }
         let _ = self.theme.to_wire_spec()?;
         Ok(())
@@ -793,6 +1050,54 @@ mod tests {
             }
         );
         assert!(eval_lua_config("return { theme = { keyword = 'not_a_color' } }").is_err());
+    }
+
+    #[test]
+    fn index_lsp_and_capture_sections() {
+        let cfg = eval_lua_config(
+            r#"
+            return {
+                index = { enabled = false, exclude = { "vendor/", "*.min.js" }, threads = 2 },
+                lsp = {
+                    timeout_ms = 500,
+                    servers = {
+                        rust = { command = "ra-wrapper", args = { "--log" } },
+                        lua = { enabled = false },
+                        zig = { command = "zls", root_markers = { "build.zig" }, init_options = { a = 1 } },
+                    },
+                },
+                capture = { max_records = 10 },
+            }
+            "#,
+        )
+        .unwrap();
+        assert!(!cfg.index.enabled);
+        assert_eq!(cfg.index.exclude, vec!["vendor/", "*.min.js"]);
+        let rust = cfg.lsp.server_for("rust").unwrap();
+        assert_eq!(
+            (rust.command.as_str(), rust.args.clone()),
+            ("ra-wrapper", vec!["--log".to_owned()])
+        );
+        assert!(rust.root_markers.contains(&"Cargo.toml".to_owned()));
+        assert!(cfg.lsp.server_for("lua").is_none());
+        let py = cfg.lsp.server_for("python").unwrap();
+        assert_eq!(
+            (py.command.as_str(), py.args.clone()),
+            ("pyright-langserver", vec!["--stdio".to_owned()])
+        );
+        let zig = cfg.lsp.server_for("zig").unwrap();
+        assert_eq!(zig.root_markers, vec!["build.zig", ".git"]);
+        assert_eq!(zig.init_options, Some(serde_json::json!({ "a": 1 })));
+        assert!(cfg.lsp.server_for("cobol").is_none());
+        assert_eq!(cfg.capture.max_records, 10);
+        let off = eval_lua_config("return { lsp = { enabled = false } }").unwrap();
+        assert!(off.lsp.server_for("rust").is_none());
+        assert!(eval_lua_config("return { lsp = { timeout_ms = 5 } }").is_err());
+        assert!(
+            eval_lua_config("return { lsp = { servers = { rust = { cmd = 'x' } } } }").is_err()
+        );
+        assert!(eval_lua_config("return { capture = { max_records = 0 } }").is_err());
+        assert!(eval_lua_config("return { index = { exclude = { '' } } }").is_err());
     }
 
     #[test]
