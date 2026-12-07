@@ -15,6 +15,31 @@ pub enum Actor {
     External,
 }
 
+/// Supported modal keybinding dialects.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum DialectKind {
+    #[default]
+    Helix,
+    Vim,
+}
+
+/// Target mode for Vim-style word motions (`w`, `W`, `e`, `E`, `b`, `B`, `ge`, `gE`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum VimWordTarget {
+    NextStart,
+    NextEnd,
+    PrevStart,
+    PrevEnd,
+}
+
+/// Operator context modifying Vim `w`/`W` boundary rules (`dw` vs `cw`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum VimMotionOp {
+    Delete,
+    Change,
+    Yank,
+}
+
 /// Directional orientation for motions, searches, and pastes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Direction {
@@ -162,6 +187,34 @@ pub enum SelectionTransform {
         count: u32,
     },
     SplitSelectionOnNewlines,
+    MoveGraphemeOnLine {
+        dir: Direction,
+        count: u32,
+        behavior: MoveBehavior,
+        clamp_before_eol: bool,
+    },
+    VimWordMotion {
+        motion: VimWordTarget,
+        kind: WordKind,
+        count: u32,
+        op_scope: Option<VimMotionOp>,
+        behavior: MoveBehavior,
+    },
+    SelectLineRange {
+        dir: Direction,
+        count: u32,
+    },
+    EnsureLinewiseSelection,
+    MoveParagraph {
+        dir: Direction,
+        count: u32,
+        behavior: MoveBehavior,
+    },
+    SearchNext {
+        dir: Direction,
+        count: u32,
+        behavior: MoveBehavior,
+    },
 }
 
 /// Edits applied across every range in the active [`crate::selection::SelectionSet`].
@@ -169,6 +222,9 @@ pub enum SelectionTransform {
 pub enum EditCommand {
     InsertText(String),
     InsertNewline,
+    /// Insert-mode Tab: a tab character, or spaces up to the next tab stop when the document
+    /// indents with spaces.
+    InsertTab,
     DeleteBackward {
         count: u32,
     },
@@ -178,8 +234,26 @@ pub enum EditCommand {
     DeleteSelection {
         register: Option<char>,
     },
+    DeleteSelectionLinewise {
+        register: Option<char>,
+    },
+    /// Vim linewise change (`cc`, `cj`, `Vc`): yanks the selected lines linewise and deletes
+    /// them except for the final line break, leaving one empty line to type into.
+    ChangeSelectionLinewise {
+        register: Option<char>,
+    },
     ReplaceWithChar(char),
+    /// Vim `[count]r{ch}`: replaces `count` graphemes starting at each cursor with `ch`, leaving
+    /// the cursor on the last one. A cursor with fewer than `count` graphemes left on its line
+    /// is left untouched.
+    ReplaceCharsAtCursor {
+        ch: char,
+        count: u32,
+    },
     Yank {
+        register: char,
+    },
+    YankLinewise {
         register: char,
     },
     Paste {

@@ -17,6 +17,10 @@ pub trait Dialect: Send + Sync {
     /// Current modal state tracked by the dialect.
     fn mode(&self) -> Mode;
 
+    /// Returns `true` when the dialect is mid-sequence (pending operator, count, register,
+    /// `g`/`m`/`f`/`t`, etc.) so single-key prompts like `:` or `/` must not hijack the key.
+    fn has_pending_input(&self) -> bool;
+
     /// Resets any pending multi-key or count/register state back to idle.
     fn reset(&mut self);
 }

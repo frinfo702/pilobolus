@@ -88,7 +88,7 @@ impl HelixDialect {
                 cmds.push(Command::Edit(EditCommand::DeleteForward { count: 1 }));
             }
             (KeyCode::Tab, _) => {
-                cmds.push(Command::Edit(EditCommand::InsertText("    ".to_owned())));
+                cmds.push(Command::Edit(EditCommand::InsertTab));
             }
             (KeyCode::Left, _) => cmds.push(Command::Select(SelectionTransform::MoveGrapheme {
                 dir: Direction::Backward,
@@ -248,6 +248,7 @@ fn parse_text_object(ch: char) -> Option<TextObject> {
         'b' => Some(TextObject::Syntax(SyntaxNodeKind::Block)),
         't' => Some(TextObject::Syntax(SyntaxNodeKind::Type)),
         'c' => Some(TextObject::Syntax(SyntaxNodeKind::Comment)),
+        's' => Some(TextObject::Syntax(SyntaxNodeKind::Statement)),
         '(' | ')' => Some(TextObject::SurroundingPair('(', ')')),
         '[' | ']' => Some(TextObject::SurroundingPair('[', ']')),
         '{' | '}' => Some(TextObject::SurroundingPair('{', '}')),
@@ -262,6 +263,10 @@ fn parse_text_object(ch: char) -> Option<TextObject> {
 impl Dialect for HelixDialect {
     fn mode(&self) -> Mode {
         self.mode
+    }
+
+    fn has_pending_input(&self) -> bool {
+        self.pending != PendingState::None || self.count.is_some() || self.register.is_some()
     }
 
     fn reset(&mut self) {
@@ -394,6 +399,60 @@ impl Dialect for HelixDialect {
             (KeyCode::End, false, false) => {
                 self.clear_prefixes();
                 cmds.push(Command::Select(SelectionTransform::GotoLineEnd {
+                    behavior,
+                }));
+            }
+            (KeyCode::PageUp, false, false) | (KeyCode::Char('b'), false, true) => {
+                let count = self.take_count().saturating_mul(20);
+                self.register = None;
+                cmds.push(Command::Select(SelectionTransform::MoveLine {
+                    dir: Direction::Backward,
+                    count,
+                    behavior,
+                }));
+            }
+            (KeyCode::PageDown, false, false) | (KeyCode::Char('f'), false, true) => {
+                let count = self.take_count().saturating_mul(20);
+                self.register = None;
+                cmds.push(Command::Select(SelectionTransform::MoveLine {
+                    dir: Direction::Forward,
+                    count,
+                    behavior,
+                }));
+            }
+            (KeyCode::Char('u'), false, true) => {
+                let count = self.take_count().saturating_mul(10);
+                self.register = None;
+                cmds.push(Command::Select(SelectionTransform::MoveLine {
+                    dir: Direction::Backward,
+                    count,
+                    behavior,
+                }));
+            }
+            (KeyCode::Char('d'), false, true) => {
+                let count = self.take_count().saturating_mul(10);
+                self.register = None;
+                cmds.push(Command::Select(SelectionTransform::MoveLine {
+                    dir: Direction::Forward,
+                    count,
+                    behavior,
+                }));
+            }
+            (KeyCode::Char('n'), false, false) => {
+                let count = self.take_count();
+                self.register = None;
+                cmds.push(Command::Select(SelectionTransform::SearchNext {
+                    dir: Direction::Forward,
+                    count,
+                    behavior,
+                }));
+            }
+            (KeyCode::Char('N'), false, false) => {
+                let count = self.take_count();
+                self.register = None;
+                cmds.push(Command::Select(SelectionTransform::SearchNext {
+                    dir: Direction::Backward,
+                    count,
                     behavior,
                 }));
             }

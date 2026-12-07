@@ -70,6 +70,11 @@ serde_json = "1.0"
 similar = "2.7"
 smallvec = { version = "1.13", features = ["union", "const_new"] }
 tempfile = "3.27"
+tree-sitter = "0.25"
+tree-sitter-json = "0.24"
+tree-sitter-lua = "0.4"
+tree-sitter-rust = "0.24"
+tree-sitter-toml-ng = "0.7"
 unicode-segmentation = "1.12"
 utf8parse = "0.2"
 
