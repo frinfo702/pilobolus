@@ -246,6 +246,22 @@ impl E2eHarness {
         Ok(())
     }
 
+    /// Feeds a capture event, as `pb shell` or a host terminal would, and renders the result.
+    pub fn capture(&mut self, ev: editor_protocol::CaptureEvent) -> Result<()> {
+        let own = self.client.view_id();
+        let outcome = self.server.handle_capture(ev);
+        if let Some(ServerMessage::Error { message, .. }) = outcome.direct_replies.first() {
+            anyhow::bail!("{message}");
+        }
+        for (vid, msg) in outcome.broadcasts {
+            if Some(vid) == own {
+                self.conn.endpoint_mut().send(&msg)?;
+            }
+        }
+        self.pump()?;
+        Ok(())
+    }
+
     /// Applies a plugin's edits, as `ApplyEdits` would, and renders them.
     pub fn apply_plugin_edits(&mut self, edits: &[editor_protocol::FileEdits]) -> Result<()> {
         for (_, msg) in self.server.apply_plugin_edits(edits)? {
