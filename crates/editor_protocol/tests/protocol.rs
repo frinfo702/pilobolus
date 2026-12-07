@@ -1,0 +1,134 @@
+use editor_protocol::{
+    ClientMessage, DocumentId, InputEvent, KeyCode, KeyEvent, LinePatchOp, MAX_FRAME_BYTES,
+    MessageReceiver, MessageSender, Mode, Modifiers, PROTOCOL_VERSION, ServerMessage, TextPoint,
+    ViewDiff, ViewId, ViewSelection, ViewportSize, ViewportState, VisibleLine,
+    byte_col_to_visual_pos, grapheme_display_width, memory_transport_pair, read_frame,
+    sanitize_grapheme_for_display, str_display_width, wrap_line, write_frame,
+};
+use std::io::Cursor;
+
+#[test]
+fn display_width_covers_unicode_tabs_and_controls() {
+    assert_eq!(grapheme_display_width("a", 0), 1);
+    assert_eq!(grapheme_display_width("a\u{0301}", 0), 1);
+    assert_eq!(grapheme_display_width("日", 0), 2);
+    assert_eq!(grapheme_display_width("🏳️‍🌈", 0), 2);
+    assert_eq!(grapheme_display_width("👨\u{200D}👩\u{200D}👧", 0), 2);
+    assert_eq!(grapheme_display_width("🇯🇵", 0), 2);
+
+    // Tab stops every 4 cells
+    assert_eq!(grapheme_display_width("\t", 0), 4);
+    assert_eq!(grapheme_display_width("\t", 1), 3);
+    assert_eq!(grapheme_display_width("\t", 3), 1);
+    assert_eq!(grapheme_display_width("\t", 4), 4);
+
+    // Control characters and standalone zero-width marks sanitize to U+FFFD with width 1
+    let (esc_disp, esc_w) = sanitize_grapheme_for_display("\x1b", 0, 4);
+    assert_eq!(esc_disp, "\u{FFFD}");
+    assert_eq!(esc_w, 1);
+    let (zw_disp, zw_w) = sanitize_grapheme_for_display("\u{200B}", 0, 4);
+    assert_eq!(zw_disp, "\u{FFFD}");
+    assert_eq!(zw_w, 1);
+
+    assert_eq!(str_display_width("a\u{0301} 日本語 🏳️‍🌈"), 11);
+}
+
+#[test]
+fn soft_wrap_handles_exact_width_wide_chars_and_width_one() {
+    // Empty line still produces one row with EOL slot at col 0
+    let empty_rows = wrap_line("", 4);
+    assert_eq!(empty_rows.len(), 1);
+    assert!(empty_rows[0].has_eol_slot);
+    assert_eq!(empty_rows[0].eol_col, 0);
+
+    // Exact width opens a trailing EOL slot row so cursor at EOL never overflows
+    let exact_rows = wrap_line("abcd", 4);
+    assert_eq!(exact_rows.len(), 2);
+    assert!(!exact_rows[0].has_eol_slot);
+    assert!(exact_rows[1].has_eol_slot);
+    assert_eq!(exact_rows[1].eol_col, 0);
+    assert_eq!(byte_col_to_visual_pos("abcd", 3, 4), (0, 3));
+    assert_eq!(byte_col_to_visual_pos("abcd", 4, 4), (1, 0));
+
+    // Wide char at col 1 of width-2 line wraps cleanly to row 1
+    let wide_rows = wrap_line("aあ", 2);
+    assert_eq!(wide_rows.len(), 3);
+    assert_eq!(wide_rows[0].cells[0].display, "a");
+    assert_eq!(wide_rows[1].cells[0].display, "あ");
+    assert_eq!(wide_rows[1].cells[0].width, 2);
+    assert!(wide_rows[2].has_eol_slot);
+
+    // Width 1 substitutes wide char with single-cell ellipsis so progress is guaranteed
+    let narrow_rows = wrap_line("あ", 1);
+    assert_eq!(narrow_rows.len(), 2);
+    assert_eq!(narrow_rows[0].cells[0].display, "\u{2026}");
+    assert_eq!(narrow_rows[0].cells[0].width, 1);
+
+    // Narrow tab wraps cleanly and matches clamped width
+    let tab_rows = wrap_line("a\t", 2);
+    assert_eq!(tab_rows.len(), 3);
+    assert_eq!(tab_rows[1].cells[0].display, "  ");
+    assert_eq!(tab_rows[1].cells[0].width, 2);
+}
+
+#[test]
+fn frame_codec_round_trips_and_rejects_oversized_frames() {
+    let (mut client_end, mut server_end) = memory_transport_pair();
+    let hello = ClientMessage::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        client_name: "test".to_owned(),
+    };
+    client_end.send(&hello).unwrap();
+    let received: Option<ClientMessage> = server_end.recv().unwrap();
+    assert_eq!(received, Some(hello));
+
+    let diff = ServerMessage::ViewUpdate(Box::new(ViewDiff {
+        view_id: ViewId(1),
+        document_id: DocumentId(1),
+        revision: 1,
+        ack_seq: 42,
+        is_full: true,
+        viewport: ViewportState {
+            top_line: 0,
+            sub_line_row_offset: 0,
+            total_lines: 1,
+            size: ViewportSize::new(80, 24),
+        },
+        mode: Mode::Normal,
+        dirty: false,
+        has_external_edits: false,
+        title: Some("scratch".to_owned()),
+        line_ops: vec![LinePatchOp::Splice {
+            index: 0,
+            delete_count: 0,
+            insert: vec![VisibleLine::plain("hello")],
+        }],
+        selections: vec![ViewSelection {
+            start: TextPoint::new(0, 0),
+            end: TextPoint::new(0, 1),
+            cursor: TextPoint::new(0, 0),
+            is_primary: true,
+        }],
+    }));
+
+    let mut wire = Vec::new();
+    write_frame(&mut wire, &diff).unwrap();
+    let mut cur = Cursor::new(wire);
+    let decoded: Option<ServerMessage> = read_frame(&mut cur).unwrap();
+    assert_eq!(decoded, Some(diff));
+    let eof: Option<ServerMessage> = read_frame(&mut cur).unwrap();
+    assert_eq!(eof, None);
+
+    // Reject oversized length header without allocating
+    let bad_len = (MAX_FRAME_BYTES as u32 + 1).to_le_bytes();
+    let mut bad_cur = Cursor::new(bad_len);
+    let err = read_frame::<_, ClientMessage>(&mut bad_cur).unwrap_err();
+    assert!(err.to_string().contains("exceeds MAX_FRAME_BYTES"));
+
+    // Verify InputEvent serialization
+    let key = InputEvent::Key(KeyEvent::new(KeyCode::Char('x'), Modifiers::CTRL));
+    let mut key_wire = Vec::new();
+    write_frame(&mut key_wire, &key).unwrap();
+    let decoded_key: Option<InputEvent> = read_frame(&mut Cursor::new(key_wire)).unwrap();
+    assert_eq!(decoded_key, Some(key));
+}

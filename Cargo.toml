@@ -9,6 +9,7 @@ members = [
     "crates/sum_tree",
     "crates/rope",
     "crates/text",
+    "crates/editor_protocol",
     "crates/editor_core",
 ]
 
@@ -42,6 +43,7 @@ clock = { path = "crates/clock" }
 sum_tree = { path = "crates/sum_tree" }
 rope = { path = "crates/rope" }
 text = { path = "crates/text" }
+editor_protocol = { path = "crates/editor_protocol" }
 
 # External crates (GPUI-free minimal set)
 anyhow = "1.0"
@@ -57,6 +59,7 @@ rayon = "1.10"
 regex = { version = "1.11", default-features = false, features = ["std", "perf"] }
 rustc-hash = "2.1"
 serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = "1.0"
 similar = "2.7"
 smallvec = { version = "1.13", features = ["union", "const_new"] }
 unicode-segmentation = "1.12"
