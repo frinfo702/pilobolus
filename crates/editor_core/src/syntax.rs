@@ -81,13 +81,14 @@ impl LanguageId {
         match self {
             Self::Rust => Some(RUST_TAGS_QUERY.as_str()),
             Self::Lua => Some(tree_sitter_lua::TAGS_QUERY),
-            Self::Python => Some(tree_sitter_python::TAGS_QUERY),
+            Self::Python => Some(PYTHON_TAGS_QUERY.as_str()),
             Self::Toml | Self::Json => None,
         }
     }
 
     /// A query whose `@import` captures name the modules a file depends on (`use`, `mod`,
-    /// `require`, `import`). The capture's text is the module path as written.
+    /// `require`, `import`). The capture's text is the module path as written;
+    /// `@import.relative` marks one that resolves against the importing file (Rust's `mod x;`).
     pub fn imports_query(self) -> Option<&'static str> {
         match self {
             Self::Rust => Some(RUST_IMPORTS_QUERY),
@@ -225,9 +226,24 @@ static RUST_TAGS_QUERY: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+/// Functions directly in a class body are methods; these patterns come first so that they win
+/// over the upstream query's `@definition.function` for the same name.
+static PYTHON_TAGS_QUERY: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{}\n{}",
+        r#"
+(class_definition body: (block
+    (function_definition name: (identifier) @name) @definition.method))
+(class_definition body: (block
+    (decorated_definition definition: (function_definition name: (identifier) @name) @definition.method)))
+"#,
+        tree_sitter_python::TAGS_QUERY,
+    )
+});
+
 const RUST_IMPORTS_QUERY: &str = r#"
 (use_declaration argument: (_) @import)
-(mod_item name: (identifier) @import !body)
+(mod_item name: (identifier) @import.relative !body)
 "#;
 
 const LUA_IMPORTS_QUERY: &str = r#"
