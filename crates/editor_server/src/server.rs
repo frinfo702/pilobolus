@@ -2,6 +2,10 @@
 //! prompts (`:`, `/`), Lua configuration, and incremental `ViewDiff` emission.
 
 use crate::config::{ConfigPaths, EditorConfig, load_config_with_cache};
+use crate::services::{Job, MessageLog, OpenDoc, QueryContext};
+
+#[path = "nav.rs"]
+mod nav;
 use crate::diff::compute_line_ops;
 use anyhow::{Context, Result, anyhow, bail};
 use editor_core::{
@@ -15,9 +19,11 @@ use editor_protocol::{
     ViewportSize, ViewportState, VisibleLine, byte_col_to_visual_pos_with_tab, editor_rows_for,
     text_area_width_for, visual_row_count_with_tab,
 };
+use editor_protocol::{MessageLevel, StatusIndicator, Topic};
 use rope::{Point, Rope};
 use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 struct ManagedDocument {
     id: DocumentId,
@@ -30,6 +36,8 @@ struct ManagedDocument {
     /// after `:w <other path>` until the first save there, so neither the watcher nor a save
     /// merges an unrelated file into the buffer.
     disk_synced: bool,
+    /// Rejects edits (captured command output).
+    read_only: bool,
 }
 
 /// A directory the file watcher should start or stop observing.
@@ -126,6 +134,7 @@ struct ViewSession {
     sent_state: Option<SentViewSnapshot>,
     prompt: Option<ActivePrompt>,
     status_message: Option<String>,
+    nav: nav::NavState,
 }
 
 /// Result of processing a single [`ClientMessage`].
@@ -137,6 +146,10 @@ pub struct HandleOutcome {
     pub attached_view: Option<ViewId>,
     pub detached_view: Option<ViewId>,
     pub should_shutdown: bool,
+    /// Work to run off the server lock (queries); see [`Job`].
+    pub jobs: Vec<Job>,
+    /// The connection's new event subscriptions.
+    pub subscribe: Option<Vec<Topic>>,
 }
 
 impl HandleOutcome {
@@ -179,6 +192,10 @@ pub struct WorkspaceServer {
     /// Open documents per watched directory.
     watched_dirs: FxHashMap<PathBuf, usize>,
     watch_changes: Vec<WatchChange>,
+    messages: Arc<MessageLog>,
+    next_query_token: u64,
+    workspace_root: Option<PathBuf>,
+    indicators: Vec<StatusIndicator>,
 }
 
 impl Default for WorkspaceServer {
@@ -205,6 +222,76 @@ impl WorkspaceServer {
             config_paths,
             watched_dirs: FxHashMap::default(),
             watch_changes: Vec::new(),
+            messages: Arc::new(MessageLog::new(2000)),
+            next_query_token: 0,
+            workspace_root: None,
+            indicators: Vec::new(),
+        }
+    }
+
+    /// The workspace root, for showing and resolving relative paths.
+    pub fn set_workspace_root(&mut self, root: Option<PathBuf>) {
+        self.workspace_root = root;
+    }
+
+    /// Replaces the statusline indicators (index progress, language servers) and returns the
+    /// updates for every view when they changed.
+    pub fn set_indicators(
+        &mut self,
+        indicators: Vec<StatusIndicator>,
+    ) -> Vec<(ViewId, ServerMessage)> {
+        if indicators == self.indicators {
+            return Vec::new();
+        }
+        self.indicators = indicators;
+        let ids: Vec<ViewId> = self.views.keys().copied().collect();
+        ids.into_iter()
+            .filter_map(|vid| {
+                self.build_view_diff(vid)
+                    .ok()
+                    .map(|d| (vid, ServerMessage::ViewUpdate(Box::new(d))))
+            })
+            .collect()
+    }
+
+    /// The working directory of the command whose output holds `row` of `doc_id`.
+    fn output_cwd_at(&self, _doc_id: DocumentId, _row: u32) -> Option<PathBuf> {
+        None
+    }
+
+    /// `[p` / `]p`: moves to the previous / next command in captured output.
+    fn move_to_prompt(&mut self, view_id: ViewId, _doc_id: DocumentId, _at: Point, _forward: bool) {
+        if let Some(view) = self.views.get_mut(&view_id) {
+            view.status_message = Some("no command prompts in this buffer".to_owned());
+        }
+    }
+
+    /// Shares the message history with the services (which keep it).
+    pub fn set_message_log(&mut self, log: Arc<MessageLog>) {
+        self.messages = log;
+    }
+
+    pub fn messages(&self) -> &Arc<MessageLog> {
+        &self.messages
+    }
+
+    /// What a query needs from the open documents: cheap clones of their ropes.
+    pub fn query_context(&self) -> QueryContext {
+        QueryContext {
+            docs: self
+                .documents
+                .values()
+                .filter_map(|m| {
+                    Some(OpenDoc {
+                        id: m.id,
+                        path: m.path.clone()?,
+                        version: m.doc.snapshot().version().clone(),
+                        rope: m.doc.rope().clone(),
+                        dirty: m.doc.is_dirty(),
+                    })
+                })
+                .collect(),
+            capture: None,
         }
     }
 
@@ -244,6 +331,7 @@ impl WorkspaceServer {
                 doc,
                 disk_generation: 0,
                 disk_synced: false,
+                read_only: false,
             },
         );
         id
@@ -345,6 +433,7 @@ impl WorkspaceServer {
                 doc,
                 disk_generation: 0,
                 disk_synced: true,
+                read_only: false,
             },
         );
         self.watch_dir_of(&canonical);
@@ -692,6 +781,10 @@ impl WorkspaceServer {
             selections: snapshot.selections,
             prompt: view.prompt.as_ref().map(ActivePrompt::to_view),
             status_message: view.status_message.clone(),
+            picker: view.nav.picker.as_ref().map(nav::Picker::to_view),
+            popup: view.nav.popup.clone(),
+            indicators: self.indicators.clone(),
+            read_only: managed.read_only,
         })
     }
 
@@ -734,6 +827,47 @@ impl WorkspaceServer {
                 should_shutdown: true,
                 ..HandleOutcome::default()
             },
+            ClientMessage::Query { id, query } => HandleOutcome {
+                jobs: vec![Job::Query {
+                    id,
+                    query,
+                    ctx: self.query_context(),
+                }],
+                ..HandleOutcome::default()
+            },
+            ClientMessage::Subscribe { topics } => HandleOutcome {
+                subscribe: Some(topics),
+                ..HandleOutcome::default()
+            },
+            ClientMessage::PostMessage {
+                level,
+                source,
+                text,
+            } => {
+                self.messages.post(
+                    level,
+                    &format!("client:{source}"),
+                    &text,
+                    level <= MessageLevel::Warning,
+                );
+                HandleOutcome::none()
+            }
+            ClientMessage::Capture(_) => {
+                HandleOutcome::error(None, "command capture is not available")
+            }
+            ClientMessage::LspRequest { id, .. } => {
+                HandleOutcome::reply(ServerMessage::LspResponse {
+                    id,
+                    result: None,
+                    error: Some("no language server is running".to_owned()),
+                })
+            }
+            ClientMessage::ApplyEdits { id, .. } => {
+                HandleOutcome::reply(ServerMessage::EditsApplied {
+                    id,
+                    error: Some("not supported".to_owned()),
+                })
+            }
         }
     }
 
@@ -783,6 +917,7 @@ impl WorkspaceServer {
                 sent_state: None,
                 prompt: None,
                 status_message: None,
+                nav: nav::NavState::default(),
             },
         );
 
@@ -813,6 +948,14 @@ impl WorkspaceServer {
         if let Some(view) = self.views.get_mut(&view_id) {
             view.ack_seq = seq;
             view.status_message = None;
+            if view.nav.popup.take().is_some()
+                && matches!(&event, InputEvent::Key(k) if k.code == KeyCode::Escape)
+            {
+                return self.reply_view_diff(view_id);
+            }
+            if view.nav.picker.is_some() {
+                return self.handle_picker_input(view_id, event);
+            }
             if view.prompt.is_some() {
                 return self.handle_prompt_input(view_id, event);
             }
@@ -833,6 +976,7 @@ impl WorkspaceServer {
             }
         }
 
+        let mut nav_cmds: Vec<editor_core::NavCommand> = Vec::new();
         let (before_version, before_dirty) = {
             let Some(view) = self.views.get_mut(&view_id) else {
                 return HandleOutcome::error(Some(view_id), format!("unknown view {view_id}"));
@@ -846,9 +990,16 @@ impl WorkspaceServer {
             match event {
                 InputEvent::Key(key) => {
                     let cmds = view.dialect.on_key(key);
+                    let (navs, cmds): (Vec<Command>, Vec<Command>) = cmds
+                        .into_iter()
+                        .partition(|c| matches!(c, Command::Navigate(_)));
                     managed
                         .doc
                         .execute_all_for(&mut view.view_ctx, &mut self.registers, cmds);
+                    nav_cmds.extend(navs.into_iter().filter_map(|c| match c {
+                        Command::Navigate(n) => Some(n),
+                        _ => None,
+                    }));
                 }
                 InputEvent::Paste(text) => {
                     if !text.is_empty() {
@@ -878,6 +1029,10 @@ impl WorkspaceServer {
         let doc_changed = self.documents.get(&doc_id).is_some_and(|m| {
             m.doc.snapshot().version != before_version || m.doc.is_dirty() != before_dirty
         });
+        let mut jobs = Vec::new();
+        for nav in nav_cmds {
+            jobs.extend(self.run_nav(view_id, nav));
+        }
 
         let diff = match self.build_view_diff(view_id) {
             Ok(d) => d,
@@ -887,6 +1042,7 @@ impl WorkspaceServer {
         if doc_changed {
             outcome.broadcasts = self.broadcasts_for_other_views(doc_id, view_id);
         }
+        outcome.jobs = jobs;
         outcome
     }
 
@@ -1452,6 +1608,10 @@ impl WorkspaceServer {
             selections: snapshot.selections,
             prompt: view.prompt.as_ref().map(ActivePrompt::to_view),
             status_message: view.status_message.clone(),
+            picker: view.nav.picker.as_ref().map(nav::Picker::to_view),
+            popup: view.nav.popup.clone(),
+            indicators: self.indicators.clone(),
+            read_only: managed.read_only,
         })
     }
 }
@@ -1532,9 +1692,11 @@ fn compute_view_snapshot(
     let visible_lines = row_texts
         .into_iter()
         .enumerate()
-        .map(|(idx, text)| VisibleLine {
-            text,
-            spans: syntax_spans_per_line.get(idx).cloned().unwrap_or_default(),
+        .map(|(idx, text)| {
+            VisibleLine::with_spans(
+                text,
+                syntax_spans_per_line.get(idx).cloned().unwrap_or_default(),
+            )
         })
         .collect();
 

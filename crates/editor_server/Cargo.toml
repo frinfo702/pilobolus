@@ -8,7 +8,9 @@ rust-version = "1.91"
 
 [dependencies]
 anyhow.workspace = true
+clock.workspace = true
 editor_core.workspace = true
+editor_index.workspace = true
 editor_protocol.workspace = true
 log.workspace = true
 mlua.workspace = true

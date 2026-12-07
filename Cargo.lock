@@ -447,7 +447,9 @@ name = "editor_server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "clock",
  "editor_core",
+ "editor_index",
  "editor_protocol",
  "log",
  "mlua",
@@ -1079,6 +1081,7 @@ dependencies = [
  "anyhow",
  "criterion",
  "editor_core",
+ "editor_index",
  "editor_protocol",
  "editor_server",
  "editor_tui",
