@@ -18,13 +18,13 @@ enum ModeArg {
 
 struct CliArgs {
     mode: ModeArg,
-    socket: Option<PathBuf>,
+    socket_path: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Option<CliArgs>> {
     let mut args = std::env::args().skip(1);
     let mut is_server = false;
-    let mut socket: Option<PathBuf> = None;
+    let mut socket_path: Option<PathBuf> = None;
     let mut file: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
@@ -44,7 +44,7 @@ fn parse_args() -> Result<Option<CliArgs>> {
                 let val = args
                     .next()
                     .ok_or_else(|| anyhow::anyhow!("--socket requires a path argument"))?;
-                socket = Some(PathBuf::from(val));
+                socket_path = Some(PathBuf::from(val));
             }
             flag if flag.starts_with('-') => {
                 bail!("unknown option: {flag}");
@@ -63,7 +63,7 @@ fn parse_args() -> Result<Option<CliArgs>> {
     } else {
         ModeArg::Client { file }
     };
-    Ok(Some(CliArgs { mode, socket }))
+    Ok(Some(CliArgs { mode, socket_path }))
 }
 
 fn print_usage() {
@@ -182,7 +182,7 @@ fn main() -> Result<()> {
         return Ok(());
     };
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let socket_path = match cli.socket {
+    let socket_path = match cli.socket_path {
         Some(p) => p,
         None => default_socket_path(&cwd)?,
     };
