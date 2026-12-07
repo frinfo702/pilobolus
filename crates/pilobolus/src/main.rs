@@ -14,6 +14,7 @@ use std::time::Duration;
 enum ModeArg {
     Client { file: Option<PathBuf> },
     Server,
+    LogPath,
 }
 
 struct CliArgs {
@@ -21,9 +22,9 @@ struct CliArgs {
     socket_path: Option<PathBuf>,
 }
 
-fn parse_args() -> Result<Option<CliArgs>> {
-    let mut args = std::env::args().skip(1);
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<CliArgs>> {
     let mut is_server = false;
+    let mut is_log_path = false;
     let mut socket_path: Option<PathBuf> = None;
     let mut file: Option<PathBuf> = None;
 
@@ -39,6 +40,9 @@ fn parse_args() -> Result<Option<CliArgs>> {
             }
             "--server" => {
                 is_server = true;
+            }
+            "--log-path" => {
+                is_log_path = true;
             }
             "--socket" => {
                 let val = args
@@ -58,10 +62,15 @@ fn parse_args() -> Result<Option<CliArgs>> {
         }
     }
 
-    let mode = if is_server {
-        ModeArg::Server
-    } else {
-        ModeArg::Client { file }
+    let mode = match (is_server, is_log_path, file) {
+        (false, false, file) => ModeArg::Client { file },
+        (true, false, None) => ModeArg::Server,
+        (false, true, None) => ModeArg::LogPath,
+        (true, true, _) => bail!("--server and --log-path cannot be combined"),
+        (_, _, Some(path)) => bail!(
+            "--server and --log-path take no file, got {}",
+            path.display()
+        ),
     };
     Ok(Some(CliArgs { mode, socket_path }))
 }
@@ -71,7 +80,13 @@ fn print_usage() {
         "pb — Pilobolus\n\n\
          USAGE:\n    \
          pb [--socket <path>] [file]\n    \
-         pb --server [--socket <path>]\n\n\
+         pb --server [--socket <path>]\n    \
+         pb --log-path [--socket <path>]\n\n\
+         LOGGING:\n    \
+         The server logs one line per protocol message. A server that pb starts\n    \
+         writes to the file `pb --log-path` prints, so `tail -f \"$(pb --log-path)\"`\n    \
+         follows it; `pb --server` writes to stderr. RUST_LOG sets the level\n    \
+         (default info,editor_server=debug; trace adds full messages).\n\n\
          KEYBINDINGS:\n    \
          Helix modal bindings (Normal / Select / Insert)\n    \
          Ctrl+S   Save current file\n    \
@@ -173,12 +188,17 @@ fn run_client(socket_path: &Path, file: Option<PathBuf>) -> Result<()> {
 }
 
 fn run_server(socket_path: &Path) -> Result<()> {
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("info,editor_server=debug"),
+    )
+    .format_timestamp_micros()
+    .init();
     let server = UnixSocketServer::bind(socket_path, WorkspaceServer::new())?;
     server.run()
 }
 
 fn main() -> Result<()> {
-    let Some(cli) = parse_args()? else {
+    let Some(cli) = parse_args(std::env::args().skip(1))? else {
         return Ok(());
     };
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -190,5 +210,37 @@ fn main() -> Result<()> {
     match cli.mode {
         ModeArg::Client { file } => run_client(&socket_path, file),
         ModeArg::Server => run_server(&socket_path),
+        ModeArg::LogPath => {
+            println!("{}", pilobolus::server_log_path(&socket_path).display());
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Option<CliArgs>> {
+        parse_args(args.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn modes_that_take_no_file_reject_one() {
+        assert!(matches!(
+            parse(&["notes.txt"]).unwrap().unwrap().mode,
+            ModeArg::Client { file: Some(_) }
+        ));
+        assert!(matches!(
+            parse(&["--server"]).unwrap().unwrap().mode,
+            ModeArg::Server
+        ));
+        assert!(matches!(
+            parse(&["--log-path"]).unwrap().unwrap().mode,
+            ModeArg::LogPath
+        ));
+        assert!(parse(&["--server", "--log-path"]).is_err());
+        assert!(parse(&["--server", "notes.txt"]).is_err());
+        assert!(parse(&["--log-path", "notes.txt"]).is_err());
     }
 }

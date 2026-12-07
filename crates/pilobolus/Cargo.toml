@@ -20,6 +20,7 @@ editor_core.workspace = true
 editor_protocol.workspace = true
 editor_server.workspace = true
 editor_tui.workspace = true
+env_logger.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]

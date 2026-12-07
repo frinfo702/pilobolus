@@ -341,13 +341,19 @@ pub fn connect_or_spawn_unix_stream(socket_path: &Path) -> Result<UnixStream> {
     }
 
     let exe = std::env::current_exe().context("failed to locate current executable")?;
+    // The log is a debugging aid: if it cannot be created, run the server without one rather
+    // than refuse to open the editor.
+    // ponytail: each spawn truncates the log, so when two clients race to spawn, the loser
+    // can wipe the winner's first lines. Open it from the server with O_APPEND if that bites.
+    let log = create_server_log(&server_log_path(socket_path))
+        .map_or_else(|_| Stdio::null(), Stdio::from);
     let mut child = Command::new(exe)
         .arg("--server")
         .arg("--socket")
         .arg(socket_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(log)
         .spawn()
         .context("failed to spawn background pilobolus server")?;
 
@@ -372,6 +378,30 @@ pub fn connect_or_spawn_unix_stream(socket_path: &Path) -> Result<UnixStream> {
     )
 }
 
+/// Where a server spawned by [`connect_or_spawn_unix_stream`] writes its stderr log: next to
+/// its socket.
+pub fn server_log_path(socket_path: &Path) -> PathBuf {
+    socket_path.with_extension("log")
+}
+
+/// Creates an empty server log readable by the user alone, since at the default level it
+/// records every key typed. The old file is removed rather than truncated, and `create_new`
+/// refuses to follow a symlink left in its place, so a `--socket` path in a shared directory
+/// such as /tmp cannot be used to read the log or to make it overwrite another file.
+fn create_server_log(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    match std::fs::remove_file(path) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
 /// Connects to an existing headless server on `socket_path` or spawns `pb --server` in the background.
 pub fn connect_or_spawn_server(
     socket_path: &Path,
@@ -389,4 +419,38 @@ pub fn shutdown_socket_server(socket_path: &Path) -> Result<()> {
     ep.send(&ClientMessage::Shutdown)?;
     let _: Option<ServerMessage> = ep.recv()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn server_log_is_private_and_replaces_what_was_there() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = dir.path().join("server.log");
+
+        // A stale world-readable log from an earlier server.
+        std::fs::write(&log, "old keys").unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+        create_server_log(&log).unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
+        let mode = std::fs::metadata(&log).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        // A symlink in the log's place is removed, not followed into its target.
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "keep me").unwrap();
+        std::fs::remove_file(&log).unwrap();
+        std::os::unix::fs::symlink(&target, &log).unwrap();
+        create_server_log(&log).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me");
+        assert!(
+            !std::fs::symlink_metadata(&log)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
 }

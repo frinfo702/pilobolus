@@ -10,6 +10,7 @@ rust-version = "1.91"
 anyhow.workspace = true
 editor_core.workspace = true
 editor_protocol.workspace = true
+log.workspace = true
 rope.workspace = true
 rustc-hash.workspace = true
 similar.workspace = true

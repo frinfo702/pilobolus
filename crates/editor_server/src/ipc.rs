@@ -9,18 +9,42 @@ use std::io::BufWriter;
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+/// Numbers connections for the log, so lines from two clients can be told apart.
+static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
+
+/// Applies one client message to the server and sends its replies on `tx`, keeping
+/// `owned_views` in step so the connection's views are released when it closes.
+///
+/// It also logs one line per message in each direction: `conn=N <- ...` for what the client
+/// sent, with the time the server took, and `conn=N -> ...` for each reply. `debug` gives the
+/// one-line summaries, `trace` adds the full messages. Only the server call holds the server
+/// lock, so a log sink that blocks (a paused terminal) stalls this connection alone.
 fn process_message(
-    server: &mut WorkspaceServer,
+    server: &Mutex<WorkspaceServer>,
+    conn: u64,
     msg: ClientMessage,
     tx: &mpsc::Sender<ServerMessage>,
     owned_views: &mut Vec<ViewId>,
-) -> HandleOutcome {
-    let outcome = server.handle_client_message(msg);
+) -> Result<HandleOutcome> {
+    let summary = log::log_enabled!(log::Level::Debug).then(|| msg.to_string());
+    log::trace!("conn={conn} <- {msg:?}");
+    let (outcome, took) = {
+        let mut srv = server
+            .lock()
+            .map_err(|_| anyhow::anyhow!("server mutex poisoned"))?;
+        let started = Instant::now();
+        let outcome = srv.handle_client_message(msg);
+        (outcome, started.elapsed())
+    };
+    if let Some(summary) = summary {
+        log::debug!("conn={conn} <- {summary} ({took:?})");
+    }
+
     if let Some(vid) = outcome.attached_view
         && !owned_views.contains(&vid)
     {
@@ -30,11 +54,16 @@ fn process_message(
         owned_views.retain(|&v| v != vid);
     }
     for reply in &outcome.direct_replies {
+        match reply {
+            ServerMessage::Error { .. } => log::warn!("conn={conn} -> {reply}"),
+            _ => log::debug!("conn={conn} -> {reply}"),
+        }
+        log::trace!("conn={conn} -> {reply:?}");
         if tx.send(reply.clone()).is_err() {
             break;
         }
     }
-    outcome
+    Ok(outcome)
 }
 
 fn cleanup_connection(server: &mut WorkspaceServer, owned_views: Vec<ViewId>) {
@@ -96,6 +125,11 @@ impl UnixSocketServer {
 
     /// Runs the accept loop until a client sends [`ClientMessage::Shutdown`].
     pub fn run(self) -> Result<()> {
+        log::info!(
+            "listening on {} (pid {})",
+            self.socket_path.display(),
+            std::process::id()
+        );
         let mut handles = Vec::new();
         for stream_res in self.listener.incoming() {
             if self.shutdown.load(Ordering::Acquire) {
@@ -119,11 +153,18 @@ impl UnixSocketServer {
             let active_streams = Arc::clone(&self.active_streams);
             let shutdown = Arc::clone(&self.shutdown);
             let socket_path = self.socket_path.clone();
+            let conn = NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed);
+            log::info!("conn={conn} connected");
             handles.push(thread::spawn(move || {
-                if let Err(err) =
-                    handle_client_stream(stream, server, active_streams, shutdown, socket_path)
-                {
-                    eprintln!("pilobolus server client stream ended with error: {err:#}");
+                if let Err(err) = handle_client_stream(
+                    conn,
+                    stream,
+                    server,
+                    active_streams,
+                    shutdown,
+                    socket_path,
+                ) {
+                    log::warn!("conn={conn} ended with error: {err:#}");
                 }
             }));
         }
@@ -136,6 +177,7 @@ impl UnixSocketServer {
         for h in handles {
             let _ = h.join();
         }
+        log::info!("shut down");
         Ok(())
     }
 
@@ -229,6 +271,7 @@ pub fn connect_unix(
 }
 
 fn handle_client_stream(
+    conn: u64,
     stream: UnixStream,
     server: Arc<Mutex<WorkspaceServer>>,
     active_streams: Arc<Mutex<Vec<UnixStream>>>,
@@ -253,12 +296,8 @@ fn handle_client_stream(
     let mut owned_views: Vec<ViewId> = Vec::new();
     let loop_res: Result<()> = (|| {
         while let Some(msg) = read_frame::<_, ClientMessage>(&mut reader)? {
-            let should_shutdown = {
-                let mut srv = server
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("server mutex poisoned"))?;
-                process_message(&mut srv, msg, &tx, &mut owned_views).should_shutdown
-            };
+            let should_shutdown =
+                process_message(&server, conn, msg, &tx, &mut owned_views)?.should_shutdown;
 
             if should_shutdown {
                 shutdown.store(true, Ordering::Release);
@@ -274,6 +313,8 @@ fn handle_client_stream(
         Ok(())
     })();
 
+    let released: Vec<String> = owned_views.iter().map(ToString::to_string).collect();
+    log::info!("conn={conn} closed, releasing [{}]", released.join(", "));
     if let Ok(mut srv) = server.lock() {
         cleanup_connection(&mut srv, owned_views);
     }
