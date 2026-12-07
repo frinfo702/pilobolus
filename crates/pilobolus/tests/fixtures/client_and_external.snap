@@ -151,7 +151,7 @@ size=32x7 cursor=Some((3, 17)) shape=Block
 |4 line 4 // human               |
 |5                               |
 |~                               |
-| NOR  [scratch]  [+] [ext] 4:16 |
+| NOR  [scratch]        [+] 4:16 |
 +--------------------------------+
 === end ===
 
@@ -175,7 +175,7 @@ size=32x7 cursor=Some((3, 17)) shape=Block
 |4 line 4 // human               |
 |5                               |
 |~                               |
-| NOR  [scratch]  [+] [ext] 4:16 |
+| NOR  [scratch]        [+] 4:16 |
 +--------------------------------+
 === end ===
 
@@ -222,7 +222,7 @@ size=32x7 cursor=Some((3, 17)) shape=Block
 |4 line 4 // human               |
 |5                               |
 |~                               |
-| NOR  [scratch]  [+] [ext] 4:16 |
+| NOR  [scratch]        [+] 4:16 |
 +--------------------------------+
 === end ===
 

@@ -101,7 +101,6 @@ fn frame_codec_round_trips_and_rejects_oversized_frames() {
         },
         mode: Mode::Normal,
         dirty: false,
-        has_external_edits: false,
         title: Some("scratch".to_owned()),
         line_ops: vec![LinePatchOp::Splice {
             index: 0,
@@ -224,7 +223,6 @@ fn messages_summarize_on_one_line() {
         },
         mode: Mode::Insert,
         dirty: true,
-        has_external_edits: false,
         title: None,
         line_ops: vec![
             LinePatchOp::Splice {
@@ -306,7 +304,6 @@ fn phase2_protocol_messages_round_trip() {
         },
         mode: Mode::Normal,
         dirty: false,
-        has_external_edits: false,
         title: None,
         line_ops: Vec::new(),
         selections: Vec::new(),

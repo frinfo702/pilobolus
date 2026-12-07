@@ -57,7 +57,6 @@ pub const LUACATS_DEFINITIONS: &str = r##"---@meta pilobolus
 ---@field selection_primary? PilobolusStyle
 ---@field selection_secondary? PilobolusStyle
 ---@field cursor_secondary? PilobolusStyle
----@field external_edit? PilobolusStyle
 ---@field statusline? PilobolusStyle
 ---@field statusline_normal? PilobolusStyle
 ---@field statusline_select? PilobolusStyle
@@ -239,7 +238,6 @@ pub struct ThemeSectionConfig {
     pub selection_primary: Option<StyleInput>,
     pub selection_secondary: Option<StyleInput>,
     pub cursor_secondary: Option<StyleInput>,
-    pub external_edit: Option<StyleInput>,
     pub statusline: Option<StyleInput>,
     pub statusline_normal: Option<StyleInput>,
     pub statusline_select: Option<StyleInput>,
@@ -270,7 +268,6 @@ impl Default for ThemeSectionConfig {
             selection_primary: None,
             selection_secondary: None,
             cursor_secondary: None,
-            external_edit: None,
             statusline: None,
             statusline_normal: None,
             statusline_select: None,
@@ -305,7 +302,6 @@ impl ThemeSectionConfig {
             selection_primary: conv(&self.selection_primary, "selection_primary")?,
             selection_secondary: conv(&self.selection_secondary, "selection_secondary")?,
             cursor_secondary: conv(&self.cursor_secondary, "cursor_secondary")?,
-            external_edit: conv(&self.external_edit, "external_edit")?,
             statusline: conv(&self.statusline, "statusline")?,
             statusline_normal: conv(&self.statusline_normal, "statusline_normal")?,
             statusline_select: conv(&self.statusline_select, "statusline_select")?,

@@ -154,15 +154,7 @@ fn test_e2e_syntax_colors_on_virtual_terminal_and_disable_toggles() {
             .contains(CellAttrs::ITALIC)
     );
 
-    // External edit overrides syntax color on touched bytes
-    h.external_write(doc_id, "pub fn demo() -> &str { \"ok\" }\n// note\n")
-        .unwrap();
-    assert_eq!(
-        h.pane_screen(p1).cell(0, 2).unwrap().style,
-        theme.external_edit
-    );
-
-    // Disabled syntax highlighting renders plain `theme.text` (while external_edit still shows)
+    // Disabled syntax highlighting renders plain `theme.text`
     let cfg_no_syn = EditorConfig {
         syntax: SyntaxSectionConfig {
             enabled: false,

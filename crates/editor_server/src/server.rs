@@ -11,14 +11,12 @@ use editor_core::{
 };
 use editor_protocol::{
     ClientConfigSpec, ClientMessage, DocumentId, InputEvent, LayoutOptions, LinePatchOp,
-    PROTOCOL_VERSION, PromptView, SemanticSpan, ServerMessage, SpanKind, TextPoint, ViewDiff,
-    ViewId, ViewSelection, ViewportSize, ViewportState, VisibleLine,
-    byte_col_to_visual_pos_with_tab, editor_rows_for, text_area_width_for,
-    visual_row_count_with_tab,
+    PROTOCOL_VERSION, PromptView, ServerMessage, TextPoint, ViewDiff, ViewId, ViewSelection,
+    ViewportSize, ViewportState, VisibleLine, byte_col_to_visual_pos_with_tab, editor_rows_for,
+    text_area_width_for, visual_row_count_with_tab,
 };
 use rope::{Point, Rope};
 use rustc_hash::FxHashMap;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 struct ManagedDocument {
@@ -498,7 +496,6 @@ impl WorkspaceServer {
             },
             mode: view.view_ctx.mode(),
             dirty: managed.doc.is_dirty(),
-            has_external_edits: managed.doc.has_unreviewed_external_edits(),
             title: Some(managed.title.clone()),
             line_ops: vec![LinePatchOp::Splice {
                 index: 0,
@@ -649,7 +646,7 @@ impl WorkspaceServer {
             }
         }
 
-        let (before_version, before_dirty, before_ext) = {
+        let (before_version, before_dirty) = {
             let Some(view) = self.views.get_mut(&view_id) else {
                 return HandleOutcome::error(Some(view_id), format!("unknown view {view_id}"));
             };
@@ -658,7 +655,6 @@ impl WorkspaceServer {
             };
             let before_ver = managed.doc.snapshot().version.clone();
             let before_dirty = managed.doc.is_dirty();
-            let before_ext = managed.doc.has_unreviewed_external_edits();
 
             match event {
                 InputEvent::Key(key) => {
@@ -689,13 +685,11 @@ impl WorkspaceServer {
                     }
                 }
             }
-            (before_ver, before_dirty, before_ext)
+            (before_ver, before_dirty)
         };
 
         let doc_changed = self.documents.get(&doc_id).is_some_and(|m| {
-            m.doc.snapshot().version != before_version
-                || m.doc.is_dirty() != before_dirty
-                || m.doc.has_unreviewed_external_edits() != before_ext
+            m.doc.snapshot().version != before_version || m.doc.is_dirty() != before_dirty
         });
 
         let diff = match self.build_view_diff(view_id) {
@@ -1223,7 +1217,6 @@ impl WorkspaceServer {
             },
             mode: view.view_ctx.mode(),
             dirty: managed.doc.is_dirty(),
-            has_external_edits: managed.doc.has_unreviewed_external_edits(),
             title,
             line_ops,
             selections: snapshot.selections,
@@ -1304,17 +1297,16 @@ fn compute_view_snapshot(
         row += 1;
     }
 
-    let ext_ranges: Vec<Range<Point>> = doc.external_edited_ranges();
     let syntax_spans_per_line = doc.highlight_lines(*top_line, row);
 
-    let mut visible_lines = Vec::with_capacity(row_texts.len());
-    for (idx, text) in row_texts.into_iter().enumerate() {
-        let logical_row = *top_line + idx as u32;
-        let line_len = text.len() as u32;
-        let mut spans = syntax_spans_per_line.get(idx).cloned().unwrap_or_default();
-        append_external_edit_spans(logical_row, line_len, &ext_ranges, &mut spans);
-        visible_lines.push(VisibleLine { text, spans });
-    }
+    let visible_lines = row_texts
+        .into_iter()
+        .enumerate()
+        .map(|(idx, text)| VisibleLine {
+            text,
+            spans: syntax_spans_per_line.get(idx).cloned().unwrap_or_default(),
+        })
+        .collect();
 
     ComputedViewSnapshot {
         total_lines,
@@ -1341,36 +1333,6 @@ fn read_line_string(rope: &Rope, row: u32, out: &mut String) {
     let len = rope.line_len(row) as usize;
     for chunk in rope.chunks_in_range(start..start + len) {
         out.push_str(chunk);
-    }
-}
-
-fn append_external_edit_spans(
-    row: u32,
-    line_len: u32,
-    ext_ranges: &[Range<Point>],
-    spans: &mut Vec<SemanticSpan>,
-) {
-    for r in ext_ranges {
-        if r.end.row < row || r.start.row > row {
-            continue;
-        }
-        let start_byte = if r.start.row < row {
-            0
-        } else {
-            r.start.column.min(line_len)
-        };
-        let end_byte = if r.end.row > row {
-            line_len
-        } else {
-            r.end.column.min(line_len)
-        };
-        if start_byte < end_byte {
-            spans.push(SemanticSpan {
-                start_byte,
-                end_byte,
-                kind: SpanKind::ExternalEdit,
-            });
-        }
     }
 }
 

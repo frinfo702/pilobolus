@@ -214,19 +214,9 @@ fn test_concurrent_external_diff_and_actor_isolated_undo() {
     let line4_start = doc.text().find("line 4 // human").unwrap();
     assert!(human_cursor_after_ext.from() >= line4_start);
 
-    // External edited ranges highlight the agent's changes accurately
-    let ranges: Vec<Range<usize>> = doc.external_edited_ranges();
-    assert!(!ranges.is_empty());
-    let joined_ext: String = ranges
-        .iter()
-        .map(|r| doc.text()[r.clone()].to_owned())
-        .collect();
-    assert!(joined_ext.contains("[AGENT]"));
-
     // 4. Actor-isolated Undo: undoing Actor::External removes ONLY agent edits, keeping human edit!
     assert!(doc.undo_actor(Actor::External));
     assert_eq!(doc.text(), "line 1\nline 2\nline 3\nline 4 // human\n");
-    assert!(doc.external_edited_ranges::<usize>().is_empty());
 
     // Redoing Actor::External brings back ONLY agent edits
     assert!(doc.redo_actor(Actor::External));
@@ -511,14 +501,12 @@ fn test_consecutive_external_disk_writes_preserve_human_edits() {
     assert_eq!(doc.text(), "ONE\nTWO\nthree\nfour // local\n");
     assert_eq!(doc.disk_text(), "ONE\nTWO\nthree\nfour\n");
     assert!(doc.is_dirty());
-    assert!(doc.has_unreviewed_external_edits());
 
     // Undoing external edits removes only agent's second write, then first write
     assert!(doc.undo_actor(Actor::External));
     assert_eq!(doc.text(), "ONE\ntwo\nthree\nfour // local\n");
     assert!(doc.undo_actor(Actor::External));
     assert_eq!(doc.text(), "one\ntwo\nthree\nfour // local\n");
-    assert!(!doc.has_unreviewed_external_edits());
 }
 
 #[test]
