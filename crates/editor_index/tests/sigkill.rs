@@ -51,7 +51,12 @@ fn snapshot(index: &Index) -> Vec<String> {
     h.sync();
     let mut lines = h.dump().unwrap();
     for pat in ["helper_3", "Kind7_", "r0(x", "item_12_"] {
-        let q = GrepQuery { pattern: pat.into(), regex: false, case_insensitive: false, limit: 100_000 };
+        let q = GrepQuery {
+            pattern: pat.into(),
+            regex: false,
+            case_insensitive: false,
+            limit: 100_000,
+        };
         for hit in h.grep(&q, &Overlay::default()).unwrap() {
             lines.push(format!("grep {pat} {}:{}", hit.path, hit.span.line));
         }
@@ -64,7 +69,10 @@ fn a_hundred_kills_during_builds_never_break_a_restart() {
     if std::env::var(CHILD_ENV).is_ok() {
         return;
     }
-    let kills: usize = std::env::var("PB_SIGKILL_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+    let kills: usize = std::env::var("PB_SIGKILL_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100);
     let tmp = tempfile::tempdir().unwrap();
     let base = std::fs::canonicalize(tmp.path()).unwrap();
     let root = base.join("ws");
@@ -83,8 +91,16 @@ fn a_hundred_kills_during_builds_never_break_a_restart() {
     let mut synced_before_kill = 0;
     for round in 1..=kills {
         let mut child = Command::new(&exe)
-            .args(["sigkill_child", "--exact", "--nocapture", "--test-threads=1"])
-            .env(CHILD_ENV, format!("{}\n{}", root.display(), cache.display()))
+            .args([
+                "sigkill_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(
+                CHILD_ENV,
+                format!("{}\n{}", root.display(), cache.display()),
+            )
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -104,27 +120,39 @@ fn a_hundred_kills_during_builds_never_break_a_restart() {
             match rx.recv_timeout(Duration::from_secs(30)) {
                 Ok(line) if line.contains("OPENED") => break,
                 Ok(_) => {}
-                Err(_) => panic!("round {round}: the index failed to open (after {:?})", started.elapsed()),
+                Err(_) => panic!(
+                    "round {round}: the index failed to open (after {:?})",
+                    started.elapsed()
+                ),
             }
         }
         // Kill somewhere in the build: early, mid-commit, mid-flush, or after it finished.
-        let delay = Duration::from_millis(if next() % 10 < 7 { next() % 400 } else { 400 + next() % 2500 });
+        let delay = Duration::from_millis(if next() % 10 < 7 {
+            next() % 400
+        } else {
+            400 + next() % 2500
+        });
         let deadline = Instant::now() + delay;
         while Instant::now() < deadline {
-            if let Ok(line) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                if line.contains("SYNCED") {
-                    synced_before_kill += 1;
-                }
+            if let Ok(line) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                && line.contains("SYNCED")
+            {
+                synced_before_kill += 1;
             }
         }
         child.kill().unwrap();
         let status = child.wait().unwrap();
-        assert!(status.code().is_none(), "round {round}: the child exited by itself: {status:?}");
+        assert!(
+            status.code().is_none(),
+            "round {round}: the child exited by itself: {status:?}"
+        );
         // Change a few files so the next start has work of both kinds to do.
         for _ in 0..(next() % 40) {
             let i = (next() % 1600) as usize;
             if next() % 5 == 0 {
-                let _ = std::fs::remove_file(root.join(format!("m{}", i % 17)).join(format!("f{i}.rs")));
+                let _ = std::fs::remove_file(
+                    root.join(format!("m{}", i % 17)).join(format!("f{i}.rs")),
+                );
             } else {
                 write_file(&root, i, round);
             }
@@ -137,4 +165,3 @@ fn a_hundred_kills_during_builds_never_break_a_restart() {
     let fresh = Index::open(opts(&root, &base.join("fresh"))).unwrap();
     assert_eq!(survived, snapshot(&fresh));
 }
-

@@ -55,7 +55,9 @@ fn content(file: &str, words: &[usize]) -> String {
                 _ => format!("mod {w};\n"),
             }
         } else if file.ends_with(".py") {
-            format!("class {w}:\n    def m_{w}(self):\n        return {w}()\nimport {w}\nfrom .{w} import x\n")
+            format!(
+                "class {w}:\n    def m_{w}(self):\n        return {w}()\nimport {w}\nfrom .{w} import x\n"
+            )
         } else if file.ends_with(".lua") {
             format!("local x = require('{w}')\nfunction {w}() return x end\n")
         } else {
@@ -80,7 +82,10 @@ fn snapshot(index: &Index) -> Vec<String> {
     for p in PATHS {
         for dir in [DepDirection::Imports, DepDirection::Importers] {
             for d in h.deps(p, dir, &none).unwrap() {
-                lines.push(format!("dep {p} {dir:?} {}:{} {} {:?}", d.from, d.line, d.module, d.to));
+                lines.push(format!(
+                    "dep {p} {dir:?} {}:{} {} {:?}",
+                    d.from, d.line, d.module, d.to
+                ));
             }
         }
     }
