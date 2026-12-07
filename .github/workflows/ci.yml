@@ -28,7 +28,7 @@ jobs:
             run: cargo test --workspace --locked
           - name: msrv
             shell: msrv
-            run: cargo check -p editor_core --all-targets --locked
+            run: cargo check -p editor_protocol -p editor_core -p editor_server -p editor_tui -p galaxy --all-targets --locked
     steps:
       - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v31

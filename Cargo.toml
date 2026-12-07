@@ -1,4 +1,4 @@
-# Galaxy Editor workspace (Phase 0)
+# Galaxy Editor workspace (Phase 1)
 # Upstream Zed crates (`clock`, `sum_tree`, `rope`, `text`) extracted from
 # zed-industries/zed @ 344bcda06a42124147911e689684d48a8853ef6b
 
@@ -11,6 +11,9 @@ members = [
     "crates/text",
     "crates/editor_protocol",
     "crates/editor_core",
+    "crates/editor_server",
+    "crates/editor_tui",
+    "crates/galaxy",
 ]
 
 [workspace.package]
@@ -44,6 +47,9 @@ sum_tree = { path = "crates/sum_tree" }
 rope = { path = "crates/rope" }
 text = { path = "crates/text" }
 editor_protocol = { path = "crates/editor_protocol" }
+editor_core = { path = "crates/editor_core" }
+editor_server = { path = "crates/editor_server" }
+editor_tui = { path = "crates/editor_tui" }
 
 # External crates (GPUI-free minimal set)
 anyhow = "1.0"
@@ -58,11 +64,14 @@ rand = { version = "0.9", default-features = false, features = ["std", "std_rng"
 rayon = "1.10"
 regex = { version = "1.11", default-features = false, features = ["std", "perf"] }
 rustc-hash = "2.1"
+rustix = { version = "1.1", features = ["process", "stdio", "termios"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 similar = "2.7"
 smallvec = { version = "1.13", features = ["union", "const_new"] }
+tempfile = "3.27"
 unicode-segmentation = "1.12"
+utf8parse = "0.2"
 
 [profile.release]
 debug = "limited"

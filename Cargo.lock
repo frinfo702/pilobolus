@@ -397,6 +397,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "editor_server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "editor_core",
+ "editor_protocol",
+ "rope",
+ "rustc-hash",
+ "similar",
+ "tempfile",
+ "text",
+]
+
+[[package]]
+name = "editor_tui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "editor_protocol",
+ "proptest",
+ "rustix",
+ "utf8parse",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -481,6 +506,22 @@ dependencies = [
  "futures-task",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "galaxy"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "criterion",
+ "editor_core",
+ "editor_protocol",
+ "editor_server",
+ "editor_tui",
+ "proptest",
+ "rustix",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

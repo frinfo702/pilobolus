@@ -1,0 +1,32 @@
+[package]
+name = "galaxy"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+rust-version = "1.91"
+
+[[bin]]
+name = "gx"
+path = "src/main.rs"
+
+[[bench]]
+name = "phase1_benchmark"
+harness = false
+
+[dependencies]
+anyhow.workspace = true
+editor_core.workspace = true
+editor_protocol.workspace = true
+editor_server.workspace = true
+editor_tui.workspace = true
+rustix.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"

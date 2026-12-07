@@ -1,0 +1,19 @@
+[package]
+name = "editor_tui"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+rust-version = "1.91"
+
+[dependencies]
+anyhow.workspace = true
+editor_protocol.workspace = true
+rustix.workspace = true
+utf8parse.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"

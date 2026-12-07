@@ -1,0 +1,22 @@
+[package]
+name = "editor_server"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+rust-version = "1.91"
+
+[dependencies]
+anyhow.workspace = true
+editor_core.workspace = true
+editor_protocol.workspace = true
+rope.workspace = true
+rustc-hash.workspace = true
+similar.workspace = true
+text.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"

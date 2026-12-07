@@ -1,0 +1,387 @@
+//! Thin `gx` CLI runtime helpers and deterministic in-memory E2E verification harness.
+
+use anyhow::{Context, Result};
+use editor_protocol::{
+    ClientMessage, DocumentId, InputEvent, KeyEvent, MemoryEndpoint, MessageReceiver,
+    MessageSender, ServerMessage, StreamEndpoint, ViewId, ViewportSize, memory_transport_pair,
+    parse_key_notation,
+};
+use editor_server::{ServerConnection, WorkspaceServer, connect_unix};
+use editor_tui::{
+    AnsiRenderer, ClientAction, ClientViewState, ScreenGrid, Theme, TuiClient, VirtualTerminal,
+};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// End-to-end deterministic test harness connecting `WorkspaceServer`, `ServerConnection`,
+/// `MemoryEndpoint`, `TuiClient`, and `VirtualTerminal` without PTYs or sleeps.
+pub struct E2eHarness {
+    server: WorkspaceServer,
+    doc_id: DocumentId,
+    conn: ServerConnection<MemoryEndpoint>,
+    client: TuiClient<MemoryEndpoint>,
+    vt: VirtualTerminal,
+}
+
+impl E2eHarness {
+    /// Creates an in-memory editor session initialized with `initial_text` and `width x height`.
+    pub fn new(initial_text: &str, width: u16, height: u16) -> Result<Self> {
+        let mut server = WorkspaceServer::new();
+        let doc_id = server.open_scratch_document(initial_text);
+        Self::attach_to_server(server, doc_id, None, width, height)
+    }
+
+    /// Creates an in-memory editor session backed by an on-disk `path`.
+    pub fn open_file(path: &Path, width: u16, height: u16) -> Result<Self> {
+        let mut server = WorkspaceServer::new();
+        let doc_id = server.open_file(path)?;
+        let doc_arg = Some(path.to_string_lossy().into_owned());
+        Self::attach_to_server(server, doc_id, doc_arg, width, height)
+    }
+
+    fn attach_to_server(
+        server: WorkspaceServer,
+        doc_id: DocumentId,
+        document: Option<String>,
+        width: u16,
+        height: u16,
+    ) -> Result<Self> {
+        let (client_end, server_end) = memory_transport_pair();
+        let conn = ServerConnection::new(server_end);
+        let mut client = TuiClient::new(client_end);
+        let vt = VirtualTerminal::new(width, height);
+        client.start_session("e2e-harness", document, ViewportSize::new(width, height))?;
+
+        let mut harness = Self {
+            server,
+            doc_id,
+            conn,
+            client,
+            vt,
+        };
+        harness.pump()?;
+        Ok(harness)
+    }
+
+    /// Drives all pending protocol frames across `ServerConnection <-> TuiClient -> VirtualTerminal`.
+    pub fn pump(&mut self) -> Result<usize> {
+        let mut frames = 0usize;
+        while self.conn.endpoint_mut().has_pending() || self.client.endpoint_mut().has_pending() {
+            self.conn.process_pending(&mut self.server)?;
+            frames += self.client.drain_and_render(false, &mut self.vt)?;
+        }
+        Ok(frames)
+    }
+
+    /// Sends parsed key notation (e.g. `"wwcgalaxy<esc>"`) one keystroke at a time and renders each step.
+    pub fn press_keys(&mut self, notation: &str) -> Result<()> {
+        let events = parse_key_notation(notation)?;
+        for key in events {
+            self.send_key(key)?;
+        }
+        Ok(())
+    }
+
+    /// Sends a single normalized [`KeyEvent`] through `TuiClient::on_input_event` and pumps the resulting screen diff.
+    pub fn send_key(&mut self, key: KeyEvent) -> Result<()> {
+        if self.client.on_input_event(InputEvent::Key(key))? == ClientAction::Quit {
+            self.conn.process_pending(&mut self.server)?;
+            return Ok(());
+        }
+        self.pump()?;
+        Ok(())
+    }
+
+    /// Feeds raw terminal bytes (Kitty `CSI u`, CSI arrows, bracketed paste, UTF-8) through
+    /// [`TuiClient::on_stdin`] — the exact same path `gx` runs on live stdin.
+    pub fn feed_raw_terminal_input(&mut self, bytes: &[u8]) -> Result<()> {
+        let _ = self.client.on_stdin(bytes)?;
+        self.pump()?;
+        Ok(())
+    }
+
+    /// Sends a pasted string as [`InputEvent::Paste`].
+    pub fn send_paste(&mut self, text: impl Into<String>) -> Result<()> {
+        let _ = self.client.on_input_event(InputEvent::Paste(text.into()))?;
+        self.pump()?;
+        Ok(())
+    }
+
+    /// Resizes both the virtual terminal and the remote view.
+    pub fn resize(&mut self, width: u16, height: u16) -> Result<()> {
+        self.vt.resize(width, height);
+        self.client.on_resize(ViewportSize::new(width, height))?;
+        self.pump()?;
+        Ok(())
+    }
+
+    /// Simulates an external coding agent rewriting the file on disk concurrently.
+    pub fn external_write(&mut self, new_disk_text: &str) -> Result<()> {
+        if let Some(diff) = self.server.apply_external_write(self.doc_id, new_disk_text) {
+            self.conn.push_view_diff(diff)?;
+        }
+        self.pump()?;
+        Ok(())
+    }
+
+    /// Undoes the last external-actor transaction and renders the diff.
+    pub fn undo_external(&mut self) -> Result<()> {
+        if let Some(diff) = self.server.undo_external(self.doc_id) {
+            self.conn.push_view_diff(diff)?;
+        }
+        self.pump()?;
+        Ok(())
+    }
+
+    /// Redoes the last undone external-actor transaction and renders the diff.
+    pub fn redo_external(&mut self) -> Result<()> {
+        if let Some(diff) = self.server.redo_external(self.doc_id) {
+            self.conn.push_view_diff(diff)?;
+        }
+        self.pump()?;
+        Ok(())
+    }
+
+    /// Saves the document to disk (if backed by a file path).
+    pub fn save(&mut self) -> Result<()> {
+        self.client.send_save()?;
+        self.pump()?;
+        Ok(())
+    }
+
+    /// Detaches the active view cleanly.
+    pub fn detach(&mut self) -> Result<()> {
+        self.client.send_detach()?;
+        self.pump()?;
+        Ok(())
+    }
+
+    pub fn has_exited(&self) -> bool {
+        self.client.has_exited()
+    }
+
+    pub fn status_error(&self) -> Option<&str> {
+        self.client.status_error()
+    }
+
+    pub fn active_view_count(&self) -> usize {
+        self.server.active_view_count()
+    }
+
+    /// Exposes the underlying [`TuiClient`] for protocol/desync tests.
+    pub fn client_mut(&mut self) -> &mut TuiClient<MemoryEndpoint> {
+        &mut self.client
+    }
+
+    /// Pushes an arbitrary [`ServerMessage`] through `TuiClient::on_server` into [`VirtualTerminal`].
+    pub fn inject_server_message(&mut self, msg: ServerMessage) -> Result<ClientAction> {
+        self.client.on_server(msg, false, &mut self.vt)
+    }
+
+    pub fn view_id(&self) -> ViewId {
+        self.client
+            .view_id()
+            .expect("harness attached view during initialization")
+    }
+
+    pub fn buffer_text(&self) -> String {
+        self.server
+            .document_text(self.doc_id)
+            .expect("harness document exists")
+    }
+
+    pub fn screen(&self) -> &ScreenGrid {
+        self.vt.grid()
+    }
+
+    pub fn vt(&self) -> &VirtualTerminal {
+        &self.vt
+    }
+
+    pub fn client_state(&self) -> &ClientViewState {
+        self.client
+            .view_state()
+            .expect("harness view state initialized")
+    }
+
+    pub fn snapshot(&self) -> String {
+        self.vt.grid().framed_snapshot()
+    }
+
+    /// Differential UI invariant: verifies that incremental `ViewDiff` + incremental `AnsiRenderer`
+    /// state matches a clean full redraw from scratch cell-for-cell (including styles & cursor).
+    pub fn assert_full_redraw_equivalence(&self) -> Result<()> {
+        let live_grid = self.vt.grid();
+        live_grid.assert_invariants();
+        assert!(
+            !self.vt.in_synchronized_update(),
+            "synchronized update mode (DECSET 2026) was left open after frame"
+        );
+
+        let full_diff = self.server.full_view_diff(self.view_id())?;
+        let size = full_diff.viewport.size;
+        let mut fresh_state =
+            ClientViewState::empty(full_diff.view_id, full_diff.document_id, size);
+        fresh_state.apply_diff(full_diff)?;
+
+        assert_eq!(
+            self.client_state(),
+            &fresh_state,
+            "incremental ClientViewState diverged from fresh full sync"
+        );
+
+        let fresh_grid = fresh_state.render_grid(&Theme::default());
+        let mut fresh_vt = VirtualTerminal::new(size.width, size.height);
+        let mut fresh_renderer = AnsiRenderer::new();
+        fresh_renderer.render_frame(&fresh_grid, true, &mut fresh_vt)?;
+
+        assert_eq!(
+            live_grid,
+            fresh_vt.grid(),
+            "incremental VirtualTerminal grid diverged from fresh full redraw:\nLIVE:\n{}\nFRESH:\n{}",
+            live_grid.framed_snapshot(),
+            fresh_vt.grid().framed_snapshot()
+        );
+        assert_eq!(self.vt.cursor(), fresh_vt.cursor());
+        assert_eq!(self.vt.cursor_shape(), fresh_vt.cursor_shape());
+        Ok(())
+    }
+}
+
+/// Computes the deterministic per-workspace Unix domain socket path inside a private (`0700`)
+/// per-user runtime directory.
+pub fn default_socket_path(workspace_dir: &Path) -> Result<PathBuf> {
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|val| !val.is_empty())
+        .map(PathBuf::from);
+    resolve_socket_path_with_xdg(workspace_dir, xdg.as_deref())
+}
+
+/// Resolves the workspace socket path using an explicit `xdg_runtime_dir` override (exposed for
+/// deterministic tests without mutating process-wide environment variables).
+pub fn resolve_socket_path_with_xdg(
+    workspace_dir: &Path,
+    xdg_runtime_dir: Option<&Path>,
+) -> Result<PathBuf> {
+    let canonical =
+        std::fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in canonical.as_os_str().as_encoded_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+
+    let uid = rustix::process::getuid().as_raw();
+    let runtime_dir = match xdg_runtime_dir {
+        Some(dir) if dir.is_absolute() => dir.join("galaxy"),
+        _ => std::env::temp_dir().join(format!("galaxy-{uid}")),
+    };
+    ensure_private_dir(&runtime_dir, uid)?;
+    Ok(runtime_dir.join(format!("{hash:016x}.sock")))
+}
+
+fn ensure_private_dir(dir: &Path, uid: u32) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    if !dir.exists() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder
+            .create(dir)
+            .with_context(|| format!("failed to create private socket dir {}", dir.display()))?;
+    }
+
+    let meta = std::fs::symlink_metadata(dir)
+        .with_context(|| format!("failed to stat socket dir {}", dir.display()))?;
+    anyhow::ensure!(
+        !meta.file_type().is_symlink() && meta.is_dir(),
+        "socket runtime path {} must be a real directory",
+        dir.display()
+    );
+    anyhow::ensure!(
+        meta.uid() == uid,
+        "socket runtime directory {} is owned by uid {}, expected {uid}",
+        dir.display(),
+        meta.uid()
+    );
+
+    if meta.permissions().mode() & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).with_context(
+            || {
+                format!(
+                    "failed to restrict permissions on socket dir {}",
+                    dir.display()
+                )
+            },
+        )?;
+        let checked = std::fs::symlink_metadata(dir)?;
+        anyhow::ensure!(
+            checked.permissions().mode() & 0o077 == 0,
+            "socket runtime directory {} remains accessible to other users",
+            dir.display()
+        );
+    }
+
+    Ok(())
+}
+
+/// Connects to an existing headless server on `socket_path` or spawns `gx --server` in the background,
+/// returning the raw [`UnixStream`].
+pub fn connect_or_spawn_unix_stream(socket_path: &Path) -> Result<UnixStream> {
+    if let Ok(stream) = UnixStream::connect(socket_path) {
+        return Ok(stream);
+    }
+
+    let exe = std::env::current_exe().context("failed to locate current executable")?;
+    let mut child = Command::new(exe)
+        .arg("--server")
+        .arg("--socket")
+        .arg(socket_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("failed to spawn background galaxy server")?;
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok(stream) = UnixStream::connect(socket_path) {
+            return Ok(stream);
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            // Another client may have raced to start the server; try connecting once more.
+            if let Ok(stream) = UnixStream::connect(socket_path) {
+                return Ok(stream);
+            }
+            anyhow::bail!("background galaxy server exited early with status {status}");
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    anyhow::bail!(
+        "timed out waiting for galaxy server socket at {}",
+        socket_path.display()
+    )
+}
+
+/// Connects to an existing headless server on `socket_path` or spawns `gx --server` in the background.
+pub fn connect_or_spawn_server(
+    socket_path: &Path,
+) -> Result<StreamEndpoint<UnixStream, UnixStream>> {
+    let stream = connect_or_spawn_unix_stream(socket_path)?;
+    let writer = stream
+        .try_clone()
+        .context("failed to clone UnixStream for writer")?;
+    Ok(StreamEndpoint::new(stream, writer))
+}
+
+/// Sends a clean shutdown request to a server listening on `socket_path`.
+pub fn shutdown_socket_server(socket_path: &Path) -> Result<()> {
+    let mut ep = connect_unix(socket_path)?;
+    ep.send(&ClientMessage::Shutdown)?;
+    let _: Option<ServerMessage> = ep.recv()?;
+    Ok(())
+}

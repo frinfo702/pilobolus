@@ -1,0 +1,736 @@
+//! View-client state machine, semantic layout to [`ScreenGrid`], and protocol driver.
+
+use crate::grid::ScreenGrid;
+use crate::input_decoder::{DecodedInput, InputDecoder};
+use crate::renderer::AnsiRenderer;
+use crate::style::{CellStyle, CursorShape, Theme};
+use anyhow::{Result, bail};
+use editor_protocol::{
+    ClientMessage, DocumentId, InputEvent, KeyCode, LinePatchOp, MemoryEndpoint, MessageReceiver,
+    MessageSender, Mode, Modifiers, PROTOCOL_VERSION, SemanticSpan, ServerMessage, SpanKind,
+    TAB_WIDTH, TextPoint, ViewDiff, ViewId, ViewSelection, ViewportSize, ViewportState,
+    VisibleLine, byte_col_to_visual_pos, editor_rows, grapheme_clusters, gutter_width,
+    has_statusline, sanitize_grapheme_for_display, text_area_width, wrap_line,
+};
+use std::io::Write;
+
+/// High-level action produced by [`TuiClient`] after processing input or a server message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClientAction {
+    Continue,
+    Rendered,
+    Quit,
+}
+
+/// Cached semantic view state maintained by a terminal/GUI client from [`ViewDiff`] updates.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClientViewState {
+    pub view_id: ViewId,
+    pub document_id: DocumentId,
+    pub revision: u64,
+    pub ack_seq: u64,
+    pub viewport: ViewportState,
+    pub mode: Mode,
+    pub dirty: bool,
+    pub has_external_edits: bool,
+    pub title: String,
+    pub visible_lines: Vec<VisibleLine>,
+    pub selections: Vec<ViewSelection>,
+    pub status_error: Option<String>,
+}
+
+impl ClientViewState {
+    pub fn empty(view_id: ViewId, document_id: DocumentId, size: ViewportSize) -> Self {
+        Self {
+            view_id,
+            document_id,
+            revision: 0,
+            ack_seq: 0,
+            viewport: ViewportState {
+                top_line: 0,
+                sub_line_row_offset: 0,
+                total_lines: 1,
+                size,
+            },
+            mode: Mode::Normal,
+            dirty: false,
+            has_external_edits: false,
+            title: String::new(),
+            visible_lines: Vec::new(),
+            selections: Vec::new(),
+            status_error: None,
+        }
+    }
+
+    /// Applies an incremental or full [`ViewDiff`] to the client's cached view state.
+    pub fn apply_diff(&mut self, diff: ViewDiff) -> Result<()> {
+        if !diff.is_full && diff.revision != self.revision + 1 {
+            bail!(
+                "view {} revision desync: expected {}, got {}",
+                self.view_id,
+                self.revision + 1,
+                diff.revision
+            );
+        }
+
+        let mut next_lines = if diff.is_full {
+            Vec::new()
+        } else {
+            self.visible_lines.clone()
+        };
+
+        for op in diff.line_ops {
+            match op {
+                LinePatchOp::Splice {
+                    index,
+                    delete_count,
+                    insert,
+                } => {
+                    let start = index as usize;
+                    let end = start
+                        .checked_add(delete_count as usize)
+                        .ok_or_else(|| anyhow::anyhow!("line splice range overflow"))?;
+                    if end > next_lines.len() {
+                        bail!(
+                            "view {} splice out of bounds: {start}..{end} (len={})",
+                            diff.view_id,
+                            next_lines.len()
+                        );
+                    }
+                    next_lines.splice(start..end, insert);
+                }
+            }
+        }
+
+        self.view_id = diff.view_id;
+        self.document_id = diff.document_id;
+        self.revision = diff.revision;
+        self.ack_seq = diff.ack_seq;
+        self.viewport = diff.viewport;
+        self.mode = diff.mode;
+        self.dirty = diff.dirty;
+        self.has_external_edits = diff.has_external_edits;
+        if let Some(title) = diff.title {
+            self.title = title;
+        }
+        self.visible_lines = next_lines;
+        self.selections = diff.selections;
+        self.status_error = None;
+        Ok(())
+    }
+
+    /// Lays out the current semantic view state into a 2D [`ScreenGrid`].
+    pub fn render_grid(&self, theme: &Theme) -> ScreenGrid {
+        let w = self.viewport.size.width.max(1);
+        let h = self.viewport.size.height.max(1);
+        let mut grid = ScreenGrid::new(w, h);
+
+        let ed_rows = editor_rows(h);
+        let gutter_w = gutter_width(self.viewport.total_lines, w);
+        let text_w = text_area_width(self.viewport.total_lines, w);
+
+        let primary_sel = self.selections.iter().find(|s| s.is_primary).copied();
+        let primary_line = primary_sel.map(|s| s.cursor.line);
+        let highlight_primary_sel = primary_sel.is_some_and(|sel| {
+            self.mode == Mode::Select
+                || self.selections.len() > 1
+                || sel.start.line != sel.end.line
+                || self.selection_spans_multiple_cells(&sel)
+        });
+
+        let mut screen_row: u16 = 0;
+        for (vis_idx, line) in self.visible_lines.iter().enumerate() {
+            if screen_row >= ed_rows {
+                break;
+            }
+            let logical_line = self.viewport.top_line + vis_idx as u32;
+            let wrapped = wrap_line(&line.text, text_w);
+            let skip_rows = if vis_idx == 0 {
+                usize::from(self.viewport.sub_line_row_offset)
+            } else {
+                0
+            };
+
+            let line_len = line.text.len() as u32;
+            for (sub_row, wrow) in wrapped.iter().enumerate().skip(skip_rows) {
+                if screen_row >= ed_rows {
+                    break;
+                }
+
+                // 1. Line number gutter
+                if gutter_w > 0 {
+                    let g_style = if primary_line == Some(logical_line) {
+                        theme.gutter_active
+                    } else {
+                        theme.gutter
+                    };
+                    if sub_row == 0 {
+                        let num_w = usize::from(gutter_w - 1);
+                        let label = format!("{:>width$} ", logical_line + 1, width = num_w);
+                        write_clipped_text(&mut grid, screen_row, 0, gutter_w, &label, g_style);
+                    } else {
+                        grid.fill_rect(screen_row, 0, gutter_w, 1, g_style);
+                    }
+                }
+
+                // 2. Text cells + semantic spans + selection highlights
+                for cell in &wrow.cells {
+                    let style = self.cell_style_at(
+                        logical_line,
+                        cell.byte_start,
+                        cell.byte_end,
+                        &line.spans,
+                        highlight_primary_sel,
+                        theme,
+                    );
+                    grid.put_grapheme(
+                        screen_row,
+                        gutter_w + cell.col,
+                        &cell.display,
+                        cell.width,
+                        style,
+                    );
+                }
+
+                // 3. EOL selection / secondary cursor highlight on final wrapped row of the line
+                if wrow.has_eol_slot {
+                    let eol_col = gutter_w + wrow.eol_col;
+                    if eol_col < w {
+                        let eol_style =
+                            self.eol_style_at(logical_line, line_len, highlight_primary_sel, theme);
+                        if eol_style != theme.text {
+                            grid.put_grapheme(screen_row, eol_col, " ", 1, eol_style);
+                        }
+                    }
+                }
+
+                // 4. Primary hardware cursor coordinates
+                if let Some(prim) = primary_sel
+                    && prim.cursor.line == logical_line
+                {
+                    let (c_sub, c_col) =
+                        byte_col_to_visual_pos(&line.text, prim.cursor.column_byte, text_w);
+                    if usize::from(c_sub) == sub_row {
+                        let abs_col = (gutter_w + c_col).min(w - 1);
+                        grid.cursor_pos = Some((screen_row, abs_col));
+                    }
+                }
+
+                screen_row += 1;
+            }
+        }
+
+        // Fill empty rows below EOF with `~`
+        while screen_row < ed_rows {
+            grid.put_grapheme(screen_row, 0, "~", 1, theme.eof_tilde);
+            screen_row += 1;
+        }
+
+        // Statusline on the bottom row when viewport height >= 2
+        if has_statusline(h) {
+            self.render_statusline(&mut grid, h - 1, primary_sel, theme);
+        }
+
+        grid.cursor_shape = match self.mode {
+            Mode::Insert => CursorShape::Bar,
+            Mode::Normal | Mode::Select => CursorShape::Block,
+        };
+
+        grid
+    }
+
+    fn selection_spans_multiple_cells(&self, sel: &ViewSelection) -> bool {
+        let Some(vis_idx) = sel.start.line.checked_sub(self.viewport.top_line) else {
+            return true;
+        };
+        let Some(line) = self.visible_lines.get(vis_idx as usize) else {
+            return true;
+        };
+        let s = sel.start.column_byte as usize;
+        let e = (sel.end.column_byte as usize).min(line.text.len());
+        if s >= e {
+            return false;
+        }
+        grapheme_clusters(&line.text[s..e]).nth(1).is_some()
+    }
+
+    fn cell_style_at(
+        &self,
+        line: u32,
+        byte_start: u32,
+        byte_end: u32,
+        spans: &[SemanticSpan],
+        highlight_primary_sel: bool,
+        theme: &Theme,
+    ) -> CellStyle {
+        let mut style = theme.text;
+
+        for span in spans {
+            if span.end_byte > byte_start && span.start_byte < byte_end {
+                match span.kind {
+                    SpanKind::ExternalEdit => style = theme.external_edit,
+                }
+            }
+        }
+
+        let pos = TextPoint::new(line, byte_start);
+        for sel in &self.selections {
+            if sel.is_primary {
+                if highlight_primary_sel && pos >= sel.start && pos < sel.end {
+                    style = theme.selection_primary;
+                }
+            } else {
+                if sel.cursor == pos {
+                    return theme.cursor_secondary;
+                }
+                if pos >= sel.start && pos < sel.end {
+                    style = theme.selection_secondary;
+                }
+            }
+        }
+
+        style
+    }
+
+    fn eol_style_at(
+        &self,
+        line: u32,
+        line_len: u32,
+        highlight_primary_sel: bool,
+        theme: &Theme,
+    ) -> CellStyle {
+        let mut style = theme.text;
+        let pos = TextPoint::new(line, line_len);
+        for sel in &self.selections {
+            if sel.is_primary {
+                if highlight_primary_sel && pos >= sel.start && pos < sel.end {
+                    style = theme.selection_primary;
+                }
+            } else {
+                if sel.cursor == pos {
+                    return theme.cursor_secondary;
+                }
+                if pos >= sel.start && pos < sel.end {
+                    style = theme.selection_secondary;
+                }
+            }
+        }
+        style
+    }
+
+    fn render_statusline(
+        &self,
+        grid: &mut ScreenGrid,
+        row: u16,
+        primary_sel: Option<ViewSelection>,
+        theme: &Theme,
+    ) {
+        let w = grid.width();
+        grid.fill_rect(row, 0, w, 1, theme.statusline);
+
+        let (mode_label, mode_style) = match self.mode {
+            Mode::Normal => (" NOR ", theme.statusline_normal),
+            Mode::Select => (" SEL ", theme.statusline_select),
+            Mode::Insert => (" INS ", theme.statusline_insert),
+        };
+        let col = write_clipped_text(grid, row, 0, w, mode_label, mode_style);
+
+        if let Some(err) = &self.status_error {
+            let rem = w.saturating_sub(col);
+            if rem > 0 {
+                grid.fill_rect(row, col, rem, 1, theme.statusline_error);
+                let msg = format!(" error: {err}");
+                write_clipped_text(grid, row, col, rem, &msg, theme.statusline_error);
+            }
+            return;
+        }
+
+        let title = if self.title.is_empty() {
+            "[scratch]"
+        } else {
+            &self.title
+        };
+
+        let mut right = String::new();
+        if self.dirty {
+            right.push_str(" [+]");
+        }
+        if self.has_external_edits {
+            right.push_str(" [ext]");
+        }
+        if self.selections.len() > 1 {
+            right.push_str(&format!(" ({} sel)", self.selections.len()));
+        }
+        if let Some(sel) = primary_sel {
+            let disp_col = sel
+                .cursor
+                .line
+                .checked_sub(self.viewport.top_line)
+                .and_then(|i| self.visible_lines.get(i as usize))
+                .map_or(sel.cursor.column_byte + 1, |line| {
+                    let b = line.text.floor_char_boundary(
+                        (sel.cursor.column_byte as usize).min(line.text.len()),
+                    );
+                    editor_protocol::str_display_width(&line.text[..b]) + 1
+                });
+            right.push_str(&format!(" {}:{} ", sel.cursor.line + 1, disp_col));
+        }
+
+        let right_w = editor_protocol::str_display_width(&right) as u16;
+        let rem = w.saturating_sub(col);
+        let title_col = col.saturating_add(1).min(w);
+        let avail_title = w.saturating_sub(title_col).saturating_sub(right_w);
+        if avail_title > 0 {
+            write_truncated_text(grid, row, title_col, avail_title, title, theme.statusline);
+        }
+        if right_w > 0 && rem > 0 {
+            let fit = right_w.min(rem);
+            let right_col = w - fit;
+            write_clipped_text(grid, row, right_col, fit, &right, theme.statusline);
+        }
+    }
+}
+
+fn write_truncated_text(
+    grid: &mut ScreenGrid,
+    row: u16,
+    start_col: u16,
+    max_w: u16,
+    text: &str,
+    style: CellStyle,
+) -> u16 {
+    if max_w == 0 {
+        return 0;
+    }
+    if editor_protocol::str_display_width(text) <= u32::from(max_w) {
+        return write_clipped_text(grid, row, start_col, max_w, text, style);
+    }
+    if max_w == 1 {
+        grid.put_grapheme(row, start_col, "…", 1, style);
+        return 1;
+    }
+    let dx = write_clipped_text(grid, row, start_col, max_w - 1, text, style);
+    grid.put_grapheme(row, start_col + dx, "…", 1, style);
+    dx + 1
+}
+
+fn write_clipped_text(
+    grid: &mut ScreenGrid,
+    row: u16,
+    start_col: u16,
+    max_w: u16,
+    text: &str,
+    style: CellStyle,
+) -> u16 {
+    let mut dx: u16 = 0;
+    for g in grapheme_clusters(text) {
+        let (disp, w) = sanitize_grapheme_for_display(g, u32::from(dx), TAB_WIDTH);
+        if w == 0 {
+            continue;
+        }
+        let w16 = u16::from(w);
+        if dx + w16 > max_w {
+            break;
+        }
+        grid.put_grapheme(row, start_col + dx, &disp, w, style);
+        dx += w16;
+    }
+    dx
+}
+
+/// High-level view client managing handshake, input decoding, keybindings, [`ClientViewState`], and [`AnsiRenderer`].
+pub struct TuiClient<S> {
+    endpoint: S,
+    decoder: InputDecoder,
+    initial_size: ViewportSize,
+    view_state: Option<ClientViewState>,
+    renderer: AnsiRenderer,
+    theme: Theme,
+    next_seq: u64,
+    pending_full_sync: bool,
+    exited: bool,
+}
+
+impl<S> TuiClient<S> {
+    pub fn new(endpoint: S) -> Self {
+        Self {
+            endpoint,
+            decoder: InputDecoder::new(),
+            initial_size: ViewportSize::new(80, 24),
+            view_state: None,
+            renderer: AnsiRenderer::new(),
+            theme: Theme::default(),
+            next_seq: 1,
+            pending_full_sync: false,
+            exited: false,
+        }
+    }
+
+    pub fn view_state(&self) -> Option<&ClientViewState> {
+        self.view_state.as_ref()
+    }
+
+    pub fn view_id(&self) -> Option<ViewId> {
+        self.view_state.as_ref().map(|v| v.view_id)
+    }
+
+    pub fn status_error(&self) -> Option<&str> {
+        self.view_state
+            .as_ref()
+            .and_then(|v| v.status_error.as_deref())
+    }
+
+    pub fn has_exited(&self) -> bool {
+        self.exited
+    }
+
+    pub fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    pub fn endpoint_mut(&mut self) -> &mut S {
+        &mut self.endpoint
+    }
+
+    pub fn renderer_mut(&mut self) -> &mut AnsiRenderer {
+        &mut self.renderer
+    }
+}
+
+impl<S> TuiClient<S>
+where
+    S: MessageSender<ClientMessage>,
+{
+    /// Sends `Hello` and `AttachView` to begin a view session.
+    pub fn start_session(
+        &mut self,
+        client_name: &str,
+        document: Option<String>,
+        size: ViewportSize,
+    ) -> Result<()> {
+        self.initial_size = size;
+        self.exited = false;
+        self.pending_full_sync = false;
+        self.endpoint.send(&ClientMessage::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            client_name: client_name.to_owned(),
+        })?;
+        self.endpoint
+            .send(&ClientMessage::AttachView { document, size })?;
+        Ok(())
+    }
+
+    /// Feeds raw stdin/terminal bytes into [`InputDecoder`] and dispatches all decoded events.
+    pub fn on_stdin(&mut self, bytes: &[u8]) -> Result<ClientAction> {
+        for item in self.decoder.feed_complete(bytes) {
+            if let DecodedInput::Event(ev) = item
+                && self.on_input_event(ev)? == ClientAction::Quit
+            {
+                return Ok(ClientAction::Quit);
+            }
+        }
+        Ok(ClientAction::Continue)
+    }
+
+    /// Handles client-level keybindings (`Ctrl+Q`, `Ctrl+S`) or forwards normalized input to the server.
+    pub fn on_input_event(&mut self, event: InputEvent) -> Result<ClientAction> {
+        if let InputEvent::Key(k) = &event
+            && k.modifiers.contains(Modifiers::CTRL)
+        {
+            if k.code == KeyCode::Char('q') {
+                self.exited = true;
+                let _ = self.send_detach();
+                return Ok(ClientAction::Quit);
+            }
+            if k.code == KeyCode::Char('s') {
+                if self.view_id().is_some() {
+                    self.send_save()?;
+                }
+                return Ok(ClientAction::Continue);
+            }
+        }
+
+        if self.view_id().is_some() {
+            self.send_input(event)?;
+        }
+        Ok(ClientAction::Continue)
+    }
+
+    /// Sends a normalized [`InputEvent`] with a monotonically increasing sequence number.
+    pub fn send_input(&mut self, event: InputEvent) -> Result<u64> {
+        let view_id = self
+            .view_id()
+            .ok_or_else(|| anyhow::anyhow!("cannot send input before view is attached"))?;
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.endpoint.send(&ClientMessage::Input {
+            view_id,
+            seq,
+            event,
+        })?;
+        Ok(seq)
+    }
+
+    /// Sends a viewport resize notification when a view is attached and forces a clean redraw.
+    pub fn on_resize(&mut self, size: ViewportSize) -> Result<()> {
+        self.initial_size = size;
+        self.renderer.invalidate();
+        if let Some(view_id) = self.view_id() {
+            self.endpoint
+                .send(&ClientMessage::Resize { view_id, size })?;
+        }
+        Ok(())
+    }
+
+    /// Requests the current document be saved to disk.
+    pub fn send_save(&mut self) -> Result<()> {
+        let view_id = self
+            .view_id()
+            .ok_or_else(|| anyhow::anyhow!("cannot save before view is attached"))?;
+        self.endpoint.send(&ClientMessage::Save { view_id })
+    }
+
+    /// Requests a full state resync from the server.
+    pub fn send_request_full_sync(&mut self) -> Result<()> {
+        let view_id = self
+            .view_id()
+            .ok_or_else(|| anyhow::anyhow!("cannot request sync before view is attached"))?;
+        self.endpoint
+            .send(&ClientMessage::RequestFullSync { view_id })
+    }
+
+    /// Detaches the view cleanly.
+    pub fn send_detach(&mut self) -> Result<()> {
+        let Some(view_id) = self.view_id() else {
+            return Ok(());
+        };
+        self.endpoint.send(&ClientMessage::DetachView { view_id })
+    }
+
+    /// Applies one incoming [`ServerMessage`], recovering from incremental desyncs via
+    /// `RequestFullSync` and showing in-session server errors on the statusline.
+    pub fn on_server(
+        &mut self,
+        msg: ServerMessage,
+        force_full_render: bool,
+        out: &mut impl Write,
+    ) -> Result<ClientAction> {
+        match msg {
+            ServerMessage::Welcome { protocol_version } => {
+                if protocol_version != PROTOCOL_VERSION {
+                    bail!("server protocol version mismatch: {protocol_version}");
+                }
+                Ok(ClientAction::Continue)
+            }
+            ServerMessage::ViewAttached {
+                view_id,
+                document_id,
+            } => {
+                let default_size = self
+                    .view_state
+                    .as_ref()
+                    .map_or(self.initial_size, |v| v.viewport.size);
+                self.view_state = Some(ClientViewState::empty(view_id, document_id, default_size));
+                self.pending_full_sync = false;
+                Ok(ClientAction::Continue)
+            }
+            ServerMessage::ViewUpdate(diff) => {
+                let is_full = diff.is_full;
+                let vid = diff.view_id;
+                let state = self.view_state.get_or_insert_with(|| {
+                    ClientViewState::empty(diff.view_id, diff.document_id, diff.viewport.size)
+                });
+
+                if !is_full && self.pending_full_sync {
+                    return Ok(ClientAction::Continue);
+                }
+
+                if let Err(err) = state.apply_diff(*diff) {
+                    if is_full {
+                        return Err(err);
+                    }
+                    self.pending_full_sync = true;
+                    self.endpoint
+                        .send(&ClientMessage::RequestFullSync { view_id: vid })?;
+                    return Ok(ClientAction::Continue);
+                }
+
+                self.pending_full_sync = false;
+                let grid = state.render_grid(&self.theme);
+                self.renderer.render_frame(&grid, force_full_render, out)?;
+                Ok(ClientAction::Rendered)
+            }
+            ServerMessage::Saved { .. } => {
+                if let Some(state) = self.view_state.as_mut()
+                    && state.status_error.take().is_some()
+                {
+                    let grid = state.render_grid(&self.theme);
+                    self.renderer.render_frame(&grid, force_full_render, out)?;
+                    return Ok(ClientAction::Rendered);
+                }
+                Ok(ClientAction::Continue)
+            }
+            ServerMessage::ShutdownAck => {
+                self.exited = true;
+                Ok(ClientAction::Quit)
+            }
+            ServerMessage::Error { message, .. } => {
+                if let Some(state) = self.view_state.as_mut() {
+                    state.status_error = Some(message);
+                    let grid = state.render_grid(&self.theme);
+                    self.renderer.render_frame(&grid, force_full_render, out)?;
+                    Ok(ClientAction::Rendered)
+                } else {
+                    bail!("server error: {message}");
+                }
+            }
+        }
+    }
+}
+
+impl<E> TuiClient<E>
+where
+    E: MessageSender<ClientMessage> + MessageReceiver<ServerMessage>,
+{
+    /// Reads one message from `endpoint`, applies it, and returns the resulting [`ClientAction`];
+    /// returns `Ok(None)` on EOF.
+    pub fn recv_once(
+        &mut self,
+        force_full_render: bool,
+        out: &mut impl Write,
+    ) -> Result<Option<ClientAction>> {
+        let Some(msg) = self.endpoint.recv()? else {
+            return Ok(None);
+        };
+        let action = self.on_server(msg, force_full_render, out)?;
+        Ok(Some(action))
+    }
+
+    /// Reads messages until at least one frame has been rendered (or EOF / quit occurs).
+    pub fn recv_until_rendered(&mut self, out: &mut impl Write) -> Result<ClientAction> {
+        loop {
+            match self.recv_once(false, out)? {
+                None | Some(ClientAction::Quit) => return Ok(ClientAction::Quit),
+                Some(ClientAction::Rendered) => return Ok(ClientAction::Rendered),
+                Some(ClientAction::Continue) => continue,
+            }
+        }
+    }
+}
+
+impl TuiClient<MemoryEndpoint> {
+    /// Drains all currently queued server messages and renders each update to `out`.
+    pub fn drain_and_render(
+        &mut self,
+        force_full_render: bool,
+        out: &mut impl Write,
+    ) -> Result<usize> {
+        let mut updates = 0usize;
+        while self.endpoint.has_pending() {
+            if let Some(ClientAction::Rendered) = self.recv_once(force_full_render, out)? {
+                updates += 1;
+            }
+        }
+        Ok(updates)
+    }
+}
