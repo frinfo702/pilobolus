@@ -3,7 +3,7 @@
 
 use crate::config::{ConfigPaths, EditorConfig, load_config_with_cache};
 use crate::diff::compute_line_ops;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use editor_core::{
     Actor, Command, Dialect, DialectKind, Direction, Document, EditCommand, HistoryCommand,
     KeyCode, LanguageId, Mode, Modifiers, MoveBehavior, ParseJob, ParsedTree, RegisterBank,
@@ -11,14 +11,12 @@ use editor_core::{
 };
 use editor_protocol::{
     ClientConfigSpec, ClientMessage, DocumentId, InputEvent, LayoutOptions, LinePatchOp,
-    PROTOCOL_VERSION, PromptView, SemanticSpan, ServerMessage, SpanKind, TextPoint, ViewDiff,
-    ViewId, ViewSelection, ViewportSize, ViewportState, VisibleLine,
-    byte_col_to_visual_pos_with_tab, editor_rows_for, text_area_width_for,
-    visual_row_count_with_tab,
+    PROTOCOL_VERSION, PromptView, ServerMessage, TextPoint, ViewDiff, ViewId, ViewSelection,
+    ViewportSize, ViewportState, VisibleLine, byte_col_to_visual_pos_with_tab, editor_rows_for,
+    text_area_width_for, visual_row_count_with_tab,
 };
 use rope::{Point, Rope};
 use rustc_hash::FxHashMap;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 struct ManagedDocument {
@@ -26,6 +24,46 @@ struct ManagedDocument {
     path: Option<PathBuf>,
     title: String,
     doc: Document,
+    /// Bumped whenever the server syncs `doc` with its file (a save or an ingested write).
+    disk_generation: u64,
+    /// Whether `doc`'s disk snapshot is the content of `path`. False for a scratch buffer and
+    /// after `:w <other path>` until the first save there, so neither the watcher nor a save
+    /// merges an unrelated file into the buffer.
+    disk_synced: bool,
+}
+
+/// A directory the file watcher should start or stop observing.
+///
+/// The server counts the open documents in each directory and asks for a directory once, when
+/// its first document opens, and gives it up when its last one goes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WatchChange {
+    Watch(PathBuf),
+    Unwatch(PathBuf),
+}
+
+/// An open document a changed path maps to, as [`WorkspaceServer::disk_watch_target`] saw it.
+///
+/// The watcher reads the file without the server lock. `generation` lets
+/// [`WorkspaceServer::ingest_disk_change`] drop a read that a save or another ingest overtook
+/// in the meantime: applying it would diff an older disk text against a newer snapshot and
+/// undo the newer change.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DiskWatchTarget {
+    pub document_id: DocumentId,
+    pub generation: u64,
+}
+
+/// Reads `path` as the watcher and the save path see it: `None` when it is gone or not UTF-8.
+pub fn read_disk_text(path: &Path) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            log::warn!("cannot read {}: {e}", path.display());
+            None
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -138,6 +176,9 @@ pub struct WorkspaceServer {
     registers: RegisterBank,
     config: EditorConfig,
     config_paths: Option<ConfigPaths>,
+    /// Open documents per watched directory.
+    watched_dirs: FxHashMap<PathBuf, usize>,
+    watch_changes: Vec<WatchChange>,
 }
 
 impl Default for WorkspaceServer {
@@ -162,6 +203,8 @@ impl WorkspaceServer {
             registers: RegisterBank::new(),
             config,
             config_paths,
+            watched_dirs: FxHashMap::default(),
+            watch_changes: Vec::new(),
         }
     }
 
@@ -199,6 +242,8 @@ impl WorkspaceServer {
                 path: None,
                 title: "[scratch]".to_owned(),
                 doc,
+                disk_generation: 0,
+                disk_synced: false,
             },
         );
         id
@@ -298,10 +343,113 @@ impl WorkspaceServer {
                 path: Some(canonical.clone()),
                 title,
                 doc,
+                disk_generation: 0,
+                disk_synced: true,
             },
         );
+        self.watch_dir_of(&canonical);
         self.path_index.insert(canonical, id);
         Ok(id)
+    }
+
+    /// Drops `doc_id` and stops tracking its file.
+    fn remove_document(&mut self, doc_id: DocumentId) {
+        if let Some(path) = self.documents.remove(&doc_id).and_then(|m| m.path) {
+            self.path_index.remove(&path);
+            self.unwatch_dir_of(&path);
+        }
+    }
+
+    fn watch_dir_of(&mut self, path: &Path) {
+        let Some(dir) = path.parent() else {
+            return;
+        };
+        let count = self.watched_dirs.entry(dir.to_path_buf()).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            self.watch_changes
+                .push(WatchChange::Watch(dir.to_path_buf()));
+        }
+    }
+
+    fn unwatch_dir_of(&mut self, path: &Path) {
+        let Some(dir) = path.parent() else {
+            return;
+        };
+        let Some(count) = self.watched_dirs.get_mut(dir) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.watched_dirs.remove(dir);
+            self.watch_changes
+                .push(WatchChange::Unwatch(dir.to_path_buf()));
+        }
+    }
+
+    /// Takes the directories to start or stop watching since the last call, in order.
+    pub fn take_watch_changes(&mut self) -> Vec<WatchChange> {
+        std::mem::take(&mut self.watch_changes)
+    }
+
+    /// Returns the files of the open documents directly inside `dir`.
+    pub fn document_paths_in(&self, dir: &Path) -> Vec<PathBuf> {
+        self.path_index
+            .keys()
+            .filter(|p| p.parent() == Some(dir))
+            .cloned()
+            .collect()
+    }
+
+    /// Maps a path the file watcher reported to the open document bound to it, if any.
+    pub fn disk_watch_target(&self, path: &Path) -> Option<DiskWatchTarget> {
+        self.disk_watch_target_of_key(path)
+            .or_else(|| self.disk_watch_target_of_key(&canonicalize_or_normalize(path)))
+    }
+
+    /// [`Self::disk_watch_target`] for a path already passed through
+    /// [`canonicalize_or_normalize`]. It never touches the filesystem, so the watcher calls it
+    /// under the server lock.
+    pub(crate) fn disk_watch_target_of_key(&self, key: &Path) -> Option<DiskWatchTarget> {
+        let &doc_id = self.path_index.get(key)?;
+        let managed = self.documents.get(&doc_id)?;
+        Some(DiskWatchTarget {
+            document_id: doc_id,
+            generation: managed.disk_generation,
+        })
+    }
+
+    /// Merges `disk_text`, read from the file behind `target`, into its document under
+    /// `Actor::External`, and returns the diffs of every view showing it.
+    ///
+    /// Unsaved human edits stay: the write is diffed against the document's disk snapshot,
+    /// not its live text. A read that a save or another ingest overtook since `target` was
+    /// taken is dropped, since the file has changed since and the watcher reports that change
+    /// separately. Our own saves come back as a write equal to the snapshot and change nothing.
+    pub fn ingest_disk_change(
+        &mut self,
+        target: DiskWatchTarget,
+        disk_text: &str,
+    ) -> Vec<ViewDiff> {
+        let Some(managed) = self.documents.get_mut(&target.document_id) else {
+            return Vec::new();
+        };
+        if !managed.disk_synced {
+            return Vec::new();
+        }
+        if managed.disk_generation != target.generation {
+            log::debug!(
+                "{} changed while it was read; skipping the stale read",
+                managed.title
+            );
+            return Vec::new();
+        }
+        if managed.doc.apply_external_disk_write(disk_text).is_none() {
+            return Vec::new();
+        }
+        managed.disk_generation += 1;
+        log::debug!("merged an external write into {}", managed.title);
+        self.build_diffs_for_document(target.document_id)
     }
 
     /// Returns the live text of `doc_id` if present.
@@ -334,21 +482,48 @@ impl WorkspaceServer {
             .path
             .as_ref()
             .ok_or_else(|| anyhow!("scratch buffer {doc_id} has no file path"))?;
+        let mut created_dir = None;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
+            && !parent.is_dir()
         {
             std::fs::create_dir_all(parent).with_context(|| {
                 format!("failed to create parent directory {}", parent.display())
             })?;
+            created_dir = Some(parent.to_path_buf());
+        }
+        // Merge a write the watcher has not delivered yet, so saving does not overwrite it. A
+        // write landing between this read and the write below is still lost.
+        if managed.disk_synced
+            && let Some(on_disk) = read_disk_text(path)
+        {
+            managed.doc.apply_external_disk_write(&on_disk);
         }
         std::fs::write(path, managed.doc.text())
             .with_context(|| format!("failed to write {}", path.display()))?;
         managed.doc.reset_disk_snapshot_to_buffer();
+        managed.disk_generation += 1;
+        managed.disk_synced = true;
+        // The watcher could not watch the directory while it was missing, and the count says it
+        // is watched, so nothing else would ask again.
+        if let Some(dir) = created_dir {
+            let watch = WatchChange::Watch(dir);
+            if !self.watch_changes.contains(&watch) {
+                self.watch_changes.push(watch);
+            }
+        }
         Ok(())
     }
 
     fn bind_document_path(&mut self, doc_id: DocumentId, path: &Path) -> Result<PathBuf> {
         let canonical = canonicalize_or_normalize(path);
+        // Two documents on one file would make the save merge and the watcher's routing
+        // ambiguous, and dropping either would unbind the other's path.
+        if let Some(&other) = self.path_index.get(&canonical)
+            && other != doc_id
+        {
+            bail!("{} is already open in another buffer", canonical.display());
+        }
         let title = canonical
             .file_name()
             .and_then(|n| n.to_str())
@@ -359,14 +534,23 @@ impl WorkspaceServer {
                 .get_mut(&doc_id)
                 .ok_or_else(|| anyhow!("unknown document {doc_id}"))?;
             let old = managed.path.replace(canonical.clone());
+            if old.as_ref() != Some(&canonical) {
+                managed.disk_synced = false;
+            }
             managed.title = title;
             managed.doc.set_language(LanguageId::from_path(&canonical));
             old
         };
-        if let Some(old) = old_path {
-            self.path_index.remove(&old);
+        // `:w <its own path>` keeps the binding; unwatching first would drop the directory's
+        // count to zero and make the watcher reinstall the watch and reread every file in it.
+        if old_path.as_ref() != Some(&canonical) {
+            if let Some(old) = old_path {
+                self.path_index.remove(&old);
+                self.unwatch_dir_of(&old);
+            }
+            self.watch_dir_of(&canonical);
+            self.path_index.insert(canonical.clone(), doc_id);
         }
-        self.path_index.insert(canonical.clone(), doc_id);
         Ok(canonical)
     }
 
@@ -415,6 +599,7 @@ impl WorkspaceServer {
         {
             return Vec::new();
         }
+        managed.disk_generation += 1;
         self.build_diffs_for_document(doc_id)
     }
 
@@ -498,7 +683,6 @@ impl WorkspaceServer {
             },
             mode: view.view_ctx.mode(),
             dirty: managed.doc.is_dirty(),
-            has_external_edits: managed.doc.has_unreviewed_external_edits(),
             title: Some(managed.title.clone()),
             line_ops: vec![LinePatchOp::Splice {
                 index: 0,
@@ -649,7 +833,7 @@ impl WorkspaceServer {
             }
         }
 
-        let (before_version, before_dirty, before_ext) = {
+        let (before_version, before_dirty) = {
             let Some(view) = self.views.get_mut(&view_id) else {
                 return HandleOutcome::error(Some(view_id), format!("unknown view {view_id}"));
             };
@@ -658,7 +842,6 @@ impl WorkspaceServer {
             };
             let before_ver = managed.doc.snapshot().version.clone();
             let before_dirty = managed.doc.is_dirty();
-            let before_ext = managed.doc.has_unreviewed_external_edits();
 
             match event {
                 InputEvent::Key(key) => {
@@ -689,13 +872,11 @@ impl WorkspaceServer {
                     }
                 }
             }
-            (before_ver, before_dirty, before_ext)
+            (before_ver, before_dirty)
         };
 
         let doc_changed = self.documents.get(&doc_id).is_some_and(|m| {
-            m.doc.snapshot().version != before_version
-                || m.doc.is_dirty() != before_dirty
-                || m.doc.has_unreviewed_external_edits() != before_ext
+            m.doc.snapshot().version != before_version || m.doc.is_dirty() != before_dirty
         });
 
         let diff = match self.build_view_diff(view_id) {
@@ -922,8 +1103,7 @@ impl WorkspaceServer {
                     // ponytail: `:e! <same file>` keeps the dirty buffer; a revert-from-disk
                     // command is the place for that.
                     if discard_old && old_doc_id != new_doc_id {
-                        self.documents.remove(&old_doc_id);
-                        self.path_index.retain(|_, id| *id != old_doc_id);
+                        self.remove_document(old_doc_id);
                     }
                 }
                 self.reply_view_diff(view_id)
@@ -951,8 +1131,51 @@ impl WorkspaceServer {
                 self.reply_view_diff(view_id)
             }
             "reload" => self.handle_config_reload(view_id),
+            "ext" => self.handle_external_history(view_id, arg),
             other => HandleOutcome::error(Some(view_id), format!("unknown command: {other}")),
         }
+    }
+
+    /// `:ext undo` / `:ext redo`: steps back or forward through the writes other programs made
+    /// to the view's file, leaving the human's edits and undo history alone. Like any undo it
+    /// changes only the buffer; `:w` writes it.
+    fn handle_external_history(&mut self, view_id: ViewId, arg: Option<&str>) -> HandleOutcome {
+        let redo = match arg {
+            Some("undo") => false,
+            Some("redo") => true,
+            _ => return HandleOutcome::error(Some(view_id), "usage: :ext <undo|redo>"),
+        };
+        let Some(view) = self.views.get_mut(&view_id) else {
+            return HandleOutcome::error(Some(view_id), format!("unknown view {view_id}"));
+        };
+        let doc_id = view.document_id;
+        let Some(managed) = self.documents.get_mut(&doc_id) else {
+            return HandleOutcome::error(Some(view_id), format!("unknown document {doc_id}"));
+        };
+        let changed = if redo {
+            managed
+                .doc
+                .redo_actor_for(&mut view.view_ctx, Actor::External)
+        } else {
+            managed
+                .doc
+                .undo_actor_for(&mut view.view_ctx, Actor::External)
+        };
+        view.status_message = Some(
+            match (redo, changed) {
+                (false, true) => "undid an outside write",
+                (false, false) => "no outside write to undo",
+                (true, true) => "redid an outside write",
+                (true, false) => "no outside write to redo",
+            }
+            .to_owned(),
+        );
+        let mut outcome = self.reply_view_diff(view_id);
+        if changed {
+            let others = self.broadcasts_for_other_views(doc_id, view_id);
+            outcome.broadcasts.extend(others);
+        }
+        outcome
     }
 
     fn handle_config_reload(&mut self, view_id: ViewId) -> HandleOutcome {
@@ -1080,6 +1303,7 @@ impl WorkspaceServer {
                 }
             }
         } else {
+            // Other panes on the document see it clean now, and see any write the save merged.
             outcome.broadcasts = self.broadcasts_for_other_views(doc_id, view_id);
         }
         outcome
@@ -1223,7 +1447,6 @@ impl WorkspaceServer {
             },
             mode: view.view_ctx.mode(),
             dirty: managed.doc.is_dirty(),
-            has_external_edits: managed.doc.has_unreviewed_external_edits(),
             title,
             line_ops,
             selections: snapshot.selections,
@@ -1304,17 +1527,16 @@ fn compute_view_snapshot(
         row += 1;
     }
 
-    let ext_ranges: Vec<Range<Point>> = doc.external_edited_ranges();
     let syntax_spans_per_line = doc.highlight_lines(*top_line, row);
 
-    let mut visible_lines = Vec::with_capacity(row_texts.len());
-    for (idx, text) in row_texts.into_iter().enumerate() {
-        let logical_row = *top_line + idx as u32;
-        let line_len = text.len() as u32;
-        let mut spans = syntax_spans_per_line.get(idx).cloned().unwrap_or_default();
-        append_external_edit_spans(logical_row, line_len, &ext_ranges, &mut spans);
-        visible_lines.push(VisibleLine { text, spans });
-    }
+    let visible_lines = row_texts
+        .into_iter()
+        .enumerate()
+        .map(|(idx, text)| VisibleLine {
+            text,
+            spans: syntax_spans_per_line.get(idx).cloned().unwrap_or_default(),
+        })
+        .collect();
 
     ComputedViewSnapshot {
         total_lines,
@@ -1323,16 +1545,25 @@ fn compute_view_snapshot(
     }
 }
 
-fn canonicalize_or_normalize(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| {
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else if let Ok(cwd) = std::env::current_dir() {
-            cwd.join(path)
-        } else {
-            path.to_path_buf()
-        }
-    })
+/// Canonicalizes `path`, or for a file that does not exist yet, its nearest existing ancestor
+/// with the rest appended. The key then matches the canonical path the watcher reports once
+/// the file is created, even under a symlinked directory (`/tmp` and `/var` on macOS).
+pub(crate) fn canonicalize_or_normalize(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && !parent.as_os_str().is_empty()
+    {
+        return canonicalize_or_normalize(parent).join(name);
+    }
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    }
 }
 
 fn read_line_string(rope: &Rope, row: u32, out: &mut String) {
@@ -1341,36 +1572,6 @@ fn read_line_string(rope: &Rope, row: u32, out: &mut String) {
     let len = rope.line_len(row) as usize;
     for chunk in rope.chunks_in_range(start..start + len) {
         out.push_str(chunk);
-    }
-}
-
-fn append_external_edit_spans(
-    row: u32,
-    line_len: u32,
-    ext_ranges: &[Range<Point>],
-    spans: &mut Vec<SemanticSpan>,
-) {
-    for r in ext_ranges {
-        if r.end.row < row || r.start.row > row {
-            continue;
-        }
-        let start_byte = if r.start.row < row {
-            0
-        } else {
-            r.start.column.min(line_len)
-        };
-        let end_byte = if r.end.row > row {
-            line_len
-        } else {
-            r.end.column.min(line_len)
-        };
-        if start_byte < end_byte {
-            spans.push(SemanticSpan {
-                start_byte,
-                end_byte,
-                kind: SpanKind::ExternalEdit,
-            });
-        }
     }
 }
 
@@ -1562,5 +1763,240 @@ mod tests {
             })
             .expect("initial ViewUpdate");
         assert_eq!(diff.mode, Mode::Normal);
+    }
+
+    fn attach_file(server: &mut WorkspaceServer, path: &Path) -> ViewId {
+        let out = server.handle_client_message(ClientMessage::AttachView {
+            document: Some(path.display().to_string()),
+            size: ViewportSize::new(30, 8),
+        });
+        out.attached_view.expect("view attached")
+    }
+
+    fn type_keys(server: &mut WorkspaceServer, view_id: ViewId, keys: &str) {
+        for (seq, key) in editor_protocol::parse_key_notation(keys)
+            .expect("key notation")
+            .into_iter()
+            .enumerate()
+        {
+            send_key(server, view_id, seq as u64 + 1, key);
+        }
+    }
+
+    fn ingest(server: &mut WorkspaceServer, path: &Path) -> Vec<ViewDiff> {
+        let target = server.disk_watch_target(path).expect("watched document");
+        let text = read_disk_text(path).expect("readable file");
+        server.ingest_disk_change(target, &text)
+    }
+
+    #[test]
+    fn ingest_merges_a_disk_write_into_unsaved_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let mut server = WorkspaceServer::new();
+        let vid = attach_file(&mut server, &path);
+        let doc_id = server.view_document(vid).unwrap();
+
+        type_keys(&mut server, vid, "2jA // mine<esc>");
+        std::fs::write(&path, "ONE\ntwo\nthree\n").unwrap();
+        let diffs = ingest(&mut server, &path);
+
+        assert_eq!(diffs.len(), 1);
+        assert!(diffs[0].dirty);
+        assert_eq!(
+            server.document_text(doc_id).as_deref(),
+            Some("ONE\ntwo\nthree // mine\n")
+        );
+        // The human's undo leaves the agent's line alone.
+        type_keys(&mut server, vid, "u");
+        assert_eq!(
+            server.document_text(doc_id).as_deref(),
+            Some("ONE\ntwo\nthree\n")
+        );
+    }
+
+    #[test]
+    fn ingest_ignores_our_own_save_and_stale_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "one\n").unwrap();
+        let mut server = WorkspaceServer::new();
+        let vid = attach_file(&mut server, &path);
+        let doc_id = server.view_document(vid).unwrap();
+
+        // The watcher sees our save come back and finds nothing to merge.
+        type_keys(&mut server, vid, "A!<esc>");
+        let _ = server.handle_client_message(ClientMessage::Save { view_id: vid });
+        assert!(ingest(&mut server, &path).is_empty());
+
+        // A read taken before a save is dropped rather than diffed backwards.
+        let stale = server.disk_watch_target(&path).unwrap();
+        type_keys(&mut server, vid, "A?<esc>");
+        let _ = server.handle_client_message(ClientMessage::Save { view_id: vid });
+        assert!(server.ingest_disk_change(stale, "one!\n").is_empty());
+        assert_eq!(server.document_text(doc_id).as_deref(), Some("one!?\n"));
+    }
+
+    #[test]
+    fn save_merges_a_write_the_watcher_has_not_delivered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        let mut server = WorkspaceServer::new();
+        let vid = attach_file(&mut server, &path);
+        let other = attach_file(&mut server, &path);
+
+        type_keys(&mut server, vid, "jA // mine<esc>");
+        std::fs::write(&path, "agent\none\ntwo\n").unwrap();
+        let out = server.handle_client_message(ClientMessage::Save { view_id: vid });
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "agent\none\ntwo // mine\n"
+        );
+        // The other pane on the document hears about the merge and the clean state.
+        let other_diff = out
+            .broadcasts
+            .iter()
+            .find_map(|(v, m)| match m {
+                ServerMessage::ViewUpdate(d) if *v == other => Some(d),
+                _ => None,
+            })
+            .expect("broadcast to the other pane");
+        assert!(!other_diff.dirty);
+        assert!(!other_diff.line_ops.is_empty(), "merged line missing");
+    }
+
+    #[test]
+    fn save_as_overwrites_instead_of_merging() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.txt");
+        let dst = dir.path().join("b.txt");
+        std::fs::write(&src, "mine\n").unwrap();
+        std::fs::write(&dst, "unrelated\n").unwrap();
+        let mut server = WorkspaceServer::new();
+        let vid = attach_file(&mut server, &src);
+
+        type_keys(&mut server, vid, &format!(":w {}<ret>", dst.display()));
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "mine\n");
+    }
+
+    #[test]
+    fn save_as_refuses_a_file_open_in_another_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, "a\n").unwrap();
+        std::fs::write(&b, "b\n").unwrap();
+        let mut server = WorkspaceServer::new();
+        let va = attach_file(&mut server, &a);
+        let vb = attach_file(&mut server, &b);
+        let doc_a = server.view_document(va).unwrap();
+
+        type_keys(&mut server, vb, &format!(":w {}<ret>", a.display()));
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "a\n");
+
+        // Dropping b's buffer leaves a.txt bound to its own document.
+        type_keys(
+            &mut server,
+            vb,
+            &format!(":e! {}<ret>", dir.path().join("c.txt").display()),
+        );
+        assert_eq!(
+            server.disk_watch_target(&a).map(|t| t.document_id),
+            Some(doc_a)
+        );
+    }
+
+    #[test]
+    fn file_created_after_opening_under_a_symlink_is_found_by_the_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let path = link.join("new.txt");
+        let mut server = WorkspaceServer::new();
+        let vid = attach_file(&mut server, &path);
+        let doc_id = server.view_document(vid).unwrap();
+        // The real directory is watched, so event paths that start with it (inotify) match too.
+        assert_eq!(
+            server.take_watch_changes(),
+            vec![WatchChange::Watch(std::fs::canonicalize(&real).unwrap())]
+        );
+
+        // The watcher reports the canonical path, through no symlink.
+        std::fs::write(&path, "agent\n").unwrap();
+        let reported = std::fs::canonicalize(&path).unwrap();
+        assert_eq!(
+            server.disk_watch_target(&reported).map(|t| t.document_id),
+            Some(doc_id)
+        );
+    }
+
+    #[test]
+    fn save_asks_again_for_a_directory_it_creates() {
+        let dir = tempfile::tempdir().unwrap();
+        let new_dir = dir.path().join("new");
+        let mut server = WorkspaceServer::new();
+        let vid = attach_file(&mut server, &new_dir.join("a.txt"));
+        // The watcher cannot watch the directory yet; this request fails there.
+        let expected = vec![WatchChange::Watch(
+            std::fs::canonicalize(dir.path()).unwrap().join("new"),
+        )];
+        assert_eq!(server.take_watch_changes(), expected);
+
+        type_keys(&mut server, vid, "ihi<esc>:w<ret>");
+        assert!(new_dir.join("a.txt").exists());
+        assert_eq!(server.take_watch_changes(), expected);
+
+        // Once the directory exists, saving asks for nothing.
+        type_keys(&mut server, vid, ":w<ret>");
+        assert_eq!(server.take_watch_changes(), vec![]);
+    }
+
+    #[test]
+    fn save_as_its_own_path_keeps_the_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "a\n").unwrap();
+        let mut server = WorkspaceServer::new();
+        let vid = attach_file(&mut server, &path);
+        let _ = server.take_watch_changes();
+
+        type_keys(&mut server, vid, &format!(":w {}<ret>", path.display()));
+        assert_eq!(server.take_watch_changes(), vec![]);
+        assert!(server.disk_watch_target(&path).is_some());
+    }
+
+    #[test]
+    fn watch_changes_count_documents_per_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, "a\n").unwrap();
+        std::fs::write(&b, "b\n").unwrap();
+        let canonical_dir = std::fs::canonicalize(dir.path()).unwrap();
+        let mut server = WorkspaceServer::new();
+
+        let va = attach_file(&mut server, &a);
+        let _vb = attach_file(&mut server, &b);
+        assert_eq!(
+            server.take_watch_changes(),
+            vec![WatchChange::Watch(canonical_dir.clone())]
+        );
+
+        // Dropping one of two documents keeps the directory; dropping both releases it.
+        let doc_a = server.view_document(va).unwrap();
+        server.remove_document(doc_a);
+        assert!(server.take_watch_changes().is_empty());
+        let doc_b = server.disk_watch_target(&b).unwrap().document_id;
+        server.remove_document(doc_b);
+        assert_eq!(
+            server.take_watch_changes(),
+            vec![WatchChange::Unwatch(canonical_dir)]
+        );
+        assert!(server.disk_watch_target(&b).is_none());
     }
 }

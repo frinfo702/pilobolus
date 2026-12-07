@@ -12,6 +12,7 @@ editor_core.workspace = true
 editor_protocol.workspace = true
 log.workspace = true
 mlua.workspace = true
+notify.workspace = true
 rope.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Wire protocol version negotiated during `Hello` / `Welcome`.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Stable client view identifier assigned by the server.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
@@ -68,7 +68,6 @@ pub struct ViewSelection {
 /// Semantic category for highlighted ranges within a [`VisibleLine`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 pub enum SpanKind {
-    ExternalEdit,
     Keyword,
     Function,
     Type,
@@ -129,8 +128,6 @@ pub struct ThemeWireSpec {
     pub selection_secondary: Option<WireCellStyle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_secondary: Option<WireCellStyle>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub external_edit: Option<WireCellStyle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statusline: Option<WireCellStyle>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -247,7 +244,6 @@ pub struct ViewDiff {
     pub viewport: ViewportState,
     pub mode: Mode,
     pub dirty: bool,
-    pub has_external_edits: bool,
     pub title: Option<String>,
     pub line_ops: Vec<LinePatchOp>,
     pub selections: Vec<ViewSelection>,

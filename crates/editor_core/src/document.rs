@@ -30,8 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use sum_tree::Bias;
 use text::{
-    Buffer, BufferId, BufferSnapshot, LineEnding, Operation, ReplicaId, Subscription,
-    TextDimension, TransactionId,
+    Buffer, BufferId, BufferSnapshot, LineEnding, Operation, ReplicaId, Subscription, TransactionId,
 };
 
 type SelectionCheckpoint = (SmallVec<[AnchoredSelection; 1]>, usize);
@@ -154,7 +153,6 @@ pub struct Document {
     next_external_tx_id: u64,
     external_undo_stack: Vec<ExternalTransaction>,
     external_redo_stack: Vec<ExternalTransaction>,
-    unreviewed_external_edits: Vec<clock::Lamport>,
 }
 
 impl Document {
@@ -188,7 +186,6 @@ impl Document {
             next_external_tx_id: 1,
             external_undo_stack: Vec::new(),
             external_redo_stack: Vec::new(),
-            unreviewed_external_edits: Vec::new(),
         }
     }
 
@@ -1941,7 +1938,6 @@ impl Document {
             edit_ids: vec![timestamp],
         });
         self.external_redo_stack.clear();
-        self.unreviewed_external_edits.push(timestamp);
         self.reconcile_default_view();
         self.sync_syntax_after_mutation(old_rope);
         Some(tx_id)
@@ -1987,37 +1983,15 @@ impl Document {
             edit_ids: vec![timestamp],
         });
         self.external_redo_stack.clear();
-        self.unreviewed_external_edits.push(timestamp);
         self.reconcile_default_view();
         self.sync_syntax_after_mutation(old_rope);
         Some(tx_id)
     }
 
-    /// Returns `true` if there are any unreviewed external edits that have not been undone.
-    pub fn has_unreviewed_external_edits(&self) -> bool {
-        let snap = self.buffer.snapshot();
-        self.unreviewed_external_edits
-            .iter()
-            .any(|id| !snap.is_undone(*id))
-    }
-
-    /// Returns the currently visible byte/point ranges touched by unreviewed external edits
-    /// (excluding edits that have already been undone).
-    pub fn external_edited_ranges<D: TextDimension>(&self) -> Vec<Range<D>> {
-        let active_ids: Vec<&clock::Lamport> = self
-            .unreviewed_external_edits
-            .iter()
-            .filter(|id| !self.buffer.snapshot().is_undone(**id))
-            .collect();
-        if active_ids.is_empty() {
-            return Vec::new();
-        }
-        self.buffer.edited_ranges_for_edit_ids(active_ids).collect()
-    }
-
-    /// Marks all pending external edits as reviewed by the human.
-    pub fn approve_all_external_edits(&mut self) {
-        self.unreviewed_external_edits.clear();
+    /// Returns `true` if the buffer holds operations it cannot apply yet. External writes are
+    /// built so this never happens; tests use it to check that.
+    pub fn has_deferred_ops(&self) -> bool {
+        self.buffer.deferred_ops_len() > 0
     }
 
     pub fn external_undo_depth(&self) -> usize {

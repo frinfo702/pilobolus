@@ -112,7 +112,7 @@ mod tests {
                 spans: vec![editor_protocol::SemanticSpan {
                     start_byte: 0,
                     end_byte: 1,
-                    kind: editor_protocol::SpanKind::ExternalEdit,
+                    kind: editor_protocol::SpanKind::Keyword,
                 }],
             },
             VisibleLine::plain("pa"),
@@ -125,7 +125,7 @@ mod tests {
                 spans: vec![editor_protocol::SemanticSpan {
                     start_byte: 2,
                     end_byte: 3,
-                    kind: editor_protocol::SpanKind::ExternalEdit,
+                    kind: editor_protocol::SpanKind::Keyword,
                 }],
             },
             VisibleLine::plain("pa"),

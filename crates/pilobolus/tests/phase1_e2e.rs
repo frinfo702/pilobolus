@@ -404,7 +404,7 @@ fn test_e2e_kitty_keyboard_protocol_and_bracketed_paste() {
 }
 
 #[test]
-fn test_e2e_style_invariants_multicursor_and_external_edit() {
+fn test_e2e_style_invariants_multicursor_and_external_write() {
     let theme = Theme::default();
 
     // Multi-cursor primary vs secondary selection/cursor styles and statusline badges
@@ -425,7 +425,7 @@ fn test_e2e_style_invariants_multicursor_and_external_edit() {
     );
     mc.assert_full_redraw_equivalence().unwrap();
 
-    // External edit highlighting and WideContinuation cell invariants
+    // External writes merge without any highlight layer; WideContinuation cell invariants
     let mut ext = E2eHarness::new("a\u{0301} 日本語\nsecond line\n", 28, 6).unwrap();
     assert!(matches!(
         ext.screen().cell(0, 5).unwrap().kind,
@@ -433,7 +433,8 @@ fn test_e2e_style_invariants_multicursor_and_external_edit() {
     ));
     ext.press_keys("jA // human<esc>").unwrap();
     ext.external_write("AGENT EDIT\nsecond line\n").unwrap();
-    assert_eq!(ext.screen().cell(0, 2).unwrap().style, theme.external_edit);
+    assert_eq!(ext.buffer_text(), "AGENT EDIT\nsecond line // human\n");
+    assert_eq!(ext.screen().cell(0, 2).unwrap().style, theme.text);
     assert_eq!(
         ext.screen().cell(5, 0).unwrap().style,
         theme.statusline_normal
@@ -441,7 +442,10 @@ fn test_e2e_style_invariants_multicursor_and_external_edit() {
     ext.assert_full_redraw_equivalence().unwrap();
 
     ext.undo_external().unwrap();
-    assert_ne!(ext.screen().cell(0, 2).unwrap().style, theme.external_edit);
+    assert_eq!(
+        ext.buffer_text(),
+        "a\u{0301} 日本語\nsecond line // human\n"
+    );
     ext.assert_full_redraw_equivalence().unwrap();
 }
 
@@ -505,7 +509,6 @@ fn test_e2e_client_revision_gap_triggers_full_resync() {
         viewport,
         mode: Mode::Normal,
         dirty: true,
-        has_external_edits: false,
         title: None,
         line_ops: vec![LinePatchOp::Splice {
             index: 999,

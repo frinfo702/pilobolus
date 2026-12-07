@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 use editor_protocol::{
     ClientMessage, DocumentId, InputEvent, KeyCode, LayoutOptions, LinePatchOp, MemoryEndpoint,
     MessageReceiver, MessageSender, Mode, Modifiers, PROTOCOL_VERSION, PromptView, SemanticSpan,
-    ServerMessage, SpanKind, TAB_WIDTH, TextPoint, ViewDiff, ViewId, ViewSelection, ViewportSize,
+    ServerMessage, TAB_WIDTH, TextPoint, ViewDiff, ViewId, ViewSelection, ViewportSize,
     ViewportState, VisibleLine, byte_col_to_visual_pos_with_tab, editor_rows_for,
     grapheme_clusters, gutter_width_for, has_statusline_for, sanitize_grapheme_for_display,
     str_display_width_with_tab, text_area_width_for, wrap_line_with_tab,
@@ -33,7 +33,6 @@ pub struct ClientViewState {
     pub viewport: ViewportState,
     pub mode: Mode,
     pub dirty: bool,
-    pub has_external_edits: bool,
     pub title: String,
     pub visible_lines: Vec<VisibleLine>,
     pub selections: Vec<ViewSelection>,
@@ -59,7 +58,6 @@ impl ClientViewState {
             },
             mode: Mode::Normal,
             dirty: false,
-            has_external_edits: false,
             title: String::new(),
             visible_lines: Vec::new(),
             selections: Vec::new(),
@@ -118,7 +116,6 @@ impl ClientViewState {
         self.viewport = diff.viewport;
         self.mode = diff.mode;
         self.dirty = diff.dirty;
-        self.has_external_edits = diff.has_external_edits;
         if let Some(title) = diff.title {
             self.title = title;
         }
@@ -304,19 +301,13 @@ impl ClientViewState {
         theme: &Theme,
     ) -> CellStyle {
         let mut style = theme.text;
-        let mut has_external = false;
-
         for span in spans {
-            if span.end_byte > byte_start && span.start_byte < byte_end {
-                if span.kind == SpanKind::ExternalEdit {
-                    has_external = true;
-                } else if let Some(s) = theme.style_for_span(span.kind, self.syntax_colors) {
-                    style = s;
-                }
+            if span.end_byte > byte_start
+                && span.start_byte < byte_end
+                && let Some(s) = theme.style_for_span(span.kind, self.syntax_colors)
+            {
+                style = s;
             }
-        }
-        if has_external {
-            style = theme.external_edit;
         }
 
         let pos = TextPoint::new(line, byte_start);
@@ -403,9 +394,6 @@ impl ClientViewState {
         let mut right = String::new();
         if self.dirty {
             right.push_str(" [+]");
-        }
-        if self.has_external_edits {
-            right.push_str(" [ext]");
         }
         if self.selections.len() > 1 {
             right.push_str(&format!(" ({} sel)", self.selections.len()));

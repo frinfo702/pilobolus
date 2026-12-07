@@ -9,10 +9,10 @@ pub mod server;
 
 pub use config::{
     ConfigDialect, ConfigLoadKind, ConfigPaths, EditorConfig, EditorSectionConfig,
-    LUACATS_DEFINITIONS, SyntaxSectionConfig, ThemeSectionConfig, UiSectionConfig, eval_lua_config,
-    load_config_with_cache,
+    ExternalSectionConfig, LUACATS_DEFINITIONS, SyntaxSectionConfig, ThemeSectionConfig,
+    UiSectionConfig, eval_lua_config, load_config_with_cache,
 };
 pub use connection::ServerConnection;
 pub use diff::compute_line_ops;
 pub use ipc::{UnixSocketServer, UnixSocketServerHandle, connect_unix};
-pub use server::{HandleOutcome, WorkspaceServer};
+pub use server::{DiskWatchTarget, HandleOutcome, WatchChange, WorkspaceServer, read_disk_text};

@@ -125,7 +125,6 @@ pub struct Theme {
     pub selection_primary: CellStyle,
     pub selection_secondary: CellStyle,
     pub cursor_secondary: CellStyle,
-    pub external_edit: CellStyle,
     pub statusline: CellStyle,
     pub statusline_normal: CellStyle,
     pub statusline_select: CellStyle,
@@ -155,7 +154,6 @@ impl Default for Theme {
             selection_primary: CellStyle::new(Color::Default, Color::Ansi(4), CellAttrs::NONE),
             selection_secondary: CellStyle::new(Color::Default, Color::Ansi(8), CellAttrs::NONE),
             cursor_secondary: CellStyle::new(Color::Default, Color::Default, CellAttrs::REVERSE),
-            external_edit: CellStyle::new(Color::Ansi(3), Color::Ansi(8), CellAttrs::NONE),
             statusline: CellStyle::new(Color::Ansi(15), Color::Ansi(8), CellAttrs::NONE),
             statusline_normal: CellStyle::new(Color::Ansi(0), Color::Ansi(4), CellAttrs::BOLD),
             statusline_select: CellStyle::new(Color::Ansi(0), Color::Ansi(5), CellAttrs::BOLD),
@@ -193,7 +191,6 @@ impl Theme {
         apply(&mut theme.selection_primary, &spec.selection_primary);
         apply(&mut theme.selection_secondary, &spec.selection_secondary);
         apply(&mut theme.cursor_secondary, &spec.cursor_secondary);
-        apply(&mut theme.external_edit, &spec.external_edit);
         apply(&mut theme.statusline, &spec.statusline);
         apply(&mut theme.statusline_normal, &spec.statusline_normal);
         apply(&mut theme.statusline_select, &spec.statusline_select);
@@ -216,14 +213,10 @@ impl Theme {
 
     /// Resolves the cell style for `kind`, respecting the `syntax_colors` toggle.
     pub fn style_for_span(&self, kind: SpanKind, syntax_colors: bool) -> Option<CellStyle> {
-        if kind == SpanKind::ExternalEdit {
-            return Some(self.external_edit);
-        }
         if !syntax_colors {
             return None;
         }
         Some(match kind {
-            SpanKind::ExternalEdit => unreachable!(),
             SpanKind::Keyword => self.keyword,
             SpanKind::Function => self.function,
             SpanKind::Type => self.type_name,
