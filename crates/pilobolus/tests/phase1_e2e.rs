@@ -513,6 +513,8 @@ fn test_e2e_client_revision_gap_triggers_full_resync() {
             insert: vec![VisibleLine::plain("corrupt")],
         }],
         selections: vec![],
+        prompt: None,
+        status_message: None,
     }));
     let action = h.inject_server_message(skipped).unwrap();
     assert_eq!(action, ClientAction::Continue);

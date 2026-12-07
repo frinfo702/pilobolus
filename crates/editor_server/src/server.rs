@@ -291,6 +291,8 @@ impl WorkspaceServer {
                 insert: snapshot.visible_lines,
             }],
             selections: snapshot.selections,
+            prompt: None,
+            status_message: None,
         })
     }
 
@@ -556,6 +558,8 @@ impl WorkspaceServer {
             title,
             line_ops,
             selections: snapshot.selections,
+            prompt: None,
+            status_message: None,
         })
     }
 }
