@@ -40,6 +40,9 @@ pub struct IndexOptions {
     pub threads: usize,
     pub limits: Limits,
     pub registry: LanguageRegistry,
+    /// Write trigram segments after this many files (tests use small values to exercise
+    /// segment writes and merges).
+    pub segment_flush_files: Option<u64>,
 }
 
 impl IndexOptions {
@@ -53,6 +56,7 @@ impl IndexOptions {
             threads: default_threads(),
             limits: Limits::default(),
             registry: LanguageRegistry::builtin(),
+            segment_flush_files: None,
         }
     }
 }
@@ -223,7 +227,7 @@ impl Index {
             }
         };
         let trigram_dir = opts.dir.join("trigram");
-        let text = match SegmentStore::open(&trigram_dir) {
+        let mut text = match SegmentStore::open(&trigram_dir) {
             Ok(t) => t,
             Err(e) => {
                 log::warn!("trigram index unusable ({e:#}); rebuilding it");
@@ -231,6 +235,9 @@ impl Index {
                 SegmentStore::open(&trigram_dir)?
             }
         };
+        if let Some(n) = opts.segment_flush_files {
+            text.set_flush_files(n);
+        }
         let generation = store.generation()?;
         let shared = Arc::new(Shared {
             root: opts.root.clone(),

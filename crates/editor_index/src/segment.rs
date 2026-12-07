@@ -229,6 +229,7 @@ pub struct SegmentStore {
     mem: RwLock<MemSegment>,
     /// Serializes flushes and merges, which both replace the manifest.
     writer: Mutex<()>,
+    flush_files: u64,
 }
 
 impl SegmentStore {
@@ -243,6 +244,11 @@ impl SegmentStore {
     /// running). Flushes and merges on it are not meant to be called.
     pub fn open_read_only(dir: &Path) -> Result<Self> {
         Self::open_with(dir, false)
+    }
+
+    /// Writes the delta out after this many files (default 8192) instead.
+    pub fn set_flush_files(&mut self, files: u64) {
+        self.flush_files = files.max(1);
     }
 
     fn open_with(dir: &Path, writable: bool) -> Result<Self> {
@@ -300,6 +306,7 @@ impl SegmentStore {
             })),
             mem: RwLock::new(MemSegment::default()),
             writer: Mutex::new(()),
+            flush_files: FLUSH_FILES,
         })
     }
 
@@ -493,7 +500,7 @@ impl TextIndex for SegmentStore {
             .mem
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        mem.bytes >= FLUSH_BYTES || mem.covered.len() >= FLUSH_FILES
+        mem.bytes >= FLUSH_BYTES || mem.covered.len() >= self.flush_files
     }
 
     fn flush(&self) -> Result<()> {
