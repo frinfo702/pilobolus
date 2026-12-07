@@ -484,7 +484,8 @@ impl WorkspaceServer {
                 format!("failed to create parent directory {}", parent.display())
             })?;
         }
-        // Merge a write the watcher has not delivered yet, so saving never overwrites it.
+        // Merge a write the watcher has not delivered yet, so saving does not overwrite it. A
+        // write landing between this read and the write below is still lost.
         if managed.disk_synced
             && let Some(on_disk) = read_disk_text(path)
         {
@@ -1262,17 +1263,12 @@ impl WorkspaceServer {
             }
         }
 
-        let config_reloaded = saved_is_config
+        if saved_is_config
             && outcome
                 .global_broadcasts
                 .iter()
-                .any(|m| matches!(m, ServerMessage::ClientConfig(_)));
-        if !config_reloaded {
-            // Other panes on the document see it clean now, and see any write the save merged.
-            let others = self.broadcasts_for_other_views(doc_id, view_id);
-            outcome.broadcasts.extend(others);
-        }
-        if config_reloaded {
+                .any(|m| matches!(m, ServerMessage::ClientConfig(_)))
+        {
             let all_others: Vec<ViewId> = self
                 .views
                 .keys()
@@ -1287,6 +1283,7 @@ impl WorkspaceServer {
                 }
             }
         } else {
+            // Other panes on the document see it clean now, and see any write the save merged.
             outcome.broadcasts = self.broadcasts_for_other_views(doc_id, view_id);
         }
         outcome
@@ -1839,6 +1836,7 @@ mod tests {
             })
             .expect("broadcast to the other pane");
         assert!(!other_diff.dirty);
+        assert!(!other_diff.line_ops.is_empty(), "merged line missing");
     }
 
     #[test]
