@@ -30,6 +30,7 @@ harness = false
 anyhow.workspace = true
 editor_core.workspace = true
 editor_index.workspace = true
+editor_lsp.workspace = true
 editor_protocol.workspace = true
 editor_server.workspace = true
 editor_tui.workspace = true
@@ -41,6 +42,8 @@ serde_json.workspace = true
 [dev-dependencies]
 criterion.workspace = true
 proptest.workspace = true
+rope.workspace = true
+text.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 

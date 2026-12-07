@@ -236,6 +236,25 @@ impl E2eHarness {
         Ok(())
     }
 
+    /// Delivers a language server's diagnostics, as the LSP bridge would, and renders them.
+    pub fn apply_diagnostics(&mut self, d: &editor_lsp::FileDiagnostics) -> Result<()> {
+        let (updates, _) = self.server.set_diagnostics("test", d);
+        for (_, msg) in updates {
+            self.conn.endpoint_mut().send(&msg)?;
+        }
+        self.pump()?;
+        Ok(())
+    }
+
+    /// Applies a plugin's edits, as `ApplyEdits` would, and renders them.
+    pub fn apply_plugin_edits(&mut self, edits: &[editor_protocol::FileEdits]) -> Result<()> {
+        for (_, msg) in self.server.apply_plugin_edits(edits)? {
+            self.conn.endpoint_mut().send(&msg)?;
+        }
+        self.pump()?;
+        Ok(())
+    }
+
     /// The document the view shows now (it changes when navigation opens another file).
     pub fn current_document_text(&self) -> String {
         self.server

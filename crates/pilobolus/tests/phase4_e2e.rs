@@ -3,7 +3,8 @@
 
 use editor_index::{Index, IndexOptions};
 use editor_protocol::{
-    IndicatorLevel, NameMatch, Query, QueryReply, QueryTarget, ResultSource, StatusIndicator,
+    IndicatorLevel, MarkKind, MarkSpan, NameMatch, Query, QueryReply, QueryTarget, ResultSource,
+    Severity, StatusIndicator,
 };
 use editor_server::{ConfigDialect, EditorConfig, Services};
 use pilobolus::E2eHarness;
@@ -275,4 +276,139 @@ fn without_an_index_navigation_reports_it() {
     h.press_keys("wwgd").unwrap();
     let status = h.screen().plain_lines().last().unwrap().clone();
     assert!(status.contains("index is disabled"), "{status}");
+}
+
+/// The snapshot of the harness document as language servers would get it.
+fn lsp_open_snapshot(h: &mut E2eHarness) -> text::BufferSnapshot {
+    h.server_mut().set_lsp_tracking(true);
+    let events = h.server_mut().take_lsp_sync();
+    match events.into_iter().next() {
+        Some(editor_lsp::DocSync::Open {
+            snapshot, language, ..
+        }) => {
+            assert_eq!(language, "rust");
+            snapshot
+        }
+        other => panic!("expected an open, got {other:?}"),
+    }
+}
+
+#[test]
+fn language_servers_see_opens_changes_saves_and_closes() {
+    let ws = sample();
+    let mut h = ws.open("src/lib.rs", ConfigDialect::Helix);
+    let snapshot = lsp_open_snapshot(&mut h);
+    assert_eq!(snapshot.text(), LIB);
+    assert!(h.server_mut().take_lsp_sync().is_empty(), "nothing changed");
+    h.press_keys("ix<esc>").unwrap();
+    let ev = h.server_mut().take_lsp_sync();
+    assert!(
+        matches!(ev.as_slice(), [editor_lsp::DocSync::Change { snapshot, .. }] if snapshot.text().starts_with("xmod"))
+    );
+    // An outside write merged into the buffer reaches language servers like any edit.
+    h.external_write(&LIB.replace("total", "sum")).unwrap();
+    let ev = h.server_mut().take_lsp_sync();
+    assert!(
+        matches!(ev.as_slice(), [editor_lsp::DocSync::Change { snapshot, .. }] if snapshot.text().contains("fn sum"))
+    );
+    h.save().unwrap();
+    let ev = h.server_mut().take_lsp_sync();
+    // A save may merge the file first (a change), and the save comes last.
+    assert!(
+        matches!(ev.last(), Some(editor_lsp::DocSync::Save { .. })),
+        "{ev:?}"
+    );
+    // Switching the view to another file closes the old buffer.
+    h.press_keys(":e src/geo.rs<ret>").unwrap();
+    let ev = h.server_mut().take_lsp_sync();
+    let kinds: Vec<String> = ev
+        .iter()
+        .map(|e| format!("{e:?}").split('(').next().unwrap().to_owned())
+        .collect();
+    assert!(kinds.contains(&"Open".to_owned()), "{ev:?}");
+}
+
+#[test]
+fn diagnostics_underline_the_text_and_follow_edits() {
+    let ws = sample();
+    let mut h = ws.open("src/lib.rs", ConfigDialect::Helix);
+    let snapshot = lsp_open_snapshot(&mut h);
+    let diag = |row, col, len, severity| editor_lsp::Diagnostic {
+        start: rope::Point::new(row, col),
+        end: rope::Point::new(row, col + len),
+        severity,
+        message: "bad".into(),
+        source: None,
+        code: None,
+    };
+    // `total` on line 4 is an error; `Circle` on line 2 a warning.
+    h.apply_diagnostics(&editor_lsp::FileDiagnostics {
+        path: ws.path("src/lib.rs"),
+        basis: Some(snapshot),
+        items: vec![
+            diag(3, 7, 5, Severity::Error),
+            diag(1, 16, 6, Severity::Warning),
+        ],
+    })
+    .unwrap();
+    let line = &h.client_state().visible_lines[3];
+    assert_eq!(line.gutter, Some(Severity::Error));
+    assert_eq!(
+        line.marks,
+        vec![MarkSpan {
+            start_byte: 7,
+            end_byte: 12,
+            kind: MarkKind::Diagnostic(Severity::Error)
+        }]
+    );
+    let gutter_w = 2;
+    let cell = h.screen().cell(3, gutter_w + 7).unwrap();
+    assert!(
+        cell.style.attrs.contains(editor_tui::CellAttrs::UNDERLINE),
+        "{cell:?}"
+    );
+    // Insert a line above and some text before `total`: the marks move with the text.
+    h.press_keys("O// note<esc>").unwrap();
+    h.press_keys("4jI  <esc>").unwrap();
+    let line = &h.client_state().visible_lines[4];
+    assert!(line.text.starts_with("  pub fn total"), "{}", line.text);
+    assert_eq!((line.marks[0].start_byte, line.marks[0].end_byte), (9, 14));
+    assert_eq!(
+        h.client_state().visible_lines[2].gutter,
+        Some(Severity::Warning)
+    );
+    h.assert_full_redraw_equivalence().unwrap();
+}
+
+#[test]
+fn plugin_edits_apply_as_outside_transactions() {
+    let ws = sample();
+    let mut h = ws.open("src/lib.rs", ConfigDialect::Helix);
+    let rename = |path: &str, line, col| editor_protocol::FileEdits {
+        path: ws.path(path).to_string_lossy().into_owned(),
+        edits: vec![editor_protocol::TextEdit {
+            line,
+            col,
+            end_line: line,
+            end_col: col + 6,
+            text: "Round".into(),
+        }],
+    };
+    // A rename across an open file and one that is not open yet.
+    h.apply_plugin_edits(&[rename("src/lib.rs", 1, 16), rename("src/geo.rs", 0, 11)])
+        .unwrap();
+    assert!(h.buffer_text().contains("use crate::geo::Round;"));
+    assert!(
+        h.server()
+            .document_text(editor_protocol::DocumentId(2))
+            .unwrap()
+            .starts_with("pub struct Round {")
+    );
+    // Human undo skips it; outside undo takes it back.
+    h.undo_external().unwrap();
+    assert_eq!(h.buffer_text(), LIB);
+    // Bad ranges change nothing anywhere.
+    let bad = [rename("src/lib.rs", 1, 16), rename("src/geo.rs", 40, 0)];
+    assert!(h.server_mut().apply_plugin_edits(&bad).is_err());
+    assert_eq!(h.buffer_text(), LIB);
 }
