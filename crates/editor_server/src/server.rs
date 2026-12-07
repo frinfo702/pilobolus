@@ -1525,16 +1525,25 @@ fn compute_view_snapshot(
     }
 }
 
+/// Canonicalizes `path`, or for a file that does not exist yet, its nearest existing ancestor
+/// with the rest appended. The key then matches the canonical path the watcher reports once
+/// the file is created, even under a symlinked directory (`/tmp` and `/var` on macOS).
 fn canonicalize_or_normalize(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| {
-        if path.is_absolute() {
-            path.to_path_buf()
-        } else if let Ok(cwd) = std::env::current_dir() {
-            cwd.join(path)
-        } else {
-            path.to_path_buf()
-        }
-    })
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && !parent.as_os_str().is_empty()
+    {
+        return canonicalize_or_normalize(parent).join(name);
+    }
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    }
 }
 
 fn read_line_string(rope: &Rope, row: u32, out: &mut String) {
@@ -1877,6 +1886,33 @@ mod tests {
         assert_eq!(
             server.disk_watch_target(&a).map(|t| t.document_id),
             Some(doc_a)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_created_after_opening_under_a_symlink_is_found_by_the_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let path = link.join("new.txt");
+        let mut server = WorkspaceServer::new();
+        let vid = attach_file(&mut server, &path);
+        let doc_id = server.view_document(vid).unwrap();
+        // The real directory is watched, so event paths that start with it (inotify) match too.
+        assert_eq!(
+            server.take_watch_changes(),
+            vec![WatchChange::Watch(std::fs::canonicalize(&real).unwrap())]
+        );
+
+        // The watcher reports the canonical path, through no symlink.
+        std::fs::write(&path, "agent\n").unwrap();
+        let reported = std::fs::canonicalize(&path).unwrap();
+        assert_eq!(
+            server.disk_watch_target(&reported).map(|t| t.document_id),
+            Some(doc_id)
         );
     }
 
