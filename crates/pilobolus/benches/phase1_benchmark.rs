@@ -32,6 +32,20 @@ fn bench_cold_open_first_frame(c: &mut Criterion) {
 
     // Uncached cold open: fresh WorkspaceServer opens the 100KB file from disk, builds the
     // initial full ViewDiff, sends it over a Unix domain stream, and renders to VirtualTerminal.
+    // Run the server side on a worker thread because macOS AF_UNIX defaults to an 8 KB send
+    // buffer while the initial syntax-highlighted frame exceeds 8 KB.
+    let (work_tx, work_rx) =
+        std::sync::mpsc::channel::<(WorkspaceServer, ServerConnection<BenchEndpoint>)>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
+    let worker = std::thread::spawn(move || {
+        while let Ok((mut server, mut conn)) = work_rx.recv() {
+            conn.step_one(&mut server).expect("Hello");
+            conn.step_one(&mut server).expect("AttachView");
+            conn.step_one(&mut server).expect("DetachView");
+            let _ = done_tx.send(server.active_view_count());
+        }
+    });
+
     c.bench_function("cold_open_first_frame_100kb_unix_socket", |b| {
         b.iter_batched(
             || {
@@ -41,7 +55,8 @@ fn bench_cold_open_first_frame(c: &mut Criterion) {
                     VirtualTerminal::new(100, 36),
                 )
             },
-            |(mut server, (mut conn, mut client), mut vt)| {
+            |(server, (conn, mut client), mut vt)| {
+                work_tx.send((server, conn)).expect("send work");
                 client
                     .start_session(
                         "bench-cold",
@@ -49,18 +64,17 @@ fn bench_cold_open_first_frame(c: &mut Criterion) {
                         ViewportSize::new(100, 36),
                     )
                     .expect("start_session");
-                conn.step_one(&mut server).expect("Hello");
-                conn.step_one(&mut server).expect("AttachView");
                 let action = client.recv_until_rendered(&mut vt).expect("first frame");
                 assert_eq!(action, ClientAction::Rendered);
                 black_box(vt.grid().cursor_pos);
                 client.send_detach().expect("detach");
-                conn.step_one(&mut server).expect("DetachView");
-                assert_eq!(server.active_view_count(), 0);
+                assert_eq!(done_rx.recv().expect("done"), 0);
             },
-            BatchSize::SmallInput,
+            BatchSize::PerIteration,
         );
     });
+    drop(work_tx);
+    worker.join().expect("worker join");
 }
 
 fn bench_warm_attach_cached_document(c: &mut Criterion) {
@@ -72,10 +86,22 @@ fn bench_warm_attach_cached_document(c: &mut Criterion) {
     let mut server = WorkspaceServer::new();
     server.open_file(&file_path).expect("pre-warm 100KB doc");
 
+    let (conn_tx, conn_rx) = std::sync::mpsc::channel::<ServerConnection<BenchEndpoint>>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
+    let worker = std::thread::spawn(move || {
+        while let Ok(mut conn) = conn_rx.recv() {
+            conn.step_one(&mut server).expect("Hello");
+            conn.step_one(&mut server).expect("AttachView");
+            conn.step_one(&mut server).expect("DetachView");
+            let _ = done_tx.send(server.active_view_count());
+        }
+    });
+
     c.bench_function("warm_attach_cached_document_100kb_unix_socket", |b| {
         b.iter_batched(
             || (new_unix_pair(), VirtualTerminal::new(100, 36)),
-            |((mut conn, mut client), mut vt)| {
+            |((conn, mut client), mut vt)| {
+                conn_tx.send(conn).expect("send conn");
                 client
                     .start_session(
                         "bench-warm",
@@ -83,18 +109,17 @@ fn bench_warm_attach_cached_document(c: &mut Criterion) {
                         ViewportSize::new(100, 36),
                     )
                     .expect("start_session");
-                conn.step_one(&mut server).expect("Hello");
-                conn.step_one(&mut server).expect("AttachView");
                 let action = client.recv_until_rendered(&mut vt).expect("first frame");
                 assert_eq!(action, ClientAction::Rendered);
                 black_box(vt.grid().cursor_pos);
                 client.send_detach().expect("detach");
-                conn.step_one(&mut server).expect("DetachView");
-                assert_eq!(server.active_view_count(), 0);
+                assert_eq!(done_rx.recv().expect("done"), 0);
             },
-            BatchSize::SmallInput,
+            BatchSize::PerIteration,
         );
     });
+    drop(conn_tx);
+    worker.join().expect("worker join");
 }
 
 fn bench_local_keystroke_roundtrip_unix_socket(c: &mut Criterion) {
