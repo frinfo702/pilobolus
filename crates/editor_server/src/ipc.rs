@@ -202,7 +202,7 @@ fn run_fs_watcher(
         }
     };
 
-    let mut pending: FxHashSet<std::path::PathBuf> = FxHashSet::default();
+    let mut pending: FxHashSet<PathBuf> = FxHashSet::default();
     let mut batch_started = Instant::now();
     loop {
         let msg = if pending.is_empty() {
@@ -266,9 +266,9 @@ fn ingest_changed_files(
     server: &Mutex<WorkspaceServer>,
     peers: &Mutex<PeerRegistry>,
     syntax_jobs: &mpsc::Sender<SyntaxJob>,
-    paths: impl Iterator<Item = std::path::PathBuf>,
+    paths: impl Iterator<Item = PathBuf>,
 ) {
-    let targets: Vec<(std::path::PathBuf, DiskWatchTarget)> = {
+    let targets: Vec<(PathBuf, DiskWatchTarget)> = {
         let Ok(srv) = server.lock() else {
             return;
         };
@@ -281,23 +281,29 @@ fn ingest_changed_files(
         let Some(text) = read_disk_text(&path) else {
             continue;
         };
-        let Ok(mut srv) = server.lock() else {
-            return;
+        // Log only after the lock is released, as `process_message` does.
+        let (updates, lost_jobs) = {
+            let Ok(mut srv) = server.lock() else {
+                return;
+            };
+            let updates: Vec<(ViewId, ServerMessage)> = srv
+                .ingest_disk_change(target, &text)
+                .into_iter()
+                .map(|diff| (diff.view_id, ServerMessage::ViewUpdate(Box::new(diff))))
+                .collect();
+            if updates.is_empty() {
+                continue;
+            }
+            deliver(peers, &updates, &[]);
+            (updates, queue_syntax_jobs(&mut srv, syntax_jobs))
         };
-        let updates: Vec<(ViewId, ServerMessage)> = srv
-            .ingest_disk_change(target, &text)
-            .into_iter()
-            .map(|diff| (diff.view_id, ServerMessage::ViewUpdate(Box::new(diff))))
-            .collect();
-        if updates.is_empty() {
-            continue;
+        if lost_jobs > 0 {
+            log::error!("syntax worker has exited; {lost_jobs} reparse(s) skipped");
         }
         log::debug!("watch -> merged {}", path.display());
         for (vid, msg) in &updates {
             log::debug!("broadcast {vid} -> {msg}");
         }
-        deliver(peers, &updates, &[]);
-        queue_syntax_jobs(&mut srv, syntax_jobs);
     }
 }
 
