@@ -482,12 +482,15 @@ impl WorkspaceServer {
             .path
             .as_ref()
             .ok_or_else(|| anyhow!("scratch buffer {doc_id} has no file path"))?;
+        let mut created_dir = None;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
+            && !parent.is_dir()
         {
             std::fs::create_dir_all(parent).with_context(|| {
                 format!("failed to create parent directory {}", parent.display())
             })?;
+            created_dir = Some(parent.to_path_buf());
         }
         // Merge a write the watcher has not delivered yet, so saving does not overwrite it. A
         // write landing between this read and the write below is still lost.
@@ -501,6 +504,14 @@ impl WorkspaceServer {
         managed.doc.reset_disk_snapshot_to_buffer();
         managed.disk_generation += 1;
         managed.disk_synced = true;
+        // The watcher could not watch the directory while it was missing, and the count says it
+        // is watched, so nothing else would ask again.
+        if let Some(dir) = created_dir {
+            let watch = WatchChange::Watch(dir);
+            if !self.watch_changes.contains(&watch) {
+                self.watch_changes.push(watch);
+            }
+        }
         Ok(())
     }
 
@@ -1919,6 +1930,27 @@ mod tests {
             server.disk_watch_target(&reported).map(|t| t.document_id),
             Some(doc_id)
         );
+    }
+
+    #[test]
+    fn save_asks_again_for_a_directory_it_creates() {
+        let dir = tempfile::tempdir().unwrap();
+        let new_dir = dir.path().join("new");
+        let mut server = WorkspaceServer::new();
+        let vid = attach_file(&mut server, &new_dir.join("a.txt"));
+        // The watcher cannot watch the directory yet; this request fails there.
+        let expected = vec![WatchChange::Watch(
+            std::fs::canonicalize(dir.path()).unwrap().join("new"),
+        )];
+        assert_eq!(server.take_watch_changes(), expected);
+
+        type_keys(&mut server, vid, "ihi<esc>:w<ret>");
+        assert!(new_dir.join("a.txt").exists());
+        assert_eq!(server.take_watch_changes(), expected);
+
+        // Once the directory exists, saving asks for nothing.
+        type_keys(&mut server, vid, ":w<ret>");
+        assert_eq!(server.take_watch_changes(), vec![]);
     }
 
     #[test]
