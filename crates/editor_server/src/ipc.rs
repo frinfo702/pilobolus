@@ -2,8 +2,9 @@
 
 use crate::server::{HandleOutcome, WorkspaceServer};
 use anyhow::{Context, Result};
+use editor_core::ParseJob;
 use editor_protocol::{
-    ClientMessage, ServerMessage, StreamEndpoint, ViewId, read_frame, write_frame,
+    ClientMessage, DocumentId, ServerMessage, StreamEndpoint, ViewId, read_frame, write_frame,
 };
 use rustc_hash::FxHashMap;
 use std::io::BufWriter;
@@ -23,6 +24,9 @@ struct PeerRegistry {
     by_conn: FxHashMap<u64, mpsc::Sender<ServerMessage>>,
     by_view: FxHashMap<ViewId, mpsc::Sender<ServerMessage>>,
 }
+
+/// A reparse handed out by [`WorkspaceServer::take_syntax_jobs`], queued for the syntax worker.
+type SyntaxJob = (DocumentId, ParseJob);
 
 /// Queues `broadcasts` and `globals` on the peers' channels.
 ///
@@ -53,7 +57,7 @@ fn deliver(
 }
 
 /// Applies one client message to the server, queues its replies and multi-pane broadcasts,
-/// and reparses any document whose syntax tree went stale.
+/// and hands any stale syntax trees to the syntax worker.
 ///
 /// It also logs one line per message in each direction: `conn=N <- ...` for what the client
 /// sent, with the time the server took, and `conn=N -> ...` for each reply. `debug` gives the
@@ -62,6 +66,7 @@ fn deliver(
 fn process_message(
     server: &Mutex<WorkspaceServer>,
     peers: &Mutex<PeerRegistry>,
+    syntax_jobs: &mpsc::Sender<SyntaxJob>,
     conn: u64,
     msg: ClientMessage,
     tx: &mpsc::Sender<ServerMessage>,
@@ -69,7 +74,7 @@ fn process_message(
 ) -> Result<HandleOutcome> {
     let summary = log::log_enabled!(log::Level::Debug).then(|| msg.to_string());
     log::trace!("conn={conn} <- {msg:?}");
-    let (outcome, took) = {
+    let (outcome, took, lost_jobs) = {
         let mut srv = server
             .lock()
             .map_err(|_| anyhow::anyhow!("server mutex poisoned"))?;
@@ -95,11 +100,19 @@ fn process_message(
             }
         }
         deliver(peers, &outcome.broadcasts, &outcome.global_broadcasts);
-        // ponytail: parses inline under the lock, so a slow parse stalls every client.
-        let updates = srv.parse_syntax_now();
-        deliver(peers, &updates, &[]);
-        (outcome, took)
+        let mut lost_jobs = 0;
+        for job in srv.take_syntax_jobs() {
+            // Only fails once the worker has exited; highlights then stay stale.
+            if let Err(mpsc::SendError((doc_id, job))) = syntax_jobs.send(job) {
+                srv.cancel_syntax_job(doc_id, job);
+                lost_jobs += 1;
+            }
+        }
+        (outcome, took, lost_jobs)
     };
+    if lost_jobs > 0 {
+        log::error!("conn={conn} syntax worker has exited; {lost_jobs} reparse(s) skipped");
+    }
 
     if let Some(summary) = summary {
         log::debug!("conn={conn} <- {summary} ({took:?})");
@@ -119,6 +132,30 @@ fn process_message(
     }
 
     Ok(outcome)
+}
+
+/// Parses stale documents one job at a time, off the server lock, and pushes the refreshed
+/// highlights to every pane showing the document.
+// ponytail: one worker for the whole workspace; a pathological parse delays other documents'
+// highlights (never input). Per-document workers if that ever matters.
+fn run_syntax_worker(
+    server: &Mutex<WorkspaceServer>,
+    peers: &Mutex<PeerRegistry>,
+    jobs: &mpsc::Receiver<SyntaxJob>,
+) {
+    while let Ok(first) = jobs.recv() {
+        let mut queue = vec![first];
+        while let Some((doc_id, job)) = queue.pop() {
+            let parsed = job.run();
+            let Ok(mut srv) = server.lock() else {
+                return;
+            };
+            let updates = srv.finish_syntax_job(doc_id, parsed);
+            deliver(peers, &updates, &[]);
+            // Edits that landed while parsing leave the tree stale again.
+            queue.extend(srv.take_syntax_jobs());
+        }
+    }
 }
 
 fn cleanup_connection(
@@ -198,6 +235,14 @@ impl UnixSocketServer {
             self.socket_path.display(),
             std::process::id()
         );
+        let (syntax_tx, syntax_rx) = mpsc::channel::<SyntaxJob>();
+        {
+            let server = Arc::clone(&self.server);
+            let peers = Arc::clone(&self.peers);
+            // Detached: it exits once every sender is gone, and joining it could wait on a
+            // multi-second parse during shutdown.
+            thread::spawn(move || run_syntax_worker(&server, &peers, &syntax_rx));
+        }
         let mut handles = Vec::new();
         for stream_res in self.listener.incoming() {
             if self.shutdown.load(Ordering::Acquire) {
@@ -219,6 +264,7 @@ impl UnixSocketServer {
             }
             let server = Arc::clone(&self.server);
             let peers = Arc::clone(&self.peers);
+            let syntax_tx = syntax_tx.clone();
             let active_streams = Arc::clone(&self.active_streams);
             let shutdown = Arc::clone(&self.shutdown);
             let socket_path = self.socket_path.clone();
@@ -230,6 +276,7 @@ impl UnixSocketServer {
                     stream,
                     server,
                     peers,
+                    syntax_tx,
                     active_streams,
                     shutdown,
                     socket_path,
@@ -247,6 +294,7 @@ impl UnixSocketServer {
         for h in handles {
             let _ = h.join();
         }
+        drop(syntax_tx);
         log::info!("shut down");
         Ok(())
     }
@@ -340,11 +388,16 @@ pub fn connect_unix(
     Ok(StreamEndpoint::new(stream, writer))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each connection thread owns clones of the server's shared handles"
+)]
 fn handle_client_stream(
     conn: u64,
     stream: UnixStream,
     server: Arc<Mutex<WorkspaceServer>>,
     peers: Arc<Mutex<PeerRegistry>>,
+    syntax_tx: mpsc::Sender<SyntaxJob>,
     active_streams: Arc<Mutex<Vec<UnixStream>>>,
     shutdown: Arc<AtomicBool>,
     socket_path: PathBuf,
@@ -371,8 +424,16 @@ fn handle_client_stream(
     let mut owned_views: Vec<ViewId> = Vec::new();
     let loop_res: Result<()> = (|| {
         while let Some(msg) = read_frame::<_, ClientMessage>(&mut reader)? {
-            let should_shutdown =
-                process_message(&server, &peers, conn, msg, &tx, &mut owned_views)?.should_shutdown;
+            let should_shutdown = process_message(
+                &server,
+                &peers,
+                &syntax_tx,
+                conn,
+                msg,
+                &tx,
+                &mut owned_views,
+            )?
+            .should_shutdown;
 
             if should_shutdown {
                 shutdown.store(true, Ordering::Release);

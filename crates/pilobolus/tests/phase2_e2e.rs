@@ -1,10 +1,12 @@
 use editor_core::LanguageId;
-use editor_protocol::{KeyCode, KeyEvent, SpanKind, TextPoint};
+use editor_protocol::{
+    ClientMessage, KeyCode, KeyEvent, MessageSender, SpanKind, TextPoint, ViewportSize,
+};
 use editor_server::{
     ConfigDialect, ConfigPaths, EditorConfig, SyntaxSectionConfig, ThemeSectionConfig,
-    UiSectionConfig, eval_lua_config,
+    UiSectionConfig, UnixSocketServer, WorkspaceServer, connect_unix, eval_lua_config,
 };
-use editor_tui::{CellAttrs, Color, CursorShape, Theme};
+use editor_tui::{CellAttrs, Color, CursorShape, Theme, TuiClient, VirtualTerminal};
 use pilobolus::{MultiPaneHarness, default_socket_path, detect_workspace_root};
 use proptest::prelude::*;
 use std::fs;
@@ -74,6 +76,54 @@ fn test_e2e_multipane_same_file_concurrent_insert_and_cross_pane_yank() {
         "// target\nfn one() {} // saved\n"
     );
     h.assert_all_full_redraw_equivalence().unwrap();
+}
+
+#[test]
+fn test_e2e_unix_socket_highlights_arrive_from_the_syntax_worker() {
+    let dir = TempDir::new().unwrap();
+    let file_path = dir.path().join("worker.rs");
+    fs::write(&file_path, "fn demo() {}\n").unwrap();
+    let sock_path = dir.path().join("pb.sock");
+    let handle = UnixSocketServer::bind(&sock_path, WorkspaceServer::new())
+        .unwrap()
+        .spawn();
+
+    let mut c = TuiClient::new(connect_unix(&sock_path).unwrap());
+    let mut vt = VirtualTerminal::new(36, 6);
+    c.start_session(
+        "c",
+        Some(file_path.to_string_lossy().into_owned()),
+        ViewportSize::new(36, 6),
+    )
+    .unwrap();
+    let (keyword, comment) = (c.theme().keyword, c.theme().comment);
+    let style_of = |vt: &VirtualTerminal, needle: &str| {
+        let row0 = vt.grid().plain_lines()[0].clone();
+        let col = u16::try_from(row0.find(needle)?).ok()?;
+        Some(vt.grid().cell(0, col)?.style)
+    };
+
+    // Attaching never waits for a parse: the keyword color lands in a later update from the
+    // worker thread. Each receive times out after 5 s, so a lost update fails instead of hanging.
+    let mut renders = 0;
+    while style_of(&vt, "fn") != Some(keyword) {
+        c.recv_until_rendered(&mut vt).unwrap();
+        renders += 1;
+        assert!(renders < 50, "keyword highlight never arrived");
+    }
+
+    // Commenting the line out reparses it into a comment on the worker
+    c.on_stdin(b"I// \x1b").unwrap();
+    let mut renders = 0;
+    while style_of(&vt, "// fn") != Some(comment) {
+        c.recv_until_rendered(&mut vt).unwrap();
+        renders += 1;
+        assert!(renders < 50, "comment highlight never arrived");
+    }
+
+    c.endpoint_mut().send(&ClientMessage::Shutdown).unwrap();
+    drop(c);
+    handle.shutdown().unwrap();
 }
 
 #[test]
