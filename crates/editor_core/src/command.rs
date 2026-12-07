@@ -285,6 +285,30 @@ pub enum HistoryCommand {
     Redo { actor: Actor, count: u32 },
 }
 
+/// Navigation the server carries out with the index and language servers. Documents ignore
+/// these commands; the server intercepts them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum NavCommand {
+    Definition,
+    TypeDefinition,
+    Implementation,
+    References,
+    /// Symbols of the current file, in a picker.
+    DocumentSymbols,
+    /// Symbols of the workspace, in a picker that queries as you type.
+    WorkspaceSymbols,
+    /// Text search over the workspace, in a picker that queries as you type.
+    Grep,
+    Hover,
+    JumpBack,
+    JumpForward,
+    /// Open the `path:line:col` under the cursor.
+    FileAtCursor,
+    /// Previous / next command prompt in captured output.
+    PrevPrompt,
+    NextPrompt,
+}
+
 /// Common command algebra emitted by keymap dialects and executed by [`crate::document::Document`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Command {
@@ -292,4 +316,5 @@ pub enum Command {
     Edit(EditCommand),
     History(HistoryCommand),
     SetMode(Mode),
+    Navigate(NavCommand),
 }

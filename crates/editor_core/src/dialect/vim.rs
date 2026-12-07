@@ -7,8 +7,8 @@
 use super::Dialect;
 use crate::command::{
     Actor, CaseMode, Command, Direction, EditCommand, HistoryCommand, Mode, MoveBehavior,
-    SelectionTransform, SyntaxNodeKind, TextObject, TextObjectScope, VimMotionOp, VimWordTarget,
-    WordKind,
+    NavCommand, SelectionTransform, SyntaxNodeKind, TextObject, TextObjectScope, VimMotionOp,
+    VimWordTarget, WordKind,
 };
 use crate::input::{KeyCode, KeyEvent, Modifiers};
 use smallvec::{SmallVec, smallvec};
@@ -89,6 +89,9 @@ enum PendingState {
         scope: TextObjectScope,
     },
     GPrefix,
+    /// `gr` (Neovim's LSP prefix): `grr`, `gri`, `grt`.
+    GrPrefix,
+    Bracket(Direction),
     FindChar {
         dir: Direction,
         inclusive: bool,
@@ -165,6 +168,11 @@ impl VimDialect {
 
     fn take_register(&mut self) -> char {
         self.register.take().unwrap_or('"')
+    }
+
+    fn navigate(&mut self, cmds: &mut SmallVec<[Command; 4]>, nav: NavCommand) {
+        self.clear_prefixes();
+        cmds.push(Command::Navigate(nav));
     }
 
     fn clear_prefixes(&mut self) {
@@ -789,8 +797,33 @@ impl VimDialect {
                             self.pending =
                                 PendingState::Operator(VimOperator::Case(CaseMode::Upper));
                         }
+                        'd' => self.navigate(&mut cmds, NavCommand::Definition),
+                        'f' => self.navigate(&mut cmds, NavCommand::FileAtCursor),
+                        'O' => self.navigate(&mut cmds, NavCommand::DocumentSymbols),
+                        'W' => self.navigate(&mut cmds, NavCommand::WorkspaceSymbols),
+                        '/' => self.navigate(&mut cmds, NavCommand::Grep),
+                        'r' => self.pending = PendingState::GrPrefix,
                         _ => self.clear_prefixes(),
                     }
+                } else {
+                    self.clear_prefixes();
+                }
+            }
+            PendingState::GrPrefix => match plain_char(key) {
+                Some('r') => self.navigate(&mut cmds, NavCommand::References),
+                Some('i') => self.navigate(&mut cmds, NavCommand::Implementation),
+                Some('t') => self.navigate(&mut cmds, NavCommand::TypeDefinition),
+                _ => self.clear_prefixes(),
+            },
+            PendingState::Bracket(dir) => {
+                if plain_char(key) == Some('p') {
+                    self.navigate(
+                        &mut cmds,
+                        match dir {
+                            Direction::Backward => NavCommand::PrevPrompt,
+                            Direction::Forward => NavCommand::NextPrompt,
+                        },
+                    );
                 } else {
                     self.clear_prefixes();
                 }
@@ -1360,6 +1393,17 @@ impl VimDialect {
             (KeyCode::Char('"'), false, false) => self.pending = PendingState::Register,
             (KeyCode::Char('g'), false, false) => self.pending = PendingState::GPrefix,
             (KeyCode::Char('r'), false, false) => self.pending = PendingState::ReplaceChar,
+            (KeyCode::Char('['), false, false) => {
+                self.pending = PendingState::Bracket(Direction::Backward)
+            }
+            (KeyCode::Char(']'), false, false) => {
+                self.pending = PendingState::Bracket(Direction::Forward)
+            }
+            (KeyCode::Char('K'), false, false) => self.navigate(&mut cmds, NavCommand::Hover),
+            (KeyCode::Char('o'), false, true) => self.navigate(&mut cmds, NavCommand::JumpBack),
+            (KeyCode::Char('i'), false, true) | (KeyCode::Tab, false, false) => {
+                self.navigate(&mut cmds, NavCommand::JumpForward)
+            }
             (KeyCode::Char('d'), false, false) => {
                 self.pending = PendingState::Operator(VimOperator::Delete)
             }

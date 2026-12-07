@@ -359,6 +359,18 @@ impl Document {
         self.default_view.mode = Mode::Normal;
     }
 
+    /// Collapses `ctx`'s selections to one cursor at byte `offset` (clamped to the text), as a
+    /// jump to a location does.
+    pub fn set_cursor_for(&mut self, ctx: &mut ViewContext, offset: usize) {
+        let snapshot = self.buffer.snapshot();
+        let offset = offset.min(snapshot.as_rope().len());
+        let set = SelectionSet::point(offset).ensure_invariants(snapshot.as_rope(), ctx.mode);
+        let (anchored, primary) = set.into_anchored(snapshot);
+        ctx.anchored_selections = anchored;
+        ctx.primary_index = primary;
+        ctx.syntax_expansion_stack.clear();
+    }
+
     /// Returns the resolved, invariant-checked selections for `ctx` against the current snapshot.
     pub fn selections_for(&self, ctx: &ViewContext) -> SelectionSet {
         SelectionSet::from_anchored(
@@ -395,6 +407,8 @@ impl Document {
             }
             Command::Edit(edit) => self.apply_edit_command_for(ctx, registers, edit),
             Command::History(hist) => self.apply_history_command_for(ctx, hist),
+            // The server handles navigation before commands reach the document.
+            Command::Navigate(_) => {}
         }
     }
 
