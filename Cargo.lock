@@ -373,6 +373,7 @@ dependencies = [
  "anyhow",
  "clock",
  "criterion",
+ "editor_protocol",
  "proptest",
  "rand 0.9.5",
  "rope",

@@ -236,6 +236,61 @@ pub fn offset_at_grapheme_column(rope: &Rope, row: u32, col: u32) -> Option<usiz
     Some(pos)
 }
 
+fn grapheme_width_at_range(
+    rope: &Rope,
+    range: std::ops::Range<usize>,
+    col: u32,
+    scratch: &mut String,
+) -> u32 {
+    let mut chunks = rope.chunks_in_range(range);
+    let first = chunks.next().unwrap_or("");
+    if let Some(second) = chunks.next() {
+        scratch.clear();
+        scratch.push_str(first);
+        scratch.push_str(second);
+        for rest in chunks {
+            scratch.push_str(rest);
+        }
+        editor_protocol::grapheme_display_width(scratch, col)
+    } else {
+        editor_protocol::grapheme_display_width(first, col)
+    }
+}
+
+/// Returns the terminal display-cell column of `offset` within its line.
+pub fn display_column(rope: &Rope, offset: usize) -> u32 {
+    let line_start = offset - rope.offset_to_point(offset).column as usize;
+    let mut col = 0u32;
+    let mut pos = line_start;
+    let mut scratch = String::new();
+    while pos < offset {
+        let next = next_grapheme_boundary(rope, pos).min(offset);
+        let w = grapheme_width_at_range(rope, pos..next, col, &mut scratch);
+        col = col.saturating_add(w);
+        pos = next;
+    }
+    col
+}
+
+/// Returns the byte offset on `row` whose grapheme covers display-cell `target_col`,
+/// returning `Some(line_end)` when `target_col` equals the line's total display width,
+/// or `None` when the line is strictly narrower than `target_col`.
+pub fn offset_at_display_column_covering(rope: &Rope, row: u32, target_col: u32) -> Option<usize> {
+    let (mut pos, end) = line_content_range(rope, row);
+    let mut col = 0u32;
+    let mut scratch = String::new();
+    while pos < end {
+        let next = next_grapheme_boundary(rope, pos).min(end);
+        let w = grapheme_width_at_range(rope, pos..next, col, &mut scratch);
+        if target_col < col.saturating_add(w) {
+            return Some(pos);
+        }
+        col = col.saturating_add(w);
+        pos = next;
+    }
+    if target_col == col { Some(end) } else { None }
+}
+
 /// Target mode for Helix-style word movement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WordMotion {

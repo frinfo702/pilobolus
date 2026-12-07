@@ -471,16 +471,54 @@ fn test_repeated_x_extends_line_selection() {
 }
 
 #[test]
-fn test_vertical_motion_keeps_grapheme_column_across_multibyte_lines() {
-    let mut doc = Document::new("abc\nあいう\nxyz\n");
+fn test_vertical_motion_keeps_display_column_across_multibyte_lines() {
+    let mut doc = Document::new("abcde\nあいう\nxyz12\n");
     let mut helix = HelixDialect::new();
-    // From `c` (column 2) down onto `う`, then down again onto `z`.
+    // From `c` (display col 2) down onto `い` (display cols 2..4), then down onto `z` (col 2).
     run_keys(&mut doc, &mut helix, "llj");
     let primary = doc.selections().primary();
-    assert_eq!(&doc.text()[primary.from()..primary.to()], "う");
+    assert_eq!(&doc.text()[primary.from()..primary.to()], "い");
     run_keys(&mut doc, &mut helix, "j");
     let primary = doc.selections().primary();
     assert_eq!(&doc.text()[primary.from()..primary.to()], "z");
+
+    // From `d` (display col 3) down onto `い` (which covers cols 2..4) preserves goal_column = 3
+    // and lands on `1` (col 3) on the next line down.
+    run_keys(&mut doc, &mut helix, "gglllj");
+    let primary = doc.selections().primary();
+    assert_eq!(&doc.text()[primary.from()..primary.to()], "い");
+    run_keys(&mut doc, &mut helix, "j");
+    let primary = doc.selections().primary();
+    assert_eq!(&doc.text()[primary.from()..primary.to()], "1");
+}
+
+#[test]
+fn test_consecutive_external_disk_writes_preserve_human_edits() {
+    let mut doc = Document::new("one\ntwo\nthree\nfour\n");
+    let mut helix = HelixDialect::new();
+    assert!(!doc.is_dirty());
+
+    // Human makes an unsaved edit on line 4
+    run_keys(&mut doc, &mut helix, "3jA // local<esc>");
+    assert!(doc.is_dirty());
+
+    // External agent rewrites line 1 twice in a row on disk (unaware of human's unsaved edit)
+    doc.apply_external_disk_write("ONE\ntwo\nthree\nfour\n")
+        .expect("first write");
+    doc.apply_external_disk_write("ONE\nTWO\nthree\nfour\n")
+        .expect("second write");
+
+    assert_eq!(doc.text(), "ONE\nTWO\nthree\nfour // local\n");
+    assert_eq!(doc.disk_text(), "ONE\nTWO\nthree\nfour\n");
+    assert!(doc.is_dirty());
+    assert!(doc.has_unreviewed_external_edits());
+
+    // Undoing external edits removes only agent's second write, then first write
+    assert!(doc.undo_actor(Actor::External));
+    assert_eq!(doc.text(), "ONE\ntwo\nthree\nfour // local\n");
+    assert!(doc.undo_actor(Actor::External));
+    assert_eq!(doc.text(), "one\ntwo\nthree\nfour // local\n");
+    assert!(!doc.has_unreviewed_external_edits());
 }
 
 #[test]

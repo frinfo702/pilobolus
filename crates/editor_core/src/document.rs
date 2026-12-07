@@ -11,9 +11,9 @@ use crate::command::{
     SelectionTransform, SyntaxProvider, TextObject,
 };
 use crate::grapheme::{
-    WordMotion, char_is_line_ending, find_char_offset, find_matching_bracket, grapheme_column,
+    WordMotion, char_is_line_ending, display_column, find_char_offset, find_matching_bracket,
     line_content_range, next_grapheme_boundary, nth_next_grapheme_boundary,
-    nth_prev_grapheme_boundary, offset_at_grapheme_column, paragraph_text_object,
+    nth_prev_grapheme_boundary, offset_at_display_column_covering, paragraph_text_object,
     prev_grapheme_boundary, surrounding_pair_text_object, word_move_step, word_text_object,
 };
 use crate::selection::{AnchoredSelection, SelectionRange, SelectionSet};
@@ -55,6 +55,7 @@ pub struct Document {
     human_redo_pending: bool,
 
     // External actor (`ReplicaId::AGENT`) CRDT tracking
+    disk_buffer: Buffer,
     external_clock: clock::Lamport,
     next_external_tx_id: u64,
     external_undo_stack: Vec<ExternalTransaction>,
@@ -69,6 +70,7 @@ impl Document {
         // Disable wall-clock transaction auto-grouping so modal command/insert
         // session boundaries control Undo granularity deterministically.
         buffer.set_group_interval(Duration::ZERO);
+        let disk_buffer = buffer.branch();
 
         let initial_sel = SelectionSet::point(0).ensure_invariants(buffer.as_rope(), Mode::Normal);
         let (anchored_selections, primary_index) = initial_sel.into_anchored(buffer.snapshot());
@@ -87,6 +89,7 @@ impl Document {
             pending_tx_pre_selections: None,
             human_undo_selections: FxHashMap::default(),
             human_redo_pending: false,
+            disk_buffer,
             external_clock,
             next_external_tx_id: 1,
             external_undo_stack: Vec::new(),
@@ -127,6 +130,25 @@ impl Document {
     #[inline]
     pub fn snapshot(&self) -> &BufferSnapshot {
         self.buffer.snapshot()
+    }
+
+    /// Returns the last known disk text tracked by the CRDT disk branch.
+    #[inline]
+    pub fn disk_text(&self) -> String {
+        self.disk_buffer.text()
+    }
+
+    /// Returns `true` if the live buffer differs from the last known disk branch.
+    #[inline]
+    pub fn is_dirty(&self) -> bool {
+        self.buffer
+            .snapshot()
+            .has_edits_since(&self.disk_buffer.version())
+    }
+
+    /// Resets the disk CRDT branch to match the current buffer (called after saving to disk).
+    pub fn reset_disk_snapshot_to_buffer(&mut self) {
+        self.disk_buffer = self.buffer.branch();
     }
 
     /// Returns the resolved, invariant-checked human selections against the current snapshot.
@@ -215,15 +237,18 @@ impl Document {
                 current.transform(|r| {
                     let cur = r.cursor(rope);
                     let row = rope.offset_to_point(cur).row;
-                    let goal_col = r.goal_column.unwrap_or_else(|| grapheme_column(rope, cur));
+                    let goal_col = r.goal_column.unwrap_or_else(|| display_column(rope, cur));
                     let target_row = match dir {
                         Direction::Forward => row.saturating_add(count).min(max_row),
                         Direction::Backward => row.saturating_sub(count),
                     };
                     let (line_start, line_end) = line_content_range(rope, target_row);
-                    let raw_target =
-                        offset_at_grapheme_column(rope, target_row, goal_col).unwrap_or(line_end);
-                    let target = if raw_target == line_end && line_end > line_start {
+                    let raw_target = offset_at_display_column_covering(rope, target_row, goal_col)
+                        .unwrap_or(line_end);
+                    let target = if self.mode != Mode::Insert
+                        && raw_target == line_end
+                        && line_end > line_start
+                    {
                         prev_grapheme_boundary(rope, line_end)
                     } else {
                         raw_target
@@ -461,8 +486,8 @@ impl Document {
                     };
                     let a_row = rope.offset_to_point(anchor_end).row;
                     let h_row = rope.offset_to_point(head_end).row;
-                    let a_col = grapheme_column(rope, anchor_end);
-                    let h_col = grapheme_column(rope, head_end);
+                    let a_col = display_column(rope, anchor_end);
+                    let h_col = display_column(rope, head_end);
                     let height = a_row.abs_diff(h_row) + 1;
                     let mut added = 0;
                     let mut shift = height;
@@ -480,8 +505,8 @@ impl Document {
                         };
                         shift = shift.saturating_add(height);
                         let (Some(new_a), Some(new_h)) = (
-                            offset_at_grapheme_column(rope, ar, a_col),
-                            offset_at_grapheme_column(rope, hr, h_col),
+                            offset_at_display_column_covering(rope, ar, a_col),
+                            offset_at_display_column_covering(rope, hr, h_col),
                         ) else {
                             continue;
                         };
@@ -1151,81 +1176,47 @@ impl Document {
         base_snapshot: &BufferSnapshot,
         new_text: &str,
     ) -> Option<u64> {
-        let old_text = base_snapshot.text();
-        let mut normalized_new = new_text.to_owned();
-        LineEnding::normalize(&mut normalized_new);
-        if old_text == normalized_new {
-            return None;
-        }
-
-        let old_line_starts = line_byte_starts(&old_text);
-        let new_line_starts = line_byte_starts(&normalized_new);
-        let diff = TextDiff::from_lines(&old_text, &normalized_new);
-
-        let mut hunks: Vec<(Range<usize>, Arc<str>)> = Vec::new();
-        for op in diff.ops() {
-            let (old_lines, new_lines) = match *op {
-                DiffOp::Equal { .. } => continue,
-                DiffOp::Delete {
-                    old_index, old_len, ..
-                } => (old_index..old_index + old_len, 0..0),
-                DiffOp::Insert {
-                    new_index, new_len, ..
-                } => (0..0, new_index..new_index + new_len),
-                DiffOp::Replace {
-                    old_index,
-                    old_len,
-                    new_index,
-                    new_len,
-                } => (
-                    old_index..old_index + old_len,
-                    new_index..new_index + new_len,
-                ),
-            };
-
-            let old_start = match *op {
-                DiffOp::Insert { old_index, .. } => old_line_starts[old_index],
-                _ => old_line_starts[old_lines.start],
-            };
-            let old_end = match *op {
-                DiffOp::Insert { old_index, .. } => old_line_starts[old_index],
-                _ => old_line_starts[old_lines.end],
-            };
-            let new_start = match *op {
-                DiffOp::Delete { new_index, .. } => new_line_starts[new_index],
-                _ => new_line_starts[new_lines.start],
-            };
-            let new_end = match *op {
-                DiffOp::Delete { new_index, .. } => new_line_starts[new_index],
-                _ => new_line_starts[new_lines.end],
-            };
-
-            let (trimmed_old, trimmed_new) = trim_common_affixes(
-                &old_text[old_start..old_end],
-                &normalized_new[new_start..new_end],
-            );
-            let adj_old_start = old_start + trimmed_old.start;
-            let adj_old_end = old_start + trimmed_old.end;
-            let adj_new_slice =
-                &normalized_new[new_start + trimmed_new.start..new_start + trimmed_new.end];
-
-            if adj_old_start == adj_old_end && adj_new_slice.is_empty() {
-                continue;
-            }
-            if let Some((prev_range, prev_text)) = hunks.last_mut()
-                && prev_range.end == adj_old_start
-            {
-                let mut combined = String::from(prev_text.as_ref());
-                combined.push_str(adj_new_slice);
-                prev_range.end = adj_old_end;
-                *prev_text = Arc::from(combined);
-                continue;
-            }
-            hunks.push((adj_old_start..adj_old_end, Arc::from(adj_new_slice)));
-        }
-
+        let hunks = compute_line_diff_hunks(base_snapshot, new_text);
         // Line-diff hunks are sorted, disjoint, and char-aligned by construction.
         self.apply_sorted_external_edits(base_snapshot, hunks)
+    }
+
+    /// Computes minimal CRDT operations from a new external disk write relative to the tracked
+    /// `disk_buffer`, advancing both `disk_buffer` and the live `buffer` concurrently so multiple
+    /// consecutive external rewrites never clobber unsaved human edits.
+    pub fn apply_external_disk_write(&mut self, new_disk_text: &str) -> Option<u64> {
+        let hunks = compute_line_diff_hunks(self.disk_buffer.snapshot(), new_disk_text);
+        if hunks.is_empty() {
+            return None;
+        }
+        self.external_clock.observe(self.buffer.lamport_clock);
+        let timestamp = self.external_clock.tick();
+        let edit_op = self
+            .disk_buffer
+            .snapshot()
+            .create_edit_operation(hunks, timestamp);
+        self.disk_buffer
+            .apply_ops([Operation::Edit(edit_op.clone())]);
+        self.buffer.apply_ops([Operation::Edit(edit_op)]);
+
+        let tx_id = self.next_external_tx_id;
+        self.next_external_tx_id += 1;
+        self.external_undo_stack.push(ExternalTransaction {
+            id: tx_id,
+            edit_ids: vec![timestamp],
+        });
+        self.external_redo_stack.clear();
+        self.unreviewed_external_edits.push(timestamp);
+        self.reconcile_selections();
+        Some(tx_id)
+    }
+
+    /// Returns `true` if there are any unreviewed external edits that have not been undone.
+    pub fn has_unreviewed_external_edits(&self) -> bool {
+        let snap = self.buffer.snapshot();
+        self.unreviewed_external_edits
+            .iter()
+            .any(|id| !snap.is_undone(*id))
     }
 
     /// Returns the currently visible byte/point ranges touched by unreviewed external edits
@@ -1258,6 +1249,85 @@ impl Document {
     pub fn external_redo_depth(&self) -> usize {
         self.external_redo_stack.len()
     }
+}
+
+fn compute_line_diff_hunks(
+    base_snapshot: &BufferSnapshot,
+    new_text: &str,
+) -> Vec<(Range<usize>, Arc<str>)> {
+    let old_text = base_snapshot.text();
+    let mut normalized_new = new_text.to_owned();
+    LineEnding::normalize(&mut normalized_new);
+    if old_text == normalized_new {
+        return Vec::new();
+    }
+
+    let old_line_starts = line_byte_starts(&old_text);
+    let new_line_starts = line_byte_starts(&normalized_new);
+    let diff = TextDiff::from_lines(&old_text, &normalized_new);
+
+    let mut hunks: Vec<(Range<usize>, Arc<str>)> = Vec::new();
+    for op in diff.ops() {
+        let (old_lines, new_lines) = match *op {
+            DiffOp::Equal { .. } => continue,
+            DiffOp::Delete {
+                old_index, old_len, ..
+            } => (old_index..old_index + old_len, 0..0),
+            DiffOp::Insert {
+                new_index, new_len, ..
+            } => (0..0, new_index..new_index + new_len),
+            DiffOp::Replace {
+                old_index,
+                old_len,
+                new_index,
+                new_len,
+            } => (
+                old_index..old_index + old_len,
+                new_index..new_index + new_len,
+            ),
+        };
+
+        let old_start = match *op {
+            DiffOp::Insert { old_index, .. } => old_line_starts[old_index],
+            _ => old_line_starts[old_lines.start],
+        };
+        let old_end = match *op {
+            DiffOp::Insert { old_index, .. } => old_line_starts[old_index],
+            _ => old_line_starts[old_lines.end],
+        };
+        let new_start = match *op {
+            DiffOp::Delete { new_index, .. } => new_line_starts[new_index],
+            _ => new_line_starts[new_lines.start],
+        };
+        let new_end = match *op {
+            DiffOp::Delete { new_index, .. } => new_line_starts[new_index],
+            _ => new_line_starts[new_lines.end],
+        };
+
+        let (trimmed_old, trimmed_new) = trim_common_affixes(
+            &old_text[old_start..old_end],
+            &normalized_new[new_start..new_end],
+        );
+        let adj_old_start = old_start + trimmed_old.start;
+        let adj_old_end = old_start + trimmed_old.end;
+        let adj_new_slice =
+            &normalized_new[new_start + trimmed_new.start..new_start + trimmed_new.end];
+
+        if adj_old_start == adj_old_end && adj_new_slice.is_empty() {
+            continue;
+        }
+        if let Some((prev_range, prev_text)) = hunks.last_mut()
+            && prev_range.end == adj_old_start
+        {
+            let mut combined = String::from(prev_text.as_ref());
+            combined.push_str(adj_new_slice);
+            prev_range.end = adj_old_end;
+            *prev_text = Arc::from(combined);
+            continue;
+        }
+        hunks.push((adj_old_start..adj_old_end, Arc::from(adj_new_slice)));
+    }
+    hunks
 }
 
 fn line_byte_starts(text: &str) -> Vec<usize> {

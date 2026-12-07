@@ -4,6 +4,7 @@
 //! selection transformations ([`SelectionTransform`]), buffer edits ([`EditCommand`]),
 //! history actions ([`HistoryCommand`]), and mode transitions ([`Command::SetMode`]).
 
+pub use editor_protocol::Mode;
 use rope::Rope;
 use std::ops::Range;
 
@@ -12,15 +13,6 @@ use std::ops::Range;
 pub enum Actor {
     Human,
     External,
-}
-
-/// Modal editing state of the document/dialect.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
-pub enum Mode {
-    #[default]
-    Normal,
-    Select,
-    Insert,
 }
 
 /// Directional orientation for motions, searches, and pastes.

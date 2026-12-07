@@ -11,6 +11,7 @@ rust-version = "1.91"
 [dependencies]
 anyhow.workspace = true
 clock.workspace = true
+editor_protocol.workspace = true
 rope.workspace = true
 rustc-hash.workspace = true
 similar.workspace = true

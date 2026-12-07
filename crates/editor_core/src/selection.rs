@@ -20,8 +20,7 @@ use text::{Anchor, BufferSnapshot};
 pub struct SelectionRange {
     pub anchor: usize,
     pub head: usize,
-    /// Sticky column for vertical motion, in grapheme clusters from the line start.
-    /// Becomes a display-cell column once Phase 1 adds width calculation.
+    /// Sticky column for vertical motion, in terminal display cells from the line start.
     pub goal_column: Option<u32>,
 }
 
