@@ -433,10 +433,7 @@ fn test_e2e_style_invariants_multicursor_and_external_write() {
     ));
     ext.press_keys("jA // human<esc>").unwrap();
     ext.external_write("AGENT EDIT\nsecond line\n").unwrap();
-    assert_eq!(
-        ext.buffer_text(),
-        "AGENT EDIT\nsecond line // human\n"
-    );
+    assert_eq!(ext.buffer_text(), "AGENT EDIT\nsecond line // human\n");
     assert_eq!(ext.screen().cell(0, 2).unwrap().style, theme.text);
     assert_eq!(
         ext.screen().cell(5, 0).unwrap().style,
