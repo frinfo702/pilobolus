@@ -1,7 +1,10 @@
 //! Unix domain socket listener hosting a [`WorkspaceServer`].
 
 use crate::config::MAX_WATCH_BATCH_DELAY_MS;
-use crate::server::{DiskWatchTarget, HandleOutcome, WatchChange, WorkspaceServer, read_disk_text};
+use crate::server::{
+    DiskWatchTarget, HandleOutcome, WatchChange, WorkspaceServer, canonicalize_or_normalize,
+    read_disk_text,
+};
 use anyhow::{Context, Result};
 use editor_core::ParseJob;
 use editor_protocol::{
@@ -269,12 +272,15 @@ fn ingest_changed_files(
     syntax_jobs: &mpsc::Sender<SyntaxJob>,
     paths: impl Iterator<Item = PathBuf>,
 ) {
+    // Canonicalizing touches the filesystem, and most events are for files no buffer has open,
+    // so it happens before the lock and the lookups under it stay hash lookups.
+    let keys: Vec<PathBuf> = paths.map(|p| canonicalize_or_normalize(&p)).collect();
     let targets: Vec<(PathBuf, DiskWatchTarget)> = {
         let Ok(srv) = server.lock() else {
             return;
         };
-        paths
-            .filter_map(|p| srv.disk_watch_target(&p).map(|t| (p, t)))
+        keys.into_iter()
+            .filter_map(|k| srv.disk_watch_target_of_key(&k).map(|t| (k, t)))
             .collect()
     };
     for (path, target) in targets {

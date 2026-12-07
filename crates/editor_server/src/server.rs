@@ -403,10 +403,15 @@ impl WorkspaceServer {
 
     /// Maps a path the file watcher reported to the open document bound to it, if any.
     pub fn disk_watch_target(&self, path: &Path) -> Option<DiskWatchTarget> {
-        let doc_id = match self.path_index.get(path) {
-            Some(&id) => id,
-            None => *self.path_index.get(&canonicalize_or_normalize(path))?,
-        };
+        self.disk_watch_target_of_key(path)
+            .or_else(|| self.disk_watch_target_of_key(&canonicalize_or_normalize(path)))
+    }
+
+    /// [`Self::disk_watch_target`] for a path already passed through
+    /// [`canonicalize_or_normalize`]. It never touches the filesystem, so the watcher calls it
+    /// under the server lock.
+    pub(crate) fn disk_watch_target_of_key(&self, key: &Path) -> Option<DiskWatchTarget> {
+        let &doc_id = self.path_index.get(key)?;
         let managed = self.documents.get(&doc_id)?;
         Some(DiskWatchTarget {
             document_id: doc_id,
@@ -1528,7 +1533,7 @@ fn compute_view_snapshot(
 /// Canonicalizes `path`, or for a file that does not exist yet, its nearest existing ancestor
 /// with the rest appended. The key then matches the canonical path the watcher reports once
 /// the file is created, even under a symlinked directory (`/tmp` and `/var` on macOS).
-fn canonicalize_or_normalize(path: &Path) -> PathBuf {
+pub(crate) fn canonicalize_or_normalize(path: &Path) -> PathBuf {
     if let Ok(canonical) = std::fs::canonicalize(path) {
         return canonical;
     }
