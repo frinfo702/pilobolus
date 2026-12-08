@@ -1,23 +1,51 @@
 /// The host API a Pilobolus plugin is built against.
 ///
 /// A plugin is a WASI 0.3 component exporting the `plugin` world. It sees only the interfaces
-/// it was granted: the host links `buffer-read` with the `buffer.read` permission and
-/// `buffer-edit` with `buffer.edit`, and refuses to load a plugin that imports an interface it
-/// was not granted. WASI filesystem and sockets are never linked.
+/// it was granted: the host links `buffer-read` with the `buffer.read` permission,
+/// `buffer-edit` with `buffer.edit`, `query` with `query` and `lsp` with `lsp`, and refuses to
+/// load a plugin that imports an interface it was not granted. WASI filesystem and sockets are
+/// never linked; the WASI clocks, random and cli (empty environment, no stdio) are.
 package pilobolus:plugin@0.1.0;
 
 interface types {
     /// An open buffer, as the host names it.
     type buffer-id = u64;
+    /// A pane showing a buffer.
+    type view-id = u64;
+
+    /// A place in a buffer: 0-based line and UTF-8 byte column.
+    record position {
+        line: u32,
+        col: u32,
+    }
+
+    /// From `start` up to (not including) `end`.
+    record range {
+        start: position,
+        end: position,
+    }
+
+    /// One selection, Helix style: `anchor` stays, `head` moves. It covers from the smaller of
+    /// the two up to the larger.
+    record selection {
+        anchor: position,
+        head: position,
+    }
 
     /// What a command was run on.
     record command-context {
         buffer: buffer-id,
+        view: view-id,
         /// Text after the command name, trimmed; empty when none.
         args: string,
-        /// Primary cursor, 0-based line and UTF-8 byte column.
-        cursor-line: u32,
-        cursor-col: u32,
+        /// The buffer's version when the command ran: `cursor` and `selections` are positions
+        /// in it, so pass it to `buffer-edit` to act on them.
+        version: u64,
+        /// The primary cursor (the left edge of the block cursor).
+        cursor: position,
+        /// Every selection of the view, and which one is primary.
+        selections: list<selection>,
+        primary: u32,
     }
 
     /// A buffer's metadata.
@@ -26,19 +54,16 @@ interface types {
         path: option<string>,
         /// The language the host detected, such as `rust`.
         language: option<string>,
-        /// Changes whenever the buffer does; pass it to `buffer-edit.apply`.
+        /// Changes whenever the buffer does; pass it to `buffer-edit`.
         version: u64,
+        /// Lines; a final line break does not start another.
         line-count: u32,
         dirty: bool,
     }
 
-    /// A replacement. Positions are 0-based, columns in UTF-8 bytes, and every range refers
-    /// to the buffer at the version the edits are applied against.
+    /// A replacement. Ranges refer to the buffer at the version the edits are applied against.
     record text-edit {
-        start-line: u32,
-        start-col: u32,
-        end-line: u32,
-        end-col: u32,
+        range: range,
         text: string,
     }
 
@@ -48,8 +73,55 @@ interface types {
         stale(u64),
         /// A range is outside the buffer, splits a character, or overlaps another.
         invalid(string),
-        /// No such buffer, or one that cannot be edited.
+        /// No such buffer or view, or one that cannot be edited.
         unavailable(string),
+    }
+
+    /// A change, as ranges: `old` in the buffer before it, `new` after. Read the new text with
+    /// `buffer-read.lines` if you need it.
+    record change {
+        old: range,
+        new: range,
+    }
+
+    /// What happened to a buffer. Events arrive in order, per plugin, after the fact.
+    variant buffer-event {
+        /// A buffer opened (or the plugin started while it was open).
+        opened(buffer-id),
+        closed(buffer-id),
+        /// Its text changed; `version` is the version after the changes.
+        changed(buffer-changed),
+        saved(buffer-id),
+        /// A view now shows this buffer.
+        focused(buffer-focused),
+    }
+
+    record buffer-changed {
+        buffer: buffer-id,
+        version: u64,
+        changes: list<change>,
+    }
+
+    record buffer-focused {
+        view: view-id,
+        buffer: buffer-id,
+    }
+
+    /// The kinds of `buffer-event`, to subscribe to.
+    enum event-kind {
+        opened,
+        closed,
+        changed,
+        saved,
+        focused,
+    }
+
+    /// What a plugin provides, asked for once when it loads.
+    record registration {
+        /// Its commands, run as `:<plugin>.<command>`; `[a-z0-9_-]+`.
+        commands: list<string>,
+        /// The buffer events it wants in `on-event`. Needs the `buffer.read` permission.
+        events: list<event-kind>,
     }
 }
 
@@ -67,12 +139,30 @@ interface buffer-read {
 
 /// Editing buffers, with the `buffer.edit` permission: any open buffer that is not read-only.
 interface buffer-edit {
-    use types.{buffer-id, text-edit, edit-error};
+    use types.{buffer-id, view-id, selection, text-edit, edit-error};
 
     /// Applies `edits` as one undo step on the outside-edit history (`:ext undo` reverts it),
     /// if the buffer is still at `version`. Returns the new version: the same one when the
     /// edits change nothing.
     apply: async func(buffer: buffer-id, version: u64, edits: list<text-edit>) -> result<u64, edit-error>;
+
+    /// Replaces the selections of `view`, if it still shows `buffer` and that is still at
+    /// `version`. `primary` indexes `selections`, which must not be empty.
+    select: async func(view: view-id, buffer: buffer-id, version: u64, selections: list<selection>, primary: u32) -> result<_, edit-error>;
+}
+
+/// The workspace index, with the `query` permission: what `pb query` answers.
+interface query {
+    /// Runs one query. `request` is a query as JSON, the same as `pb query` sends, such as
+    /// `{"kind":"grep","pattern":"TODO","limit":50}`; the reply is JSON too.
+    run: async func(request: string) -> result<string, string>;
+}
+
+/// Language servers, with the `lsp` permission.
+interface lsp {
+    /// Sends `method` with JSON `params` to the language server covering `path`, and returns
+    /// the JSON result. Positions are in the server's encoding.
+    request: async func(path: string, method: string, params: string) -> result<string, string>;
 }
 
 /// The message history, under `plugin:<name>`. Always available.
@@ -89,14 +179,20 @@ interface ui {
 world plugin {
     import buffer-read;
     import buffer-edit;
+    import query;
+    import lsp;
     import ui;
 
-    use types.{command-context};
+    use types.{command-context, registration, buffer-event};
 
-    /// The commands this plugin provides, run as `:<plugin>.<command>`. Called once, at load.
-    export commands: func() -> list<string>;
+    /// Called once, at load.
+    export register: func() -> registration;
 
     /// Runs `command`. `ok(some(text))` shows `text` in the status line; `err(text)` shows it
     /// as an error.
     export run: async func(command: string, ctx: command-context) -> result<option<string>, string>;
+
+    /// Receives the buffer events `register` asked for. An error is logged under
+    /// `plugin:<name>`.
+    export on-event: async func(event: buffer-event) -> result<_, string>;
 }

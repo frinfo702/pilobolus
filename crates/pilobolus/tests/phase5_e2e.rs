@@ -1,5 +1,5 @@
-//! Phase 5: WebAssembly plugins register `:<plugin>.<command>` commands and edit buffers
-//! through the permissions `init.lua` grants them.
+//! Phase 5: WebAssembly plugins register `:<plugin>.<command>` commands, edit buffers and
+//! selections through the permissions `init.lua` grants them, and hear about buffer events.
 
 use editor_protocol::{ClientMessage, MessageSender, ViewportSize};
 use editor_server::{
@@ -24,8 +24,12 @@ fn render_until(
 ) {
     let mut renders = 0;
     while !done(vt) {
-        c.recv_until_rendered(vt)
-            .unwrap_or_else(|e| panic!("{what} never arrived: {e:#}"));
+        c.recv_until_rendered(vt).unwrap_or_else(|e| {
+            panic!(
+                "{what} never arrived: {e:#}\n{:#?}",
+                vt.grid().plain_lines()
+            )
+        });
         renders += 1;
         assert!(renders < 50, "{what} never arrived");
     }
@@ -39,16 +43,21 @@ fn test_e2e_unix_socket_plugin_command_edits_and_ext_undo_reverts() {
         &init,
         r#"pb.setup({ plugins = {
             example = { allow = { "buffer.read", "buffer.edit" } },
+            surround = { allow = { "buffer.read", "buffer.edit" } },
             missing = {},
-        } })"#,
+        }, keymap = { helix = { normal = { ["<space>s"] = "surround.add (" } } } })"#,
     )
     .unwrap();
-    // The sample plugin as a user installs it: its manifest and built component.
-    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugin-example");
-    let installed = dir.path().join("plugins").join("example");
-    fs::create_dir_all(&installed).unwrap();
-    for file in ["plugin.toml", "example.wasm"] {
-        fs::copy(example.join(file), installed.join(file)).unwrap();
+    // The sample plugins as a user installs them: each one's manifest and built component.
+    for name in ["example", "surround"] {
+        let built = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugin-example")
+            .join(name);
+        let installed = dir.path().join("plugins").join(name);
+        fs::create_dir_all(&installed).unwrap();
+        for file in ["plugin.toml".to_owned(), format!("{name}.wasm")] {
+            fs::copy(built.join(&file), installed.join(&file)).unwrap();
+        }
     }
     let path = dir.path().join("a.txt");
     fs::write(&path, "hello\nworld\n").unwrap();
@@ -107,6 +116,37 @@ fn test_e2e_unix_socket_plugin_command_edits_and_ext_undo_reverts() {
     render_until(&mut c, &mut vt, "the undo", |vt| {
         let lines = vt.grid().plain_lines();
         lines[0].contains("hello") && lines[1].contains("world")
+    });
+
+    // `e` selects `hello`; `<space>s`, bound in init.lua, has surround wrap the selection and
+    // keep it on the pair.
+    c.on_stdin(b"e").unwrap();
+    c.recv_until_rendered(&mut vt).unwrap();
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "surround never loaded"
+        );
+        c.on_stdin(b" s").unwrap();
+        c.recv_until_rendered(&mut vt).unwrap();
+        render_until(&mut c, &mut vt, "surround's answer", |vt| {
+            let lines = vt.grid().plain_lines();
+            lines[0].contains("(hello)") || lines[5].contains("plugin surround")
+        });
+        if vt.grid().plain_lines()[0].contains("(hello)") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    c.on_stdin(b":surround.delete\r").unwrap();
+    render_until(&mut c, &mut vt, "the pair's removal", |vt| {
+        vt.grid().plain_lines()[0].starts_with("1 hello")
+    });
+
+    // The example plugin heard the buffer open and change.
+    c.on_stdin(b":example.events\r").unwrap();
+    render_until(&mut c, &mut vt, "the events", |vt| {
+        vt.grid().plain_lines()[5].contains("opened")
     });
 
     // A plugin init.lua lists but that is not installed says so when its commands run.

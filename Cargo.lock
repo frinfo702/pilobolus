@@ -732,6 +732,7 @@ dependencies = [
  "log",
  "rustc-hash",
  "serde",
+ "serde_json",
  "tokio",
  "toml",
  "wasmtime",

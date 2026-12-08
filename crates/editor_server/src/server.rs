@@ -1,7 +1,7 @@
 //! Headless workspace server managing CRDT documents, multi-pane views, syntax highlights,
 //! prompts (`:`, `/`), Lua configuration, and incremental `ViewDiff` emission.
 
-use crate::config::{ConfigPaths, EditorConfig, load_config_with_cache};
+use crate::config::{ConfigPaths, EditorConfig, KeyMatch, load_config_with_cache};
 use crate::services::{Job, MessageLog, OpenDoc, QueryContext};
 
 #[path = "capture.rs"]
@@ -145,6 +145,8 @@ struct ViewSession {
     prompt: Option<ActivePrompt>,
     status_message: Option<String>,
     nav: nav::NavState,
+    /// Keys typed so far that start a `keymap` binding.
+    keys_pending: Vec<editor_protocol::KeyEvent>,
 }
 
 /// Result of processing a single [`ClientMessage`].
@@ -162,9 +164,26 @@ pub struct HandleOutcome {
     pub subscribe: Option<Vec<Topic>>,
 }
 
+fn event_is_key(event: &InputEvent) -> bool {
+    matches!(event, InputEvent::Key(_))
+}
+
 impl HandleOutcome {
     pub fn none() -> Self {
         Self::default()
+    }
+
+    /// Adds what `later` does after this outcome's own replies and work.
+    fn then(mut self, later: Self) -> Self {
+        self.direct_replies.extend(later.direct_replies);
+        self.broadcasts.extend(later.broadcasts);
+        self.global_broadcasts.extend(later.global_broadcasts);
+        self.attached_view = later.attached_view.or(self.attached_view);
+        self.detached_view = later.detached_view.or(self.detached_view);
+        self.should_shutdown |= later.should_shutdown;
+        self.jobs.extend(later.jobs);
+        self.subscribe = later.subscribe.or(self.subscribe);
+        self
     }
 
     pub fn reply(msg: ServerMessage) -> Self {
@@ -212,6 +231,7 @@ pub struct WorkspaceServer {
     plugin_commands: FxHashSet<String>,
     /// Why a configured plugin's commands are not there yet, or at all.
     plugins_unavailable: FxHashMap<String, String>,
+    plugin_events: plugins::PluginEvents,
     /// The plugin settings plugins were loaded with, which `:reload` does not change.
     plugins_at_start: (
         std::collections::BTreeMap<String, crate::config::PluginConfig>,
@@ -252,6 +272,7 @@ impl WorkspaceServer {
             indicators: Vec::new(),
             plugin_commands: FxHashSet::default(),
             plugins_unavailable: FxHashMap::default(),
+            plugin_events: plugins::PluginEvents::default(),
             plugins_at_start,
         }
     }
@@ -301,8 +322,13 @@ impl WorkspaceServer {
             }
             let rope = managed.doc.rope();
             let offset = |line: u32, col: u32| -> Result<usize> {
-                plugins::offset_of(rope, line, col).ok_or_else(|| {
-                    anyhow!("{}:{}:{} is outside the file", file.path, line + 1, col + 1)
+                plugins::offset_of(rope, editor_plugin::Position { line, col }).ok_or_else(|| {
+                    anyhow!(
+                        "{}:{}:{} is outside the file or inside a character",
+                        file.path,
+                        line + 1,
+                        col + 1
+                    )
                 })
             };
             let ranges = file
@@ -682,6 +708,7 @@ impl WorkspaceServer {
         managed.disk_generation += 1;
         managed.disk_synced = true;
         self.lsp.note_saved(doc_id);
+        self.plugin_events.note_saved(doc_id);
         // The watcher could not watch the directory while it was missing, and the count says it
         // is watched, so nothing else would ask again.
         if let Some(dir) = created_dir {
@@ -1017,6 +1044,7 @@ impl WorkspaceServer {
                 prompt: None,
                 status_message: None,
                 nav: nav::NavState::default(),
+                keys_pending: Vec::new(),
             },
         );
 
@@ -1039,6 +1067,17 @@ impl WorkspaceServer {
     }
 
     fn handle_input(&mut self, view_id: ViewId, seq: u64, event: InputEvent) -> HandleOutcome {
+        self.handle_input_with(view_id, seq, event, true)
+    }
+
+    /// Handles `event`, matching keys against `keymap` first when `keymap` is set.
+    fn handle_input_with(
+        &mut self,
+        view_id: ViewId,
+        seq: u64,
+        event: InputEvent,
+        keymap: bool,
+    ) -> HandleOutcome {
         let Some(doc_id) = self.views.get(&view_id).map(|v| v.document_id) else {
             return HandleOutcome::error(Some(view_id), format!("unknown view {view_id}"));
         };
@@ -1047,6 +1086,14 @@ impl WorkspaceServer {
         if let Some(view) = self.views.get_mut(&view_id) {
             view.ack_seq = seq;
             view.status_message = None;
+            // A binding is typed in one go: a popup, picker, prompt or paste in between ends it.
+            if view.nav.popup.is_some()
+                || view.nav.picker.is_some()
+                || view.prompt.is_some()
+                || !event_is_key(&event)
+            {
+                view.keys_pending.clear();
+            }
             if view.nav.popup.take().is_some()
                 && matches!(&event, InputEvent::Key(k) if k.code == KeyCode::Escape)
             {
@@ -1057,6 +1104,40 @@ impl WorkspaceServer {
             }
             if view.prompt.is_some() {
                 return self.handle_prompt_input(view_id, event);
+            }
+            if keymap
+                && let InputEvent::Key(key) = event
+                && !view.dialect.has_pending_input()
+            {
+                let mode = view.dialect.mode();
+                view.keys_pending.push(key);
+                match self
+                    .config
+                    .keymap
+                    .lookup(view.dialect_kind, mode, &view.keys_pending)
+                {
+                    KeyMatch::Command(line) => {
+                        let line = line.to_owned();
+                        view.keys_pending.clear();
+                        return self.execute_command_prompt(view_id, &line);
+                    }
+                    KeyMatch::Prefix => return self.reply_view_diff(view_id),
+                    KeyMatch::None => {
+                        // Keys that started a binding but did not finish one go to the
+                        // editor as typed; the last may start another binding.
+                        let mut keys = std::mem::take(&mut view.keys_pending);
+                        keys.pop();
+                        if !keys.is_empty() {
+                            let mut outcome = HandleOutcome::none();
+                            for k in keys {
+                                let replayed =
+                                    self.handle_input_with(view_id, seq, InputEvent::Key(k), false);
+                                outcome = outcome.then(replayed);
+                            }
+                            return outcome.then(self.handle_input_with(view_id, seq, event, true));
+                        }
+                    }
+                }
             }
             if view.dialect.mode() == Mode::Normal
                 && !view.dialect.has_pending_input()
@@ -2273,7 +2354,8 @@ mod tests {
 
     #[test]
     fn plugin_commands_queue_a_job_and_edits_check_the_version() {
-        use editor_plugin::{EditError, TextEdit};
+        use editor_plugin::{EditError, Position, Range, Selection, TextEdit};
+        let pos = |line, col| Position { line, col };
         let mut server = WorkspaceServer::new();
         let doc_id = server.open_scratch_document("one\ntwo\n");
         let vid = attach_scratch(&mut server);
@@ -2300,7 +2382,8 @@ mod tests {
         };
         assert_eq!((*view, &**plugin, &**command), (vid, "p", "up"));
         assert_eq!((ctx.buffer, &*ctx.args), (doc_id.0, "a b"));
-        assert_eq!((ctx.cursor_line, ctx.cursor_col), (1, 0));
+        assert_eq!((ctx.view, ctx.cursor, ctx.primary), (vid.0, pos(1, 0), 0));
+        assert_eq!(ctx.selections.len(), 1);
 
         let info = server.plugin_buffer_info(doc_id.0).unwrap();
         assert_eq!(info.line_count, 2);
@@ -2309,10 +2392,10 @@ mod tests {
             ["one", "two"]
         );
         let up = TextEdit {
-            start_line: 0,
-            start_col: 0,
-            end_line: 0,
-            end_col: 3,
+            range: Range {
+                start: pos(0, 0),
+                end: pos(0, 3),
+            },
             text: "ONE".to_owned(),
         };
         let (v2, _) = server
@@ -2326,11 +2409,46 @@ mod tests {
             Err(EditError::Stale(v)) if v == v2
         ));
 
+        // Selecting checks the version and the positions, then moves the view's selections.
+        let word = Selection {
+            anchor: pos(0, 0),
+            head: pos(0, 3),
+        };
+        assert!(matches!(
+            server.plugin_select(vid.0, doc_id.0, info.version, &[word], 0),
+            Err(EditError::Stale(_))
+        ));
+        assert!(matches!(
+            server.plugin_select(vid.0, doc_id.0 + 1, v2, &[word], 0),
+            Err(EditError::Unavailable(_))
+        ));
+        assert!(matches!(
+            server.plugin_select(vid.0, doc_id.0, v2, &[word], 1),
+            Err(EditError::Invalid(_))
+        ));
+        let past = Selection {
+            anchor: pos(0, 9),
+            head: pos(0, 9),
+        };
+        assert!(matches!(
+            server.plugin_select(vid.0, doc_id.0, v2, &[past], 0),
+            Err(EditError::Invalid(_))
+        ));
+        assert!(
+            !server
+                .plugin_select(vid.0, doc_id.0, v2, &[word], 0)
+                .unwrap()
+                .is_empty()
+        );
+        let view = &server.views[&vid];
+        let set = server.documents[&doc_id].doc.selections_for(&view.view_ctx);
+        assert_eq!((set.primary().anchor, set.primary().head), (0, 3));
+
         // The human types after the plugin's edit; `:ext undo` takes back only the plugin's.
         type_keys(&mut server, vid, "ix<esc>");
-        assert_eq!(server.document_text(doc_id).as_deref(), Some("ONE\nxtwo\n"));
+        assert_eq!(server.document_text(doc_id).as_deref(), Some("xONE\ntwo\n"));
         type_keys(&mut server, vid, ":ext undo<ret>");
-        assert_eq!(server.document_text(doc_id).as_deref(), Some("one\nxtwo\n"));
+        assert_eq!(server.document_text(doc_id).as_deref(), Some("xone\ntwo\n"));
 
         let updates = server.finish_plugin_call(vid, "p", Err("boom".to_owned()));
         let ServerMessage::ViewUpdate(diff) = &updates[0].1 else {
@@ -2361,6 +2479,98 @@ mod tests {
             event: InputEvent::Key(enter),
         });
         assert!(out.jobs.is_empty());
+    }
+
+    #[test]
+    fn plugin_inserts_at_one_position_land_in_the_order_given() {
+        use editor_plugin::{Position, Range, TextEdit};
+        let mut server = WorkspaceServer::new();
+        let doc_id = server.open_scratch_document("ab\n");
+        let version = server.plugin_buffer_info(doc_id.0).unwrap().version;
+        let at = |text: &str| TextEdit {
+            range: Range {
+                start: Position { line: 0, col: 1 },
+                end: Position { line: 0, col: 1 },
+            },
+            text: text.to_owned(),
+        };
+        // Surround's `close` of one selection, then `open` of the next.
+        server
+            .apply_plugin_buffer_edits(doc_id.0, version, &[at(")"), at("(")])
+            .unwrap();
+        assert_eq!(server.document_text(doc_id).as_deref(), Some("a)(b\n"));
+    }
+
+    #[test]
+    fn keymap_runs_a_command_and_replays_keys_that_bind_nothing() {
+        let config = crate::config::eval_lua_config(
+            "return { keymap = { helix = { normal = { gx = 'p.up a b' } } } }",
+        )
+        .unwrap();
+        let mut server = WorkspaceServer::with_config(config, None);
+        let doc_id = server.open_scratch_document("one\ntwo\n");
+        let vid = attach_scratch(&mut server);
+        server.register_plugin_command("p", "up").unwrap();
+
+        // `g` waits; `x` finishes the binding, which runs like `:p.up a b`.
+        type_keys(&mut server, vid, "g");
+        let x = editor_protocol::parse_key_notation("x").unwrap()[0];
+        let out = server.handle_client_message(ClientMessage::Input {
+            view_id: vid,
+            seq: 10,
+            event: InputEvent::Key(x),
+        });
+        let [Job::Plugin { command, ctx, .. }] = &out.jobs[..] else {
+            panic!("expected one plugin job, got {:?}", out.jobs);
+        };
+        assert_eq!((&**command, &*ctx.args), ("up", "a b"));
+
+        // `gg` binds nothing: both keys reach Helix, which goes to the top.
+        type_keys(&mut server, vid, "jggix<esc>");
+        assert_eq!(server.document_text(doc_id).as_deref(), Some("xone\ntwo\n"));
+    }
+
+    #[test]
+    fn plugin_events_report_opens_changes_saves_closes_and_focus() {
+        use editor_plugin::{BufferChanged, BufferEvent, BufferFocused, Change, Position, Range};
+        let range = |l0, c0, l1, c1| Range {
+            start: Position { line: l0, col: c0 },
+            end: Position { line: l1, col: c1 },
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        std::fs::write(&a, "one\n").unwrap();
+        let mut server = WorkspaceServer::new();
+        let va = attach_file(&mut server, &a);
+        let doc = server.view_document(va).unwrap();
+        // Nothing is tracked until a plugin asks.
+        assert!(server.take_plugin_events().is_empty());
+
+        let (_, now) = server.subscribe_plugin_events();
+        let focused = BufferEvent::Focused(BufferFocused {
+            view: va.0,
+            buffer: doc.0,
+        });
+        assert_eq!(now, [BufferEvent::Opened(doc.0), focused]);
+        assert!(server.take_plugin_events().is_empty());
+
+        type_keys(&mut server, va, "ix<esc>");
+        let version = server.plugin_buffer_info(doc.0).unwrap().version;
+        assert_eq!(
+            server.take_plugin_events(),
+            [BufferEvent::Changed(BufferChanged {
+                buffer: doc.0,
+                version,
+                changes: vec![Change {
+                    old: range(0, 0, 0, 0),
+                    new: range(0, 0, 0, 1),
+                }],
+            })]
+        );
+        type_keys(&mut server, va, ":w<ret>");
+        assert_eq!(server.take_plugin_events(), [BufferEvent::Saved(doc.0)]);
+        server.remove_document(doc);
+        assert_eq!(server.take_plugin_events(), [BufferEvent::Closed(doc.0)]);
     }
 
     #[test]

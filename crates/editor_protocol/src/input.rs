@@ -184,6 +184,16 @@ pub enum InputEvent {
 ///
 /// Primarily used in headless tests, benchmarks, and scripted macro inputs.
 pub fn parse_key_notation(input: &str) -> Result<Vec<KeyEvent>> {
+    parse_notation(input, false)
+}
+
+/// Like [`parse_key_notation`], for keys a user binds: a `<name>` that names no key is an error,
+/// not the keys `<`, `n`, `a`, …
+pub fn parse_key_binding(input: &str) -> Result<Vec<KeyEvent>> {
+    parse_notation(input, true)
+}
+
+fn parse_notation(input: &str, strict: bool) -> Result<Vec<KeyEvent>> {
     let mut events = Vec::new();
     let mut chars = input.char_indices().peekable();
 
@@ -204,6 +214,9 @@ pub fn parse_key_notation(input: &str) -> Result<Vec<KeyEvent>> {
                         }
                     }
                     continue;
+                }
+                if strict && !token.is_empty() && !token.contains('<') {
+                    return Err(anyhow::anyhow!("<{token}> names no key"));
                 }
             }
         }

@@ -1,18 +1,90 @@
-//! What WebAssembly plugins see of the server: their `:<plugin>.<command>` commands and the
-//! buffer API, by document id. The plugin runtime and the bridge that takes the server lock
-//! for each host call live in `ipc`.
+//! What WebAssembly plugins see of the server: their `:<plugin>.<command>` commands, the
+//! buffer API by document id, and buffer events. The plugin runtime and the bridge that takes
+//! the server lock for each host call live in `ipc`.
 
 use super::{HandleOutcome, WorkspaceServer};
 use crate::services::Job;
 use anyhow::{Result, bail};
-use editor_plugin::{BufferInfo, CommandContext, EditError, TextEdit};
+use editor_core::selection::{SelectionRange, SelectionSet};
+use editor_plugin::{
+    BufferChanged, BufferEvent, BufferFocused, BufferInfo, Change, CommandContext, EditError,
+    Position, Range, Selection, TextEdit,
+};
 use editor_protocol::{DocumentId, ServerMessage, ViewId};
 use rope::{Point, Rope};
+use rustc_hash::FxHashMap;
 
-/// The byte offset of `line`:`col` in `rope`, if it is inside a line.
-pub(super) fn offset_of(rope: &Rope, line: u32, col: u32) -> Option<usize> {
+/// Changes listed in one `changed` event; more are merged into one that covers them all.
+const MAX_CHANGES: usize = 100;
+
+/// The byte offset of `at` in `rope`, if it is inside a line and not inside a character.
+pub(super) fn offset_of(rope: &Rope, at: Position) -> Option<usize> {
+    let Position { line, col } = at;
     (line <= rope.max_point().row && col <= rope.line_len(line))
         .then(|| rope.point_to_offset(Point::new(line, col)))
+        .filter(|&o| rope.is_char_boundary(o))
+}
+
+fn position(rope: &Rope, offset: usize) -> Position {
+    let p = rope.offset_to_point(offset);
+    Position {
+        line: p.row,
+        col: p.column,
+    }
+}
+
+fn outside(at: Position) -> EditError {
+    EditError::Invalid(format!(
+        "{}:{} is outside the buffer or inside a character",
+        at.line + 1,
+        at.col + 1
+    ))
+}
+
+/// What plugins were last told about the documents and views, so the next events say only
+/// what happened since.
+#[derive(Debug, Default)]
+pub(crate) struct PluginEvents {
+    enabled: bool,
+    seen: FxHashMap<DocumentId, clock::Global>,
+    saved: Vec<DocumentId>,
+    focus: FxHashMap<ViewId, DocumentId>,
+}
+
+impl PluginEvents {
+    pub fn note_saved(&mut self, doc: DocumentId) {
+        if self.enabled {
+            self.saved.push(doc);
+        }
+    }
+}
+
+/// The edits from `since` to `snapshot`, as plugins see them.
+fn changes_since(snapshot: &text::BufferSnapshot, since: &clock::Global) -> Vec<Change> {
+    let pos = |p: Point| Position {
+        line: p.row,
+        col: p.column,
+    };
+    let change = |old: std::ops::Range<Point>, new: std::ops::Range<Point>| Change {
+        old: Range {
+            start: pos(old.start),
+            end: pos(old.end),
+        },
+        new: Range {
+            start: pos(new.start),
+            end: pos(new.end),
+        },
+    };
+    let edits: Vec<_> = snapshot.edits_since::<Point>(since).collect();
+    match (edits.first(), edits.last()) {
+        (Some(first), Some(last)) if edits.len() > MAX_CHANGES => {
+            vec![change(
+                first.old.start..last.old.end,
+                first.new.start..last.new.end,
+            )]
+        }
+        _ => edits.into_iter().map(|e| change(e.old, e.new)).collect(),
+    }
 }
 
 /// Lines as plugins count them: a final line break does not start another line.
@@ -65,29 +137,37 @@ impl WorkspaceServer {
             }
             return self.reply_view_diff(view_id);
         };
-        let Some(view) = self.views.get(&view_id) else {
-            return HandleOutcome::error(Some(view_id), format!("unknown view {view_id}"));
-        };
-        let Some(managed) = self.documents.get(&view.document_id) else {
+        let Some(version) = self
+            .views
+            .get(&view_id)
+            .map(|v| v.document_id)
+            .and_then(|doc| self.plugin_version(doc))
+        else {
             return HandleOutcome::error(Some(view_id), "the view has no document");
         };
+        let view = &self.views[&view_id];
+        let managed = &self.documents[&view.document_id];
         let rope = managed.doc.rope();
-        let cursor = rope.offset_to_point(
-            managed
-                .doc
-                .selections_for(&view.view_ctx)
-                .primary()
-                .cursor(rope),
-        );
+        let set = managed.doc.selections_for(&view.view_ctx);
         let job = Job::Plugin {
             view: view_id,
             plugin: plugin.to_owned(),
             command: command.to_owned(),
             ctx: CommandContext {
                 buffer: managed.id.0,
+                view: view_id.0,
                 args: args.to_owned(),
-                cursor_line: cursor.row,
-                cursor_col: cursor.column,
+                version,
+                cursor: position(rope, set.primary().cursor(rope)),
+                selections: set
+                    .ranges()
+                    .iter()
+                    .map(|r| Selection {
+                        anchor: position(rope, r.anchor),
+                        head: position(rope, r.head),
+                    })
+                    .collect(),
+                primary: set.primary_index() as u32,
             },
         };
         let mut outcome = self.reply_view_diff(view_id);
@@ -182,23 +262,10 @@ impl WorkspaceServer {
             return Err(EditError::Stale(current));
         }
         let rope = managed.doc.rope();
+        let at = |p: Position| offset_of(rope, p).ok_or_else(|| outside(p));
         let ranges = edits
             .iter()
-            .map(|e| {
-                let at = |line, col| {
-                    offset_of(rope, line, col).ok_or_else(|| {
-                        EditError::Invalid(format!(
-                            "{}:{} is outside the buffer",
-                            line + 1,
-                            col + 1
-                        ))
-                    })
-                };
-                Ok((
-                    at(e.start_line, e.start_col)?..at(e.end_line, e.end_col)?,
-                    e.text.clone(),
-                ))
-            })
+            .map(|e| Ok((at(e.range.start)?..at(e.range.end)?, e.text.clone())))
             .collect::<Result<Vec<_>, EditError>>()?;
         let snapshot = managed.doc.snapshot().clone();
         managed
@@ -212,5 +279,142 @@ impl WorkspaceServer {
             .map(|d| (d.view_id, ServerMessage::ViewUpdate(Box::new(d))))
             .collect();
         Ok((version, updates))
+    }
+
+    /// Replaces the selections of `view` if its buffer is still at `version`, and returns the
+    /// view's update.
+    pub fn plugin_select(
+        &mut self,
+        view: u64,
+        buffer: u64,
+        version: u64,
+        selections: &[Selection],
+        primary: u32,
+    ) -> Result<Vec<(ViewId, ServerMessage)>, EditError> {
+        let view_id = ViewId(view);
+        let unavailable = |what: &str| EditError::Unavailable(format!("no such {what}"));
+        let doc_id = self
+            .views
+            .get(&view_id)
+            .ok_or_else(|| unavailable("view"))?
+            .document_id;
+        if doc_id.0 != buffer {
+            return Err(EditError::Unavailable(
+                "the view shows another buffer now".to_owned(),
+            ));
+        }
+        let current = self
+            .plugin_version(doc_id)
+            .ok_or_else(|| unavailable("buffer"))?;
+        if current != version {
+            return Err(EditError::Stale(current));
+        }
+        if primary as usize >= selections.len() {
+            return Err(EditError::Invalid(
+                "primary must index one of the selections".to_owned(),
+            ));
+        }
+        let managed = &self.documents[&doc_id];
+        let rope = managed.doc.rope();
+        let at = |p: Position| offset_of(rope, p).ok_or_else(|| outside(p));
+        let ranges = selections
+            .iter()
+            .map(|s| Ok(SelectionRange::new(at(s.anchor)?, at(s.head)?)))
+            .collect::<Result<Vec<_>, EditError>>()?;
+        let view = self
+            .views
+            .get_mut(&view_id)
+            .ok_or_else(|| unavailable("view"))?;
+        managed.doc.set_selections_for(
+            &mut view.view_ctx,
+            SelectionSet::new(ranges.into_iter().collect(), primary as usize),
+        );
+        Ok(self
+            .build_view_diff(view_id)
+            .map(|d| vec![(view_id, ServerMessage::ViewUpdate(Box::new(d)))])
+            .unwrap_or_default())
+    }
+
+    /// Starts tracking buffer events, for a plugin that asks for them. Returns what happened
+    /// since the last call, for the plugins already listening, then what is open and shown
+    /// now, for the newcomer.
+    pub fn subscribe_plugin_events(&mut self) -> (Vec<BufferEvent>, Vec<BufferEvent>) {
+        self.plugin_events.enabled = true;
+        let pending = self.take_plugin_events();
+        let now = self
+            .plugin_events
+            .seen
+            .keys()
+            .map(|id| BufferEvent::Opened(id.0));
+        let shown = self.plugin_events.focus.iter().map(|(view, doc)| {
+            BufferEvent::Focused(BufferFocused {
+                view: view.0,
+                buffer: doc.0,
+            })
+        });
+        (pending, now.chain(shown).collect())
+    }
+
+    /// Buffer events since the last call: closes, opens, changes, saves, then views showing
+    /// another buffer. Read-only buffers are left out. Costs a version comparison per open
+    /// document and a lookup per view, and nothing until a plugin asks for events.
+    pub fn take_plugin_events(&mut self) -> Vec<BufferEvent> {
+        if !self.plugin_events.enabled {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let documents = &self.documents;
+        let events = &mut self.plugin_events;
+        events.seen.retain(|id, _| {
+            let open = documents.get(id).is_some_and(|m| !m.read_only);
+            if !open {
+                out.push(BufferEvent::Closed(id.0));
+            }
+            open
+        });
+        let mut changed = Vec::new();
+        for (id, managed) in documents.iter().filter(|(_, m)| !m.read_only) {
+            let snapshot = managed.doc.snapshot();
+            match events.seen.get_mut(id) {
+                None => {
+                    events.seen.insert(*id, snapshot.version().clone());
+                    out.push(BufferEvent::Opened(id.0));
+                }
+                Some(seen) if seen != snapshot.version() => {
+                    changed.push((*id, changes_since(snapshot, seen)));
+                    *seen = snapshot.version().clone();
+                }
+                Some(_) => {}
+            }
+        }
+        for (id, changes) in changed {
+            if let Some(version) = self.plugin_version(id) {
+                out.push(BufferEvent::Changed(BufferChanged {
+                    buffer: id.0,
+                    version,
+                    changes,
+                }));
+            }
+        }
+        let events = &mut self.plugin_events;
+        for id in std::mem::take(&mut events.saved) {
+            if events.seen.contains_key(&id) {
+                out.push(BufferEvent::Saved(id.0));
+            }
+        }
+        events.focus.retain(|view, _| self.views.contains_key(view));
+        for (view_id, view) in &self.views {
+            let doc = view.document_id;
+            if !events.seen.contains_key(&doc) {
+                // A read-only buffer: forget the last one, so coming back says so.
+                events.focus.remove(view_id);
+            } else if events.focus.insert(*view_id, doc) != Some(doc) {
+                out.push(BufferEvent::Focused(BufferFocused {
+                    view: view_id.0,
+                    buffer: doc.0,
+                }));
+            }
+        }
+        out
     }
 }
