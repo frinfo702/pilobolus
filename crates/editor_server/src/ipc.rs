@@ -1,6 +1,7 @@
 //! Unix domain socket listener hosting a [`WorkspaceServer`].
 
-use crate::config::MAX_WATCH_BATCH_DELAY_MS;
+use crate::config::{Capability, MAX_WATCH_BATCH_DELAY_MS};
+use crate::plugin::{PluginCall, PluginVm};
 use crate::server::{
     DiskWatchTarget, HandleOutcome, WatchChange, WorkspaceServer, canonicalize_or_normalize,
     read_disk_text,
@@ -167,6 +168,9 @@ fn spawn_job(
 /// A reparse handed out by [`WorkspaceServer::take_syntax_jobs`], queued for the syntax worker.
 type SyntaxJob = (DocumentId, ParseJob);
 
+/// Each loaded plugin's call queue, by plugin name.
+type PluginSenders = Arc<FxHashMap<String, mpsc::Sender<PluginCall>>>;
+
 /// Input of the file watcher thread: the server's directory changes and the OS's file events.
 enum WatchMsg {
     Change(WatchChange),
@@ -233,6 +237,7 @@ fn process_message(
     services: &Arc<Services>,
     syntax_jobs: &mpsc::Sender<SyntaxJob>,
     watch: Option<&mpsc::Sender<WatchMsg>>,
+    plugins: &PluginSenders,
     conn: u64,
     msg: ClientMessage,
     tx: &mpsc::Sender<ServerMessage>,
@@ -270,6 +275,7 @@ fn process_message(
         }
         deliver(peers, &outcome.broadcasts, &outcome.global_broadcasts);
         services.sync_lsp(&mut srv);
+        forward_plugin_calls(&mut srv, peers, plugins);
         let lost_jobs = queue_syntax_jobs(&mut srv, syntax_jobs);
         forward_watch_changes(&mut srv, watch);
         (outcome, took, lost_jobs)
@@ -313,6 +319,84 @@ fn queue_syntax_jobs(srv: &mut WorkspaceServer, syntax_jobs: &mpsc::Sender<Synta
         }
     }
     lost_jobs
+}
+
+/// Hands the plugin commands the server queued to their plugins' threads. A call whose plugin
+/// is not running is finished at once with an error.
+fn forward_plugin_calls(
+    srv: &mut WorkspaceServer,
+    peers: &Mutex<PeerRegistry>,
+    plugins: &PluginSenders,
+) {
+    for call in srv.take_plugin_calls() {
+        let call = match plugins.get(&call.plugin) {
+            Some(tx) => match tx.send(call) {
+                Ok(()) => continue,
+                Err(mpsc::SendError(call)) => call,
+            },
+            None => call,
+        };
+        let updates = srv.finish_plugin_call(call, Err("the plugin is not running".to_owned()));
+        deliver(peers, &updates, &[]);
+    }
+}
+
+/// Loads one plugin into its own VM on this thread, reports the commands it registered (or why
+/// it failed) on `ready`, then runs its calls one at a time.
+///
+/// Lua runs off the server lock, like a reparse in [`run_syntax_worker`]; only applying the
+/// reply takes the lock.
+// ponytail: one call at a time and no way to stop one; a slow command delays only this
+// plugin's later calls, bounded by the instruction limit. Per-call cancellation if needed.
+fn run_plugin(
+    server: &Mutex<WorkspaceServer>,
+    peers: &Mutex<PeerRegistry>,
+    services: &Services,
+    syntax_jobs: &mpsc::Sender<SyntaxJob>,
+    load: (&str, &str, &[Capability]),
+    ready: &mpsc::Sender<Result<(Vec<String>, Vec<Capability>)>>,
+    calls: &mpsc::Receiver<PluginCall>,
+) {
+    let (name, source, allow) = load;
+    let vm = match PluginVm::load(name, source, allow) {
+        Ok(vm) => vm,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    if ready
+        .send(Ok((vm.commands(), vm.granted().to_vec())))
+        .is_err()
+    {
+        return;
+    }
+    while let Ok(call) = calls.recv() {
+        let started = Instant::now();
+        let result = vm.call(&call);
+        log::debug!(
+            "plugin {name} ran :{} ({:?}){}",
+            call.command,
+            started.elapsed(),
+            result
+                .as_ref()
+                .err()
+                .map(|e| format!(": {e}"))
+                .unwrap_or_default()
+        );
+        let lost_jobs = {
+            let Ok(mut srv) = server.lock() else {
+                return;
+            };
+            let updates = srv.finish_plugin_call(call, result);
+            deliver(peers, &updates, &[]);
+            services.sync_lsp(&mut srv);
+            queue_syntax_jobs(&mut srv, syntax_jobs)
+        };
+        if lost_jobs > 0 {
+            log::error!("syntax worker has exited; {lost_jobs} reparse(s) skipped");
+        }
+    }
 }
 
 /// Passes the directories to start or stop watching on to the watcher, if one runs.
@@ -633,6 +717,7 @@ impl UnixSocketServer {
         }
         let watcher = WatcherStopGuard(self.start_fs_watcher(&syntax_tx));
         self.start_indicator_poller();
+        let plugins = self.start_plugins(&syntax_tx);
         let mut handles = Vec::new();
         for stream_res in self.listener.incoming() {
             if self.shutdown.load(Ordering::Acquire) {
@@ -657,6 +742,7 @@ impl UnixSocketServer {
             let services = Arc::clone(&self.services);
             let syntax_tx = syntax_tx.clone();
             let watch_tx = watcher.0.clone();
+            let plugins = Arc::clone(&plugins);
             let active_streams = Arc::clone(&self.active_streams);
             let shutdown = Arc::clone(&self.shutdown);
             let socket_path = self.socket_path.clone();
@@ -671,6 +757,7 @@ impl UnixSocketServer {
                     services,
                     syntax_tx,
                     watch_tx,
+                    plugins,
                     active_streams,
                     shutdown,
                     socket_path,
@@ -845,6 +932,88 @@ impl UnixSocketServer {
         Some(watch_tx)
     }
 
+    /// Loads the plugins `init.lua` lists, each on its own thread, from `plugins/<name>.lua`
+    /// next to it, and registers their commands. A plugin that fails to load is logged and
+    /// skipped. Runs before the first client is accepted, so its commands are there from the
+    /// start; `:reload` does not come back here.
+    fn start_plugins(&self, syntax_tx: &mpsc::Sender<SyntaxJob>) -> PluginSenders {
+        let (wanted, dir) = {
+            let Ok(srv) = self.server.lock() else {
+                return PluginSenders::default();
+            };
+            let dir = srv
+                .config_paths()
+                .and_then(|p| p.config_path.parent())
+                .map(|d| d.join("plugins"));
+            (srv.config().plugins.clone(), dir)
+        };
+        let mut senders = FxHashMap::default();
+        for (name, cfg) in wanted {
+            let Some(dir) = &dir else {
+                log::warn!("plugin {name} not loaded: no config directory to load it from");
+                continue;
+            };
+            let path = dir.join(format!("{name}.lua"));
+            let source = match std::fs::read_to_string(&path) {
+                Ok(s) => s,
+                Err(e) => {
+                    log::warn!(
+                        "plugin {name} not loaded: cannot read {}: {e}",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (call_tx, call_rx) = mpsc::channel::<PluginCall>();
+            let server = Arc::clone(&self.server);
+            let peers = Arc::clone(&self.peers);
+            let services = Arc::clone(&self.services);
+            let syntax_tx = syntax_tx.clone();
+            let thread_name = name.clone();
+            // Detached like the syntax worker: it exits once every sender is gone.
+            let spawned = thread::Builder::new()
+                .name(format!("plugin-{name}"))
+                .spawn(move || {
+                    run_plugin(
+                        &server,
+                        &peers,
+                        &services,
+                        &syntax_tx,
+                        (&thread_name, &source, &cfg.allow),
+                        &ready_tx,
+                        &call_rx,
+                    );
+                });
+            if let Err(e) = spawned {
+                log::warn!("plugin {name} not loaded: cannot start its thread: {e}");
+                continue;
+            }
+            let (commands, grants) = match ready_rx.recv() {
+                Ok(Ok(loaded)) => loaded,
+                Ok(Err(e)) => {
+                    log::warn!("plugin {name} not loaded: {e:#}");
+                    continue;
+                }
+                Err(_) => {
+                    log::warn!("plugin {name} not loaded: its thread exited");
+                    continue;
+                }
+            };
+            let Ok(mut srv) = self.server.lock() else {
+                break;
+            };
+            for command in &commands {
+                if let Err(e) = srv.register_plugin_command(command, &name, &grants) {
+                    log::warn!("plugin {name}: {e}");
+                }
+            }
+            log::info!("plugin {name} loaded, commands [{}]", commands.join(", "));
+            senders.insert(name, call_tx);
+        }
+        Arc::new(senders)
+    }
+
     /// Spawns the server on a background thread and returns a handle that cleans up on drop.
     pub fn spawn(self) -> UnixSocketServerHandle {
         let socket_path = self.socket_path.clone();
@@ -946,6 +1115,7 @@ fn handle_client_stream(
     services: Arc<Services>,
     syntax_tx: mpsc::Sender<SyntaxJob>,
     watch_tx: Option<mpsc::Sender<WatchMsg>>,
+    plugins: PluginSenders,
     active_streams: Arc<Mutex<Vec<UnixStream>>>,
     shutdown: Arc<AtomicBool>,
     socket_path: PathBuf,
@@ -978,6 +1148,7 @@ fn handle_client_stream(
                 &services,
                 &syntax_tx,
                 watch_tx.as_ref(),
+                &plugins,
                 conn,
                 msg,
                 &tx,

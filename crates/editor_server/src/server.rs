@@ -1,7 +1,7 @@
 //! Headless workspace server managing CRDT documents, multi-pane views, syntax highlights,
 //! prompts (`:`, `/`), Lua configuration, and incremental `ViewDiff` emission.
 
-use crate::config::{ConfigPaths, EditorConfig, load_config_with_cache};
+use crate::config::{Capability, ConfigPaths, EditorConfig, load_config_with_cache};
 use crate::services::{Job, MessageLog, OpenDoc, QueryContext};
 
 #[path = "capture.rs"]
@@ -11,6 +11,7 @@ mod lsp_sync;
 #[path = "nav.rs"]
 mod nav;
 use crate::diff::compute_line_ops;
+use crate::plugin::{PluginCall, PluginReply};
 use anyhow::{Context, Result, anyhow, bail};
 use editor_core::{
     Actor, Command, Dialect, DialectKind, Direction, Document, EditCommand, HistoryCommand,
@@ -66,6 +67,19 @@ pub enum WatchChange {
 pub struct DiskWatchTarget {
     pub document_id: DocumentId,
     pub generation: u64,
+}
+
+/// Built-in `:commands`, which plugins cannot register. Keep in step with the match in
+/// `WorkspaceServer::execute_command_prompt`.
+pub(crate) const BUILTIN_COMMANDS: &[&str] = &[
+    "w", "write", "q", "quit", "q!", "quit!", "wq", "x", "e", "edit", "e!", "edit!", "dialect",
+    "reload", "output", "capture", "ext",
+];
+
+/// A `:command` a plugin registered, and what its plugin was granted.
+struct PluginCommand {
+    plugin: String,
+    grants: Vec<Capability>,
 }
 
 /// Reads `path` as the watcher and the save path see it: `None` when it is gone or not UTF-8.
@@ -204,6 +218,9 @@ pub struct WorkspaceServer {
     lsp: lsp_sync::LspTracking,
     workspace_root: Option<PathBuf>,
     indicators: Vec<StatusIndicator>,
+    plugin_commands: FxHashMap<String, PluginCommand>,
+    /// Plugin commands run since the last [`Self::take_plugin_calls`].
+    plugin_calls: Vec<PluginCall>,
 }
 
 impl Default for WorkspaceServer {
@@ -236,6 +253,8 @@ impl WorkspaceServer {
             lsp: lsp_sync::LspTracking::default(),
             workspace_root: None,
             indicators: Vec::new(),
+            plugin_commands: FxHashMap::default(),
+            plugin_calls: Vec::new(),
         }
     }
 
@@ -362,6 +381,134 @@ impl WorkspaceServer {
 
     pub fn config(&self) -> &EditorConfig {
         &self.config
+    }
+
+    pub(crate) fn config_paths(&self) -> Option<&ConfigPaths> {
+        self.config_paths.as_ref()
+    }
+
+    /// Routes `:command` to `plugin`, which was granted `grants`. Fails if another plugin
+    /// already registered the command.
+    pub(crate) fn register_plugin_command(
+        &mut self,
+        command: &str,
+        plugin: &str,
+        grants: &[Capability],
+    ) -> Result<()> {
+        if let Some(owner) = self.plugin_commands.get(command) {
+            bail!(
+                ":{command} is already registered by plugin {}",
+                owner.plugin
+            );
+        }
+        self.plugin_commands.insert(
+            command.to_owned(),
+            PluginCommand {
+                plugin: plugin.to_owned(),
+                grants: grants.to_vec(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Takes the plugin commands run since the last call, for their plugins' threads. Pass
+    /// each result to [`Self::finish_plugin_call`].
+    pub(crate) fn take_plugin_calls(&mut self) -> Vec<PluginCall> {
+        std::mem::take(&mut self.plugin_calls)
+    }
+
+    /// Applies what a plugin command returned and returns the view updates: the new text
+    /// merges into the document as an outside write, against the document as it was when the
+    /// command ran, so edits made in the meantime stay and `:ext undo` takes it back alone.
+    /// The calling view's status line shows the plugin's message or error.
+    pub(crate) fn finish_plugin_call(
+        &mut self,
+        call: PluginCall,
+        result: Result<PluginReply, String>,
+    ) -> Vec<(ViewId, ServerMessage)> {
+        let may_write = self.plugin_commands.get(&call.command).is_some_and(|c| {
+            c.plugin == call.plugin && c.grants.contains(&Capability::BufferWrite)
+        });
+        let mut changed = false;
+        let status = match result {
+            Err(e) => Some(format!("{}: {e}", call.plugin)),
+            Ok(PluginReply {
+                new_text: Some(_), ..
+            }) if !may_write => Some(format!(
+                "{}: set_text without buffer.write, ignored",
+                call.plugin
+            )),
+            Ok(reply) => {
+                if let Some(new_text) = reply.new_text
+                    && let Some(managed) = self.documents.get_mut(&call.document_id)
+                {
+                    changed = managed
+                        .doc
+                        .apply_external_text_diff(&call.base, &new_text)
+                        .is_some();
+                }
+                reply.message
+            }
+        };
+        let mut targets: Vec<ViewId> = if changed {
+            self.views
+                .values()
+                .filter(|v| v.document_id == call.document_id)
+                .map(|v| v.id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if let Some(view) = self.views.get_mut(&call.view_id) {
+            view.status_message = status;
+            if !targets.contains(&call.view_id) {
+                targets.push(call.view_id);
+            }
+        }
+        targets
+            .into_iter()
+            .filter_map(|vid| self.build_view_diff(vid).ok())
+            .map(|diff| (diff.view_id, ServerMessage::ViewUpdate(Box::new(diff))))
+            .collect()
+    }
+
+    /// Queues `:command args` for its plugin, with what the plugin is allowed to see.
+    fn queue_plugin_call(&mut self, view_id: ViewId, command: &str, args: &str) -> HandleOutcome {
+        let Some(registered) = self.plugin_commands.get(command) else {
+            return HandleOutcome::error(Some(view_id), format!("unknown command: {command}"));
+        };
+        let Some(view) = self.views.get(&view_id) else {
+            return HandleOutcome::error(Some(view_id), format!("unknown view {view_id}"));
+        };
+        let Some(managed) = self.documents.get(&view.document_id) else {
+            return HandleOutcome::error(
+                Some(view_id),
+                format!("unknown document {}", view.document_id),
+            );
+        };
+        let rope = managed.doc.rope();
+        let cursor = rope.offset_to_point(
+            managed
+                .doc
+                .selections_for(&view.view_ctx)
+                .primary()
+                .cursor(rope),
+        );
+        self.plugin_calls.push(PluginCall {
+            plugin: registered.plugin.clone(),
+            command: command.to_owned(),
+            view_id,
+            document_id: managed.id,
+            args: args.to_owned(),
+            path: managed.path.as_ref().map(|p| p.display().to_string()),
+            cursor: (cursor.row + 1, cursor.column + 1),
+            text: registered
+                .grants
+                .contains(&Capability::BufferRead)
+                .then(|| rope.clone()),
+            base: managed.doc.snapshot().clone(),
+        });
+        self.reply_view_diff(view_id)
     }
 
     pub fn client_config_spec(&self) -> ClientConfigSpec {
@@ -1385,7 +1532,7 @@ impl WorkspaceServer {
             "reload" => self.handle_config_reload(view_id),
             "output" | "capture" => self.show_capture(view_id),
             "ext" => self.handle_external_history(view_id, arg),
-            other => HandleOutcome::error(Some(view_id), format!("unknown command: {other}")),
+            other => self.queue_plugin_call(view_id, other, arg.unwrap_or("")),
         }
     }
 
@@ -2233,6 +2380,72 @@ mod tests {
         type_keys(&mut server, vid, &format!(":w {}<ret>", path.display()));
         assert_eq!(server.take_watch_changes(), vec![]);
         assert!(server.disk_watch_target(&path).is_some());
+    }
+
+    #[test]
+    fn plugin_edit_merges_with_human_edits_made_while_it_ran() {
+        let mut server = WorkspaceServer::new();
+        let doc_id = server.open_scratch_document("one\ntwo\nthree\n");
+        let vid = attach_scratch(&mut server);
+        let both = [Capability::BufferRead, Capability::BufferWrite];
+        server.register_plugin_command("up", "p", &both).unwrap();
+        server
+            .register_plugin_command("peek", "q", &[Capability::BufferRead])
+            .unwrap();
+        assert!(server.register_plugin_command("up", "q", &both).is_err());
+
+        type_keys(&mut server, vid, ":up a b<ret>");
+        let mut calls = server.take_plugin_calls();
+        assert_eq!(calls.len(), 1);
+        let call = calls.pop().unwrap();
+        assert_eq!(call.args, "a b");
+        assert_eq!(call.cursor, (1, 1));
+        assert_eq!(call.text.as_ref().unwrap().to_string(), "one\ntwo\nthree\n");
+
+        // The human edits while the plugin runs; the plugin answers for the text it was given.
+        type_keys(&mut server, vid, "2jA!<esc>");
+        let updates = server.finish_plugin_call(
+            call,
+            Ok(PluginReply {
+                message: Some("done".to_owned()),
+                new_text: Some("ONE\ntwo\nthree\n".to_owned()),
+            }),
+        );
+        assert_eq!(updates.len(), 1);
+        assert_eq!(
+            server.document_text(doc_id).as_deref(),
+            Some("ONE\ntwo\nthree!\n")
+        );
+        let ServerMessage::ViewUpdate(diff) = &updates[0].1 else {
+            panic!("expected a view update");
+        };
+        assert_eq!(diff.status_message.as_deref(), Some("done"));
+
+        // `:ext undo` takes back the plugin's edit and keeps the human's.
+        type_keys(&mut server, vid, ":ext undo<ret>");
+        assert_eq!(
+            server.document_text(doc_id).as_deref(),
+            Some("one\ntwo\nthree!\n")
+        );
+
+        // A command without buffer.write cannot write, whatever comes back from its thread.
+        type_keys(&mut server, vid, ":peek<ret>");
+        let call = server.take_plugin_calls().pop().unwrap();
+        let _ = server.finish_plugin_call(
+            call,
+            Ok(PluginReply {
+                message: None,
+                new_text: Some("gone\n".to_owned()),
+            }),
+        );
+        assert_eq!(
+            server.document_text(doc_id).as_deref(),
+            Some("one\ntwo\nthree!\n")
+        );
+
+        // An unregistered command is still unknown and queues nothing.
+        type_keys(&mut server, vid, ":nope<ret>");
+        assert!(server.take_plugin_calls().is_empty());
     }
 
     #[test]

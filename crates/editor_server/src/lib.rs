@@ -5,6 +5,7 @@ pub mod config;
 pub mod connection;
 pub mod diff;
 pub mod ipc;
+mod plugin;
 pub mod server;
 pub mod services;
 
