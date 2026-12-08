@@ -13,7 +13,8 @@ Zig 0.17.
 | --- | --- |
 | `zig build test` | Runs the Zig tests, including the checks against Rust-generated fixtures. |
 | `zig fmt build.zig build.zig.zon zig` | Formats the Zig code. CI runs it with `--check`. |
-| `UPDATE_FIXTURES=1 cargo test -p editor_protocol --test wire_fixtures` | Regenerates `testdata/protocol/`. |
+| `UPDATE_FIXTURES=1 cargo test -p editor_protocol` | Regenerates `testdata/protocol/`. |
+| `python3 zig/tools/gen_grapheme_tables.py <ucd-dir> > zig/unicode/grapheme_tables.zig` | Regenerates the grapheme tables; the script says which UCD files and version. |
 
 ## Layout
 
@@ -21,6 +22,13 @@ Zig 0.17.
 directory under `zig/` when its port starts (`zig/protocol/`, `zig/tui/`, `zig/sum_tree/`,
 …). The module root is `zig/` rather than `zig/src/` so that `@embedFile` can reach
 `zig/testdata/`.
+
+Each directory has a `root.zig` that imports its files and ends with
+`test { std.testing.refAllDecls(@This()); }`. `refAllDecls` does not recurse, so without that
+block in every `root.zig` the tests of the files below it are silently skipped.
+
+`zig/unicode/` splits text into grapheme clusters like the `unicode-segmentation` crate,
+from tables generated for the same Unicode version (17.0.0). Bump both together.
 
 ## Checking the port against Rust
 
@@ -34,6 +42,10 @@ The Zig code is not compared with Rust through FFI. Generic, shared-ownership ty
   - `testdata/protocol/{client,server}_messages.jsonl`: every `ClientMessage` and
     `ServerMessage` variant, one per line, exactly as `serde_json` writes it. The Zig codec
     must decode each line and encode it back to the same bytes.
+  - `testdata/protocol/width.jsonl`: the width of every Unicode scalar, and how sample
+    lines split into clusters and render.
+  - `testdata/protocol/layout.jsonl`: soft-wrapped rows, cells and cursor positions of
+    sample lines at several widths and tab sizes.
 - **Process**: the client and server talk over a Unix socket with length-prefixed JSON
   frames (`crates/editor_protocol/src/codec.rs`). A Zig client can drive the Rust server,
   and later the Zig server must satisfy the same client. End-to-end scenarios are the

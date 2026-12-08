@@ -1,13 +1,20 @@
 //! Fixtures the Rust implementation writes for the Zig port to check itself against.
 //!
 //! Files under `testdata/` are generated, never edited by hand:
-//! - `protocol/*.jsonl`: `crates/editor_protocol/tests/wire_fixtures.rs`
-//!   (`UPDATE_FIXTURES=1 cargo test -p editor_protocol --test wire_fixtures`)
+//! - `protocol/{client,server}_messages.jsonl`: `crates/editor_protocol/tests/wire_fixtures.rs`
+//! - `protocol/{width,layout}.jsonl`: `crates/editor_protocol/tests/layout_fixtures.rs`
+//!
+//!   (`UPDATE_FIXTURES=1 cargo test -p editor_protocol` rewrites both.)
+//! - `unicode/GraphemeBreakTest.txt`: copied unchanged from the Unicode Character Database,
+//!   same version as `unicode/grapheme_tables.zig`
 
 const std = @import("std");
 
 pub const client_messages = @embedFile("testdata/protocol/client_messages.jsonl");
 pub const server_messages = @embedFile("testdata/protocol/server_messages.jsonl");
+pub const width = @embedFile("testdata/protocol/width.jsonl");
+pub const layout = @embedFile("testdata/protocol/layout.jsonl");
+pub const grapheme_break_test = @embedFile("testdata/unicode/GraphemeBreakTest.txt");
 
 /// Iterates the non-empty lines of a JSON Lines fixture.
 pub fn lines(jsonl: []const u8) std.mem.TokenIterator(u8, .scalar) {

@@ -1,0 +1,341 @@
+//! Viewport geometry and soft wrapping, shared by server and client.
+//! Port of `crates/editor_protocol/src/layout.rs`.
+
+const std = @import("std");
+const grapheme = @import("../unicode/grapheme.zig");
+const width = @import("width.zig");
+
+/// Layout settings the server sends the client (`ClientConfigSpec.layout`).
+pub const LayoutOptions = struct {
+    line_numbers: bool = true,
+    relative_line_numbers: bool = false,
+    statusline: bool = true,
+    tab_width: u8 = @intCast(width.tab_width),
+};
+
+/// Rows for text: all of them, less the bottom one when a statusline fits (height ≥ 2).
+pub fn editorRowsFor(viewport_height: u16, statusline: bool) u16 {
+    if (statusline and viewport_height >= 2) return viewport_height - 1;
+    return @max(viewport_height, 1);
+}
+
+/// Whether the bottom row is a statusline.
+pub fn hasStatuslineFor(viewport_height: u16, statusline: bool) bool {
+    return statusline and viewport_height >= 2;
+}
+
+/// Width of the line-number gutter (digits plus one space), or 0 when line numbers are off
+/// or would leave fewer than three text columns.
+pub fn gutterWidthFor(total_lines: u32, viewport_width: u16, line_numbers: bool) u16 {
+    if (!line_numbers) return 0;
+    const digits: u16 = std.math.log10_int(@max(total_lines, 1)) + 1;
+    const desired = digits + 1;
+    return if (viewport_width > desired + 2) desired else 0;
+}
+
+/// Columns left for text beside the gutter; at least 1.
+pub fn textAreaWidthFor(total_lines: u32, viewport_width: u16, line_numbers: bool) u16 {
+    const w = @max(viewport_width, 1);
+    return w - gutterWidthFor(total_lines, w, line_numbers);
+}
+
+/// One grapheme cluster placed on a visual row.
+pub const Cell = struct {
+    byte_start: u32,
+    byte_end: u32,
+    col: u16,
+    width: u8,
+    /// What to draw: the cluster, spaces for a tab, U+FFFD or U+2026. Borrows the line or a
+    /// static string.
+    display: []const u8,
+};
+
+/// The extent of one visual row of a logical line.
+pub const RowEnd = struct {
+    byte_start: u32,
+    byte_end: u32,
+    /// Only on the last row of the line: where a cursor at the end of the line sits.
+    has_eol_slot: bool,
+    /// Column of that slot, `0..text_width`.
+    eol_col: u16,
+};
+
+/// Soft-wraps one logical line (without its `\n`) into rows of `text_width` cells, as a
+/// stream of cells, each row's cells followed by its `RowEnd`.
+///
+/// - There is always at least one row.
+/// - Every cell ends within the row: `col + width <= text_width`.
+/// - A line that fills its last row exactly gets one more, empty row holding the end-of-line
+///   slot, so a cursor after the last character never overflows the row.
+pub const Wrapper = struct {
+    line: []const u8,
+    max_w: u16,
+    tab_size: u32,
+    clusters: grapheme.Iterator,
+    row_byte_start: u32 = 0,
+    col: u16 = 0,
+    finished: bool = false,
+    /// A cluster yields at most a row break, its cell and another row break.
+    pending: [3]Event = undefined,
+    pending_len: u8 = 0,
+    pending_pos: u8 = 0,
+
+    pub const Event = union(enum) { cell: Cell, row: RowEnd };
+
+    pub fn init(line: []const u8, text_width: u16, tab_size: u32) Wrapper {
+        return .{
+            .line = line,
+            .max_w = @max(text_width, 1),
+            .tab_size = @max(tab_size, 1),
+            .clusters = grapheme.iterate(line),
+        };
+    }
+
+    pub fn next(w: *Wrapper) ?Event {
+        if (w.pending_pos == w.pending_len) {
+            w.pending_pos = 0;
+            w.pending_len = 0;
+            while (w.pending_len == 0) {
+                const g = w.clusters.next() orelse {
+                    if (w.finished) return null;
+                    w.finished = true;
+                    w.breakRow(@intCast(w.line.len), true);
+                    break;
+                };
+                w.place(g);
+            }
+        }
+        defer w.pending_pos += 1;
+        return w.pending[w.pending_pos];
+    }
+
+    fn push(w: *Wrapper, e: Event) void {
+        w.pending[w.pending_len] = e;
+        w.pending_len += 1;
+    }
+
+    /// Ends the current row at `byte_end` and starts the next one there.
+    fn breakRow(w: *Wrapper, byte_end: u32, last: bool) void {
+        w.push(.{ .row = .{
+            .byte_start = w.row_byte_start,
+            .byte_end = byte_end,
+            .has_eol_slot = last,
+            .eol_col = w.col,
+        } });
+        w.row_byte_start = byte_end;
+        w.col = 0;
+    }
+
+    fn place(w: *Wrapper, g: []const u8) void {
+        const byte_start: u32 = @intCast(@intFromPtr(g.ptr) - @intFromPtr(w.line.ptr));
+        const byte_end: u32 = byte_start + @as(u32, @intCast(g.len));
+        var d = width.sanitize(g, w.col, w.tab_size);
+        if (d.width == 0) return;
+
+        // Arithmetic in u32: a row can be up to 65535 cells wide.
+        const max_w: u32 = w.max_w;
+        if (std.mem.eql(u8, g, "\t")) {
+            const rem = max_w - w.col;
+            if (d.width > rem) {
+                if (w.col > 0) {
+                    // The tab does not fit after other cells: wrap and expand it from col 0,
+                    // clamped to the row.
+                    w.breakRow(byte_start, false);
+                    const d0 = width.sanitize(g, 0, w.tab_size);
+                    const clamped: u8 = @intCast(@min(d0.width, max_w));
+                    d = .{ .text = d0.text[0..clamped], .width = clamped };
+                } else {
+                    // A row narrower than one tab: the tab fills it.
+                    const clamped: u8 = @intCast(rem);
+                    d = .{ .text = d.text[0..clamped], .width = clamped };
+                }
+            }
+        } else if (d.width > max_w) {
+            // A wide cluster in a one-cell row: an ellipsis keeps the wrap making progress.
+            d = .{ .text = "\u{2026}", .width = 1 };
+        } else if (w.col + @as(u32, d.width) > max_w) {
+            w.breakRow(byte_start, false);
+        }
+
+        w.push(.{ .cell = .{
+            .byte_start = byte_start,
+            .byte_end = byte_end,
+            .col = w.col,
+            .width = d.width,
+            .display = d.text,
+        } });
+        w.col += d.width;
+        if (w.col == w.max_w) w.breakRow(byte_end, false);
+    }
+};
+
+/// A visual row with its cells.
+pub const Row = struct {
+    byte_start: u32,
+    byte_end: u32,
+    has_eol_slot: bool,
+    eol_col: u16,
+    cells: []const Cell,
+};
+
+/// The rows of one wrapped line. `rows[i].cells` are slices of `cells`.
+pub const Wrapped = struct {
+    rows: []Row,
+    cells: []Cell,
+
+    pub fn deinit(self: Wrapped, gpa: std.mem.Allocator) void {
+        gpa.free(self.rows);
+        gpa.free(self.cells);
+    }
+};
+
+/// Soft-wraps `line` into rows; see `Wrapper` for the guarantees.
+pub fn wrapLine(gpa: std.mem.Allocator, line: []const u8, text_width: u16, tab_size: u32) !Wrapped {
+    var cells: std.ArrayList(Cell) = .empty;
+    defer cells.deinit(gpa);
+    // Each row with the index in `cells` where its cells end. Row slices are taken once
+    // `cells` has stopped growing and moving.
+    const Pending = struct { row: RowEnd, cells_end: usize };
+    var pending: std.ArrayList(Pending) = .empty;
+    defer pending.deinit(gpa);
+
+    var it = Wrapper.init(line, text_width, tab_size);
+    while (it.next()) |e| switch (e) {
+        .cell => |c| try cells.append(gpa, c),
+        .row => |r| try pending.append(gpa, .{ .row = r, .cells_end = cells.items.len }),
+    };
+
+    const owned_cells = try cells.toOwnedSlice(gpa);
+    errdefer gpa.free(owned_cells);
+    const rows = try gpa.alloc(Row, pending.items.len);
+    var start: usize = 0;
+    for (rows, pending.items) |*row, p| {
+        row.* = .{
+            .byte_start = p.row.byte_start,
+            .byte_end = p.row.byte_end,
+            .has_eol_slot = p.row.has_eol_slot,
+            .eol_col = p.row.eol_col,
+            .cells = owned_cells[start..p.cells_end],
+        };
+        start = p.cells_end;
+    }
+    return .{ .rows = rows, .cells = owned_cells };
+}
+
+/// How many visual rows `line` takes at `text_width`.
+pub fn visualRowCount(line: []const u8, text_width: u16, tab_size: u32) u32 {
+    var n: u32 = 0;
+    var it = Wrapper.init(line, text_width, tab_size);
+    while (it.next()) |e| {
+        if (e == .row) n += 1;
+    }
+    return n;
+}
+
+pub const VisualPos = struct { row: u16, col: u16 };
+
+/// Where byte offset `byte_col` of `line` (clamped to its length) appears: the row of the
+/// line it wraps onto, and the column within the text area.
+pub fn byteColToVisualPos(line: []const u8, byte_col: u32, text_width: u16, tab_size: u32) VisualPos {
+    const clamped = @min(byte_col, @as(u32, @intCast(line.len)));
+    var row: u16 = 0;
+    var it = Wrapper.init(line, text_width, tab_size);
+    while (it.next()) |e| switch (e) {
+        .cell => |c| if (clamped >= c.byte_start and clamped < c.byte_end) {
+            return .{ .row = row, .col = c.col };
+        },
+        .row => |r| {
+            if (r.has_eol_slot) return .{ .row = row, .col = r.eol_col };
+            row += 1;
+        },
+    };
+    unreachable; // the last row always has the end-of-line slot
+}
+
+const testing = std.testing;
+const testdata = @import("../testdata.zig");
+
+fn int(comptime T: type, v: std.json.Value) T {
+    return @intCast(v.integer);
+}
+
+test "wrapping matches the Rust rows, cells and cursor positions" {
+    const gpa = testing.allocator;
+    var lines = testdata.lines(testdata.layout);
+    var cases: usize = 0;
+    while (lines.next()) |json_line| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, json_line, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const line = obj.get("line").?.string;
+        const text_width = int(u16, obj.get("text_width").?);
+        const tab_size = int(u32, obj.get("tab_size").?);
+        errdefer std.debug.print("line {f} at width {d}, tab {d}\n", .{ std.json.fmt(line, .{}), text_width, tab_size });
+
+        const wrapped = try wrapLine(gpa, line, text_width, tab_size);
+        defer wrapped.deinit(gpa);
+        const want_rows = obj.get("rows").?.array.items;
+        try testing.expectEqual(want_rows.len, wrapped.rows.len);
+        try testing.expectEqual(@as(u32, @intCast(want_rows.len)), visualRowCount(line, text_width, tab_size));
+        for (want_rows, wrapped.rows) |want_row, row| {
+            const w = want_row.array.items;
+            try testing.expectEqual(int(u32, w[0]), row.byte_start);
+            try testing.expectEqual(int(u32, w[1]), row.byte_end);
+            try testing.expectEqual(w[2].bool, row.has_eol_slot);
+            try testing.expectEqual(int(u16, w[3]), row.eol_col);
+            const want_cells = w[4].array.items;
+            try testing.expectEqual(want_cells.len, row.cells.len);
+            for (want_cells, row.cells) |want_cell, cell| {
+                const c = want_cell.array.items;
+                try testing.expectEqual(int(u32, c[0]), cell.byte_start);
+                try testing.expectEqual(int(u32, c[1]), cell.byte_end);
+                try testing.expectEqual(int(u16, c[2]), cell.col);
+                try testing.expectEqual(int(u8, c[3]), cell.width);
+                try testing.expectEqualStrings(c[4].string, cell.display);
+            }
+        }
+        for (obj.get("positions").?.array.items, 0..) |want_pos, byte_col| {
+            const p = byteColToVisualPos(line, @intCast(byte_col), text_width, tab_size);
+            try testing.expectEqual(int(u16, want_pos.array.items[0]), p.row);
+            try testing.expectEqual(int(u16, want_pos.array.items[1]), p.col);
+        }
+        cases += 1;
+    }
+    try testing.expect(cases > 500);
+}
+
+test "gutter and text-area widths match Rust" {
+    var lines = testdata.lines(testdata.width);
+    while (lines.next()) |json_line| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json_line, .{});
+        defer parsed.deinit();
+        const gutters = parsed.value.object.get("gutters") orelse continue;
+        for (gutters.array.items) |g| {
+            const v = g.array.items;
+            const total = int(u32, v[0]);
+            const vw = int(u16, v[1]);
+            try testing.expectEqual(int(u16, v[3]), gutterWidthFor(total, vw, v[2].bool));
+            try testing.expectEqual(int(u16, v[4]), textAreaWidthFor(total, vw, v[2].bool));
+        }
+        return;
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "an empty line is one row with the end-of-line slot at column 0" {
+    const wrapped = try wrapLine(testing.allocator, "", 4, 4);
+    defer wrapped.deinit(testing.allocator);
+    try testing.expectEqual(1, wrapped.rows.len);
+    try testing.expect(wrapped.rows[0].has_eol_slot);
+    try testing.expectEqual(0, wrapped.rows[0].eol_col);
+}
+
+test "a wrapped tab stays visible on rows 256 cells or wider" {
+    const a: [255]u8 = @splat('a');
+    const line = a ++ "\t";
+    const wrapped = try wrapLine(testing.allocator, line, 256, 3);
+    defer wrapped.deinit(testing.allocator);
+    const tab = wrapped.rows[1].cells[0];
+    try testing.expectEqual(3, tab.width);
+    try testing.expectEqualStrings("   ", tab.display);
+}

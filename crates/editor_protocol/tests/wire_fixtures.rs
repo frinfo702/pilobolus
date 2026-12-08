@@ -18,16 +18,12 @@ use editor_protocol::{
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::BTreeSet;
 use std::fmt::Debug;
-use std::fs;
-use std::path::{Path, PathBuf};
+
+mod common;
 
 /// Strings that exercise JSON escaping: quotes, backslashes, every kind of control character
 /// serde escapes, and multi-byte UTF-8 that it leaves alone.
 const TRICKY: &str = "q\"b\\s/ \n\r\t\u{8}\u{c}\u{0}\u{1b}[1m\u{7f} é 漢字 🦀 👩‍💻";
-
-fn fixtures_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zig/testdata/protocol")
-}
 
 fn client_variant(msg: &ClientMessage) -> &'static str {
     // No wildcard arm: a new variant does not compile until it is named here, and the
@@ -814,21 +810,6 @@ fn check_coverage(kind: &str, seen: BTreeSet<&'static str>, all: &[&'static str]
     assert_eq!(seen.len(), all.len(), "{kind}: variant list out of date");
 }
 
-/// Compares `content` with the checked-in file, or rewrites it under `UPDATE_FIXTURES=1`.
-fn check_or_update(name: &str, content: &str) -> Option<String> {
-    let path = fixtures_dir().join(name);
-    if std::env::var_os("UPDATE_FIXTURES").is_some_and(|v| v == "1") {
-        fs::create_dir_all(fixtures_dir()).unwrap();
-        fs::write(&path, content).unwrap();
-        return None;
-    }
-    match fs::read_to_string(&path) {
-        Ok(existing) if existing == content => None,
-        Ok(_) => Some(format!("{} is out of date", path.display())),
-        Err(e) => Some(format!("cannot read {}: {e}", path.display())),
-    }
-}
-
 #[test]
 fn protocol_wire_fixtures_are_current() {
     let client = client_messages();
@@ -844,16 +825,11 @@ fn protocol_wire_fixtures_are_current() {
         SERVER_VARIANTS,
     );
 
-    let stale: Vec<_> = [
-        check_or_update("client_messages.jsonl", &render(&client)),
-        check_or_update("server_messages.jsonl", &render(&server)),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    assert!(
-        stale.is_empty(),
-        "{}; run `UPDATE_FIXTURES=1 cargo test -p editor_protocol --test wire_fixtures`",
-        stale.join("; ")
+    common::assert_current(
+        "wire_fixtures",
+        [
+            common::check_or_update("client_messages.jsonl", &render(&client)),
+            common::check_or_update("server_messages.jsonl", &render(&server)),
+        ],
     );
 }

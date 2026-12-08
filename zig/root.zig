@@ -3,6 +3,8 @@
 //! tested against.
 
 pub const testdata = @import("testdata.zig");
+pub const unicode = @import("unicode/root.zig");
+pub const protocol = @import("protocol/root.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());
