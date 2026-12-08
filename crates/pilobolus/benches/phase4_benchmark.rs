@@ -1132,13 +1132,15 @@ fn report() -> Result<()> {
         "≤ 10 ms",
         |_, p99| p99 <= 10.0,
     );
-    // "Off is never slower than on": within 0.1 ms or 10%, which is run-to-run noise here.
+    // "Off is never slower than on", checked within run-to-run noise here (10% + 0.1 ms):
+    // the budget column says so, so a report never claims a strict bound it did not test.
     let not_slower = |off: f64, on: f64| off <= on * 1.1 + 0.1;
+    const OFF_NOT_SLOWER: &str = "off ≤ on × 1.1 + 0.1 ms";
     let off_p50 = first[0].pct(50.0);
     r.latency(
         "Server start → first frame, index + LSP (hung server) + capture on",
         &first[1],
-        "≤ 10 ms, and off ≤ on",
+        &format!("≤ 10 ms, and {OFF_NOT_SLOWER}"),
         |p50, p99| p99 <= 10.0 && not_slower(off_p50, p50),
     );
     let keystrokes = |config: EditorConfig, fresh_cache: bool| -> Result<(Samples, bool)> {
@@ -1193,7 +1195,7 @@ fn report() -> Result<()> {
     r.row(
         "Keystroke p50, off vs on",
         format!("{:.3} ms vs {:.3} ms", off.pct(50.0), on.pct(50.0)),
-        "off ≤ on",
+        OFF_NOT_SLOWER,
         Some(not_slower(off.pct(50.0), on.pct(50.0))),
     );
     let (building, still) = keystrokes(features(true), true)?;
