@@ -910,7 +910,9 @@ impl Writer {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (name, id) in new_names {
-                names.insert(&name, id);
+                // `intern` above only made ids for names the table lacked.
+                let kept = names.insert(&name, id);
+                debug_assert_eq!(kept, id, "{name} was already interned");
             }
         }
         for rel in &store_batch.removes {

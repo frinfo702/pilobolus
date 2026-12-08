@@ -271,14 +271,19 @@ impl NameTable {
         self.base.find(name.as_bytes())
     }
 
-    /// Adds `name` under `id` (a new id).
-    pub fn insert(&mut self, name: &str, id: u32) {
+    /// Adds `name` under `id` and returns `id`, or, if `name` is already interned, keeps it
+    /// and returns its id: a name never has two ids, before or after [`Self::compact`].
+    pub fn insert(&mut self, name: &str, id: u32) -> u32 {
+        if let Some(existing) = self.get(name) {
+            return existing;
+        }
         self.max_id = self.max_id.max(id);
         self.delta.push((name.into(), id));
         self.delta_index.insert(name.into(), id);
         if self.delta.len() >= DELTA_LIMIT {
             self.compact();
         }
+        id
     }
 
     /// Merges the delta into the sorted base.
@@ -483,6 +488,20 @@ mod tests {
         assert_eq!(t.get("added_7"), None, "exact case only");
         assert_eq!(t.get("name_3000"), None);
         assert_eq!(t.get(""), None);
+    }
+
+    #[test]
+    fn a_repeated_insert_keeps_the_first_id() {
+        let mut t = NameTable::from_pairs([(1, "in_base".to_owned())]);
+        assert_eq!(t.insert("in_base", 9), 1);
+        assert_eq!(t.insert("in_delta", 2), 2);
+        assert_eq!(t.insert("in_delta", 3), 2);
+        for _ in 0..2 {
+            assert_eq!(t.get("in_base"), Some(1));
+            assert_eq!(t.get("in_delta"), Some(2));
+            assert_eq!(t.len(), 2);
+            t.compact();
+        }
     }
 
     fn table() -> NameTable {
