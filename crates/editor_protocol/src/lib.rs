@@ -16,7 +16,9 @@ pub use codec::{
 pub use events::{
     CaptureEvent, CaptureRecord, DiagnosticItem, Event, FileEdits, Severity, TextEdit, Topic,
 };
-pub use input::{InputEvent, KeyCode, KeyEvent, Mode, Modifiers, parse_key_notation};
+pub use input::{
+    InputEvent, KeyCode, KeyEvent, Mode, Modifiers, parse_key_binding, parse_key_notation,
+};
 pub use layout::{
     LayoutOptions, PlacedGrapheme, WrappedRow, byte_col_to_visual_pos,
     byte_col_to_visual_pos_with_tab, editor_rows, editor_rows_for, gutter_width, gutter_width_for,

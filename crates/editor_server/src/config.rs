@@ -10,7 +10,7 @@ use editor_core::{DialectKind, SyntaxOptions};
 use editor_plugin::Permission;
 use editor_protocol::{
     ClientConfigSpec, KeyCode, KeyEvent, LayoutOptions, Mode, Modifiers, ThemeWireSpec,
-    WireCellStyle, WireColor, parse_key_notation,
+    WireCellStyle, WireColor, parse_key_binding, parse_key_notation,
 };
 use mlua::{HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Value, VmState};
 use serde::{Deserialize, Serialize};
@@ -697,10 +697,11 @@ impl KeymapConfig {
                 let mut parsed = Vec::new();
                 for (notation, command) in bindings {
                     let at = format!("keymap.{dialect}.{mode}[{notation:?}]");
-                    let keys = parse_key_notation(notation)
-                        .ok()
-                        .filter(|k| !k.is_empty())
+                    let keys = parse_key_binding(notation)
                         .with_context(|| format!("{at}: not a key sequence"))?;
+                    if keys.is_empty() {
+                        bail!("{at}: not a key sequence");
+                    }
                     if command.trim().is_empty() {
                         bail!("{at}: the command must not be empty");
                     }
@@ -709,12 +710,6 @@ impl KeymapConfig {
                         matches!(k.code, KeyCode::Char(_)) && k.modifiers.contains(Modifiers::SHIFT)
                     }) {
                         bail!("{at}: write the shifted character (`X`, not `<S-x>`)");
-                    }
-                    // An unknown `<name>` parses as its letters, starting with a literal `<`.
-                    if notation.replace("<lt>", "").contains('<')
-                        && keys.iter().any(|k| k.code == KeyCode::Char('<'))
-                    {
-                        bail!("{at}: unknown key name; write `<lt>` for `<`");
                     }
                     // Typing must stay typing: only a single key with Ctrl or Alt.
                     if mode == "insert"
@@ -1275,6 +1270,10 @@ mod tests {
             KeyMatch::Command("p.up (")
         );
         assert_eq!(keys.lookup(helix, normal, &typed("x")), KeyMatch::None);
+        assert!(
+            eval_lua_config("return { keymap = { vim = { normal = { ['<LT><esc>'] = 'w', ['<C-lt>'] = 'w' } } } }")
+                .is_ok()
+        );
         assert_eq!(
             keys.lookup(DialectKind::Vim, normal, &typed("<space>")),
             KeyMatch::None
@@ -1292,6 +1291,7 @@ mod tests {
             "{ helix = { normal = { ['<S-x>'] = 'w' } } }",
             "{ helix = { normal = { ['<D-s>'] = 'w' } } }",
             "{ helix = { normal = { [' s'] = 'w', ['<space>s'] = 'w' } } }",
+            "{ helix = { normal = { ['a<foo>'] = 'w' } } }",
         ] {
             assert!(
                 eval_lua_config(&format!("return {{ keymap = {bad} }}")).is_err(),

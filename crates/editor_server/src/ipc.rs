@@ -188,9 +188,17 @@ impl editor_plugin::Host for PluginBridge {
     }
 
     fn lsp(&self, path: &str, method: &str, params: &str) -> Result<String, String> {
-        // The editor runs the servers' lifecycle; a plugin restarting or stopping one would
-        // break it for everyone.
-        if matches!(method, "initialize" | "shutdown" | "exit") || method.starts_with("$/") {
+        // The editor runs the servers' lifecycle and document sync; a plugin restarting one or
+        // telling it about documents would break it for everyone.
+        let sync = [
+            "textDocument/did",
+            "workspace/did",
+            "notebookDocument/did",
+            "$/",
+        ];
+        if matches!(method, "initialize" | "initialized" | "shutdown" | "exit")
+            || sync.iter().any(|p| method.starts_with(p))
+        {
             return Err(format!("plugins may not send {method}"));
         }
         let params =

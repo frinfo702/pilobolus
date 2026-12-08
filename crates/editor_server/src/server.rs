@@ -1086,14 +1086,18 @@ impl WorkspaceServer {
         if let Some(view) = self.views.get_mut(&view_id) {
             view.ack_seq = seq;
             view.status_message = None;
+            // A binding is typed in one go: a popup, picker, prompt or paste in between ends it.
+            if view.nav.popup.is_some()
+                || view.nav.picker.is_some()
+                || view.prompt.is_some()
+                || !event_is_key(&event)
+            {
+                view.keys_pending.clear();
+            }
             if view.nav.popup.take().is_some()
                 && matches!(&event, InputEvent::Key(k) if k.code == KeyCode::Escape)
             {
                 return self.reply_view_diff(view_id);
-            }
-            // A binding is typed in one go: a picker, a prompt or a paste in between ends it.
-            if view.nav.picker.is_some() || view.prompt.is_some() || !event_is_key(&event) {
-                view.keys_pending.clear();
             }
             if view.nav.picker.is_some() {
                 return self.handle_picker_input(view_id, event);
@@ -2475,6 +2479,26 @@ mod tests {
             event: InputEvent::Key(enter),
         });
         assert!(out.jobs.is_empty());
+    }
+
+    #[test]
+    fn plugin_inserts_at_one_position_land_in_the_order_given() {
+        use editor_plugin::{Position, Range, TextEdit};
+        let mut server = WorkspaceServer::new();
+        let doc_id = server.open_scratch_document("ab\n");
+        let version = server.plugin_buffer_info(doc_id.0).unwrap().version;
+        let at = |text: &str| TextEdit {
+            range: Range {
+                start: Position { line: 0, col: 1 },
+                end: Position { line: 0, col: 1 },
+            },
+            text: text.to_owned(),
+        };
+        // Surround's `close` of one selection, then `open` of the next.
+        server
+            .apply_plugin_buffer_edits(doc_id.0, version, &[at(")"), at("(")])
+            .unwrap();
+        assert_eq!(server.document_text(doc_id).as_deref(), Some("a)(b\n"));
     }
 
     #[test]

@@ -91,5 +91,6 @@ the next start, not on `:reload`.
   An event handler that runs out of time drops the events waiting behind it, and its errors
   are shown at most once every 10 s.
 - **Host calls:** a plugin runs at most 2 queries or language server requests at once.
-  `lsp` may not send `initialize`, `shutdown`, `exit` or `$/` methods.
+  `lsp` may not send lifecycle (`initialize`, `shutdown`, `exit`, `$/…`) or document sync
+  (`…/did…`) methods.
 - **WASI:** filesystem and sockets are never linked.

@@ -47,6 +47,8 @@ const EPOCH_TICK: Duration = Duration::from_millis(10);
 const MAX_MESSAGE_BYTES: usize = 4096;
 /// Messages one call can post; later ones are dropped.
 const MAX_MESSAGES_PER_CALL: u32 = 100;
+/// What a call that ran past its time limit returns.
+const TIMED_OUT: &str = "stopped: the call ran past its time limit";
 /// Queries and language server requests a plugin may have running at once.
 const MAX_BLOCKING_CALLS: usize = 2;
 /// How often a plugin's failing event handler may post its error.
@@ -315,7 +317,7 @@ impl Runtime {
                 // A handler that ran out of time would likely do so again for each event
                 // waiting: drop them rather than hold its commands up for minutes.
                 let mut dropped = 0;
-                if e.contains("time limit") {
+                if e == TIMED_OUT {
                     while rx.try_recv().is_ok() {
                         dropped += 1;
                     }
@@ -390,7 +392,7 @@ impl Inner {
     async fn timed<T>(&self, f: impl Future<Output = wasmtime::Result<T>>) -> Result<T, String> {
         match tokio::time::timeout(self.limits.time, f).await {
             Ok(result) => result.map_err(|e| describe(&e)),
-            Err(_) => Err("stopped: the call ran past its time limit".to_owned()),
+            Err(_) => Err(TIMED_OUT.to_owned()),
         }
     }
 
