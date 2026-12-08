@@ -191,7 +191,10 @@ mod tests {
         let host = Arc::new(MockHost::default());
         let rt = runtime(&host, Limits::default());
         let plugin = rt.load(&example("edit", |t| t), ALL).unwrap();
-        assert_eq!(plugin.commands(), ["upper", "count", "spin"]);
+        assert_eq!(
+            plugin.commands(),
+            ["upper", "count", "nap", "spin", "crash"]
+        );
         assert_eq!(plugin.granted(), ALL);
 
         let buf = host.open("hello world\nfoo\n");
@@ -265,12 +268,25 @@ mod tests {
         let rt = runtime(&host, limits);
         let plugin = rt.load(&example("spin", |t| t), ALL).unwrap();
         let buf = host.open("x\n");
-        let out = rt.block_on(plugin.run("spin", MockHost::context(buf)));
-        assert!(
-            out.as_ref().is_err_and(|e| e.contains("time limit")),
-            "{out:?}"
+        let ctx = |args: &str| CommandContext {
+            args: args.to_owned(),
+            ..MockHost::context(buf)
+        };
+        // A short sleep finishes; a long one, a busy loop and a trap are each stopped, and the
+        // next call gets a fresh instance.
+        assert_eq!(
+            rt.block_on(plugin.run("nap", ctx("1"))),
+            Ok(Some("slept 1 ms".to_owned()))
         );
-        let out = rt.block_on(plugin.run("upper", MockHost::context(buf)));
-        assert_eq!(out, Ok(Some("uppercased 1 line(s)".to_owned())));
+        for (command, args, error) in [
+            ("nap", "100000", "time limit"),
+            ("spin", "", "time limit"),
+            ("crash", "", "crashed"),
+        ] {
+            let out = rt.block_on(plugin.run(command, ctx(args)));
+            assert!(out.as_ref().is_err_and(|e| e.contains(error)), "{out:?}");
+            let out = rt.block_on(plugin.run("count", ctx("")));
+            assert_eq!(out, Ok(Some("1 line(s), 1 word(s)".to_owned())));
+        }
     }
 }

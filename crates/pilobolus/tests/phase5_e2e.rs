@@ -37,7 +37,10 @@ fn test_e2e_unix_socket_plugin_command_edits_and_ext_undo_reverts() {
     let init = dir.path().join("init.lua");
     fs::write(
         &init,
-        r#"pb.setup({ plugins = { example = { allow = { "buffer.read", "buffer.edit" } } } })"#,
+        r#"pb.setup({ plugins = {
+            example = { allow = { "buffer.read", "buffer.edit" } },
+            missing = {},
+        } })"#,
     )
     .unwrap();
     // The sample plugin as a user installs it: its manifest and built component.
@@ -73,8 +76,13 @@ fn test_e2e_unix_socket_plugin_command_edits_and_ext_undo_reverts() {
     });
 
     // Plugins load in the background; until then the command says it is still loading.
-    for attempt in 0.. {
-        assert!(attempt < 100, "the plugin never loaded");
+    // A deadline, not a count: a debug build compiles the component slowly on a busy machine.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the plugin never loaded"
+        );
         c.on_stdin(b":example.upper\r").unwrap();
         // Read at least the prompt's echo, so the last attempt's status does not count.
         c.recv_until_rendered(&mut vt).unwrap();
@@ -100,6 +108,23 @@ fn test_e2e_unix_socket_plugin_command_edits_and_ext_undo_reverts() {
         let lines = vt.grid().plain_lines();
         lines[0].contains("hello") && lines[1].contains("world")
     });
+
+    // A plugin init.lua lists but that is not installed says so when its commands run.
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the failed load never showed"
+        );
+        c.on_stdin(b":missing.x\r").unwrap();
+        c.recv_until_rendered(&mut vt).unwrap();
+        render_until(&mut c, &mut vt, "the command's answer", |vt| {
+            vt.grid().plain_lines()[5].contains("plugin missing")
+        });
+        if vt.grid().plain_lines()[5].contains("was not loaded") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
 
     c.endpoint_mut().send(&ClientMessage::Shutdown).unwrap();
     drop(c);

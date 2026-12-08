@@ -8,7 +8,9 @@ It is its own Cargo project, outside the editor's workspace.
 | --- | --- | --- |
 | `:example.upper` | Uppercases the buffer, one edit per changed line; reads again and retries if the buffer changed in between | `buffer.read`, `buffer.edit` |
 | `:example.count` | Shows the line and word count, and records it in the message history under `plugin:example` | `buffer.read` |
+| `:example.nap [ms]` | Sleeps through `wasi:clocks` (100 ms by default) | none |
 | `:example.spin` | Loops forever, to show the host stopping a call that runs past its time limit | none |
+| `:example.crash` | Traps, to show the host starting a fresh instance on the next call | none |
 
 ## Build
 
@@ -16,8 +18,12 @@ It is its own Cargo project, outside the editor's workspace.
 ./build.sh   # cargo build --release --target wasm32-wasip3, then copies the component to example.wasm
 ```
 
-`rust-toolchain.toml` pins Rust 1.100.0 with the `wasm32-wasip3` target. `example.wasm` is
-committed: the editor's tests load it.
+`rust-toolchain.toml` pins Rust 1.100.0 with the `wasm32-wasip3` target. `wit/example.wit`
+is the editor's `plugin` world (`wit/deps/plugin`, a link to `crates/editor_plugin/wit`) plus
+the WASI monotonic clock.
+
+`example.wasm` is committed, since the editor's tests load it: rebuild it after changing
+`src/` or the WIT.
 
 ## Install
 

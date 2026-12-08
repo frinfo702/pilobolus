@@ -310,7 +310,9 @@ impl Inner {
                 Ok((live, result))
             })
             .await?;
-        // ponytail: work the guest keeps doing after returning is charged to its next call.
+        // ponytail: work the guest keeps doing after returning (subtasks past `task.return`)
+        // runs during its next call, on that call's budget; give it a deadline of its own
+        // (wait on the call's task exit) if a plugin needs background work.
         *slot = Some(live);
         result
     }

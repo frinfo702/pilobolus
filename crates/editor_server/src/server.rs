@@ -212,6 +212,11 @@ pub struct WorkspaceServer {
     plugin_commands: FxHashSet<String>,
     /// Why a configured plugin's commands are not there yet, or at all.
     plugins_unavailable: FxHashMap<String, String>,
+    /// The plugin settings plugins were loaded with, which `:reload` does not change.
+    plugins_at_start: (
+        std::collections::BTreeMap<String, crate::config::PluginConfig>,
+        u32,
+    ),
 }
 
 impl Default for WorkspaceServer {
@@ -227,6 +232,7 @@ impl WorkspaceServer {
 
     /// Creates a server pre-loaded with `config` and optional `config_paths` for live `:reload`.
     pub fn with_config(config: EditorConfig, config_paths: Option<ConfigPaths>) -> Self {
+        let plugins_at_start = (config.plugins.clone(), config.plugin_workers);
         Self {
             next_doc_id: 1,
             next_view_id: 1,
@@ -246,6 +252,7 @@ impl WorkspaceServer {
             indicators: Vec::new(),
             plugin_commands: FxHashSet::default(),
             plugins_unavailable: FxHashMap::default(),
+            plugins_at_start,
         }
     }
 
@@ -1452,8 +1459,8 @@ impl WorkspaceServer {
         match load_config_with_cache(&paths) {
             Ok((next_cfg, _)) => {
                 // Plugins load once, at start.
-                let plugins_changed = next_cfg.plugins != self.config.plugins
-                    || next_cfg.plugin_workers != self.config.plugin_workers;
+                let plugins_changed = (&next_cfg.plugins, next_cfg.plugin_workers)
+                    != (&self.plugins_at_start.0, self.plugins_at_start.1);
                 self.apply_config(next_cfg);
                 if let Some(view) = self.views.get_mut(&view_id) {
                     view.status_message = Some(
@@ -2349,6 +2356,35 @@ mod tests {
             event: InputEvent::Key(enter),
         });
         assert!(out.jobs.is_empty());
+    }
+
+    #[test]
+    fn reload_says_when_plugin_settings_differ_from_those_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let init = dir.path().join("init.lua");
+        let original = "pb.setup({ plugins = { p = { allow = { 'buffer.read' } } } })";
+        std::fs::write(&init, original).unwrap();
+        let paths = ConfigPaths::from_explicit(init.clone(), dir.path().join("cache"));
+        let (config, _) = load_config_with_cache(&paths).unwrap();
+        let mut server = WorkspaceServer::with_config(config, Some(paths));
+        server.open_scratch_document("x");
+        let vid = attach_scratch(&mut server);
+        let reload = |server: &mut WorkspaceServer| {
+            type_keys(server, vid, ":reload<ret>");
+            server
+                .build_view_diff(vid)
+                .unwrap()
+                .status_message
+                .unwrap_or_default()
+        };
+
+        std::fs::write(&init, "pb.setup({ plugins = { p = { enabled = false } } })").unwrap();
+        let changed = "config reloaded; plugin changes apply after a restart";
+        assert_eq!(reload(&mut server), changed);
+        // Still differs from what was loaded, though not from the last reload.
+        assert_eq!(reload(&mut server), changed);
+        std::fs::write(&init, original).unwrap();
+        assert_eq!(reload(&mut server), "config reloaded");
     }
 
     #[test]

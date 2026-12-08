@@ -145,6 +145,19 @@ impl editor_plugin::Host for PluginBridge {
     }
 }
 
+/// Records that plugin `name` did not load: the whole reason in the message history, its first
+/// line as what the plugin's commands answer.
+fn plugin_failed(srv: &mut WorkspaceServer, messages: &MessageLog, name: &str, reason: &str) {
+    messages.post(
+        MessageLevel::Warning,
+        &format!("plugin:{name}"),
+        &format!("not loaded: {reason}"),
+        true,
+    );
+    let first = reason.lines().next().unwrap_or(reason);
+    srv.set_plugin_unavailable(name, Some(format!("was not loaded: {first}")));
+}
+
 /// Loads one plugin and registers its commands, or records why it is not there.
 // ponytail: every start compiles each component again; Wasmtime's compilation cache if that
 // gets slow.
@@ -164,14 +177,7 @@ fn load_plugin(
     let plugin = match loaded {
         Ok(p) => p,
         Err(e) => {
-            let reason = format!("{e:#}");
-            services.messages.post(
-                MessageLevel::Warning,
-                &format!("plugin:{name}"),
-                &format!("not loaded: {reason}"),
-                true,
-            );
-            srv.set_plugin_unavailable(name, Some(format!("was not loaded: {reason}")));
+            plugin_failed(&mut srv, &services.messages, name, &format!("{e:#}"));
             return;
         }
     };
@@ -948,8 +954,16 @@ impl UnixSocketServer {
         if wanted.is_empty() {
             return;
         }
+        let names: Vec<String> = wanted.iter().map(|(name, _)| name.clone()).collect();
+        let fail_all = |reason: &str| {
+            if let Ok(mut srv) = self.server.lock() {
+                for name in &names {
+                    plugin_failed(&mut srv, &self.services.messages, name, reason);
+                }
+            }
+        };
         let Some(dir) = dir else {
-            log::warn!("plugins not loaded: no config directory to load them from");
+            fail_all("no config directory to load it from");
             return;
         };
         let bridge = Arc::new(PluginBridge {
@@ -963,7 +977,7 @@ impl UnixSocketServer {
             match editor_plugin::Runtime::new(bridge, workers, editor_plugin::Limits::default()) {
                 Ok(r) => r,
                 Err(e) => {
-                    log::warn!("plugins not loaded: {e:#}");
+                    fail_all(&format!("{e:#}"));
                     return;
                 }
             };
@@ -978,16 +992,20 @@ impl UnixSocketServer {
         });
         let server = Arc::clone(&self.server);
         let services = Arc::clone(&self.services);
+        let shutdown = Arc::clone(&self.shutdown);
         // Off the accept loop: compiling and starting plugins must not delay the first client.
         let spawned = thread::Builder::new()
             .name("plugin-load".into())
             .spawn(move || {
-                for (name, allow) in wanted {
-                    load_plugin(&server, &services, &dir, &name, &allow);
+                for (name, allow) in &wanted {
+                    if shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    load_plugin(&server, &services, &dir, name, allow);
                 }
             });
         if let Err(e) = spawned {
-            log::warn!("plugins not loaded: cannot start the loading thread: {e}");
+            fail_all(&format!("cannot start the loading thread: {e}"));
         }
     }
 
