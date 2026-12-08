@@ -710,6 +710,9 @@ impl TextIndex for SegmentStore {
         self.commit(DiskState {
             next_segment: old.next_segment,
             clear_epoch: old.clear_epoch + 1,
+            // So that `commit` unlinks the pre-clear tombstone file rather than leaving it to
+            // the next open's sweep.
+            tombstone_file: old.tombstone_file.clone(),
             ..DiskState::default()
         })?;
         for s in &old.segments {
@@ -852,6 +855,24 @@ mod tests {
         let name = pending.segment.meta.name.clone();
         assert!(store.merge_commit(pending).unwrap());
         assert!(store.disk().segments.iter().any(|s| s.meta.name == name));
+    }
+
+    #[test]
+    fn a_clear_unlinks_the_tombstone_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SegmentStore::open(dir.path()).unwrap();
+        add(&store, 1, "fn tombstoned() {}");
+        store.flush().unwrap();
+        store.remove(1);
+        store.flush().unwrap();
+        let tomb = store
+            .disk()
+            .tombstone_file
+            .clone()
+            .expect("a tombstone file");
+        assert!(dir.path().join(&tomb).exists());
+        store.clear().unwrap();
+        assert!(!dir.path().join(&tomb).exists());
     }
 
     #[test]
