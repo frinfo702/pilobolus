@@ -54,6 +54,8 @@ editor_core = { path = "crates/editor_core" }
 editor_index = { path = "crates/editor_index" }
 editor_lsp = { path = "crates/editor_lsp" }
 editor_capture = { path = "crates/editor_capture" }
+portable-pty = "0.8"
+nix = { version = "0.25", default-features = false, features = ["term"] }
 editor_server = { path = "crates/editor_server" }
 editor_tui = { path = "crates/editor_tui" }
 

@@ -112,7 +112,9 @@ fn print_usage() {
          pb --server [--socket <path>] [--config <path>]\n    \
          pb --log-path [--socket <path>]\n    \
          pb --print-luacats\n    \
-         pb query [--json] <symbol|def|refs|grep|deps|status|messages|...> (see pb query --help)\n\n\
+         pb query [--json] <symbol|def|refs|grep|deps|status|messages|...> (see pb query --help)\n    \
+         pb shell                Run your shell, recording commands (OSC 133) into *capture*\n    \
+         pb run -- <cmd> [args]  Run one command and record it\n\n\
          LOGGING:\n    \
          The server logs one line per protocol message. A server that pb starts\n    \
          writes to the file `pb --log-path` prints, so `tail -f \"$(pb --log-path)\"`\n    \
@@ -284,11 +286,75 @@ fn query_main(args: impl Iterator<Item = String>, cwd: &Path) -> Result<bool> {
     Ok(n > 0)
 }
 
+/// `pb shell` / `pb run [--socket p] [--config p] -- cmd…`: exits with the shell's (or the
+/// command's) status.
+fn run_shell_command(run: bool, mut args: impl Iterator<Item = String>) -> ! {
+    let result = (|| -> Result<i32> {
+        let mut socket: Option<PathBuf> = None;
+        let mut config: Option<PathBuf> = None;
+        let mut command = Vec::new();
+        while let Some(a) = args.next() {
+            match a.as_str() {
+                "--socket" => {
+                    socket = Some(args.next().context("--socket requires a path")?.into())
+                }
+                "--config" => {
+                    config = Some(args.next().context("--config requires a path")?.into())
+                }
+                "--" => command.extend(args.by_ref()),
+                "-h" | "--help" => {
+                    println!(
+                        "pb shell   run your shell, recording each command into the editor's *capture* buffer\npb run [--] <cmd> [args]   run one command and record it\n\nOptions: --socket <path>, --config <path>. See :output in the editor."
+                    );
+                    return Ok(0);
+                }
+                other if run && !other.starts_with('-') => {
+                    command.push(a);
+                    command.extend(args.by_ref());
+                }
+                other => bail!("unknown option: {other}"),
+            }
+        }
+        if run && command.is_empty() {
+            bail!("usage: pb run -- <command> [args]");
+        }
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let root = detect_workspace_root(&cwd);
+        let socket = match socket {
+            Some(s) => s,
+            None => default_socket_path(&root)?,
+        };
+        let runtime_dir = socket
+            .parent()
+            .map_or_else(std::env::temp_dir, Path::to_path_buf);
+        let sink = pilobolus::shell::CaptureSink::connect(&socket, config.as_deref());
+        pilobolus::shell::run(run.then_some(command), sink, &runtime_dir)
+    })();
+    match result {
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("pb: {e:#}");
+            std::process::exit(2)
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1).peekable();
-    if args.peek().map(String::as_str) == Some("query") {
-        args.next();
-        run_query_command(args);
+    match args.peek().map(String::as_str) {
+        Some("query") => {
+            args.next();
+            run_query_command(args);
+        }
+        Some("shell") => {
+            args.next();
+            run_shell_command(false, args);
+        }
+        Some("run") => {
+            args.next();
+            run_shell_command(true, args);
+        }
+        _ => {}
     }
     let Some(cli) = parse_args(args)? else {
         return Ok(());
