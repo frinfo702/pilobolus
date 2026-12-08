@@ -964,6 +964,17 @@ impl Services {
                 }
             }
         };
+        // With nothing live to go on, wait for an index that is still opening and answer from
+        // it: the read at the top may predate its opening.
+        let index = match index {
+            None if groups.is_empty() => {
+                if let Some(e) = live_error {
+                    return Err(e);
+                }
+                Some(self.need_index()?)
+            }
+            index => index,
+        };
         if let Some(index) = &index {
             match kind {
                 NavKind::Definition => groups.push(index.definitions(&name, kinds, &overlay)?),
@@ -977,11 +988,6 @@ impl Services {
                 ),
                 NavKind::TypeDefinition => {}
             }
-        } else if groups.is_empty() {
-            if let Some(e) = live_error {
-                return Err(e);
-            }
-            self.need_index()?;
         }
         let mut hits = editor_index::query::merge(groups);
         hits.truncate(limit);
@@ -1243,6 +1249,55 @@ mod tests {
         assert_eq!(word_at_col("let foo_bar = baz;", 12), None);
         assert_eq!(word_at_col("x", 1), Some("x"));
         assert_eq!(word_at_col("", 0), None);
+    }
+
+    /// A definition query that arrives while the index is still opening waits for it and
+    /// answers from it, rather than from the empty state it saw first.
+    #[test]
+    fn a_definition_waits_for_an_index_that_is_still_opening() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let root = base.join("ws");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join("geo.rs"), "pub struct Circle;\n").unwrap();
+        let cache = base.join("cache");
+        let mut opts =
+            IndexOptions::new(root.clone(), editor_index::paths::index_dir(&cache, &root));
+        opts.threads = 1;
+        let index = Index::open(opts).unwrap();
+        index.handle().sync();
+        drop(index);
+
+        let mut services = Services::new(Some(root));
+        services.expect_index();
+        let services = Arc::new(services);
+        let opener = {
+            let services = Arc::clone(&services);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                services.start_index(&IndexSettings {
+                    enabled: true,
+                    threads: 1,
+                    cache_base: Some(cache),
+                    ..IndexSettings::default()
+                });
+            })
+        };
+        let reply = services
+            .run_query(
+                &Query::Definition {
+                    target: QueryTarget::Name("Circle".into()),
+                    kinds: Vec::new(),
+                },
+                &QueryContext::default(),
+            )
+            .unwrap();
+        opener.join().unwrap();
+        let QueryReply::Hits(hits) = reply else {
+            panic!("expected hits, got {reply:?}");
+        };
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        services.shutdown();
     }
 
     #[test]
