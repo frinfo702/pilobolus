@@ -525,7 +525,7 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%'
-            && i + 2 < b.len() + 1
+            && i + 3 <= b.len()
             && let Some(v) = s
                 .get(i + 1..i + 3)
                 .and_then(|h| u8::from_str_radix(h, 16).ok())
@@ -568,6 +568,15 @@ fn unescape_633(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn percent_decode_leaves_short_or_bad_escapes_alone() {
+        assert_eq!(percent_decode("a%20b%2Fc"), "a b/c");
+        assert_eq!(percent_decode("%41"), "A");
+        assert_eq!(percent_decode("x%4"), "x%4");
+        assert_eq!(percent_decode("x%"), "x%");
+        assert_eq!(percent_decode("%zz%"), "%zz%");
+    }
 
     fn clean(bytes: &[u8]) -> String {
         let mut r = Recorder::new(0);
