@@ -81,7 +81,7 @@ pub fn Cursor(comptime T: type, comptime D: type) type {
             return if (c.stack_len > 0) &c.stack[c.stack_len - 1] else null;
         }
 
-        fn add(c: *Self, v: *V, s: *const Summary) void {
+        fn add(c: *const Self, v: *V, s: *const Summary) void {
             st.dimAdd(D, v, c.gpa, s, c.cx);
         }
 
@@ -105,7 +105,7 @@ pub fn Cursor(comptime T: type, comptime D: type) type {
         }
 
         /// The dimension at the end of `item` (or the start, past the end). The caller owns it.
-        pub fn end(c: *Self) V {
+        pub fn end(c: *const Self) V {
             var e = c.copy(&c.position);
             if (c.itemSummary()) |s| c.add(&e, s);
             return e;

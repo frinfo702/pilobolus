@@ -17,6 +17,7 @@ pub fn build(b: *std.Build) void {
         // go through libc.
         .link_libc = true,
     });
+    mod.addOptions("build_options", buildOptions(b, true));
 
     // `pb-zig`, the client, until it replaces `pb` at the cutover.
     const exe_mod = b.createModule(.{
@@ -37,4 +38,24 @@ pub fn build(b: *std.Build) void {
         const tests = b.addTest(.{ .root_module = m });
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
+
+    // The same module with the sizes the shipping build uses, for the tests that compare
+    // with what the Rust code returned at those sizes (the rope's chunks, say).
+    const full_size = b.createModule(.{
+        .root_source_file = b.path("zig/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    full_size.addOptions("build_options", buildOptions(b, false));
+    const full_size_tests = b.addTest(.{ .root_module = full_size, .filters = &.{"at full size"} });
+    test_step.dependOn(&b.addRunArtifact(full_size_tests).step);
+}
+
+/// `small_sizes`: in tests, shrink the rope's chunks as upstream's tests do, so that short
+/// texts span many of them.
+fn buildOptions(b: *std.Build, small_sizes: bool) *std.Build.Step.Options {
+    const options = b.addOptions();
+    options.addOption(bool, "small_sizes", small_sizes);
+    return options;
 }

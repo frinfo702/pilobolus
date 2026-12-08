@@ -19,6 +19,7 @@ Zig 0.17.
 | `UPDATE_FIXTURES=1 cargo test -p editor_protocol` | Regenerates `testdata/protocol/`. |
 | `UPDATE_FIXTURES=1 cargo test -p pilobolus --test phase1_e2e client_transcript_fixtures` | Regenerates `testdata/tui/transcripts.jsonl`. |
 | `UPDATE_FIXTURES=1 cargo test -p editor_capture --test zig_fixtures` | Regenerates `testdata/capture/recorder.jsonl`. |
+| `UPDATE_FIXTURES=1 cargo test -p editor_core --test crdt_fixtures` | Regenerates `testdata/crdt/*.jsonl` (`clock`, `rope`). |
 | `python3 zig/tools/gen_grapheme_tables.py <ucd-dir> > zig/unicode/grapheme_tables.zig` | Regenerates the grapheme tables; the script says which UCD files and version. |
 
 ## Layout
@@ -32,6 +33,12 @@ directory under `zig/` when its port starts (`zig/protocol/`, `zig/tui/`, `zig/s
 Each directory has a `root.zig` that imports its files and ends with
 `test { std.testing.refAllDecls(@This()); }`. `refAllDecls` does not recurse, so without that
 block in every `root.zig` the tests of the files below it are silently skipped.
+
+Tests build the module twice. The first build shrinks sizes as upstream's tests do (16-byte
+rope chunks, 2-wide tree nodes) so that short texts exercise the multi-chunk paths; the
+second, the `build_options.small_sizes = false` build, keeps the shipping sizes and runs only
+the tests named `… at full size`: those replay Rust fixtures whose answers depend on the
+sizes (where a rope chunk ends decides how `clipPoint` sees a grapheme cluster).
 
 `zig/unicode/` splits text into grapheme clusters like the `unicode-segmentation` crate,
 from tables generated for the same Unicode version (17.0.0). Bump both together.

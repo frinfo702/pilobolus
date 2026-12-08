@@ -123,6 +123,29 @@ pub fn iterate(bytes: []const u8) Iterator {
     return .{ .bytes = bytes };
 }
 
+/// Whether a cluster boundary falls at byte `pos` of `bytes` (as `unicode-segmentation`'s
+/// `GraphemeCursor::is_boundary` with all of `bytes` as context). The start and end are
+/// boundaries. Walks from the start, so it suits short texts, like a line of a rope chunk.
+pub fn isBoundary(bytes: []const u8, pos: usize) bool {
+    if (pos == 0 or pos == bytes.len) return true;
+    var it = iterate(bytes);
+    while (it.next()) |_| {
+        if (it.pos == pos) return true;
+        if (it.pos > pos) return false;
+    }
+    return false;
+}
+
+test isBoundary {
+    const text = "e\u{301}x🏳️‍🌈";
+    try std.testing.expect(isBoundary(text, 0));
+    try std.testing.expect(!isBoundary(text, 1)); // between "e" and its combining accent
+    try std.testing.expect(isBoundary(text, 3));
+    try std.testing.expect(isBoundary(text, 4));
+    try std.testing.expect(!isBoundary(text, 8)); // inside the flag's ZWJ sequence
+    try std.testing.expect(isBoundary(text, text.len));
+}
+
 test "GraphemeBreakTest.txt conformance" {
     const data = @import("../testdata.zig").grapheme_break_test;
     var lines = std.mem.tokenizeScalar(u8, data, '\n');

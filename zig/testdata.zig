@@ -25,6 +25,7 @@ pub const layout = @embedFile("testdata/protocol/layout.jsonl");
 pub const tui_transcripts = @embedFile("testdata/tui/transcripts.jsonl");
 pub const capture_recorder = @embedFile("testdata/capture/recorder.jsonl");
 pub const crdt_clock = @embedFile("testdata/crdt/clock.jsonl");
+pub const crdt_rope = @embedFile("testdata/crdt/rope.jsonl");
 pub const grapheme_break_test = @embedFile("testdata/unicode/GraphemeBreakTest.txt");
 
 /// Iterates the non-empty lines of a JSON Lines fixture.

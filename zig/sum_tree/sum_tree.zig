@@ -43,8 +43,9 @@ pub const Cursor = @import("cursor.zig").Cursor;
 pub const FilterCursor = @import("cursor.zig").FilterCursor;
 pub const Iter = @import("cursor.zig").Iter;
 
-/// Half a node's capacity. Small in tests, as upstream, so that they build deep trees.
-pub const tree_base: usize = if (builtin.is_test) 2 else 6;
+/// Half a node's capacity. Small in tests, as upstream, so that they build deep trees; full
+/// size in the shipping build and the tests that compare with Rust (see `build.zig`).
+pub const tree_base: usize = if (builtin.is_test and @import("build_options").small_sizes) 2 else 6;
 pub const node_capacity = 2 * tree_base;
 
 pub fn oom() noreturn {
