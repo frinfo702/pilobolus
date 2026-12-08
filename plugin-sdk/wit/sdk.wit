@@ -1,0 +1,8 @@
+/// What plugins built with the SDK see: the editor's `plugin` world, plus the WASI monotonic
+/// clock for `sleep`.
+package pilobolus:sdk;
+
+world sdk {
+    include pilobolus:plugin/plugin@0.1.0;
+    import wasi:clocks/monotonic-clock@0.3.0;
+}

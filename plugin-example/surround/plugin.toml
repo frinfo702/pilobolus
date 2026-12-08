@@ -1,0 +1,6 @@
+# Read by the editor when it loads the plugin from <config dir>/plugins/surround/.
+name = "surround"
+version = "0.1.0"
+wasm = "surround.wasm"
+api = "0.1"
+permissions = ["buffer.read", "buffer.edit"]

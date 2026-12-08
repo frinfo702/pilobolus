@@ -1,0 +1,14 @@
+# The Rust SDK for Pilobolus plugins: the host API's bindings and helpers around them. Built for
+# wasm32-wasip3 by the plugins that use it, outside the editor's workspace.
+[package]
+name = "pilobolus-plugin"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+
+[dependencies]
+wit-bindgen = "0.64"
+
+# Keeps Cargo from treating this directory as part of the editor's workspace.
+[workspace]
