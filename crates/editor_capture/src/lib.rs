@@ -17,18 +17,36 @@
 
 use editor_protocol::CaptureEvent;
 
-/// A line being written, with a cursor, as a terminal row.
+/// A line being written, with a cursor, as a terminal shows it.
+///
+/// With a width set, a line longer than the terminal wraps as it does on screen: it stays one
+/// line here, but `\r` and cursor moves act on the screen row the cursor is on (so zsh's
+/// `PROMPT_SP` fill-and-return, for one, leaves nothing behind).
 #[derive(Clone, Debug, Default)]
 pub struct LineCleaner {
     done: String,
     line: Vec<char>,
+    /// Index in `line` of the cursor, and of the screen row it is on.
     col: usize,
+    row_start: usize,
+    width: Option<usize>,
     utf8: Vec<u8>,
 }
 
 impl LineCleaner {
+    /// Terminal columns (`None` or 0: never wrap).
+    pub fn set_width(&mut self, width: Option<usize>) {
+        self.width = width.filter(|&w| w > 0);
+    }
+
     /// Writes a printable char at the cursor (overwriting) and moves right.
     fn put(&mut self, c: char) {
+        if let Some(w) = self.width
+            && self.col - self.row_start >= w
+        {
+            self.row_start += w;
+            self.col = self.row_start;
+        }
         if self.col < self.line.len() {
             self.line[self.col] = c;
         } else {
@@ -59,10 +77,10 @@ impl LineCleaner {
             }
             match b {
                 b'\n' => self.newline(),
-                b'\r' => self.col = 0,
-                0x08 => self.col = self.col.saturating_sub(1),
+                b'\r' => self.col = self.row_start,
+                0x08 => self.col = self.col.saturating_sub(1).max(self.row_start),
                 b'\t' => {
-                    let next = (self.col / 8 + 1) * 8;
+                    let next = self.row_start + ((self.col - self.row_start) / 8 + 1) * 8;
                     while self.col < next {
                         self.put(' ');
                     }
@@ -79,6 +97,7 @@ impl LineCleaner {
         self.done.push('\n');
         self.line.clear();
         self.col = 0;
+        self.row_start = 0;
     }
 
     /// CSI `n` K: 0 erases to the end of the line, 1 to the cursor, 2 all of it.
@@ -86,11 +105,11 @@ impl LineCleaner {
         match n {
             0 => self.line.truncate(self.col),
             1 => {
-                for c in self.line.iter_mut().take(self.col + 1) {
+                for c in self.line.iter_mut().take(self.col + 1).skip(self.row_start) {
                     *c = ' ';
                 }
             }
-            _ => self.line.clear(),
+            _ => self.line.truncate(self.row_start),
         }
     }
 
@@ -100,11 +119,11 @@ impl LineCleaner {
     }
 
     pub fn cursor_left(&mut self, n: usize) {
-        self.col = self.col.saturating_sub(n.max(1));
+        self.col = self.col.saturating_sub(n.max(1)).max(self.row_start);
     }
 
     pub fn cursor_to(&mut self, col1: usize) {
-        self.col = col1.saturating_sub(1);
+        self.col = self.row_start + col1.saturating_sub(1);
     }
 
     /// Ends the current line, if it has anything.
@@ -119,12 +138,15 @@ impl LineCleaner {
         std::mem::take(&mut self.done)
     }
 
-    /// Everything, the current line included.
+    /// Everything, the current line included unless it is blank.
     pub fn finish(&mut self) -> String {
-        if !self.line.is_empty() {
+        if self.line.iter().all(|&c| c == ' ') {
+            self.line.clear();
+        } else {
             self.newline();
         }
         self.col = 0;
+        self.row_start = 0;
         self.take_lines()
     }
 
@@ -173,6 +195,9 @@ pub struct Recorder {
     next: u64,
     current: Option<u64>,
     skipped_alt: bool,
+    /// Whether the open record has had any output.
+    got_output: bool,
+    width: Option<usize>,
     /// Pending text bytes of the current run (fed to a cleaner in one call).
     text: Vec<u8>,
 }
@@ -195,8 +220,17 @@ impl Recorder {
             next: 0,
             current: None,
             skipped_alt: false,
+            got_output: false,
+            width: None,
             text: Vec::new(),
         }
+    }
+
+    /// The terminal's width, so wrapped lines resolve as they do on screen.
+    pub fn set_width(&mut self, columns: u16) {
+        self.width = Some(usize::from(columns));
+        self.input.set_width(self.width);
+        self.output.set_width(self.width);
     }
 
     /// The working directory last reported (OSC 7).
@@ -223,7 +257,9 @@ impl Recorder {
         self.current = Some(id);
         self.phase = Phase::Output;
         self.output = LineCleaner::default();
+        self.output.set_width(self.width);
         self.skipped_alt = false;
+        self.got_output = false;
         out.push(CaptureEvent::Start {
             id,
             command: command.to_owned(),
@@ -271,7 +307,10 @@ impl Recorder {
         }
         match self.phase {
             Phase::Input => self.input.feed(&text),
-            Phase::Output if self.current.is_some() => self.output.feed(&text),
+            Phase::Output if self.current.is_some() => {
+                self.got_output = true;
+                self.output.feed(&text);
+            }
             _ => {}
         }
     }
@@ -433,13 +472,21 @@ impl Recorder {
             "B" => {
                 self.phase = Phase::Input;
                 self.input = LineCleaner::default();
+                self.input.set_width(self.width);
             }
             "C" => {
-                let explicit = fields.find_map(|f| {
-                    f.strip_prefix("cmdline=")
-                        .map(str::to_owned)
-                        .or_else(|| f.strip_prefix("cmdline_url=").map(percent_decode))
-                });
+                // Another integration in the same shell marking the same command.
+                if self.current.is_some() && self.phase == Phase::Output && !self.got_output {
+                    return;
+                }
+                // `cmdline=` runs to the end of the mark (a command line may hold `;`).
+                let explicit = rest
+                    .find(";cmdline=")
+                    .map(|i| rest[i + 9..].to_owned())
+                    .or_else(|| {
+                        rest.find(";cmdline_url=")
+                            .map(|i| percent_decode(&rest[i + 13..]))
+                    });
                 let typed = self.input.text();
                 let command = explicit.or_else(|| self.cmdline.take()).unwrap_or_else(|| {
                     typed
@@ -655,6 +702,44 @@ mod tests {
         // Output outside a command (the prompt itself) is not recorded.
         let ev = r.feed(b"user@host $ ");
         assert!(ev.is_empty());
+    }
+
+    #[test]
+    fn wrapped_rows_and_zsh_prompt_fill() {
+        let mut c = LineCleaner::default();
+        c.set_width(Some(8));
+        // A long line stays whole; `\r` returns to the start of the screen row.
+        c.feed(b"0123456789ab\rXY\n");
+        // zsh's PROMPT_SP after a line without a newline: `%`, fill, return, blank.
+        c.feed(b"foo%       \r \r");
+        assert_eq!(c.finish(), "01234567XYab\nfoo%\n");
+        // ... and after a complete line: nothing at all.
+        c.feed(b"hi\n%       \r \r");
+        assert_eq!(c.finish(), "hi\n");
+    }
+
+    #[test]
+    fn explicit_command_lines_and_duplicate_marks() {
+        let mut r = Recorder::new(0);
+        let ev = r.feed(b"\x1b]133;C;cmdline=a; b\x07\x1b]133;C;cmdline=a; b\x07x\n\x1b]133;D;0\x07\x1b]133;D;0\x07");
+        assert_eq!(
+            ev,
+            vec![
+                CaptureEvent::Start {
+                    id: 0,
+                    command: "a; b".into(),
+                    cwd: None
+                },
+                CaptureEvent::Output {
+                    id: 0,
+                    text: "x\n".into()
+                },
+                CaptureEvent::End {
+                    id: 0,
+                    exit_code: Some(0)
+                },
+            ]
+        );
     }
 
     #[test]
