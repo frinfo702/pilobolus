@@ -56,7 +56,8 @@ pub trait Host: Send + Sync + 'static {
 pub struct Limits {
     /// Linear memory, per instance (a plugin gets one memory).
     pub memory_bytes: usize,
-    /// Wall-clock time a call may take, waiting on the host included.
+    /// Wall-clock time a call may take, waiting on the host and starting a fresh instance
+    /// included.
     pub time: Duration,
 }
 
@@ -293,17 +294,22 @@ impl Inner {
         let mut slot = self.live.lock().await;
         // Out of the slot for the call: if the call fails, times out or panics, the instance
         // is gone and the next call starts a fresh one.
-        let mut live = match slot.take() {
-            Some(live) => live,
-            None => self.timed(self.instantiate()).await?,
-        };
-        live.store.data_mut().messages = 0;
-        let Live { store, bindings } = &mut live;
+        let live = slot.take();
         let command = command.to_owned();
-        let result = self
-            .timed(store.run_concurrent(async |acc| bindings.call_run(acc, command, ctx).await))
-            .await?
-            .map_err(|e| describe(&e))?;
+        let (live, result) = self
+            .timed(async {
+                let mut live = match live {
+                    Some(live) => live,
+                    None => self.instantiate().await?,
+                };
+                live.store.data_mut().messages = 0;
+                let Live { store, bindings } = &mut live;
+                let result = store
+                    .run_concurrent(async |acc| bindings.call_run(acc, command, ctx).await)
+                    .await??;
+                Ok((live, result))
+            })
+            .await?;
         // ponytail: work the guest keeps doing after returning is charged to its next call.
         *slot = Some(live);
         result
@@ -315,7 +321,8 @@ fn describe(e: &wasmtime::Error) -> String {
     if let Some(trap) = e.downcast_ref::<wasmtime::Trap>() {
         return format!("crashed: {trap}");
     }
-    let text = format!("{e:#}");
+    // The outer layers are wasm backtraces; the cause says what went wrong.
+    let text = e.root_cause().to_string();
     text.lines().next().unwrap_or("failed").to_owned()
 }
 

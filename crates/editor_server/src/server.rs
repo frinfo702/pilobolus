@@ -210,6 +210,8 @@ pub struct WorkspaceServer {
     indicators: Vec<StatusIndicator>,
     /// `<plugin>.<command>` names plugins registered.
     plugin_commands: FxHashSet<String>,
+    /// Why a configured plugin's commands are not there yet, or at all.
+    plugins_unavailable: FxHashMap<String, String>,
 }
 
 impl Default for WorkspaceServer {
@@ -243,6 +245,7 @@ impl WorkspaceServer {
             workspace_root: None,
             indicators: Vec::new(),
             plugin_commands: FxHashSet::default(),
+            plugins_unavailable: FxHashMap::default(),
         }
     }
 
@@ -1448,9 +1451,19 @@ impl WorkspaceServer {
         };
         match load_config_with_cache(&paths) {
             Ok((next_cfg, _)) => {
+                // Plugins load once, at start.
+                let plugins_changed = next_cfg.plugins != self.config.plugins
+                    || next_cfg.plugin_workers != self.config.plugin_workers;
                 self.apply_config(next_cfg);
                 if let Some(view) = self.views.get_mut(&view_id) {
-                    view.status_message = Some("config reloaded".to_owned());
+                    view.status_message = Some(
+                        if plugins_changed {
+                            "config reloaded; plugin changes apply after a restart"
+                        } else {
+                            "config reloaded"
+                        }
+                        .to_owned(),
+                    );
                 }
                 let mut outcome = self.reply_view_diff(view_id);
                 outcome
@@ -2312,6 +2325,22 @@ mod tests {
             panic!("expected a view update");
         };
         assert_eq!(diff.status_message.as_deref(), Some("p: boom"));
+
+        server.set_plugin_unavailable("q", Some("is still loading".to_owned()));
+        type_keys(&mut server, vid, ":q.up");
+        let out = server.handle_client_message(ClientMessage::Input {
+            view_id: vid,
+            seq: 150,
+            event: InputEvent::Key(enter),
+        });
+        assert!(out.jobs.is_empty());
+        let [ServerMessage::ViewUpdate(diff)] = &out.direct_replies[..] else {
+            panic!("expected a view update, got {:?}", out.direct_replies);
+        };
+        assert_eq!(
+            diff.status_message.as_deref(),
+            Some("plugin q is still loading")
+        );
 
         type_keys(&mut server, vid, ":p.nope");
         let out = server.handle_client_message(ClientMessage::Input {

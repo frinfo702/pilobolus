@@ -34,11 +34,14 @@ pb.setup({
 
 A plugin gets only the permissions that both its `plugin.toml` asks for and `allow` lists. If
 the component imports an interface it was not granted, it is not loaded, and the reason is
-recorded in the message history. Plugins load when the server starts.
+recorded in the message history. Plugins load in the background when the server starts:
+until one has loaded, or if it failed to, its commands say why they are not there. Changes to
+`plugins` take effect on the next start, not on `:reload`.
 
 ## Limits
 
 Each call may take 5 s, time spent in host calls and sleeping included, and a plugin may use
-64 MiB of memory. A call that fails, traps or runs past the limit is stopped, and the plugin
+one linear memory of up to 64 MiB (a composition of several modules with their own memories
+is refused). A call that fails, traps or runs past the limit is stopped, and the plugin
 starts fresh on its next call. A call's messages are cut at 4 KiB, and only its first 100 are
 kept. WASI filesystem and sockets are never linked.

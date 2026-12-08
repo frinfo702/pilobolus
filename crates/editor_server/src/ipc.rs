@@ -86,7 +86,8 @@ fn deliver_event(peers: &Mutex<PeerRegistry>, event: Event) {
 /// The loaded WebAssembly plugins and the runtime they run on.
 pub(crate) struct Plugins {
     runtime: editor_plugin::Runtime,
-    by_name: FxHashMap<String, editor_plugin::Plugin>,
+    /// Filled in as plugins finish loading.
+    by_name: Mutex<FxHashMap<String, editor_plugin::Plugin>>,
 }
 
 /// The editor as plugins see it: each host call takes the server lock just long enough to read
@@ -144,6 +145,58 @@ impl editor_plugin::Host for PluginBridge {
     }
 }
 
+/// Loads one plugin and registers its commands, or records why it is not there.
+// ponytail: every start compiles each component again; Wasmtime's compilation cache if that
+// gets slow.
+fn load_plugin(
+    server: &Mutex<WorkspaceServer>,
+    services: &Services,
+    dir: &Path,
+    name: &str,
+    allow: &[editor_plugin::Permission],
+) {
+    let Some(plugins) = services.plugins.get() else {
+        return;
+    };
+    // Not under the server lock: loading runs the plugin, which may post a message.
+    let loaded = plugins.runtime.load(&dir.join(name), allow);
+    let Ok(mut srv) = server.lock() else { return };
+    let plugin = match loaded {
+        Ok(p) => p,
+        Err(e) => {
+            let reason = format!("{e:#}");
+            services.messages.post(
+                MessageLevel::Warning,
+                &format!("plugin:{name}"),
+                &format!("not loaded: {reason}"),
+                true,
+            );
+            srv.set_plugin_unavailable(name, Some(format!("was not loaded: {reason}")));
+            return;
+        }
+    };
+    // Runnable before its commands are registered, so no call finds it missing.
+    if let Ok(mut by_name) = plugins.by_name.lock() {
+        by_name.insert(name.to_owned(), plugin.clone());
+    }
+    for command in plugin.commands() {
+        if let Err(e) = srv.register_plugin_command(name, command) {
+            log::warn!("plugin {name}: {e}");
+        }
+    }
+    srv.set_plugin_unavailable(name, None);
+    log::info!(
+        "plugin {name} loaded: commands [{}], granted [{}]",
+        plugin.commands().join(", "),
+        plugin
+            .granted()
+            .iter()
+            .map(|p| p.name())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+}
+
 /// Runs a plugin command on the plugin runtime and shows its result in the view that ran it.
 fn run_plugin_command(
     services: &Services,
@@ -159,7 +212,7 @@ fn run_plugin_command(
     let Some((runtime, loaded)) = services
         .plugins
         .get()
-        .and_then(|p| Some((&p.runtime, p.by_name.get(&plugin)?.clone())))
+        .and_then(|p| Some((&p.runtime, p.by_name.lock().ok()?.get(&plugin)?.clone())))
     else {
         finish(&plugin, Err("the plugin is not running".to_owned()));
         return;
@@ -870,10 +923,10 @@ impl UnixSocketServer {
         self.services.sync_lsp(&mut srv);
     }
 
-    /// Loads the plugins `init.lua` enables from `plugins/<name>/` next to it and registers
-    /// their commands. A plugin that fails to load is logged and skipped. Runs before the
-    /// first client is accepted, so the commands are there from the start; `:reload` does not
-    /// come back here.
+    /// Loads the plugins `init.lua` enables from `plugins/<name>/` next to it, on a thread of
+    /// its own, and registers their commands as each one loads. Until then, and for one that
+    /// fails, running its commands says why they are not there. `:reload` does not come back
+    /// here.
     // ponytail: only the config directory is searched. Workspace-local `.pilobolus/plugins/`
     // waits for workspace trust (P2): loading code from a cloned repository needs consent.
     fn start_plugins(&self, syntax_tx: &mpsc::Sender<SyntaxJob>) {
@@ -914,42 +967,28 @@ impl UnixSocketServer {
                     return;
                 }
             };
-        let mut by_name = FxHashMap::default();
-        for (name, allow) in wanted {
-            // Not under the server lock: loading runs the plugin, which may post a message.
-            let plugin = match runtime.load(&dir.join(&name), &allow) {
-                Ok(p) => p,
-                Err(e) => {
-                    self.services.messages.post(
-                        MessageLevel::Warning,
-                        &format!("plugin:{name}"),
-                        &format!("not loaded: {e:#}"),
-                        true,
-                    );
-                    continue;
-                }
-            };
-            let Ok(mut srv) = self.server.lock() else {
-                return;
-            };
-            for command in plugin.commands() {
-                if let Err(e) = srv.register_plugin_command(&name, command) {
-                    log::warn!("plugin {name}: {e}");
-                }
+        if let Ok(mut srv) = self.server.lock() {
+            for (name, _) in &wanted {
+                srv.set_plugin_unavailable(name, Some("is still loading".to_owned()));
             }
-            log::info!(
-                "plugin {name} loaded: commands [{}], granted [{}]",
-                plugin.commands().join(", "),
-                plugin
-                    .granted()
-                    .iter()
-                    .map(|p| p.name())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            by_name.insert(name, plugin);
         }
-        let _ = self.services.plugins.set(Plugins { runtime, by_name });
+        let _ = self.services.plugins.set(Plugins {
+            runtime,
+            by_name: Mutex::new(FxHashMap::default()),
+        });
+        let server = Arc::clone(&self.server);
+        let services = Arc::clone(&self.services);
+        // Off the accept loop: compiling and starting plugins must not delay the first client.
+        let spawned = thread::Builder::new()
+            .name("plugin-load".into())
+            .spawn(move || {
+                for (name, allow) in wanted {
+                    load_plugin(&server, &services, &dir, &name, &allow);
+                }
+            });
+        if let Err(e) = spawned {
+            log::warn!("plugins not loaded: cannot start the loading thread: {e}");
+        }
     }
 
     /// Keeps the statusline indicators (index progress, language servers) current: every

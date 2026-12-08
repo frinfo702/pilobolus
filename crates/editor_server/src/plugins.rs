@@ -35,7 +35,16 @@ impl WorkspaceServer {
         Ok(())
     }
 
-    /// Queues `:<plugin>.<command>` as a [`Job::Plugin`], or says the command is unknown.
+    /// Records why `plugin`'s commands are not available (still loading, failed), or, with
+    /// `None`, that they are.
+    pub fn set_plugin_unavailable(&mut self, plugin: &str, reason: Option<String>) {
+        match reason {
+            Some(reason) => self.plugins_unavailable.insert(plugin.to_owned(), reason),
+            None => self.plugins_unavailable.remove(plugin),
+        };
+    }
+
+    /// Queues `:<plugin>.<command>` as a [`Job::Plugin`], or says why it cannot run.
     pub(super) fn queue_plugin_call(
         &mut self,
         view_id: ViewId,
@@ -46,7 +55,15 @@ impl WorkspaceServer {
             .split_once('.')
             .filter(|_| self.plugin_commands.contains(name))
         else {
-            return HandleOutcome::error(Some(view_id), format!("unknown command: {name}"));
+            let Some(status) = name.split_once('.').and_then(|(p, _)| {
+                Some(format!("plugin {p} {}", self.plugins_unavailable.get(p)?))
+            }) else {
+                return HandleOutcome::error(Some(view_id), format!("unknown command: {name}"));
+            };
+            if let Some(view) = self.views.get_mut(&view_id) {
+                view.status_message = Some(status);
+            }
+            return self.reply_view_diff(view_id);
         };
         let Some(view) = self.views.get(&view_id) else {
             return HandleOutcome::error(Some(view_id), format!("unknown view {view_id}"));

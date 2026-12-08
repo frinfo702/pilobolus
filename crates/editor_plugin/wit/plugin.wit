@@ -53,7 +53,8 @@ interface types {
     }
 }
 
-/// Reading buffers, with the `buffer.read` permission.
+/// Reading buffers, with the `buffer.read` permission: any open buffer, not only the one a
+/// command ran on.
 interface buffer-read {
     use types.{buffer-id, buffer-info};
 
@@ -64,7 +65,7 @@ interface buffer-read {
     lines: async func(buffer: buffer-id, start: u32, end: u32) -> result<list<string>, string>;
 }
 
-/// Editing buffers, with the `buffer.edit` permission.
+/// Editing buffers, with the `buffer.edit` permission: any open buffer that is not read-only.
 interface buffer-edit {
     use types.{buffer-id, text-edit, edit-error};
 

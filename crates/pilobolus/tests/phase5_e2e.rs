@@ -72,7 +72,21 @@ fn test_e2e_unix_socket_plugin_command_edits_and_ext_undo_reverts() {
         vt.grid().plain_lines()[0].contains("hello")
     });
 
-    c.on_stdin(b":example.upper\r").unwrap();
+    // Plugins load in the background; until then the command says it is still loading.
+    for attempt in 0.. {
+        assert!(attempt < 100, "the plugin never loaded");
+        c.on_stdin(b":example.upper\r").unwrap();
+        // Read at least the prompt's echo, so the last attempt's status does not count.
+        c.recv_until_rendered(&mut vt).unwrap();
+        render_until(&mut c, &mut vt, "the command's answer", |vt| {
+            let lines = vt.grid().plain_lines();
+            lines[0].contains("HELLO") || lines[5].contains("plugin example")
+        });
+        if vt.grid().plain_lines()[0].contains("HELLO") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     render_until(&mut c, &mut vt, "the plugin's edit", |vt| {
         let lines = vt.grid().plain_lines();
         lines[0].contains("HELLO") && lines[1].contains("WORLD")
