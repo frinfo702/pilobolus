@@ -11,6 +11,7 @@ use editor_protocol::{ClientConfigSpec, LayoutOptions, ThemeWireSpec, WireCellSt
 use mlua::{HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Value, VmState};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
@@ -726,22 +727,30 @@ pub fn parse_color(raw: &str) -> Result<WireColor> {
     Ok(WireColor::Ansi(ansi))
 }
 
-/// Evaluates `init.lua` source inside a sandboxed Lua 5.4 VM and validates the resulting schema.
-pub fn eval_lua_config(source: &str) -> Result<EditorConfig> {
+/// Builds a sandboxed Lua 5.4 VM: only the `table`, `string`, `math` and `utf8` libraries, no
+/// file loaders or `print`, at most `memory_limit` bytes, and an instruction hook that fails
+/// once more than `instruction_limit` instructions have run.
+///
+/// The returned counter holds the instructions run so far; store 0 in it to start a new budget.
+pub(crate) fn sandboxed_lua(
+    memory_limit: usize,
+    instruction_limit: u64,
+) -> Result<(Lua, Arc<AtomicU64>)> {
     let stdlib = StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8;
     let lua = Lua::new_with(stdlib, LuaOptions::default())
         .map_err(|e| anyhow::anyhow!("failed to initialize sandboxed Lua VM: {e}"))?;
-    lua.set_memory_limit(LUA_MEMORY_LIMIT_BYTES)
+    lua.set_memory_limit(memory_limit)
         .map_err(|e| anyhow::anyhow!("failed to set Lua memory limit: {e}"))?;
 
-    let steps = AtomicU64::new(0);
+    let steps = Arc::new(AtomicU64::new(0));
+    let hook_steps = Arc::clone(&steps);
     lua.set_hook(
         HookTriggers::new().every_nth_instruction(10_000),
         move |_lua, _debug| {
-            let total = steps.fetch_add(10_000, Ordering::Relaxed) + 10_000;
-            if total > LUA_INSTRUCTION_LIMIT {
+            let total = hook_steps.fetch_add(10_000, Ordering::Relaxed) + 10_000;
+            if total > instruction_limit {
                 Err(mlua::Error::RuntimeError(format!(
-                    "lua config exceeded instruction limit ({LUA_INSTRUCTION_LIMIT})"
+                    "exceeded the instruction limit ({instruction_limit})"
                 )))
             } else {
                 Ok(VmState::Continue)
@@ -757,6 +766,12 @@ pub fn eval_lua_config(source: &str) -> Result<EditorConfig> {
             .set(name, Value::Nil)
             .map_err(|e| anyhow::anyhow!("failed to remove {name} from Lua globals: {e}"))?;
     }
+    Ok((lua, steps))
+}
+
+/// Evaluates `init.lua` source inside a sandboxed Lua 5.4 VM and validates the resulting schema.
+pub fn eval_lua_config(source: &str) -> Result<EditorConfig> {
+    let (lua, _) = sandboxed_lua(LUA_MEMORY_LIMIT_BYTES, LUA_INSTRUCTION_LIMIT)?;
 
     // Expose `pb = { config = {}, setup = function(opts) pb.config = opts end }`
     let pb = lua
