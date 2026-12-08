@@ -213,6 +213,8 @@ pub trait SymbolStore: Send {
     fn generation(&self) -> Result<u64>;
     fn file_states(&self) -> Result<Vec<FileState>>;
     fn names(&self, after_id: u32) -> Result<Vec<(u32, String)>>;
+    /// Every name, in no particular order, without collecting them.
+    fn for_each_name(&self, f: &mut dyn FnMut(u32, &str)) -> Result<()>;
     fn commit(&mut self, batch: &WriteBatch) -> Result<CommitOutcome>;
     fn write_edges(&mut self, edges: &[Edge], replace_from: &[(EdgeKind, Site)]) -> Result<()>;
     fn clear(&mut self) -> Result<()>;
@@ -587,6 +589,15 @@ impl SymbolStore for SqliteStore {
             Ok((r.get::<_, i64>(0)? as u32, r.get(1)?))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn for_each_name(&self, f: &mut dyn FnMut(u32, &str)) -> Result<()> {
+        let mut stmt = self.conn.prepare("SELECT id, name FROM names")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            f(r.get::<_, i64>(0)? as u32, r.get_ref(1)?.as_str()?);
+        }
+        Ok(())
     }
 
     fn commit(&mut self, batch: &WriteBatch) -> Result<CommitOutcome> {

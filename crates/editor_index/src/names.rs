@@ -103,6 +103,46 @@ pub struct NameTable {
     max_id: u32,
 }
 
+/// Builds a [`NameTable`] from names streamed in any order, straight into its arena: loading
+/// millions of names this way holds no per-name allocation.
+#[derive(Default)]
+pub struct NameTableBuilder {
+    base: Base,
+    max_id: u32,
+}
+
+impl NameTableBuilder {
+    pub fn push(&mut self, id: u32, name: &str) {
+        let bytes = name.as_bytes();
+        self.max_id = self.max_id.max(id);
+        self.base.entries.push(Entry {
+            off: self.base.arena.len() as u32,
+            id,
+            len: bytes.len().min(usize::from(u16::MAX)) as u16,
+        });
+        self.base.arena.extend_from_slice(bytes);
+    }
+
+    pub fn finish(mut self) -> NameTable {
+        let Base {
+            arena,
+            entries,
+            masks,
+            ..
+        } = &mut self.base;
+        let name = |e: &Entry| &arena[e.off as usize..e.off as usize + usize::from(e.len)];
+        entries.par_sort_unstable_by(|a, b| cmp_entry(name(a), name(b)));
+        *masks = entries.iter().map(|e| mask_of(name(e))).collect();
+        arena.shrink_to_fit();
+        self.base.index();
+        NameTable {
+            base: Arc::new(self.base),
+            max_id: self.max_id,
+            ..NameTable::default()
+        }
+    }
+}
+
 /// One name a search found, with its score (higher is better).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NameHit {
@@ -189,26 +229,11 @@ pub fn fuzzy_score(name: &[u8], query_lower: &[u8]) -> Option<i64> {
 impl NameTable {
     /// Builds a table from `(id, name)` pairs in any order.
     pub fn from_pairs(pairs: impl IntoIterator<Item = (u32, String)>) -> Self {
-        let mut table = Self::default();
-        let mut items: Vec<(u32, String)> = pairs.into_iter().collect();
-        items.par_sort_unstable_by(|a, b| cmp_entry(a.1.as_bytes(), b.1.as_bytes()));
-        let mut base = Base::default();
-        base.entries.reserve(items.len());
-        base.masks.reserve(items.len());
-        for (id, name) in items {
-            table.max_id = table.max_id.max(id);
-            let bytes = name.as_bytes();
-            base.entries.push(Entry {
-                off: base.arena.len() as u32,
-                id,
-                len: bytes.len().min(usize::from(u16::MAX)) as u16,
-            });
-            base.masks.push(mask_of(bytes));
-            base.arena.extend_from_slice(bytes);
+        let mut b = NameTableBuilder::default();
+        for (id, name) in pairs {
+            b.push(id, &name);
         }
-        base.index();
-        table.base = Arc::new(base);
-        table
+        b.finish()
     }
 
     pub fn len(&self) -> usize {

@@ -593,8 +593,10 @@ impl Writer {
             self.store.clear()?;
         }
         let t = Instant::now();
-        let names = self.store.names(0)?;
-        let table = NameTable::from_pairs(names);
+        let mut builder = crate::names::NameTableBuilder::default();
+        self.store
+            .for_each_name(&mut |id, name| builder.push(id, name))?;
+        let table = builder.finish();
         self.next_name_id = table.max_id() + 1;
         *self
             .shared
