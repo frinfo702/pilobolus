@@ -484,7 +484,7 @@ impl Services {
         }
     }
 
-    /// Uses `lsp` for live answers, and as the target of [`Self::sync_lsp`].
+    /// Uses `lsp` for live answers, and as the target of [`Self::sync_documents`].
     pub fn set_lsp(&self, lsp: Arc<editor_lsp::LspManager>) {
         self.set_live(Arc::new(LspLive(Arc::clone(&lsp))));
         *self
@@ -500,14 +500,18 @@ impl Services {
             .clone()
     }
 
-    /// Hands the server's document changes to the language servers. Call it under the server
-    /// lock after each change: it only sends on channels.
-    pub fn sync_lsp(&self, server: &mut crate::WorkspaceServer) {
+    /// Hands the server's document changes to the language servers and the plugins that asked
+    /// for buffer events. Call it under the server lock after each change: it only sends on
+    /// channels.
+    pub fn sync_documents(&self, server: &mut crate::WorkspaceServer) {
         let events = server.take_lsp_sync();
         if !events.is_empty()
             && let Some(lsp) = self.lsp()
         {
             lsp.sync(events);
+        }
+        if let Some(plugins) = self.plugins.get() {
+            plugins.dispatch(&server.take_plugin_events());
         }
     }
 

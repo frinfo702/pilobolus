@@ -448,7 +448,9 @@ impl Document {
         self.default_registers = regs;
     }
 
-    fn set_selections_for(&self, ctx: &mut ViewContext, set: SelectionSet) {
+    /// Replaces the view's selections, fixed up for its mode (aligned to graphemes, at least
+    /// one wide outside Insert, sorted and merged).
+    pub fn set_selections_for(&self, ctx: &mut ViewContext, set: SelectionSet) {
         let checked = set.ensure_invariants(self.buffer.as_rope(), ctx.mode);
         let (anchored, primary) = checked.into_anchored(self.buffer.snapshot());
         ctx.anchored_selections = anchored;

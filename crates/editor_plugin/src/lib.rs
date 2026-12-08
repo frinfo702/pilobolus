@@ -1,8 +1,9 @@
 //! WebAssembly plugins: WASI 0.3 components run by Wasmtime against the host API in
 //! `wit/plugin.wit`.
 //!
-//! The embedder implements [`Host`] (reading and editing buffers, recording messages) and owns
-//! a [`Runtime`], a Tokio runtime of its own that the editor's threads hand calls to. Each
+//! The embedder implements [`Host`] (reading and editing buffers, queries, language servers,
+//! messages) and owns a [`Runtime`], a Tokio runtime of its own that the editor's threads hand
+//! commands and buffer events to. Each
 //! [`Plugin`] gets only the interfaces it was granted, its own memory cap, and a time budget
 //! per call; a plugin that traps or overruns is torn down and instantiated again on its next
 //! call.
@@ -24,15 +25,20 @@ mod bindings {
         path: "wit",
         world: "plugin",
         // The engine runs async, so even the synchronous export is called with `call_async`.
-        exports: { "commands": async | exact },
+        exports: { "register": async | exact },
+        // For the server to compare positions and events, and tests to compare results.
+        additional_derives: [PartialEq, Eq],
     });
 }
 
-pub use bindings::pilobolus::plugin::types::{BufferInfo, CommandContext, EditError, TextEdit};
+pub use bindings::pilobolus::plugin::types::{
+    BufferChanged, BufferEvent, BufferFocused, BufferInfo, Change, CommandContext, EditError,
+    EventKind, Position, Range, Registration, Selection, TextEdit,
+};
 pub use bindings::pilobolus::plugin::ui::Level;
 
 use bindings::Plugin as PluginWorld;
-use bindings::pilobolus::plugin::{buffer_edit, buffer_read, types, ui};
+use bindings::pilobolus::plugin::{buffer_edit, buffer_read, lsp, query, types, ui};
 
 /// How often a running plugin yields its worker to other plugins' calls.
 const EPOCH_TICK: Duration = Duration::from_millis(10);
@@ -42,12 +48,23 @@ const MAX_MESSAGE_BYTES: usize = 4096;
 /// Messages one call can post; later ones are dropped.
 const MAX_MESSAGES_PER_CALL: u32 = 100;
 
-/// What the editor gives plugins. Every method runs on a plugin worker thread and should
-/// return quickly: take a lock, copy or change what is asked, release it.
+/// What the editor gives plugins. The buffer methods run on a plugin worker and should return
+/// quickly: take a lock, copy or change what is asked, release it. `query` and `lsp` may wait
+/// (on the index, on a language server); they run on a blocking thread.
 pub trait Host: Send + Sync + 'static {
     fn info(&self, buffer: u64) -> Result<BufferInfo, String>;
     fn lines(&self, buffer: u64, start: u32, end: u32) -> Result<Vec<String>, String>;
     fn apply(&self, buffer: u64, version: u64, edits: Vec<TextEdit>) -> Result<u64, EditError>;
+    fn select(
+        &self,
+        view: u64,
+        version: u64,
+        selections: Vec<Selection>,
+        primary: u32,
+    ) -> Result<(), EditError>;
+    /// A query as JSON in, its reply as JSON out.
+    fn query(&self, request: &str) -> Result<String, String>;
+    fn lsp(&self, path: &str, method: &str, params: &str) -> Result<String, String>;
     fn message(&self, plugin: &str, level: Level, text: &str);
 }
 
@@ -128,9 +145,10 @@ impl Runtime {
     /// Loads the plugin in `dir` (its `plugin.toml` and component), granting it the
     /// permissions it declares that `allowed` holds.
     ///
-    /// Fails if the component imports anything it was not granted (an ungranted buffer
+    /// Fails if the component imports anything it was not granted (an ungranted host
     /// interface, WASI filesystem or sockets, another host API version), if it does not
-    /// instantiate, or if it lists an invalid command name.
+    /// instantiate, if it lists an invalid command name, or if it asks for buffer events
+    /// without `buffer.read`.
     pub fn load(&self, dir: &Path, allowed: &[Permission]) -> Result<Plugin> {
         let manifest = Manifest::load(dir)?;
         let granted: Vec<Permission> = manifest
@@ -156,6 +174,12 @@ impl Runtime {
         if granted.contains(&Permission::BufferEdit) {
             buffer_edit::add_to_linker::<_, HasSelf<State>>(&mut linker, |s| s).map_err(wt)?;
         }
+        if granted.contains(&Permission::Query) {
+            query::add_to_linker::<_, HasSelf<State>>(&mut linker, |s| s).map_err(wt)?;
+        }
+        if granted.contains(&Permission::Lsp) {
+            lsp::add_to_linker::<_, HasSelf<State>>(&mut linker, |s| s).map_err(wt)?;
+        }
 
         let inner = Arc::new(Inner {
             name: manifest.name.clone(),
@@ -166,14 +190,18 @@ impl Runtime {
             limits: self.limits,
             live: tokio::sync::Mutex::new(None),
         });
-        let commands = self.block_on(inner.commands())?;
+        let Registration { commands, events } = self.block_on(inner.register())?;
         if let Some(bad) = commands.iter().find(|c| !is_valid_name(c)) {
             bail!("command name {bad:?} must match [a-z0-9_-]+");
+        }
+        if !events.is_empty() && !granted.contains(&Permission::BufferRead) {
+            bail!("asks for buffer events, which need buffer.read: declare and allow it");
         }
         Ok(Plugin {
             inner,
             granted,
             commands,
+            events,
         })
     }
 
@@ -199,6 +227,7 @@ pub struct Plugin {
     inner: Arc<Inner>,
     granted: Vec<Permission>,
     commands: Vec<String>,
+    events: Vec<EventKind>,
 }
 
 impl Plugin {
@@ -216,10 +245,70 @@ impl Plugin {
         &self.commands
     }
 
+    /// The buffer events it asked for.
+    pub fn events(&self) -> &[EventKind] {
+        &self.events
+    }
+
     /// Runs `command`. A trap, an exhausted time budget or an out-of-memory error comes back
     /// as `Err` and drops the instance; the next call starts a fresh one.
     pub async fn run(&self, command: &str, ctx: CommandContext) -> Result<Option<String>, String> {
-        self.inner.run(command, ctx).await
+        self.inner.call(Call::Run(command.to_owned(), ctx)).await
+    }
+
+    /// Hands it a buffer event, as a call like [`Plugin::run`] is.
+    pub async fn on_event(&self, event: BufferEvent) -> Result<(), String> {
+        self.inner.call(Call::Event(event)).await.map(|_| ())
+    }
+}
+
+/// Buffer events queued per plugin; past this many waiting, new ones are dropped.
+const EVENT_QUEUE: usize = 1024;
+
+/// Where a plugin's buffer events go: queued, and handed to it in order, one call at a time.
+/// Cheap to clone; the plugin stops getting events when the last clone is dropped.
+#[derive(Clone)]
+pub struct EventQueue {
+    kinds: Vec<EventKind>,
+    tx: tokio::sync::mpsc::Sender<BufferEvent>,
+}
+
+impl EventQueue {
+    /// Queues `event` if the plugin asked for its kind. False if the plugin is so far
+    /// behind that the event was dropped.
+    pub fn send(&self, event: &BufferEvent) -> bool {
+        let kind = match event {
+            BufferEvent::Opened(_) => EventKind::Opened,
+            BufferEvent::Closed(_) => EventKind::Closed,
+            BufferEvent::Changed(_) => EventKind::Changed,
+            BufferEvent::Saved(_) => EventKind::Saved,
+            BufferEvent::Focused(_) => EventKind::Focused,
+        };
+        !self.kinds.contains(&kind) || self.tx.try_send(event.clone()).is_ok()
+    }
+}
+
+impl Runtime {
+    /// Starts handing `plugin` the events it asked for, or `None` if it asked for none. An
+    /// event it fails on is recorded under `plugin:<name>`.
+    pub fn event_queue(&self, plugin: &Plugin) -> Option<EventQueue> {
+        if plugin.events.is_empty() {
+            return None;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(EVENT_QUEUE);
+        let host = Arc::clone(&self.host);
+        let target = plugin.clone();
+        self.spawn(async move {
+            while let Some(event) = rx.recv().await {
+                if let Err(e) = target.on_event(event).await {
+                    host.message(target.name(), Level::Error, &format!("on-event: {e}"));
+                }
+            }
+        });
+        Some(EventQueue {
+            kinds: plugin.events.clone(),
+            tx,
+        })
     }
 }
 
@@ -276,26 +365,25 @@ impl Inner {
         }
     }
 
-    async fn commands(&self) -> Result<Vec<String>> {
+    async fn register(&self) -> Result<Registration> {
         let mut slot = self.live.lock().await;
-        let (live, commands) = self
+        let (live, registration) = self
             .timed(async {
                 let mut live = self.instantiate().await?;
-                let commands = live.bindings.call_commands(&mut live.store).await?;
-                Ok((live, commands))
+                let registration = live.bindings.call_register(&mut live.store).await?;
+                Ok((live, registration))
             })
             .await
             .map_err(|e| anyhow!(e))?;
         *slot = Some(live);
-        Ok(commands)
+        Ok(registration)
     }
 
-    async fn run(&self, command: &str, ctx: CommandContext) -> Result<Option<String>, String> {
+    async fn call(&self, call: Call) -> Result<Option<String>, String> {
         let mut slot = self.live.lock().await;
         // Out of the slot for the call: if the call fails, times out or panics, the instance
         // is gone and the next call starts a fresh one.
         let live = slot.take();
-        let command = command.to_owned();
         let (live, result) = self
             .timed(async {
                 let mut live = match live {
@@ -305,7 +393,13 @@ impl Inner {
                 live.store.data_mut().messages = 0;
                 let Live { store, bindings } = &mut live;
                 let result = store
-                    .run_concurrent(async |acc| bindings.call_run(acc, command, ctx).await)
+                    .run_concurrent(async |acc| match call {
+                        Call::Run(command, ctx) => bindings.call_run(acc, command, ctx).await,
+                        Call::Event(event) => bindings
+                            .call_on_event(acc, event)
+                            .await
+                            .map(|r| r.map(|()| None)),
+                    })
                     .await??;
                 Ok((live, result))
             })
@@ -316,6 +410,12 @@ impl Inner {
         *slot = Some(live);
         result
     }
+}
+
+/// What a call asks the guest to do.
+enum Call {
+    Run(String, CommandContext),
+    Event(BufferEvent),
 }
 
 /// One line for the status line, from a trap or a host error.
@@ -341,6 +441,8 @@ fn check_imports(
         let needs = match interface {
             "pilobolus:plugin/buffer-read" => Some(Permission::BufferRead),
             "pilobolus:plugin/buffer-edit" => Some(Permission::BufferEdit),
+            "pilobolus:plugin/query" => Some(Permission::Query),
+            "pilobolus:plugin/lsp" => Some(Permission::Lsp),
             "pilobolus:plugin/types" | "pilobolus:plugin/ui" => None,
             i if i.starts_with("wasi:cli/")
                 || i.starts_with("wasi:clocks/")
@@ -442,6 +544,47 @@ impl buffer_edit::HostWithStore<State> for HasSelf<State> {
         edits: Vec<TextEdit>,
     ) -> Result<u64, EditError> {
         host_of(acc).apply(buffer, version, edits)
+    }
+
+    async fn select(
+        acc: &Accessor<State, Self>,
+        view: u64,
+        version: u64,
+        selections: Vec<Selection>,
+        primary: u32,
+    ) -> Result<(), EditError> {
+        host_of(acc).select(view, version, selections, primary)
+    }
+}
+
+/// Runs `f` on a blocking thread: queries and language servers may take a while.
+async fn blocking<T: Send + 'static>(
+    host: Arc<dyn Host>,
+    f: impl FnOnce(&dyn Host) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(move || f(&*host))
+        .await
+        .unwrap_or_else(|e| Err(format!("the host failed: {e}")))
+}
+
+impl query::Host for State {}
+
+impl query::HostWithStore<State> for HasSelf<State> {
+    async fn run(acc: &Accessor<State, Self>, request: String) -> Result<String, String> {
+        blocking(host_of(acc), move |h| h.query(&request)).await
+    }
+}
+
+impl lsp::Host for State {}
+
+impl lsp::HostWithStore<State> for HasSelf<State> {
+    async fn request(
+        acc: &Accessor<State, Self>,
+        path: String,
+        method: String,
+        params: String,
+    ) -> Result<String, String> {
+        blocking(host_of(acc), move |h| h.lsp(&path, &method, &params)).await
     }
 }
 

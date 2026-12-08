@@ -109,7 +109,7 @@ pub const LUACATS_DEFINITIONS: &str = r##"---@meta pilobolus
 ---@field attribute? PilobolusStyle
 ---@field punctuation? PilobolusStyle
 
----@alias PilobolusPermission "buffer.read" | "buffer.edit"
+---@alias PilobolusPermission "buffer.read" | "buffer.edit" | "query" | "lsp"
 
 ---@class PilobolusPluginConfig
 ---@field enabled? boolean Load it (default `true`)

@@ -212,6 +212,7 @@ pub struct WorkspaceServer {
     plugin_commands: FxHashSet<String>,
     /// Why a configured plugin's commands are not there yet, or at all.
     plugins_unavailable: FxHashMap<String, String>,
+    plugin_events: plugins::PluginEvents,
     /// The plugin settings plugins were loaded with, which `:reload` does not change.
     plugins_at_start: (
         std::collections::BTreeMap<String, crate::config::PluginConfig>,
@@ -252,6 +253,7 @@ impl WorkspaceServer {
             indicators: Vec::new(),
             plugin_commands: FxHashSet::default(),
             plugins_unavailable: FxHashMap::default(),
+            plugin_events: plugins::PluginEvents::default(),
             plugins_at_start,
         }
     }
@@ -301,8 +303,13 @@ impl WorkspaceServer {
             }
             let rope = managed.doc.rope();
             let offset = |line: u32, col: u32| -> Result<usize> {
-                plugins::offset_of(rope, line, col).ok_or_else(|| {
-                    anyhow!("{}:{}:{} is outside the file", file.path, line + 1, col + 1)
+                plugins::offset_of(rope, editor_plugin::Position { line, col }).ok_or_else(|| {
+                    anyhow!(
+                        "{}:{}:{} is outside the file or inside a character",
+                        file.path,
+                        line + 1,
+                        col + 1
+                    )
                 })
             };
             let ranges = file
@@ -682,6 +689,7 @@ impl WorkspaceServer {
         managed.disk_generation += 1;
         managed.disk_synced = true;
         self.lsp.note_saved(doc_id);
+        self.plugin_events.note_saved(doc_id);
         // The watcher could not watch the directory while it was missing, and the count says it
         // is watched, so nothing else would ask again.
         if let Some(dir) = created_dir {
@@ -2273,7 +2281,8 @@ mod tests {
 
     #[test]
     fn plugin_commands_queue_a_job_and_edits_check_the_version() {
-        use editor_plugin::{EditError, TextEdit};
+        use editor_plugin::{EditError, Position, Range, Selection, TextEdit};
+        let pos = |line, col| Position { line, col };
         let mut server = WorkspaceServer::new();
         let doc_id = server.open_scratch_document("one\ntwo\n");
         let vid = attach_scratch(&mut server);
@@ -2300,7 +2309,8 @@ mod tests {
         };
         assert_eq!((*view, &**plugin, &**command), (vid, "p", "up"));
         assert_eq!((ctx.buffer, &*ctx.args), (doc_id.0, "a b"));
-        assert_eq!((ctx.cursor_line, ctx.cursor_col), (1, 0));
+        assert_eq!((ctx.view, ctx.cursor, ctx.primary), (vid.0, pos(1, 0), 0));
+        assert_eq!(ctx.selections.len(), 1);
 
         let info = server.plugin_buffer_info(doc_id.0).unwrap();
         assert_eq!(info.line_count, 2);
@@ -2309,10 +2319,10 @@ mod tests {
             ["one", "two"]
         );
         let up = TextEdit {
-            start_line: 0,
-            start_col: 0,
-            end_line: 0,
-            end_col: 3,
+            range: Range {
+                start: pos(0, 0),
+                end: pos(0, 3),
+            },
             text: "ONE".to_owned(),
         };
         let (v2, _) = server
@@ -2326,11 +2336,42 @@ mod tests {
             Err(EditError::Stale(v)) if v == v2
         ));
 
+        // Selecting checks the version and the positions, then moves the view's selections.
+        let word = Selection {
+            anchor: pos(0, 0),
+            head: pos(0, 3),
+        };
+        assert!(matches!(
+            server.plugin_select(vid.0, info.version, &[word], 0),
+            Err(EditError::Stale(_))
+        ));
+        assert!(matches!(
+            server.plugin_select(vid.0, v2, &[word], 1),
+            Err(EditError::Invalid(_))
+        ));
+        let past = Selection {
+            anchor: pos(0, 9),
+            head: pos(0, 9),
+        };
+        assert!(matches!(
+            server.plugin_select(vid.0, v2, &[past], 0),
+            Err(EditError::Invalid(_))
+        ));
+        assert!(
+            !server
+                .plugin_select(vid.0, v2, &[word], 0)
+                .unwrap()
+                .is_empty()
+        );
+        let view = &server.views[&vid];
+        let set = server.documents[&doc_id].doc.selections_for(&view.view_ctx);
+        assert_eq!((set.primary().anchor, set.primary().head), (0, 3));
+
         // The human types after the plugin's edit; `:ext undo` takes back only the plugin's.
         type_keys(&mut server, vid, "ix<esc>");
-        assert_eq!(server.document_text(doc_id).as_deref(), Some("ONE\nxtwo\n"));
+        assert_eq!(server.document_text(doc_id).as_deref(), Some("xONE\ntwo\n"));
         type_keys(&mut server, vid, ":ext undo<ret>");
-        assert_eq!(server.document_text(doc_id).as_deref(), Some("one\nxtwo\n"));
+        assert_eq!(server.document_text(doc_id).as_deref(), Some("xone\ntwo\n"));
 
         let updates = server.finish_plugin_call(vid, "p", Err("boom".to_owned()));
         let ServerMessage::ViewUpdate(diff) = &updates[0].1 else {
@@ -2361,6 +2402,49 @@ mod tests {
             event: InputEvent::Key(enter),
         });
         assert!(out.jobs.is_empty());
+    }
+
+    #[test]
+    fn plugin_events_report_opens_changes_saves_closes_and_focus() {
+        use editor_plugin::{BufferChanged, BufferEvent, BufferFocused, Change, Position, Range};
+        let range = |l0, c0, l1, c1| Range {
+            start: Position { line: l0, col: c0 },
+            end: Position { line: l1, col: c1 },
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        std::fs::write(&a, "one\n").unwrap();
+        let mut server = WorkspaceServer::new();
+        let va = attach_file(&mut server, &a);
+        let doc = server.view_document(va).unwrap();
+        // Nothing is tracked until a plugin asks.
+        assert!(server.take_plugin_events().is_empty());
+
+        let (_, now) = server.subscribe_plugin_events();
+        let focused = BufferEvent::Focused(BufferFocused {
+            view: va.0,
+            buffer: doc.0,
+        });
+        assert_eq!(now, [BufferEvent::Opened(doc.0), focused]);
+        assert!(server.take_plugin_events().is_empty());
+
+        type_keys(&mut server, va, "ix<esc>");
+        let version = server.plugin_buffer_info(doc.0).unwrap().version;
+        assert_eq!(
+            server.take_plugin_events(),
+            [BufferEvent::Changed(BufferChanged {
+                buffer: doc.0,
+                version,
+                changes: vec![Change {
+                    old: range(0, 0, 0, 0),
+                    new: range(0, 0, 0, 1),
+                }],
+            })]
+        );
+        type_keys(&mut server, va, ":w<ret>");
+        assert_eq!(server.take_plugin_events(), [BufferEvent::Saved(doc.0)]);
+        server.remove_document(doc);
+        assert_eq!(server.take_plugin_events(), [BufferEvent::Closed(doc.0)]);
     }
 
     #[test]

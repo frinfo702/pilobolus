@@ -88,6 +88,27 @@ pub(crate) struct Plugins {
     runtime: editor_plugin::Runtime,
     /// Filled in as plugins finish loading.
     by_name: Mutex<FxHashMap<String, editor_plugin::Plugin>>,
+    /// The plugins that asked for buffer events. Locked under the server lock, so events
+    /// reach each plugin in the order the server saw them.
+    listeners: Mutex<Vec<(String, editor_plugin::EventQueue)>>,
+}
+
+impl Plugins {
+    /// Queues `events` for the plugins that asked for them.
+    pub(crate) fn dispatch(&self, events: &[editor_plugin::BufferEvent]) {
+        if events.is_empty() {
+            return;
+        }
+        let Ok(listeners) = self.listeners.lock() else {
+            return;
+        };
+        for (name, queue) in listeners.iter() {
+            let dropped = events.iter().filter(|e| !queue.send(e)).count();
+            if dropped > 0 {
+                log::warn!("plugin {name} is behind on buffer events; dropped {dropped}");
+            }
+        }
+    }
 }
 
 /// The editor as plugins see it: each host call takes the server lock just long enough to read
@@ -125,12 +146,58 @@ impl editor_plugin::Host for PluginBridge {
         let (version, updates) = srv.apply_plugin_buffer_edits(buffer, version, &edits)?;
         deliver(&self.peers, &updates, &[]);
         if let Some(services) = self.services.upgrade() {
-            services.sync_lsp(&mut srv);
+            services.sync_documents(&mut srv);
         }
         if queue_syntax_jobs(&mut srv, &self.syntax_jobs) > 0 {
             log::error!("syntax worker has exited; a plugin edit's reparse was skipped");
         }
         Ok(version)
+    }
+
+    fn select(
+        &self,
+        view: u64,
+        version: u64,
+        selections: Vec<editor_plugin::Selection>,
+        primary: u32,
+    ) -> Result<(), editor_plugin::EditError> {
+        let mut srv = self
+            .server
+            .lock()
+            .map_err(|_| editor_plugin::EditError::Unavailable("the server stopped".to_owned()))?;
+        let updates = srv.plugin_select(view, version, &selections, primary)?;
+        deliver(&self.peers, &updates, &[]);
+        Ok(())
+    }
+
+    fn query(&self, request: &str) -> Result<String, String> {
+        let query: editor_protocol::Query =
+            serde_json::from_str(request).map_err(|e| format!("not a query: {e}"))?;
+        let services = self.services.upgrade().ok_or("the server stopped")?;
+        // The context is cheap rope clones; the query itself runs off the lock.
+        let ctx = self
+            .server
+            .lock()
+            .map_err(|_| "the server stopped")?
+            .query_context();
+        let reply = services
+            .run_query(&query, &ctx)
+            .map_err(|e| format!("{e:#}"))?;
+        serde_json::to_string(&reply).map_err(|e| e.to_string())
+    }
+
+    fn lsp(&self, path: &str, method: &str, params: &str) -> Result<String, String> {
+        let params =
+            serde_json::from_str(params).map_err(|e| format!("params are not JSON: {e}"))?;
+        let services = self.services.upgrade().ok_or("the server stopped")?;
+        let path = match services.root() {
+            Some(root) => root.join(path),
+            None => PathBuf::from(path),
+        };
+        let result = services
+            .lsp_raw(&path, method, params)
+            .map_err(|e| format!("{e:#}"))?;
+        Ok(result.to_string())
     }
 
     fn message(&self, plugin: &str, level: editor_plugin::Level, text: &str) {
@@ -189,6 +256,18 @@ fn load_plugin(
         by_name.insert(name.to_owned(), plugin.clone());
     }
     let Ok(mut srv) = server.lock() else { return };
+    if let Some(queue) = plugins.runtime.event_queue(&plugin) {
+        // Under the server lock: the others get what happened so far, then the newcomer
+        // learns what is open, then it listens like the others.
+        let (pending, now) = srv.subscribe_plugin_events();
+        plugins.dispatch(&pending);
+        for event in &now {
+            queue.send(event);
+        }
+        if let Ok(mut listeners) = plugins.listeners.lock() {
+            listeners.push((name.to_owned(), queue));
+        }
+    }
     for command in plugin.commands() {
         if let Err(e) = srv.register_plugin_command(name, command) {
             log::warn!("plugin {name}: {e}");
@@ -304,7 +383,7 @@ fn spawn_job(
                         log::debug!("{view} query #{token} done ({:?})", started.elapsed());
                         let Ok(mut srv) = server.lock() else { return };
                         let outcome = srv.finish_view_query(view, token, result);
-                        services.sync_lsp(&mut srv);
+                        services.sync_documents(&mut srv);
                         deliver(&peers, &outcome.broadcasts, &outcome.global_broadcasts);
                         for msg in outcome.direct_replies {
                             let _ = reply.send(msg);
@@ -436,7 +515,7 @@ fn process_message(
             }
         }
         deliver(peers, &outcome.broadcasts, &outcome.global_broadcasts);
-        services.sync_lsp(&mut srv);
+        services.sync_documents(&mut srv);
         let lost_jobs = queue_syntax_jobs(&mut srv, syntax_jobs);
         forward_watch_changes(&mut srv, watch);
         (outcome, took, lost_jobs)
@@ -650,7 +729,7 @@ fn ingest_changed_files(
                 continue;
             }
             deliver(peers, &updates, &[]);
-            services.sync_lsp(&mut srv);
+            services.sync_documents(&mut srv);
             (updates, queue_syntax_jobs(&mut srv, syntax_jobs))
         };
         if lost_jobs > 0 {
@@ -931,7 +1010,7 @@ impl UnixSocketServer {
         );
         self.services.set_lsp(Arc::new(manager));
         srv.set_lsp_tracking(true);
-        self.services.sync_lsp(&mut srv);
+        self.services.sync_documents(&mut srv);
     }
 
     /// Loads the plugins `init.lua` enables from `plugins/<name>/` next to it, on a thread of
@@ -992,6 +1071,7 @@ impl UnixSocketServer {
         let _ = self.services.plugins.set(Plugins {
             runtime,
             by_name: Mutex::new(FxHashMap::default()),
+            listeners: Mutex::new(Vec::new()),
         });
         let server = Arc::clone(&self.server);
         let services = Arc::clone(&self.services);

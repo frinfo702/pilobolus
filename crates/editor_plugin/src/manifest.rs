@@ -17,6 +17,12 @@ pub enum Permission {
     /// The `buffer-edit` interface.
     #[serde(rename = "buffer.edit")]
     BufferEdit,
+    /// The `query` interface: the workspace index, which reads files in the workspace.
+    #[serde(rename = "query")]
+    Query,
+    /// The `lsp` interface: any request to a language server.
+    #[serde(rename = "lsp")]
+    Lsp,
 }
 
 impl Permission {
@@ -24,6 +30,8 @@ impl Permission {
         match self {
             Self::BufferRead => "buffer.read",
             Self::BufferEdit => "buffer.edit",
+            Self::Query => "query",
+            Self::Lsp => "lsp",
         }
     }
 }
