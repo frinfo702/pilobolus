@@ -12,6 +12,7 @@ editor_protocol.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+serde_json.workspace = true
 
 [lints.rust]
 unsafe_code = "forbid"

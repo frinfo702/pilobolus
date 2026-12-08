@@ -18,6 +18,7 @@ Zig 0.17.
 | `zig fmt build.zig build.zig.zon zig` | Formats the Zig code. CI runs it with `--check`. |
 | `UPDATE_FIXTURES=1 cargo test -p editor_protocol` | Regenerates `testdata/protocol/`. |
 | `UPDATE_FIXTURES=1 cargo test -p pilobolus --test phase1_e2e client_transcript_fixtures` | Regenerates `testdata/tui/transcripts.jsonl`. |
+| `UPDATE_FIXTURES=1 cargo test -p editor_capture --test zig_fixtures` | Regenerates `testdata/capture/recorder.jsonl`. |
 | `python3 zig/tools/gen_grapheme_tables.py <ucd-dir> > zig/unicode/grapheme_tables.zig` | Regenerates the grapheme tables; the script says which UCD files and version. |
 
 ## Layout
@@ -60,6 +61,10 @@ The Zig code is not compared with Rust through FFI. Generic, shared-ownership ty
     which reach the picker, popups, prompts, diagnostics, syntax colors, theme and layout
     settings, resyncs and errors. The Zig client replays them without a server
     (`zig/tui/transcript_test.zig`) and must send and draw the same bytes.
+  - `testdata/capture/recorder.jsonl`: the command records a capture `Recorder` emits after
+    each step of scripted sessions (the Rust unit tests' streams, plus edge cases such as
+    broken UTF-8, C1 controls and odd exit codes) and of pseudo-random streams fed in
+    random-sized chunks. The Zig recorder must emit the same events, split the same way.
 - **Process**: the client and server talk over a Unix socket with length-prefixed JSON
   frames (`crates/editor_protocol/src/codec.rs`). A Zig client can drive the Rust server,
   and later the Zig server must satisfy the same client. End-to-end scenarios are the

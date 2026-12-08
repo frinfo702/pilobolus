@@ -8,6 +8,8 @@
 //!   (`UPDATE_FIXTURES=1 cargo test -p editor_protocol` rewrites both.)
 //! - `tui/transcripts.jsonl`: `crates/pilobolus/tests/phase1_e2e.rs`
 //!   (`UPDATE_FIXTURES=1 cargo test -p pilobolus --test phase1_e2e client_transcript_fixtures`)
+//! - `capture/recorder.jsonl`: `crates/editor_capture/tests/zig_fixtures.rs`
+//!   (`UPDATE_FIXTURES=1 cargo test -p editor_capture --test zig_fixtures`)
 //! - `unicode/GraphemeBreakTest.txt`: copied unchanged from the Unicode Character Database,
 //!   same version as `unicode/grapheme_tables.zig`
 
@@ -19,11 +21,32 @@ pub const key_notation = @embedFile("testdata/protocol/key_notation.jsonl");
 pub const width = @embedFile("testdata/protocol/width.jsonl");
 pub const layout = @embedFile("testdata/protocol/layout.jsonl");
 pub const tui_transcripts = @embedFile("testdata/tui/transcripts.jsonl");
+pub const capture_recorder = @embedFile("testdata/capture/recorder.jsonl");
 pub const grapheme_break_test = @embedFile("testdata/unicode/GraphemeBreakTest.txt");
 
 /// Iterates the non-empty lines of a JSON Lines fixture.
 pub fn lines(jsonl: []const u8) std.mem.TokenIterator(u8, .scalar) {
     return std.mem.tokenizeScalar(u8, jsonl, '\n');
+}
+
+/// Whether two JSON values are equal, object keys in any order.
+pub fn jsonEql(a: std.json.Value, b: std.json.Value) bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    return switch (a) {
+        .null => true,
+        .bool => |x| x == b.bool,
+        .integer => |x| x == b.integer,
+        .float => |x| x == b.float,
+        .number_string => |x| std.mem.eql(u8, x, b.number_string),
+        .string => |x| std.mem.eql(u8, x, b.string),
+        .array => |x| x.items.len == b.array.items.len and for (x.items, b.array.items) |p, q| {
+            if (!jsonEql(p, q)) break false;
+        } else true,
+        .object => |x| x.count() == b.object.count() and for (x.keys(), x.values()) |k, p| {
+            const q = b.object.get(k) orelse break false;
+            if (!jsonEql(p, q)) break false;
+        } else true,
+    };
 }
 
 /// Returns the variant name of an externally tagged serde enum value: the string itself for

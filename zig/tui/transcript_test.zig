@@ -100,7 +100,7 @@ const Replay = struct {
         const payload = bytes[4..][0..len];
         r.sent_pos += 4 + len;
         const got = try std.json.parseFromSliceLeaky(Value, r.arena, payload, .{ .parse_numbers = false });
-        if (!jsonEql(got, want)) {
+        if (!testdata.jsonEql(got, want)) {
             std.debug.print("sent {s}\n", .{payload});
             return error.ClientMessageMismatch;
         }
@@ -134,23 +134,4 @@ fn replayCase(gpa: Allocator, line: []const u8) !void {
         };
     }
     try r.expectAllAccountedFor();
-}
-
-fn jsonEql(a: Value, b: Value) bool {
-    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
-    return switch (a) {
-        .null => true,
-        .bool => |x| x == b.bool,
-        .integer => |x| x == b.integer,
-        .float => |x| x == b.float,
-        .number_string => |x| std.mem.eql(u8, x, b.number_string),
-        .string => |x| std.mem.eql(u8, x, b.string),
-        .array => |x| x.items.len == b.array.items.len and for (x.items, b.array.items) |p, q| {
-            if (!jsonEql(p, q)) break false;
-        } else true,
-        .object => |x| x.count() == b.object.count() and for (x.keys(), x.values()) |k, p| {
-            const q = b.object.get(k) orelse break false;
-            if (!jsonEql(p, q)) break false;
-        } else true,
-    };
 }
