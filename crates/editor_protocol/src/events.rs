@@ -80,7 +80,7 @@ pub enum Event {
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum CaptureEvent {
     Start {
-        /// Unique per producer connection.
+        /// Unique across producers: records are found by id (`pb shell` uses `pid << 32 | n`).
         id: u64,
         command: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
