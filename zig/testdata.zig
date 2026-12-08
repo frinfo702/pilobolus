@@ -10,6 +10,8 @@
 //!   (`UPDATE_FIXTURES=1 cargo test -p pilobolus --test phase1_e2e client_transcript_fixtures`)
 //! - `capture/recorder.jsonl`: `crates/editor_capture/tests/zig_fixtures.rs`
 //!   (`UPDATE_FIXTURES=1 cargo test -p editor_capture --test zig_fixtures`)
+//! - `crdt/*.jsonl`: `crates/editor_core/tests/crdt_fixtures.rs`
+//!   (`UPDATE_FIXTURES=1 cargo test -p editor_core --test crdt_fixtures`)
 //! - `unicode/GraphemeBreakTest.txt`: copied unchanged from the Unicode Character Database,
 //!   same version as `unicode/grapheme_tables.zig`
 
@@ -22,6 +24,7 @@ pub const width = @embedFile("testdata/protocol/width.jsonl");
 pub const layout = @embedFile("testdata/protocol/layout.jsonl");
 pub const tui_transcripts = @embedFile("testdata/tui/transcripts.jsonl");
 pub const capture_recorder = @embedFile("testdata/capture/recorder.jsonl");
+pub const crdt_clock = @embedFile("testdata/crdt/clock.jsonl");
 pub const grapheme_break_test = @embedFile("testdata/unicode/GraphemeBreakTest.txt");
 
 /// Iterates the non-empty lines of a JSON Lines fixture.

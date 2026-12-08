@@ -673,6 +673,7 @@ dependencies = [
  "rand 0.9.5",
  "rope",
  "rustc-hash",
+ "serde_json",
  "similar",
  "smallvec",
  "sum_tree",

@@ -30,6 +30,7 @@ unicode-segmentation.workspace = true
 criterion.workspace = true
 proptest.workspace = true
 rand.workspace = true
+serde_json.workspace = true
 
 [[bench]]
 name = "core_benchmark"
