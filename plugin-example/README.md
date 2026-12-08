@@ -38,6 +38,7 @@ recorded in the message history. Plugins load when the server starts.
 
 ## Limits
 
-Each call may run wasm for 5 s and use 64 MiB of memory. A call that traps or runs past the limit
-is stopped, and the plugin starts fresh on its next call. WASI filesystem and sockets are never
-linked.
+Each call may take 5 s, time spent in host calls and sleeping included, and a plugin may use
+64 MiB of memory. A call that fails, traps or runs past the limit is stopped, and the plugin
+starts fresh on its next call. A call's messages are cut at 4 KiB, and only its first 100 are
+kept. WASI filesystem and sockets are never linked.

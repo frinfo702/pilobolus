@@ -2294,6 +2294,8 @@ mod tests {
             .apply_plugin_buffer_edits(doc_id.0, info.version, std::slice::from_ref(&up))
             .unwrap();
         assert!(v2 > info.version);
+        let (same, _) = server.apply_plugin_buffer_edits(doc_id.0, v2, &[]).unwrap();
+        assert_eq!(same, v2);
         assert!(matches!(
             server.apply_plugin_buffer_edits(doc_id.0, info.version, &[up]),
             Err(EditError::Stale(v)) if v == v2

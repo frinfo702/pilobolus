@@ -34,8 +34,13 @@ pub use bindings::pilobolus::plugin::ui::Level;
 use bindings::Plugin as PluginWorld;
 use bindings::pilobolus::plugin::{buffer_edit, buffer_read, types, ui};
 
-/// How often the epoch advances: the granularity of yielding and of the time limit.
+/// How often a running plugin yields its worker to other plugins' calls.
 const EPOCH_TICK: Duration = Duration::from_millis(10);
+
+/// The longest message a plugin can post; longer ones are cut.
+const MAX_MESSAGE_BYTES: usize = 4096;
+/// Messages one call can post; later ones are dropped.
+const MAX_MESSAGES_PER_CALL: u32 = 100;
 
 /// What the editor gives plugins. Every method runs on a plugin worker thread and should
 /// return quickly: take a lock, copy or change what is asked, release it.
@@ -49,9 +54,9 @@ pub trait Host: Send + Sync + 'static {
 /// Per-plugin resource limits.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Linear memory and tables, per instance.
+    /// Linear memory, per instance (a plugin gets one memory).
     pub memory_bytes: usize,
-    /// Time a call may spend running wasm (time waiting on the host does not count).
+    /// Wall-clock time a call may take, waiting on the host included.
     pub time: Duration,
 }
 
@@ -67,9 +72,19 @@ impl Default for Limits {
 /// The Wasmtime engine and the Tokio runtime plugins run on.
 pub struct Runtime {
     engine: Engine,
-    tokio: tokio::runtime::Runtime,
+    /// Always `Some` until dropped.
+    tokio: Option<tokio::runtime::Runtime>,
     host: Arc<dyn Host>,
     limits: Limits,
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        // The embedder's last reference may go on a plugin worker; a plain drop there panics.
+        if let Some(tokio) = self.tokio.take() {
+            tokio.shutdown_background();
+        }
+    }
 }
 
 impl Runtime {
@@ -81,11 +96,14 @@ impl Runtime {
         config.epoch_interruption(true);
         let engine = Engine::new(&config).map_err(wt)?;
         let tokio = if workers == 0 {
-            tokio::runtime::Builder::new_current_thread().build()?
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()?
         } else {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(workers)
                 .thread_name("plugin")
+                .enable_time()
                 .build()?
         };
         let weak = engine.weak();
@@ -100,7 +118,7 @@ impl Runtime {
             })?;
         Ok(Self {
             engine,
-            tokio,
+            tokio: Some(tokio),
             host,
             limits,
         })
@@ -147,7 +165,7 @@ impl Runtime {
             limits: self.limits,
             live: tokio::sync::Mutex::new(None),
         });
-        let commands = self.tokio.block_on(inner.commands())?;
+        let commands = self.block_on(inner.commands())?;
         if let Some(bad) = commands.iter().find(|c| !is_valid_name(c)) {
             bail!("command name {bad:?} must match [a-z0-9_-]+");
         }
@@ -161,12 +179,16 @@ impl Runtime {
     /// Runs `future` on the plugin runtime and calls nothing back: the future reports its own
     /// result.
     pub fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) {
-        self.tokio.spawn(future);
+        self.tokio().spawn(future);
     }
 
     /// Runs `future` to completion on the calling thread.
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
-        self.tokio.block_on(future)
+        self.tokio().block_on(future)
+    }
+
+    fn tokio(&self) -> &tokio::runtime::Runtime {
+        self.tokio.as_ref().expect("taken only on drop")
     }
 }
 
@@ -225,74 +247,71 @@ impl Inner {
                 host: Arc::clone(&self.host),
                 wasi: wasmtime_wasi::WasiCtx::builder().build(),
                 table: ResourceTable::new(),
+                // `memory_size` caps each memory, so allow one: the cap is then per plugin.
                 limits: StoreLimitsBuilder::new()
                     .memory_size(self.limits.memory_bytes)
+                    .memories(1)
+                    .instances(32)
+                    .tables(32)
+                    .table_elements(100_000)
                     .build(),
-                ticks: 0,
-                max_ticks: (self.limits.time.as_millis() / EPOCH_TICK.as_millis()).max(1) as u32,
-                timed_out: false,
+                messages: 0,
             },
         );
         store.limiter(|s| &mut s.limits);
+        // Yielding lets other calls run on this worker, and lets the call's timeout fire.
         store.set_epoch_deadline(1);
-        store.epoch_deadline_callback(|mut ctx| {
-            let state = ctx.data_mut();
-            state.ticks += 1;
-            if state.ticks > state.max_ticks {
-                state.timed_out = true;
-                Err(wasmtime::format_err!("time limit"))
-            } else {
-                // Lets other plugins' calls run on this worker between ticks.
-                Ok(UpdateDeadline::Yield(1))
-            }
-        });
+        store.epoch_deadline_callback(|_| Ok(UpdateDeadline::Yield(1)));
         let bindings =
             PluginWorld::instantiate_async(&mut store, &self.component, &self.linker).await?;
         Ok(Live { store, bindings })
     }
 
+    /// Runs `f` with the time limit; `Err` carries the line to show.
+    async fn timed<T>(&self, f: impl Future<Output = wasmtime::Result<T>>) -> Result<T, String> {
+        match tokio::time::timeout(self.limits.time, f).await {
+            Ok(result) => result.map_err(|e| describe(&e)),
+            Err(_) => Err("stopped: the call ran past its time limit".to_owned()),
+        }
+    }
+
     async fn commands(&self) -> Result<Vec<String>> {
-        let mut live = self.instantiate().await.map_err(wt)?;
-        let commands = live
-            .bindings
-            .call_commands(&mut live.store)
+        let mut slot = self.live.lock().await;
+        let (live, commands) = self
+            .timed(async {
+                let mut live = self.instantiate().await?;
+                let commands = live.bindings.call_commands(&mut live.store).await?;
+                Ok((live, commands))
+            })
             .await
-            .map_err(wt)?;
-        *self.live.lock().await = Some(live);
+            .map_err(|e| anyhow!(e))?;
+        *slot = Some(live);
         Ok(commands)
     }
 
     async fn run(&self, command: &str, ctx: CommandContext) -> Result<Option<String>, String> {
         let mut slot = self.live.lock().await;
-        if slot.is_none() {
-            *slot = Some(self.instantiate().await.map_err(|e| describe(&e, false))?);
-        }
-        let Some(live) = slot.as_mut() else {
-            return Err("the plugin is not running".to_owned());
+        // Out of the slot for the call: if the call fails, times out or panics, the instance
+        // is gone and the next call starts a fresh one.
+        let mut live = match slot.take() {
+            Some(live) => live,
+            None => self.timed(self.instantiate()).await?,
         };
-        let Live { store, bindings } = live;
-        store.data_mut().ticks = 0;
-        store.set_epoch_deadline(1);
+        live.store.data_mut().messages = 0;
+        let Live { store, bindings } = &mut live;
         let command = command.to_owned();
-        let outcome = store
-            .run_concurrent(async |acc| bindings.call_run(acc, command, ctx).await)
-            .await;
-        match outcome {
-            Ok(Ok(result)) => result,
-            Ok(Err(e)) | Err(e) => {
-                let timed_out = store.data().timed_out;
-                *slot = None;
-                Err(describe(&e, timed_out))
-            }
-        }
+        let result = self
+            .timed(store.run_concurrent(async |acc| bindings.call_run(acc, command, ctx).await))
+            .await?
+            .map_err(|e| describe(&e))?;
+        // ponytail: work the guest keeps doing after returning is charged to its next call.
+        *slot = Some(live);
+        result
     }
 }
 
 /// One line for the status line, from a trap or a host error.
-fn describe(e: &wasmtime::Error, timed_out: bool) -> String {
-    if timed_out {
-        return "stopped: the call ran past its time limit".to_owned();
-    }
+fn describe(e: &wasmtime::Error) -> String {
     if let Some(trap) = e.downcast_ref::<wasmtime::Trap>() {
         return format!("crashed: {trap}");
     }
@@ -351,10 +370,8 @@ struct State {
     wasi: wasmtime_wasi::WasiCtx,
     table: ResourceTable,
     limits: StoreLimits,
-    /// Epoch ticks spent running wasm in the current call.
-    ticks: u32,
-    max_ticks: u32,
-    timed_out: bool,
+    /// Messages posted in the current call.
+    messages: u32,
 }
 
 impl wasmtime_wasi::WasiView for State {
@@ -376,7 +393,15 @@ where
 impl types::Host for State {}
 
 impl ui::Host for State {
-    fn message(&mut self, level: Level, text: String) {
+    fn message(&mut self, level: Level, mut text: String) {
+        self.messages += 1;
+        if self.messages > MAX_MESSAGES_PER_CALL {
+            return;
+        }
+        if text.len() > MAX_MESSAGE_BYTES {
+            text.truncate(text.floor_char_boundary(MAX_MESSAGE_BYTES));
+            text.push('…');
+        }
         self.host.message(&self.plugin, level, &text);
     }
 }
@@ -408,5 +433,32 @@ impl buffer_edit::HostWithStore<State> for HasSelf<State> {
         edits: Vec<TextEdit>,
     ) -> Result<u64, EditError> {
         host_of(acc).apply(buffer, version, edits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::MockHost;
+    use ui::Host as _;
+
+    #[test]
+    fn messages_are_cut_and_capped_per_call() {
+        let host = Arc::new(MockHost::default());
+        let mut state = State {
+            plugin: "p".to_owned(),
+            host: host.clone(),
+            wasi: wasmtime_wasi::WasiCtx::builder().build(),
+            table: ResourceTable::new(),
+            limits: StoreLimitsBuilder::new().build(),
+            messages: 0,
+        };
+        state.message(Level::Info, "é".repeat(MAX_MESSAGE_BYTES));
+        let first = &host.messages()[0].2;
+        assert!(first.len() <= MAX_MESSAGE_BYTES + '…'.len_utf8() && first.ends_with('…'));
+        for _ in 0..2 * MAX_MESSAGES_PER_CALL {
+            state.message(Level::Info, "x".to_owned());
+        }
+        assert_eq!(host.messages().len(), MAX_MESSAGES_PER_CALL as usize);
     }
 }

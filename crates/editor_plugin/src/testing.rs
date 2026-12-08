@@ -118,6 +118,11 @@ impl Host for MockHost {
                     .ok_or_else(|| EditError::Invalid("range ends before it starts".to_owned()))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        // Like the editor: inserting nothing changes nothing and keeps the version.
+        ranges.retain(|&(start, end, text)| start < end || !text.is_empty());
+        if ranges.is_empty() {
+            return Ok(b.version);
+        }
         ranges.sort_by_key(|r| r.0);
         if ranges.windows(2).any(|w| w[0].1 > w[1].0) {
             return Err(EditError::Invalid("edits overlap".to_owned()));
@@ -224,6 +229,7 @@ mod tests {
         ));
         assert_eq!(host.apply(buf, 2, vec![edit]).ok(), Some(3));
         assert_eq!(host.text(buf), "c\n");
+        assert_eq!(host.apply(buf, 3, Vec::new()).ok(), Some(3));
     }
 
     #[test]

@@ -69,7 +69,8 @@ interface buffer-edit {
     use types.{buffer-id, text-edit, edit-error};
 
     /// Applies `edits` as one undo step on the outside-edit history (`:ext undo` reverts it),
-    /// if the buffer is still at `version`. Returns the new version.
+    /// if the buffer is still at `version`. Returns the new version: the same one when the
+    /// edits change nothing.
     apply: async func(buffer: buffer-id, version: u64, edits: list<text-edit>) -> result<u64, edit-error>;
 }
 
