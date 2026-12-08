@@ -1,7 +1,8 @@
 //! Fixtures the Rust implementation writes for the Zig port to check itself against.
 //!
 //! Files under `testdata/` are generated, never edited by hand:
-//! - `protocol/{client,server}_messages.jsonl`: `crates/editor_protocol/tests/wire_fixtures.rs`
+//! - `protocol/{client,server}_messages.jsonl`, `protocol/key_notation.jsonl`:
+//!   `crates/editor_protocol/tests/wire_fixtures.rs`
 //! - `protocol/{width,layout}.jsonl`: `crates/editor_protocol/tests/layout_fixtures.rs`
 //!
 //!   (`UPDATE_FIXTURES=1 cargo test -p editor_protocol` rewrites both.)
@@ -12,6 +13,7 @@ const std = @import("std");
 
 pub const client_messages = @embedFile("testdata/protocol/client_messages.jsonl");
 pub const server_messages = @embedFile("testdata/protocol/server_messages.jsonl");
+pub const key_notation = @embedFile("testdata/protocol/key_notation.jsonl");
 pub const width = @embedFile("testdata/protocol/width.jsonl");
 pub const layout = @embedFile("testdata/protocol/layout.jsonl");
 pub const grapheme_break_test = @embedFile("testdata/unicode/GraphemeBreakTest.txt");

@@ -5,12 +5,20 @@ const std = @import("std");
 const grapheme = @import("../unicode/grapheme.zig");
 const width = @import("width.zig");
 
-/// Layout settings the server sends the client (`ClientConfigSpec.layout`).
+/// Layout settings the server sends the client (`ClientConfigSpec.layout`). Every field
+/// is required on the wire, as in Rust; `default` is what the server uses unconfigured.
 pub const LayoutOptions = struct {
-    line_numbers: bool = true,
-    relative_line_numbers: bool = false,
-    statusline: bool = true,
-    tab_width: u8 = @intCast(width.tab_width),
+    line_numbers: bool,
+    relative_line_numbers: bool,
+    statusline: bool,
+    tab_width: u8,
+
+    pub const default: LayoutOptions = .{
+        .line_numbers = true,
+        .relative_line_numbers = false,
+        .statusline = true,
+        .tab_width = @intCast(width.tab_width),
+    };
 };
 
 /// Rows for text: all of them, less the bottom one when a statusline fits (height ≥ 2).

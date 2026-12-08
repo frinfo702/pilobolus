@@ -13,7 +13,7 @@ use editor_protocol::{
     PickerView, PopupView, PromptView, Query, QueryHit, QueryReply, QueryTarget, ResultSource,
     SemanticSpan, ServerMessage, Severity, SpanKind, StatusIndicator, StatusReport, TextEdit,
     TextPoint, ThemeWireSpec, Topic, ViewDiff, ViewId, ViewSelection, ViewportSize, ViewportState,
-    VisibleLine, WireCellStyle, WireColor,
+    VisibleLine, WireCellStyle, WireColor, parse_key_binding, parse_key_notation,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::BTreeSet;
@@ -810,6 +810,59 @@ fn check_coverage(kind: &str, seen: BTreeSet<&'static str>, all: &[&'static str]
     assert_eq!(seen.len(), all.len(), "{kind}: variant list out of date");
 }
 
+/// Key notation inputs: the lenient and the strict (binding) parser, and how the keys format.
+const NOTATIONS: &[&str] = &[
+    "",
+    "ix<esc>",
+    "3wd",
+    "<C-s><a-O><M-x>",
+    "<C-S-Left><PageDown><pageup><lt><gt><space>",
+    "<Esc><ESC><ret><Enter><CR><bs><BackSpace><del><Delete><tab>",
+    "<up><down><left><right><home><end>",
+    "<x",
+    "<foo>",
+    "<<esc>",
+    "<>",
+    "a<b>c",
+    "<C->",
+    "<C-<>",
+    "<-x>",
+    "<S->",
+    "<C-C-c>",
+    "<C-ab>",
+    "<A-漢>",
+    "あ<漢>",
+    "<🦀><C-🦀>",
+    "<C-space><S-tab><A-lt>",
+    "\t\u{1b}x",
+    "<C-\u{1}>",
+    ">><<",
+];
+
+fn notation_fixture() -> String {
+    let keys_json = |r: anyhow::Result<Vec<KeyEvent>>| match r {
+        Ok(keys) => serde_json::to_value(&keys).unwrap(),
+        Err(_) => serde_json::Value::Null,
+    };
+    let mut out = String::new();
+    for input in NOTATIONS {
+        let display: Vec<String> = parse_key_notation(input)
+            .unwrap()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let line = serde_json::json!({
+            "input": input,
+            "keys": keys_json(parse_key_notation(input)),
+            "binding": keys_json(parse_key_binding(input)),
+            "display": display,
+        });
+        out.push_str(&line.to_string());
+        out.push('\n');
+    }
+    out
+}
+
 #[test]
 fn protocol_wire_fixtures_are_current() {
     let client = client_messages();
@@ -830,6 +883,7 @@ fn protocol_wire_fixtures_are_current() {
         [
             common::check_or_update("client_messages.jsonl", &render(&client)),
             common::check_or_update("server_messages.jsonl", &render(&server)),
+            common::check_or_update("key_notation.jsonl", &notation_fixture()),
         ],
     );
 }

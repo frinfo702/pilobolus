@@ -42,6 +42,8 @@ The Zig code is not compared with Rust through FFI. Generic, shared-ownership ty
   - `testdata/protocol/{client,server}_messages.jsonl`: every `ClientMessage` and
     `ServerMessage` variant, one per line, exactly as `serde_json` writes it. The Zig codec
     must decode each line and encode it back to the same bytes.
+  - `testdata/protocol/key_notation.jsonl`: key notation strings with the keys both Rust
+    parsers read from them, and how each key formats back.
   - `testdata/protocol/width.jsonl`: the width of every Unicode scalar, and how sample
     lines split into clusters and render.
   - `testdata/protocol/layout.jsonl`: soft-wrapped rows, cells and cursor positions of
