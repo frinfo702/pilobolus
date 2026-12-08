@@ -35,11 +35,57 @@ struct Base {
     /// Sorted by (ASCII-lowercased name, name).
     entries: Vec<Entry>,
     masks: Vec<u64>,
+    /// Open-addressing hash of the exact names: `entries` index + 1 per slot, 0 when empty.
+    /// Interning looks up every name of every indexed file; a binary search with
+    /// case-folding comparisons was most of the writer's time on large workspaces. Four bytes
+    /// per slot at a load of at most one half.
+    slots: Vec<u32>,
+}
+
+fn name_hash(name: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    name.hash(&mut h);
+    h.finish()
 }
 
 impl Base {
     fn name(&self, e: Entry) -> &[u8] {
         &self.arena[e.off as usize..e.off as usize + usize::from(e.len)]
+    }
+
+    /// Fills `slots` for the current entries.
+    fn index(&mut self) {
+        let cap = (self.entries.len() * 2).next_power_of_two().max(16);
+        let mut slots = vec![0u32; cap];
+        let mask = cap - 1;
+        for (i, e) in self.entries.iter().enumerate() {
+            let mut at = name_hash(self.name(*e)) as usize & mask;
+            while slots[at] != 0 {
+                at = (at + 1) & mask;
+            }
+            slots[at] = i as u32 + 1;
+        }
+        self.slots = slots;
+    }
+
+    fn find(&self, name: &[u8]) -> Option<u32> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut at = name_hash(name) as usize & mask;
+        loop {
+            let slot = self.slots[at];
+            if slot == 0 {
+                return None;
+            }
+            let e = self.entries[slot as usize - 1];
+            if self.name(e) == name {
+                return Some(e.id);
+            }
+            at = (at + 1) & mask;
+        }
     }
 }
 
@@ -160,6 +206,7 @@ impl NameTable {
             base.masks.push(mask_of(bytes));
             base.arena.extend_from_slice(bytes);
         }
+        base.index();
         table.base = Arc::new(base);
         table
     }
@@ -182,6 +229,7 @@ impl NameTable {
         self.base.arena.capacity()
             + self.base.entries.capacity() * std::mem::size_of::<Entry>()
             + self.base.masks.capacity() * 8
+            + self.base.slots.capacity() * 4
             + self
                 .delta
                 .iter()
@@ -194,13 +242,7 @@ impl NameTable {
         if let Some(&id) = self.delta_index.get(name) {
             return Some(id);
         }
-        let base = &self.base;
-        let bytes = name.as_bytes();
-        let i = base
-            .entries
-            .binary_search_by(|e| cmp_entry(base.name(*e), bytes))
-            .ok()?;
-        Some(base.entries[i].id)
+        self.base.find(name.as_bytes())
     }
 
     /// Adds `name` under `id` (a new id).
@@ -228,6 +270,7 @@ impl NameTable {
             ),
             entries: Vec::with_capacity(old.entries.len() + delta.len()),
             masks: Vec::with_capacity(old.entries.len() + delta.len()),
+            slots: Vec::new(),
         };
         let push = |base: &mut Base, name: &[u8], id: u32, mask: u64| {
             base.entries.push(Entry {
@@ -255,6 +298,7 @@ impl NameTable {
                 j += 1;
             }
         }
+        base.index();
         self.base = Arc::new(base);
     }
 
@@ -388,6 +432,32 @@ fn keep_top<T>(items: &mut Vec<T>, limit: usize, key: impl Fn(&T) -> i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn get_finds_exact_names_in_the_base_and_the_delta() {
+        let names: Vec<String> = (0..3000u32).map(|i| format!("name_{i}")).collect();
+        let mut t = NameTable::from_pairs(
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (i as u32 + 1, n.clone())),
+        );
+        // Past DELTA_LIMIT, so the delta is compacted into the base along the way.
+        for i in 0..(DELTA_LIMIT as u32 + 500) {
+            t.insert(&format!("Added_{i}"), 10_000 + i);
+        }
+        for (i, n) in names.iter().enumerate() {
+            assert_eq!(t.get(n), Some(i as u32 + 1), "{n}");
+        }
+        assert_eq!(t.get("Added_7"), Some(10_007));
+        assert_eq!(
+            t.get(&format!("Added_{}", DELTA_LIMIT + 499)),
+            Some(10_000 + DELTA_LIMIT as u32 + 499)
+        );
+        assert_eq!(t.get("added_7"), None, "exact case only");
+        assert_eq!(t.get("name_3000"), None);
+        assert_eq!(t.get(""), None);
+    }
 
     fn table() -> NameTable {
         let names = [
