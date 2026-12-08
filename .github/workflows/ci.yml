@@ -35,7 +35,7 @@ jobs:
             run: zig fmt --check build.zig build.zig.zon zig
           - name: zig-test
             shell: default
-            run: zig build test --summary all
+            run: zig build test --summary all && zig build
           - name: msrv
             shell: msrv
             run: cargo check -p editor_protocol -p editor_core -p editor_index -p editor_lsp -p editor_capture -p editor_tui --all-targets --locked
