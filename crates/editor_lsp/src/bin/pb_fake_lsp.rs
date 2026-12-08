@@ -9,7 +9,8 @@
 //!
 //! `initializationOptions`: `encoding` (`utf-8`/`utf-16`), `crash_on` / `hang_on` (a word
 //! whose definition request exits / never answers). Arguments: `--exit-at-start`,
-//! `--show-message`.
+//! `--show-message`, `--reject-init` (answer `initialize` with an error and keep running),
+//! `--pid-file <path>` (append this process's id to `path`).
 
 use editor_lsp::wire::{read_message, uri_to_path, write_message};
 use serde_json::{Value, json};
@@ -26,9 +27,19 @@ struct Fake {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(i) = args.iter().position(|a| a == "--pid-file")
+        && let Some(path) = args.get(i + 1)
+        && let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    {
+        let _ = writeln!(f, "{}", std::process::id());
+    }
     if args.iter().any(|a| a == "--exit-at-start") {
         std::process::exit(1);
     }
+    let reject_init = args.iter().any(|a| a == "--reject-init");
     let show = args.iter().any(|a| a == "--show-message");
     let mut input = BufReader::new(std::io::stdin().lock());
     let mut out = BufWriter::new(std::io::stdout().lock());
@@ -52,6 +63,14 @@ fn main() {
             if let Some(r) = msg.get("result") {
                 fake.config = r.clone();
             }
+            continue;
+        }
+        if method == "initialize" && reject_init {
+            let _ = write_message(
+                &mut out,
+                &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": "bad root" } }),
+            );
+            let _ = out.flush();
             continue;
         }
         let result = match method.as_str() {

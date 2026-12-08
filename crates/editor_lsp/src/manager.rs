@@ -657,8 +657,22 @@ struct Caps {
 
 type Pending = Arc<Mutex<FxHashMap<i64, Sender<Result<Value>>>>>;
 
+/// A server process that is killed and reaped when dropped, on every path out of
+/// [`Supervisor::spawn`] and after: `std::process::Child` does neither on drop, so an early
+/// return would leave the server running and then a zombie.
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+        }
+        let _ = self.0.wait();
+    }
+}
+
 struct Proc {
-    child: Child,
+    child: ChildGuard,
     stdin: BufWriter<ChildStdin>,
     pending: Pending,
     caps: Caps,
@@ -1188,17 +1202,19 @@ impl Supervisor {
     fn spawn(&mut self) -> Result<Proc> {
         let spec = &self.slot.spec;
         let root = self.find_root();
-        let mut child = Command::new(&spec.command)
-            .args(&spec.args)
-            .current_dir(&root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(anyhow::Error::from)?;
-        let stdout = child.stdout.take().context("no stdout")?;
-        let stderr = child.stderr.take().context("no stderr")?;
-        let stdin = BufWriter::new(child.stdin.take().context("no stdin")?);
+        let mut child = ChildGuard(
+            Command::new(&spec.command)
+                .args(&spec.args)
+                .current_dir(&root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(anyhow::Error::from)?,
+        );
+        let stdout = child.0.stdout.take().context("no stdout")?;
+        let stderr = child.0.stderr.take().context("no stderr")?;
+        let stdin = BufWriter::new(child.0.stdin.take().context("no stdin")?);
         let pending: Pending = Arc::new(Mutex::new(FxHashMap::default()));
         let generation = self.generation;
         {
@@ -1297,16 +1313,13 @@ impl Supervisor {
             &json!({ "jsonrpc": "2.0", "id": init_id, "method": "initialize", "params": params }),
         )?;
         let init_timeout = self.shared.timeout.max(Duration::from_secs(10));
+        // Every early return drops `proc`, which kills and reaps the server.
         let result = match rx.recv_timeout(init_timeout) {
             Ok(r) => r?,
-            Err(_) => {
-                let _ = proc.child.kill();
-                let _ = proc.child.wait();
-                bail!(
-                    "no answer to initialize within {} s",
-                    init_timeout.as_secs()
-                );
-            }
+            Err(_) => bail!(
+                "no answer to initialize within {} s",
+                init_timeout.as_secs()
+            ),
         };
         proc.caps = parse_caps(result.get("capabilities").unwrap_or(&Value::Null));
         lock(&self.slot.status).encoding = proc.caps.encoding;
@@ -1325,17 +1338,15 @@ impl Supervisor {
         let Some(mut p) = self.proc.take() else {
             return;
         };
-        let status = p.child.try_wait().ok().flatten();
-        if status.is_none() {
-            let _ = p.child.kill();
-        }
-        let _ = p.child.wait();
+        // Dropping `p` (below, before any restart) kills it if it still runs, and reaps it.
+        let status = p.child.0.try_wait().ok().flatten();
         for (_, r) in lock(&p.pending).drain() {
             let _ = r.send(Err(anyhow!("{} exited", self.slot.spec.command)));
         }
         if p.started.elapsed() >= HEALTHY_RUN {
             self.failures = 0;
         }
+        drop(p);
         let text = format!(
             "{} exited{}{}",
             self.slot.spec.command,
@@ -1398,14 +1409,10 @@ impl Supervisor {
         drop(p.stdin);
         let deadline = Instant::now() + Duration::from_millis(500);
         loop {
-            match p.child.try_wait() {
-                Ok(Some(_)) => break,
+            // Past the deadline, dropping `p` kills and reaps it.
+            match p.child.0.try_wait() {
                 Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
-                _ => {
-                    let _ = p.child.kill();
-                    let _ = p.child.wait();
-                    break;
-                }
+                _ => break,
             }
         }
         for (_, r) in lock(&p.pending).drain() {

@@ -420,6 +420,46 @@ fn a_server_that_keeps_failing_is_stopped_and_reported() {
     assert!(format!("{err}").contains("has stopped"), "{err}");
 }
 
+/// A server that answers `initialize` with an error is killed and reaped on each try: none is
+/// left running, and none is left a zombie.
+#[test]
+fn servers_that_fail_to_initialize_are_killed_and_reaped() {
+    let pids = tempfile::NamedTempFile::new().unwrap();
+    let pid_file = pids.path().to_str().unwrap().to_owned();
+    let fx = fixture(
+        json!({}),
+        &["--reject-init", "--pid-file", &pid_file],
+        5000,
+        2,
+    );
+    fx.open(1, "a.rs", &buffer("fn a() {}\n"));
+    fx.events.wait("giving up", |s| {
+        s.messages
+            .iter()
+            .any(|m| m.0 == MessageLevel::Error)
+            .then_some(())
+    });
+    assert_eq!(fx.lsp.status()[0].state, "failed");
+    let pids: Vec<String> = std::fs::read_to_string(pids.path())
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(pids.len(), 3, "the first start and two restarts: {pids:?}");
+    for pid in &pids {
+        // `ps` lists a zombie as well as a running process; a reaped one is gone.
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "server {pid} is still there: {}",
+            String::from_utf8_lossy(&out.stdout).trim()
+        );
+    }
+}
+
 #[test]
 fn a_missing_command_fails_at_once() {
     let tmp = tempfile::tempdir().unwrap();
