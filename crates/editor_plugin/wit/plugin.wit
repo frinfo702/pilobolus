@@ -1,0 +1,102 @@
+/// The host API a Pilobolus plugin is built against.
+///
+/// A plugin is a WASI 0.3 component exporting the `plugin` world. It sees only the interfaces
+/// it was granted: the host links `buffer-read` with the `buffer.read` permission and
+/// `buffer-edit` with `buffer.edit`, and refuses to load a plugin that imports an interface it
+/// was not granted. WASI filesystem and sockets are never linked.
+package pilobolus:plugin@0.1.0;
+
+interface types {
+    /// An open buffer, as the host names it.
+    type buffer-id = u64;
+
+    /// What a command was run on.
+    record command-context {
+        buffer: buffer-id,
+        /// Text after the command name, trimmed; empty when none.
+        args: string,
+        /// Primary cursor, 0-based line and UTF-8 byte column.
+        cursor-line: u32,
+        cursor-col: u32,
+    }
+
+    /// A buffer's metadata.
+    record buffer-info {
+        /// The buffer's file; none for a scratch buffer.
+        path: option<string>,
+        /// The language the host detected, such as `rust`.
+        language: option<string>,
+        /// Changes whenever the buffer does; pass it to `buffer-edit.apply`.
+        version: u64,
+        line-count: u32,
+        dirty: bool,
+    }
+
+    /// A replacement. Positions are 0-based, columns in UTF-8 bytes, and every range refers
+    /// to the buffer at the version the edits are applied against.
+    record text-edit {
+        start-line: u32,
+        start-col: u32,
+        end-line: u32,
+        end-col: u32,
+        text: string,
+    }
+
+    variant edit-error {
+        /// The buffer changed since that version; read it again and retry. Carries the
+        /// current version.
+        stale(u64),
+        /// A range is outside the buffer, splits a character, or overlaps another.
+        invalid(string),
+        /// No such buffer, or one that cannot be edited.
+        unavailable(string),
+    }
+}
+
+/// Reading buffers, with the `buffer.read` permission: any open buffer, not only the one a
+/// command ran on.
+interface buffer-read {
+    use types.{buffer-id, buffer-info};
+
+    info: async func(buffer: buffer-id) -> result<buffer-info, string>;
+
+    /// Lines `start..end` (0-based, end exclusive, clamped to the buffer), without their line
+    /// breaks. Read a window rather than the whole buffer.
+    lines: async func(buffer: buffer-id, start: u32, end: u32) -> result<list<string>, string>;
+}
+
+/// Editing buffers, with the `buffer.edit` permission: any open buffer that is not read-only.
+interface buffer-edit {
+    use types.{buffer-id, text-edit, edit-error};
+
+    /// Applies `edits` as one undo step on the outside-edit history (`:ext undo` reverts it),
+    /// if the buffer is still at `version`. Returns the new version: the same one when the
+    /// edits change nothing.
+    apply: async func(buffer: buffer-id, version: u64, edits: list<text-edit>) -> result<u64, edit-error>;
+}
+
+/// The message history, under `plugin:<name>`. Always available.
+interface ui {
+    enum level {
+        info,
+        warning,
+        error,
+    }
+
+    message: func(level: level, text: string);
+}
+
+world plugin {
+    import buffer-read;
+    import buffer-edit;
+    import ui;
+
+    use types.{command-context};
+
+    /// The commands this plugin provides, run as `:<plugin>.<command>`. Called once, at load.
+    export commands: func() -> list<string>;
+
+    /// Runs `command`. `ok(some(text))` shows `text` in the status line; `err(text)` shows it
+    /// as an error.
+    export run: async func(command: string, ctx: command-context) -> result<option<string>, string>;
+}

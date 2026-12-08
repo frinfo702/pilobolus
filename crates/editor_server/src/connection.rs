@@ -107,6 +107,12 @@ where
                     outcome.broadcasts.extend(done.broadcasts);
                     jobs.extend(done.jobs);
                 }
+                // Plugins run only under the socket server, which registers their commands.
+                Job::Plugin { view, plugin, .. } => {
+                    let error = Err("plugins run only under the socket server".to_owned());
+                    let updates = server.finish_plugin_call(view, &plugin, error);
+                    outcome.broadcasts.extend(updates);
+                }
             }
         }
         Ok(Some(outcome))

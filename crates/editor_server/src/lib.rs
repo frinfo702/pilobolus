@@ -11,8 +11,8 @@ pub mod services;
 pub use config::{
     CaptureSectionConfig, ConfigDialect, ConfigLoadKind, ConfigPaths, EditorConfig,
     EditorSectionConfig, ExternalSectionConfig, IndexSectionConfig, LUACATS_DEFINITIONS,
-    LspSectionConfig, LspServerConfig, SyntaxSectionConfig, ThemeSectionConfig, UiSectionConfig,
-    eval_lua_config, load_config_with_cache,
+    LspSectionConfig, LspServerConfig, PluginConfig, SyntaxSectionConfig, ThemeSectionConfig,
+    UiSectionConfig, eval_lua_config, load_config_with_cache,
 };
 pub use connection::ServerConnection;
 pub use diff::compute_line_ops;

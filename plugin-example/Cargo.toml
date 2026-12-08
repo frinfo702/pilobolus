@@ -1,0 +1,22 @@
+# A sample Pilobolus plugin, built on its own: it is not part of the editor's workspace and
+# needs the wasm32-wasip3 target. `./build.sh` writes example.wasm next to this file.
+[package]
+name = "pilobolus-plugin-example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.64"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+
+# Keeps Cargo from treating this directory as part of the editor's workspace.
+[workspace]

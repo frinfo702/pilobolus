@@ -10,6 +10,8 @@ mod capture;
 mod lsp_sync;
 #[path = "nav.rs"]
 mod nav;
+#[path = "plugins.rs"]
+mod plugins;
 use crate::diff::compute_line_ops;
 use anyhow::{Context, Result, anyhow, bail};
 use editor_core::{
@@ -25,7 +27,7 @@ use editor_protocol::{
 };
 use editor_protocol::{MessageLevel, StatusIndicator, Topic};
 use rope::{Point, Rope};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -44,6 +46,8 @@ struct ManagedDocument {
     read_only: bool,
     /// The latest diagnostics language servers sent for it.
     diagnostics: Vec<lsp_sync::StoredDiagnostic>,
+    /// The version plugins see, and the document version it was last bumped for.
+    plugin_version: (u64, clock::Global),
 }
 
 /// A directory the file watcher should start or stop observing.
@@ -204,6 +208,15 @@ pub struct WorkspaceServer {
     lsp: lsp_sync::LspTracking,
     workspace_root: Option<PathBuf>,
     indicators: Vec<StatusIndicator>,
+    /// `<plugin>.<command>` names plugins registered.
+    plugin_commands: FxHashSet<String>,
+    /// Why a configured plugin's commands are not there yet, or at all.
+    plugins_unavailable: FxHashMap<String, String>,
+    /// The plugin settings plugins were loaded with, which `:reload` does not change.
+    plugins_at_start: (
+        std::collections::BTreeMap<String, crate::config::PluginConfig>,
+        u32,
+    ),
 }
 
 impl Default for WorkspaceServer {
@@ -219,6 +232,7 @@ impl WorkspaceServer {
 
     /// Creates a server pre-loaded with `config` and optional `config_paths` for live `:reload`.
     pub fn with_config(config: EditorConfig, config_paths: Option<ConfigPaths>) -> Self {
+        let plugins_at_start = (config.plugins.clone(), config.plugin_workers);
         Self {
             next_doc_id: 1,
             next_view_id: 1,
@@ -236,6 +250,9 @@ impl WorkspaceServer {
             lsp: lsp_sync::LspTracking::default(),
             workspace_root: None,
             indicators: Vec::new(),
+            plugin_commands: FxHashSet::default(),
+            plugins_unavailable: FxHashMap::default(),
+            plugins_at_start,
         }
     }
 
@@ -283,12 +300,10 @@ impl WorkspaceServer {
                 bail!("{} is read-only", file.path);
             }
             let rope = managed.doc.rope();
-            let max = rope.max_point();
             let offset = |line: u32, col: u32| -> Result<usize> {
-                if line > max.row || col > rope.line_len(line) {
-                    bail!("{}:{}:{} is outside the file", file.path, line + 1, col + 1);
-                }
-                Ok(rope.point_to_offset(Point::new(line, col)))
+                plugins::offset_of(rope, line, col).ok_or_else(|| {
+                    anyhow!("{}:{}:{} is outside the file", file.path, line + 1, col + 1)
+                })
             };
             let ranges = file
                 .edits
@@ -360,6 +375,10 @@ impl WorkspaceServer {
         }
     }
 
+    pub(crate) fn config_paths(&self) -> Option<&ConfigPaths> {
+        self.config_paths.as_ref()
+    }
+
     pub fn config(&self) -> &EditorConfig {
         &self.config
     }
@@ -398,6 +417,7 @@ impl WorkspaceServer {
                 disk_synced: false,
                 read_only: false,
                 diagnostics: Vec::new(),
+                plugin_version: (0, clock::Global::default()),
             },
         );
         id
@@ -501,6 +521,7 @@ impl WorkspaceServer {
                 disk_synced: true,
                 read_only: false,
                 diagnostics: Vec::new(),
+                plugin_version: (0, clock::Global::default()),
             },
         );
         self.watch_dir_of(&canonical);
@@ -1385,7 +1406,7 @@ impl WorkspaceServer {
             "reload" => self.handle_config_reload(view_id),
             "output" | "capture" => self.show_capture(view_id),
             "ext" => self.handle_external_history(view_id, arg),
-            other => HandleOutcome::error(Some(view_id), format!("unknown command: {other}")),
+            other => self.queue_plugin_call(view_id, other, arg.unwrap_or("")),
         }
     }
 
@@ -1431,15 +1452,28 @@ impl WorkspaceServer {
         outcome
     }
 
+    /// What to add to a reload's status when `next` changes plugin settings: plugins load
+    /// once, at start.
+    fn plugin_restart_note(&self, next: &EditorConfig) -> &'static str {
+        if (&next.plugins, next.plugin_workers)
+            == (&self.plugins_at_start.0, self.plugins_at_start.1)
+        {
+            ""
+        } else {
+            "; plugin changes apply after a restart"
+        }
+    }
+
     fn handle_config_reload(&mut self, view_id: ViewId) -> HandleOutcome {
         let Some(paths) = self.config_paths.clone() else {
             return HandleOutcome::error(Some(view_id), "no config path configured");
         };
         match load_config_with_cache(&paths) {
             Ok((next_cfg, _)) => {
+                let note = self.plugin_restart_note(&next_cfg);
                 self.apply_config(next_cfg);
                 if let Some(view) = self.views.get_mut(&view_id) {
-                    view.status_message = Some("config reloaded".to_owned());
+                    view.status_message = Some(format!("config reloaded{note}"));
                 }
                 let mut outcome = self.reply_view_diff(view_id);
                 outcome
@@ -1491,9 +1525,11 @@ impl WorkspaceServer {
         });
 
         let mut reload_error: Option<String> = None;
+        let mut reload_note = "";
         if saved_is_config && let Some(paths) = self.config_paths.clone() {
             match load_config_with_cache(&paths) {
                 Ok((next_cfg, _)) => {
+                    reload_note = self.plugin_restart_note(&next_cfg);
                     self.apply_config(next_cfg);
                     outcome
                         .global_broadcasts
@@ -1520,7 +1556,7 @@ impl WorkspaceServer {
                 view.status_message = self
                     .documents
                     .get(&doc_id)
-                    .map(|m| format!("written {}", m.title));
+                    .map(|m| format!("written {}{reload_note}", m.title));
             }
             match self.build_view_diff(view_id) {
                 Ok(diff) => outcome
@@ -2233,6 +2269,127 @@ mod tests {
         type_keys(&mut server, vid, &format!(":w {}<ret>", path.display()));
         assert_eq!(server.take_watch_changes(), vec![]);
         assert!(server.disk_watch_target(&path).is_some());
+    }
+
+    #[test]
+    fn plugin_commands_queue_a_job_and_edits_check_the_version() {
+        use editor_plugin::{EditError, TextEdit};
+        let mut server = WorkspaceServer::new();
+        let doc_id = server.open_scratch_document("one\ntwo\n");
+        let vid = attach_scratch(&mut server);
+        server.register_plugin_command("p", "up").unwrap();
+        assert!(server.register_plugin_command("p", "up").is_err());
+
+        type_keys(&mut server, vid, "j:p.up a b");
+        let enter = editor_protocol::parse_key_notation("<ret>").unwrap()[0];
+        let out = server.handle_client_message(ClientMessage::Input {
+            view_id: vid,
+            seq: 100,
+            event: InputEvent::Key(enter),
+        });
+        let [
+            Job::Plugin {
+                view,
+                plugin,
+                command,
+                ctx,
+            },
+        ] = &out.jobs[..]
+        else {
+            panic!("expected one plugin job, got {:?}", out.jobs);
+        };
+        assert_eq!((*view, &**plugin, &**command), (vid, "p", "up"));
+        assert_eq!((ctx.buffer, &*ctx.args), (doc_id.0, "a b"));
+        assert_eq!((ctx.cursor_line, ctx.cursor_col), (1, 0));
+
+        let info = server.plugin_buffer_info(doc_id.0).unwrap();
+        assert_eq!(info.line_count, 2);
+        assert_eq!(
+            server.plugin_buffer_lines(doc_id.0, 0, 9).unwrap(),
+            ["one", "two"]
+        );
+        let up = TextEdit {
+            start_line: 0,
+            start_col: 0,
+            end_line: 0,
+            end_col: 3,
+            text: "ONE".to_owned(),
+        };
+        let (v2, _) = server
+            .apply_plugin_buffer_edits(doc_id.0, info.version, std::slice::from_ref(&up))
+            .unwrap();
+        assert!(v2 > info.version);
+        let (same, _) = server.apply_plugin_buffer_edits(doc_id.0, v2, &[]).unwrap();
+        assert_eq!(same, v2);
+        assert!(matches!(
+            server.apply_plugin_buffer_edits(doc_id.0, info.version, &[up]),
+            Err(EditError::Stale(v)) if v == v2
+        ));
+
+        // The human types after the plugin's edit; `:ext undo` takes back only the plugin's.
+        type_keys(&mut server, vid, "ix<esc>");
+        assert_eq!(server.document_text(doc_id).as_deref(), Some("ONE\nxtwo\n"));
+        type_keys(&mut server, vid, ":ext undo<ret>");
+        assert_eq!(server.document_text(doc_id).as_deref(), Some("one\nxtwo\n"));
+
+        let updates = server.finish_plugin_call(vid, "p", Err("boom".to_owned()));
+        let ServerMessage::ViewUpdate(diff) = &updates[0].1 else {
+            panic!("expected a view update");
+        };
+        assert_eq!(diff.status_message.as_deref(), Some("p: boom"));
+
+        server.set_plugin_unavailable("q", Some("is still loading".to_owned()));
+        type_keys(&mut server, vid, ":q.up");
+        let out = server.handle_client_message(ClientMessage::Input {
+            view_id: vid,
+            seq: 150,
+            event: InputEvent::Key(enter),
+        });
+        assert!(out.jobs.is_empty());
+        let [ServerMessage::ViewUpdate(diff)] = &out.direct_replies[..] else {
+            panic!("expected a view update, got {:?}", out.direct_replies);
+        };
+        assert_eq!(
+            diff.status_message.as_deref(),
+            Some("plugin q is still loading")
+        );
+
+        type_keys(&mut server, vid, ":p.nope");
+        let out = server.handle_client_message(ClientMessage::Input {
+            view_id: vid,
+            seq: 200,
+            event: InputEvent::Key(enter),
+        });
+        assert!(out.jobs.is_empty());
+    }
+
+    #[test]
+    fn reload_says_when_plugin_settings_differ_from_those_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let init = dir.path().join("init.lua");
+        let original = "pb.setup({ plugins = { p = { allow = { 'buffer.read' } } } })";
+        std::fs::write(&init, original).unwrap();
+        let paths = ConfigPaths::from_explicit(init.clone(), dir.path().join("cache"));
+        let (config, _) = load_config_with_cache(&paths).unwrap();
+        let mut server = WorkspaceServer::with_config(config, Some(paths));
+        server.open_scratch_document("x");
+        let vid = attach_scratch(&mut server);
+        let reload = |server: &mut WorkspaceServer| {
+            type_keys(server, vid, ":reload<ret>");
+            server
+                .build_view_diff(vid)
+                .unwrap()
+                .status_message
+                .unwrap_or_default()
+        };
+
+        std::fs::write(&init, "pb.setup({ plugins = { p = { enabled = false } } })").unwrap();
+        let changed = "config reloaded; plugin changes apply after a restart";
+        assert_eq!(reload(&mut server), changed);
+        // Still differs from what was loaded, though not from the last reload.
+        assert_eq!(reload(&mut server), changed);
+        std::fs::write(&init, original).unwrap();
+        assert_eq!(reload(&mut server), "config reloaded");
     }
 
     #[test]

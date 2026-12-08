@@ -7,14 +7,16 @@
 
 use anyhow::{Context, Result, bail};
 use editor_core::{DialectKind, SyntaxOptions};
+use editor_plugin::Permission;
 use editor_protocol::{ClientConfigSpec, LayoutOptions, ThemeWireSpec, WireCellStyle, WireColor};
 use mlua::{HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Value, VmState};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
-const CONFIG_CACHE_SCHEMA_VERSION: u32 = 3;
+const CONFIG_CACHE_SCHEMA_VERSION: u32 = 4;
 const LUA_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 const LUA_INSTRUCTION_LIMIT: u64 = 1_000_000;
 
@@ -107,6 +109,12 @@ pub const LUACATS_DEFINITIONS: &str = r##"---@meta pilobolus
 ---@field attribute? PilobolusStyle
 ---@field punctuation? PilobolusStyle
 
+---@alias PilobolusPermission "buffer.read" | "buffer.edit"
+
+---@class PilobolusPluginConfig
+---@field enabled? boolean Load it (default `true`)
+---@field allow? PilobolusPermission[] Host APIs it may use, of those its `plugin.toml` asks for (default none)
+
 ---@class PilobolusConfig
 ---@field dialect? PilobolusDialect Active modal keybinding dialect (`"helix"` or `"vim"`, default `"helix"`)
 ---@field editor? PilobolusEditorConfig
@@ -117,6 +125,8 @@ pub const LUACATS_DEFINITIONS: &str = r##"---@meta pilobolus
 ---@field lsp? PilobolusLspConfig
 ---@field capture? PilobolusCaptureConfig
 ---@field theme? PilobolusThemeConfig
+---@field plugins? table<string, PilobolusPluginConfig> WebAssembly plugins to load from `plugins/<name>/` next to this file, at server start (`:reload` does not reload them)
+---@field plugin_workers? integer Threads plugins run on, in `1..=16` (default `2`)
 
 ---@class PilobolusApi
 ---@field config PilobolusConfig
@@ -584,8 +594,26 @@ impl ThemeSectionConfig {
     }
 }
 
+/// `plugins.<name>`: one WebAssembly plugin.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PluginConfig {
+    pub enabled: bool,
+    /// What it may use, of the permissions its manifest asks for.
+    pub allow: Vec<Permission>,
+}
+
+impl Default for PluginConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allow: Vec::new(),
+        }
+    }
+}
+
 /// Top-level validated Pilobolus configuration schema.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct EditorConfig {
     pub dialect: ConfigDialect,
@@ -597,6 +625,26 @@ pub struct EditorConfig {
     pub lsp: LspSectionConfig,
     pub capture: CaptureSectionConfig,
     pub theme: ThemeSectionConfig,
+    pub plugins: BTreeMap<String, PluginConfig>,
+    pub plugin_workers: u32,
+}
+
+impl Default for EditorConfig {
+    fn default() -> Self {
+        Self {
+            dialect: ConfigDialect::default(),
+            editor: EditorSectionConfig::default(),
+            syntax: SyntaxSectionConfig::default(),
+            ui: UiSectionConfig::default(),
+            external: ExternalSectionConfig::default(),
+            index: IndexSectionConfig::default(),
+            lsp: LspSectionConfig::default(),
+            capture: CaptureSectionConfig::default(),
+            theme: ThemeSectionConfig::default(),
+            plugins: BTreeMap::new(),
+            plugin_workers: 2,
+        }
+    }
 }
 
 impl EditorConfig {
@@ -651,6 +699,17 @@ impl EditorConfig {
             if pattern.trim().is_empty() {
                 bail!("index.exclude patterns must not be empty");
             }
+        }
+        for name in self.plugins.keys() {
+            if !editor_plugin::is_valid_name(name) {
+                bail!("plugins.{name}: a plugin name must match [a-z0-9_-]+");
+            }
+        }
+        if !(1..=16).contains(&self.plugin_workers) {
+            bail!(
+                "plugin_workers must be in 1..=16, got {}",
+                self.plugin_workers
+            );
         }
         let _ = self.theme.to_wire_spec()?;
         Ok(())
@@ -1051,6 +1110,18 @@ mod tests {
         );
         assert!(eval_lua_config("while true do end").is_err());
         assert!(eval_lua_config("return { unknown_key = 123 }").is_err());
+        let plugins = eval_lua_config(
+            "return { plugins = { demo = { allow = { 'buffer.read' } }, off = { enabled = false } } }",
+        )
+        .unwrap();
+        assert_eq!(plugins.plugins["demo"].allow, [Permission::BufferRead]);
+        assert!(plugins.plugins["demo"].enabled && !plugins.plugins["off"].enabled);
+        assert!(eval_lua_config("return { plugins = { Bad = {} } }").is_err());
+        assert!(
+            eval_lua_config("return { plugins = { demo = { allow = { 'fs.read' } } } }").is_err()
+        );
+        assert!(eval_lua_config("return { plugins = { demo = { allow = {} } } }").is_ok());
+        assert!(eval_lua_config("return { plugin_workers = 0 }").is_err());
         assert!(eval_lua_config("return { editor = { tab_width = 99 } }").is_err());
         assert!(eval_lua_config("return { external = { debounce_ms = 251 } }").is_err());
         assert!(eval_lua_config("return { external = { debounce_ms = 250 } }").is_ok());
