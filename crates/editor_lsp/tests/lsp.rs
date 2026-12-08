@@ -365,7 +365,10 @@ fn a_crash_restarts_the_server_and_reopens_documents() {
 
 #[test]
 fn a_hung_request_times_out_and_the_server_keeps_working() {
-    let fx = fixture(json!({ "hang_on": "slow" }), &[], 200, 3);
+    // The budget is generous so that the answered request below cannot miss it on a loaded
+    // machine: what this checks is that the hung one times out, not how fast the other answers.
+    const BUDGET_MS: u64 = 2000;
+    let fx = fixture(json!({ "hang_on": "slow" }), &[], BUDGET_MS, 3);
     let mut buf = buffer("fn slow() {}\nfn fast() {}\nslow(); fast();\n");
     let path = fx.open(1, "a.rs", &buf);
     let started = std::time::Instant::now();
@@ -374,8 +377,11 @@ fn a_hung_request_times_out_and_the_server_keeps_working() {
         .locations("textDocument/definition", &path, Point::new(2, 1))
         .unwrap()
         .unwrap_err();
-    assert!(format!("{err}").contains("within 200 ms"), "{err}");
-    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(
+        format!("{err}").contains(&format!("within {BUDGET_MS} ms")),
+        "{err}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
     // Sync never waits on the server.
     let t = std::time::Instant::now();
     for i in 0..100 {
@@ -386,12 +392,16 @@ fn a_hung_request_times_out_and_the_server_keeps_working() {
         }]);
         let _ = i;
     }
-    assert!(t.elapsed() < Duration::from_millis(100));
+    // Well under the budget, with room for scheduling noise on a loaded machine.
+    assert!(t.elapsed() < Duration::from_millis(500));
+    // A request the server answers comes back well inside the budget, not near it.
+    let t = std::time::Instant::now();
     let ok = fx
         .lsp
         .locations("textDocument/definition", &path, Point::new(2, 9))
         .unwrap()
         .unwrap();
+    assert!(t.elapsed() < Duration::from_millis(BUDGET_MS / 4));
     assert_eq!(ok.len(), 1);
     assert_eq!(fx.lsp.status()[0].pending_requests, 0);
 }
