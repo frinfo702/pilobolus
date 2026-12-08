@@ -8,6 +8,7 @@ pub const protocol = @import("protocol/root.zig");
 pub const tui = @import("tui/root.zig");
 pub const capture = @import("capture/root.zig");
 pub const clock = @import("clock/root.zig");
+pub const sum_tree = @import("sum_tree/root.zig");
 pub const app = @import("app/root.zig");
 
 test {
