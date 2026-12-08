@@ -6,6 +6,7 @@ pub const testdata = @import("testdata.zig");
 pub const unicode = @import("unicode/root.zig");
 pub const protocol = @import("protocol/root.zig");
 pub const tui = @import("tui/root.zig");
+pub const app = @import("app/root.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

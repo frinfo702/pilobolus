@@ -1,0 +1,275 @@
+//! `pb-zig`: the Zig terminal client. Until there is a Zig server it attaches to the Rust
+//! one, `pb --server`, sharing the socket a `pb` client in the same workspace would use, and
+//! starting it when none is running.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const posix = std.posix;
+const pb = @import("pilobolus");
+const protocol = pb.protocol;
+const paths = pb.app.paths;
+const terminal = pb.tui.terminal;
+const TuiClient = pb.tui.client.TuiClient;
+
+const usage =
+    \\pb-zig — the Zig client of Pilobolus (port in progress)
+    \\
+    \\USAGE:
+    \\    pb-zig [--socket <path>] [--config <path>] [--server-exe <pb>] [file]
+    \\    pb-zig --log-path [--socket <path>]
+    \\
+    \\Attaches to the workspace's server, starting `pb --server` when none is running.
+    \\--server-exe names the Rust `pb` to start (default: `pb` on PATH, or $PB_SERVER_EXE).
+    \\
+    \\KEYBINDINGS:
+    \\    Ctrl+S   Save current file
+    \\    Ctrl+Q   Detach and exit
+    \\
+;
+
+const Args = struct {
+    socket: ?[]const u8 = null,
+    config: ?[]const u8 = null,
+    server_exe: ?[]const u8 = null,
+    file: ?[]const u8 = null,
+    /// Print where a started server logs, as `pb --log-path` does, and exit.
+    log_path: bool = false,
+};
+
+/// Why the arguments were refused, for the caller to print.
+const ArgError = struct { message: []const u8, arg: []const u8 = "" };
+
+fn parseArgs(argv: []const [:0]const u8, why: *ArgError) error{InvalidArgs}!?Args {
+    var a: Args = .{};
+    var i: usize = 1;
+    while (i < argv.len) : (i += 1) {
+        const arg = argv[i];
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) return null;
+        if (std.mem.eql(u8, arg, "--log-path")) {
+            a.log_path = true;
+            continue;
+        }
+        const value: *?[]const u8 = if (std.mem.eql(u8, arg, "--socket"))
+            &a.socket
+        else if (std.mem.eql(u8, arg, "--config"))
+            &a.config
+        else if (std.mem.eql(u8, arg, "--server-exe"))
+            &a.server_exe
+        else if (std.mem.startsWith(u8, arg, "-")) {
+            why.* = .{ .message = "unknown option", .arg = arg };
+            return error.InvalidArgs;
+        } else {
+            if (a.file != null) {
+                why.* = .{ .message = "unexpected extra argument", .arg = arg };
+                return error.InvalidArgs;
+            }
+            a.file = arg;
+            continue;
+        };
+        i += 1;
+        if (i == argv.len) {
+            why.* = .{ .message = "option requires a path argument", .arg = arg };
+            return error.InvalidArgs;
+        }
+        value.* = argv[i];
+    }
+    return a;
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const gpa = init.gpa;
+    const io = init.io;
+    const argv = try init.minimal.args.toSlice(init.arena.allocator());
+    var why: ArgError = undefined;
+    const parsed = parseArgs(argv, &why) catch {
+        std.log.err("{s}: {s}", .{ why.message, why.arg });
+        return 2;
+    };
+    const args = parsed orelse {
+        try Io.File.stdout().writeStreamingAll(io, usage);
+        return 0;
+    };
+
+    const cwd = try Io.Dir.cwd().realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(cwd);
+    const socket = if (args.socket) |s| try gpa.dupe(u8, s) else socket: {
+        const root = try paths.detectWorkspaceRoot(gpa, io, cwd);
+        defer gpa.free(root);
+        break :socket try paths.defaultSocketPath(gpa, io, root, init.environ_map.get("XDG_RUNTIME_DIR"));
+    };
+    defer gpa.free(socket);
+    if (args.log_path) {
+        const log = try paths.serverLogPath(gpa, socket);
+        defer gpa.free(log);
+        var out = Io.File.stdout().writerStreaming(io, &.{});
+        try out.interface.print("{s}\n", .{log});
+        return 0;
+    }
+    const server_exe = args.server_exe orelse init.environ_map.get("PB_SERVER_EXE") orelse "pb";
+
+    // Connect before raw mode, so startup errors print normally.
+    const stream = connectOrSpawn(gpa, io, socket, args.config, server_exe) catch |err| {
+        std.log.err("cannot reach a server at {s}: {t}", .{ socket, err });
+        return 1;
+    };
+    defer stream.close(io);
+
+    const file = if (args.file) |f| try std.fs.path.resolve(gpa, &.{ cwd, f }) else null;
+    defer if (file) |f| gpa.free(f);
+
+    var client_session: Session = undefined;
+    try client_session.init(gpa, io, stream);
+    defer client_session.deinit();
+
+    const raw = terminal.RawTerminal.enter() catch |err| {
+        std.log.err("stdin is not a terminal: {t}", .{err});
+        return 1;
+    };
+    const result = client_session.run(file);
+    raw.leave();
+    result catch |err| {
+        if (client_session.client.fatal_message) |m| std.log.err("server error: {s}", .{m});
+        return err;
+    };
+    return 0;
+}
+
+/// Connects to the server on `socket`, or starts one and waits up to two seconds for it.
+fn connectOrSpawn(gpa: Allocator, io: Io, socket: []const u8, config: ?[]const u8, server_exe: []const u8) !Io.net.Stream {
+    const addr: Io.net.UnixAddress = try .init(socket);
+    if (addr.connect(io)) |s| return s else |_| {}
+
+    // The log records every key typed at the default level, so only the user may read it.
+    // An old log is removed rather than truncated, and an exclusive create will not follow a
+    // symlink left in its place.
+    const log_path = try paths.serverLogPath(gpa, socket);
+    defer gpa.free(log_path);
+    Io.Dir.deleteFileAbsolute(io, log_path) catch {};
+    const log: ?Io.File = Io.Dir.createFileAbsolute(io, log_path, .{
+        .exclusive = true,
+        .permissions = .fromMode(0o600),
+    }) catch null;
+    defer if (log) |f| f.close(io);
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(gpa);
+    try argv.appendSlice(gpa, &.{ server_exe, "--server", "--socket", socket });
+    if (config) |c| try argv.appendSlice(gpa, &.{ "--config", c });
+    _ = try std.process.spawn(io, .{
+        .argv = argv.items,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = if (log) |f| .{ .file = f } else .ignore,
+    });
+
+    var tries: usize = 0;
+    while (tries < 1000) : (tries += 1) {
+        if (addr.connect(io)) |s| return s else |_| {}
+        try Io.sleep(io, .fromMilliseconds(2), .awake);
+    }
+    return error.ServerDidNotStart;
+}
+
+/// The client, its connection and the terminal, driven by one `poll` loop.
+const Session = struct {
+    gpa: Allocator,
+    io: Io,
+    stream: Io.net.Stream,
+    to_server_buf: [4096]u8,
+    to_server: Io.net.Stream.Writer,
+    stdout_buf: [16 * 1024]u8,
+    stdout: Io.File.Writer,
+    /// Bytes read from the server, not yet a whole frame.
+    inbox: std.ArrayList(u8),
+    client: TuiClient,
+
+    fn init(s: *Session, gpa: Allocator, io: Io, stream: Io.net.Stream) !void {
+        s.* = .{
+            .gpa = gpa,
+            .io = io,
+            .stream = stream,
+            .to_server_buf = undefined,
+            .to_server = undefined,
+            .stdout_buf = undefined,
+            .stdout = undefined,
+            .inbox = .empty,
+            .client = undefined,
+        };
+        s.to_server = stream.writer(io, &s.to_server_buf);
+        s.stdout = Io.File.stdout().writerStreaming(io, &s.stdout_buf);
+        s.client = .init(gpa, &s.to_server.interface);
+    }
+
+    fn deinit(s: *Session) void {
+        s.client.deinit();
+        s.inbox.deinit(s.gpa);
+    }
+
+    fn run(s: *Session, file: ?[]const u8) !void {
+        var size = terminal.currentSize() orelse protocol.view.ViewportSize{ .width = 80, .height = 24 };
+        try s.client.startSession("pb", file, size);
+
+        var fds = [_]posix.pollfd{
+            .{ .fd = 0, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = s.stream.socket.handle, .events = posix.POLL.IN, .revents = 0 },
+        };
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            // Wake every 50 ms to notice a resize, as the Rust client does.
+            _ = try posix.poll(&fds, 50);
+
+            if (fds[0].revents != 0) {
+                const n = posix.read(0, &buf) catch 0;
+                if (n == 0) return s.client.sendDetach() catch {};
+                if (try s.client.onStdin(buf[0..n]) == .quit) return;
+            }
+            if (fds[1].revents != 0) {
+                const n = posix.read(s.stream.socket.handle, &buf) catch 0;
+                if (n == 0) return; // The server went away.
+                try s.inbox.appendSlice(s.gpa, buf[0..n]);
+                if (try s.handleFrames() == .quit) return;
+            }
+
+            if (terminal.currentSize()) |now| if (!std.meta.eql(now, size)) {
+                size = now;
+                try s.client.onResize(size);
+            };
+        }
+    }
+
+    /// Handles every whole frame in `inbox`.
+    fn handleFrames(s: *Session) !pb.tui.client.Action {
+        var pos: usize = 0;
+        defer {
+            const rest = s.inbox.items[pos..];
+            std.mem.copyForwards(u8, s.inbox.items[0..rest.len], rest);
+            s.inbox.shrinkRetainingCapacity(rest.len);
+        }
+        while (s.inbox.items.len - pos >= 4) {
+            const len = std.mem.readInt(u32, s.inbox.items[pos..][0..4], .little);
+            if (len > protocol.codec.max_frame_bytes) return error.FrameTooLarge;
+            if (s.inbox.items.len - pos - 4 < len) break;
+            const payload = s.inbox.items[pos + 4 ..][0..len];
+            pos += 4 + len;
+            const msg = try protocol.serde.parse(protocol.ServerMessage, s.gpa, payload);
+            defer msg.deinit();
+            if (try s.client.onServer(msg.value, false, &s.stdout.interface) == .quit) return .quit;
+        }
+        return .@"continue";
+    }
+};
+
+test "arguments" {
+    const t = std.testing;
+    var why: ArgError = undefined;
+    const a = (try parseArgs(&.{ "pb-zig", "--socket", "/s", "--server-exe", "/bin/pb", "notes.txt" }, &why)).?;
+    try t.expectEqualStrings("/s", a.socket.?);
+    try t.expectEqualStrings("/bin/pb", a.server_exe.?);
+    try t.expectEqualStrings("notes.txt", a.file.?);
+    try t.expectEqual(null, try parseArgs(&.{ "pb-zig", "-h" }, &why));
+    try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb-zig", "a", "b" }, &why));
+    try t.expectEqualStrings("b", why.arg);
+    try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb-zig", "--socket" }, &why));
+    try t.expectEqualStrings("--socket", why.arg);
+}

@@ -13,10 +13,28 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("zig/root.zig"),
         .target = target,
         .optimize = optimize,
+        // The terminal, sockets and later the C dependencies (SQLite, Lua, tree-sitter)
+        // go through libc.
+        .link_libc = true,
     });
 
-    const tests = b.addTest(.{ .root_module = mod });
-    const run_tests = b.addRunArtifact(tests);
+    // `pb-zig`, the client, until it replaces `pb` at the cutover.
+    const exe_mod = b.createModule(.{
+        .root_source_file = b.path("zig/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "pilobolus", .module = mod }},
+    });
+    const exe = b.addExecutable(.{ .name = "pb-zig", .root_module = exe_mod });
+    b.installArtifact(exe);
+    const run_exe = b.addRunArtifact(exe);
+    run_exe.addPassthruArgs();
+    const run_step = b.step("run", "Run pb-zig");
+    run_step.dependOn(&run_exe.step);
+
     const test_step = b.step("test", "Run the Zig port's tests");
-    test_step.dependOn(&run_tests.step);
+    for ([_]*std.Build.Module{ mod, exe_mod }) |m| {
+        const tests = b.addTest(.{ .root_module = m });
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
 }

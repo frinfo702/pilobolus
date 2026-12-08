@@ -8,6 +8,7 @@ pub const vt = @import("vt.zig");
 pub const input_decoder = @import("input_decoder.zig");
 pub const num = @import("num.zig");
 pub const client = @import("client.zig");
+pub const terminal = @import("terminal.zig");
 
 test {
     _ = @import("transcript_test.zig");

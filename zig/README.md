@@ -12,6 +12,9 @@ Zig 0.17.
 | Command | What it does |
 | --- | --- |
 | `zig build test` | Runs the Zig tests, including the checks against Rust-generated fixtures. |
+| `zig build` | Builds `zig-out/bin/pb-zig`, the Zig client. |
+| `zig build run -- [file]` | Runs `pb-zig`: it attaches to the workspace's server, or starts the Rust `pb --server` (`--server-exe`, `$PB_SERVER_EXE`, else `pb` on `PATH`). |
+| `python3 zig/tools/pty_smoke.py zig-out/bin/pb-zig target/debug/pb` | Edits, saves, resizes and quits in a real terminal against the Rust server. |
 | `zig fmt build.zig build.zig.zon zig` | Formats the Zig code. CI runs it with `--check`. |
 | `UPDATE_FIXTURES=1 cargo test -p editor_protocol` | Regenerates `testdata/protocol/`. |
 | `UPDATE_FIXTURES=1 cargo test -p pilobolus --test phase1_e2e client_transcript_fixtures` | Regenerates `testdata/tui/transcripts.jsonl`. |
@@ -19,7 +22,8 @@ Zig 0.17.
 
 ## Layout
 
-`build.zig` builds one module, `pilobolus`, rooted at `zig/root.zig`. Each Rust crate gets a
+`build.zig` builds one module, `pilobolus`, rooted at `zig/root.zig`, and the `pb-zig`
+executable from `zig/main.zig` on top of it. Each Rust crate gets a
 directory under `zig/` when its port starts (`zig/protocol/`, `zig/tui/`, `zig/sum_tree/`,
 …). The module root is `zig/` rather than `zig/src/` so that `@embedFile` can reach
 `zig/testdata/`.
