@@ -1452,25 +1452,28 @@ impl WorkspaceServer {
         outcome
     }
 
+    /// What to add to a reload's status when `next` changes plugin settings: plugins load
+    /// once, at start.
+    fn plugin_restart_note(&self, next: &EditorConfig) -> &'static str {
+        if (&next.plugins, next.plugin_workers)
+            == (&self.plugins_at_start.0, self.plugins_at_start.1)
+        {
+            ""
+        } else {
+            "; plugin changes apply after a restart"
+        }
+    }
+
     fn handle_config_reload(&mut self, view_id: ViewId) -> HandleOutcome {
         let Some(paths) = self.config_paths.clone() else {
             return HandleOutcome::error(Some(view_id), "no config path configured");
         };
         match load_config_with_cache(&paths) {
             Ok((next_cfg, _)) => {
-                // Plugins load once, at start.
-                let plugins_changed = (&next_cfg.plugins, next_cfg.plugin_workers)
-                    != (&self.plugins_at_start.0, self.plugins_at_start.1);
+                let note = self.plugin_restart_note(&next_cfg);
                 self.apply_config(next_cfg);
                 if let Some(view) = self.views.get_mut(&view_id) {
-                    view.status_message = Some(
-                        if plugins_changed {
-                            "config reloaded; plugin changes apply after a restart"
-                        } else {
-                            "config reloaded"
-                        }
-                        .to_owned(),
-                    );
+                    view.status_message = Some(format!("config reloaded{note}"));
                 }
                 let mut outcome = self.reply_view_diff(view_id);
                 outcome
@@ -1522,9 +1525,11 @@ impl WorkspaceServer {
         });
 
         let mut reload_error: Option<String> = None;
+        let mut reload_note = "";
         if saved_is_config && let Some(paths) = self.config_paths.clone() {
             match load_config_with_cache(&paths) {
                 Ok((next_cfg, _)) => {
+                    reload_note = self.plugin_restart_note(&next_cfg);
                     self.apply_config(next_cfg);
                     outcome
                         .global_broadcasts
@@ -1551,7 +1556,7 @@ impl WorkspaceServer {
                 view.status_message = self
                     .documents
                     .get(&doc_id)
-                    .map(|m| format!("written {}", m.title));
+                    .map(|m| format!("written {}{reload_note}", m.title));
             }
             match self.build_view_diff(view_id) {
                 Ok(diff) => outcome

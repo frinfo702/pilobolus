@@ -147,15 +147,18 @@ impl editor_plugin::Host for PluginBridge {
 
 /// Records that plugin `name` did not load: the whole reason in the message history, its first
 /// line as what the plugin's commands answer.
-fn plugin_failed(srv: &mut WorkspaceServer, messages: &MessageLog, name: &str, reason: &str) {
+fn plugin_failed(server: &Mutex<WorkspaceServer>, messages: &MessageLog, name: &str, reason: &str) {
+    let first = reason.lines().next().unwrap_or(reason);
+    if let Ok(mut srv) = server.lock() {
+        srv.set_plugin_unavailable(name, Some(format!("was not loaded: {first}")));
+    }
+    // After the lock: posting logs and feeds subscribers.
     messages.post(
         MessageLevel::Warning,
         &format!("plugin:{name}"),
         &format!("not loaded: {reason}"),
         true,
     );
-    let first = reason.lines().next().unwrap_or(reason);
-    srv.set_plugin_unavailable(name, Some(format!("was not loaded: {first}")));
 }
 
 /// Loads one plugin and registers its commands, or records why it is not there.
@@ -171,26 +174,28 @@ fn load_plugin(
     let Some(plugins) = services.plugins.get() else {
         return;
     };
-    // Not under the server lock: loading runs the plugin, which may post a message.
-    let loaded = plugins.runtime.load(&dir.join(name), allow);
-    let Ok(mut srv) = server.lock() else { return };
+    // Not under the server lock: loading runs the plugin, which may post a message. A panic
+    // in Wasmtime fails this plugin, not the ones after it.
+    let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        plugins.runtime.load(&dir.join(name), allow)
+    }))
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("loading it panicked")));
     let plugin = match loaded {
         Ok(p) => p,
-        Err(e) => {
-            plugin_failed(&mut srv, &services.messages, name, &format!("{e:#}"));
-            return;
-        }
+        Err(e) => return plugin_failed(server, &services.messages, name, &format!("{e:#}")),
     };
     // Runnable before its commands are registered, so no call finds it missing.
     if let Ok(mut by_name) = plugins.by_name.lock() {
         by_name.insert(name.to_owned(), plugin.clone());
     }
+    let Ok(mut srv) = server.lock() else { return };
     for command in plugin.commands() {
         if let Err(e) = srv.register_plugin_command(name, command) {
             log::warn!("plugin {name}: {e}");
         }
     }
     srv.set_plugin_unavailable(name, None);
+    drop(srv);
     log::info!(
         "plugin {name} loaded: commands [{}], granted [{}]",
         plugin.commands().join(", "),
@@ -956,10 +961,8 @@ impl UnixSocketServer {
         }
         let names: Vec<String> = wanted.iter().map(|(name, _)| name.clone()).collect();
         let fail_all = |reason: &str| {
-            if let Ok(mut srv) = self.server.lock() {
-                for name in &names {
-                    plugin_failed(&mut srv, &self.services.messages, name, reason);
-                }
+            for name in &names {
+                plugin_failed(&self.server, &self.services.messages, name, reason);
             }
         };
         let Some(dir) = dir else {
