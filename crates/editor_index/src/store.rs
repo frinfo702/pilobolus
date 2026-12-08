@@ -212,7 +212,6 @@ pub struct CommitOutcome {
 pub trait SymbolStore: Send {
     fn generation(&self) -> Result<u64>;
     fn file_states(&self) -> Result<Vec<FileState>>;
-    fn names(&self, after_id: u32) -> Result<Vec<(u32, String)>>;
     /// Every name, in no particular order, without collecting them.
     fn for_each_name(&self, f: &mut dyn FnMut(u32, &str)) -> Result<()>;
     fn commit(&mut self, batch: &WriteBatch) -> Result<CommitOutcome>;
@@ -578,16 +577,6 @@ impl SymbolStore for SqliteStore {
             .conn
             .prepare(&format!("SELECT {FILE_COLS} FROM files"))?;
         let rows = stmt.query_map([], row_to_file)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    fn names(&self, after_id: u32) -> Result<Vec<(u32, String)>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, name FROM names WHERE id > ?1")?;
-        let rows = stmt.query_map([i64::from(after_id)], |r| {
-            Ok((r.get::<_, i64>(0)? as u32, r.get(1)?))
-        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
