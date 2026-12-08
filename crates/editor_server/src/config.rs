@@ -10,12 +10,13 @@ use editor_core::{DialectKind, SyntaxOptions};
 use editor_protocol::{ClientConfigSpec, LayoutOptions, ThemeWireSpec, WireCellStyle, WireColor};
 use mlua::{HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Value, VmState};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
-const CONFIG_CACHE_SCHEMA_VERSION: u32 = 3;
+const CONFIG_CACHE_SCHEMA_VERSION: u32 = 4;
 const LUA_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 const LUA_INSTRUCTION_LIMIT: u64 = 1_000_000;
 
@@ -108,6 +109,11 @@ pub const LUACATS_DEFINITIONS: &str = r##"---@meta pilobolus
 ---@field attribute? PilobolusStyle
 ---@field punctuation? PilobolusStyle
 
+---@alias PilobolusCapability "buffer.read" | "buffer.write"
+
+---@class PilobolusPluginConfig
+---@field allow? PilobolusCapability[] Capabilities this plugin may use; it gets those it also declares (default none)
+
 ---@class PilobolusConfig
 ---@field dialect? PilobolusDialect Active modal keybinding dialect (`"helix"` or `"vim"`, default `"helix"`)
 ---@field editor? PilobolusEditorConfig
@@ -118,6 +124,7 @@ pub const LUACATS_DEFINITIONS: &str = r##"---@meta pilobolus
 ---@field lsp? PilobolusLspConfig
 ---@field capture? PilobolusCaptureConfig
 ---@field theme? PilobolusThemeConfig
+---@field plugins? table<string, PilobolusPluginConfig> Plugins to load from `plugins/<name>.lua` next to this file; names match `[a-z0-9_-]+` (loaded when the server starts; `:reload` does not reload plugins)
 
 ---@class PilobolusApi
 ---@field config PilobolusConfig
@@ -125,6 +132,28 @@ pub const LUACATS_DEFINITIONS: &str = r##"---@meta pilobolus
 
 ---@type PilobolusApi
 pb = {}
+
+---@class PilobolusCursor
+---@field row integer 1-based line
+---@field col integer 1-based byte column, as `string.sub` counts
+
+---@class PilobolusCommandContext
+---@field args string Text after the command name, trimmed (`""` when none)
+---@field path? string The buffer's file, or `nil` for a scratch buffer
+---@field cursor PilobolusCursor The primary cursor
+
+---@class PilobolusPluginBuffer
+---@field text? fun(): string The buffer's text as the command was run (needs `buffer.read`)
+---@field set_text? fun(text: string) Replace the buffer's text; merged with edits made while the command ran, undone by `:ext undo` (needs `buffer.write`)
+
+---@class PilobolusPluginApi
+---@field command fun(name: string, run: fun(ctx: PilobolusCommandContext): string?) Register `:name` during setup; the returned string shows in the status line
+---@field buffer PilobolusPluginBuffer Holds only the functions this plugin was granted
+
+---@class PilobolusPlugin
+---@field name string Must match the plugin's file name
+---@field capabilities PilobolusCapability[] Capabilities the plugin asks for
+---@field setup fun(pb: PilobolusPluginApi)
 "##;
 
 /// Keybinding dialect choice in configuration.
@@ -435,6 +464,32 @@ impl Default for CaptureSectionConfig {
     }
 }
 
+/// A host API a plugin can ask for and the user can allow.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Capability {
+    /// `pb.buffer.text()`
+    #[serde(rename = "buffer.read")]
+    BufferRead,
+    /// `pb.buffer.set_text()`
+    #[serde(rename = "buffer.write")]
+    BufferWrite,
+}
+
+/// `plugins.<name>` configuration: what the user grants one plugin.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PluginSectionConfig {
+    pub allow: Vec<Capability>,
+}
+
+/// Whether `name` is a valid plugin or plugin command name: `[a-z0-9_-]+`.
+pub(crate) fn is_valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
 /// Style table accepted by `theme.*` fields in `init.lua`.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -598,6 +653,8 @@ pub struct EditorConfig {
     pub lsp: LspSectionConfig,
     pub capture: CaptureSectionConfig,
     pub theme: ThemeSectionConfig,
+    /// Plugins to load, by name. Read once, when the server starts.
+    pub plugins: BTreeMap<String, PluginSectionConfig>,
 }
 
 impl EditorConfig {
@@ -654,6 +711,9 @@ impl EditorConfig {
             }
         }
         let _ = self.theme.to_wire_spec()?;
+        if let Some(name) = self.plugins.keys().find(|n| !is_valid_name(n)) {
+            bail!("plugin name {name:?} must match [a-z0-9_-]+");
+        }
         Ok(())
     }
 
@@ -1128,6 +1188,25 @@ mod tests {
         );
         assert!(eval_lua_config("return { capture = { max_records = 0 } }").is_err());
         assert!(eval_lua_config("return { index = { exclude = { '' } } }").is_err());
+    }
+
+    #[test]
+    fn lua_config_reads_plugins_and_rejects_bad_names_and_capabilities() {
+        let cfg = eval_lua_config(
+            r#"pb.setup({ plugins = {
+                upper = { allow = { "buffer.read", "buffer.write" } },
+                ["lint-2"] = {},
+            } })"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.plugins["upper"].allow,
+            vec![Capability::BufferRead, Capability::BufferWrite]
+        );
+        assert!(cfg.plugins["lint-2"].allow.is_empty());
+        assert!(eval_lua_config("return { plugins = { ['../x'] = {} } }").is_err());
+        assert!(eval_lua_config("return { plugins = { Upper = {} } }").is_err());
+        assert!(eval_lua_config("return { plugins = { x = { allow = { 'fs.read' } } } }").is_err());
     }
 
     #[test]
