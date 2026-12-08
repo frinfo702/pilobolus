@@ -14,6 +14,7 @@ members = [
     "crates/editor_index",
     "crates/editor_lsp",
     "crates/editor_capture",
+    "crates/editor_plugin",
     "crates/editor_server",
     "crates/editor_tui",
     "crates/pilobolus",
@@ -57,6 +58,7 @@ editor_capture = { path = "crates/editor_capture" }
 portable-pty = "0.8"
 thread-priority = "3"
 nix = { version = "0.25", default-features = false, features = ["term", "resource"] }
+editor_plugin = { path = "crates/editor_plugin" }
 editor_server = { path = "crates/editor_server" }
 editor_tui = { path = "crates/editor_tui" }
 
@@ -86,6 +88,8 @@ serde_json = "1.0"
 similar = "2.7"
 smallvec = { version = "1.13", features = ["union", "const_new"] }
 tempfile = "3.27"
+tokio = { version = "1.54", default-features = false, features = ["rt", "rt-multi-thread", "sync"] }
+toml = { version = "1.2", default-features = false, features = ["parse", "serde"] }
 tree-sitter = "0.25"
 tree-sitter-json = "0.24"
 tree-sitter-lua = "0.4"
@@ -94,6 +98,8 @@ tree-sitter-rust = "0.24"
 tree-sitter-toml-ng = "0.7"
 unicode-segmentation = "1.12"
 utf8parse = "0.2"
+wasmtime = { version = "51", default-features = false, features = ["async", "component-model", "component-model-async", "cranelift", "runtime", "std"] }
+wasmtime-wasi = { version = "51", default-features = false, features = ["p3"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [profile.release]
