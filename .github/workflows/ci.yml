@@ -28,6 +28,14 @@ jobs:
             run: cargo test --workspace --locked
           # editor_server and pilobolus embed Wasmtime, which needs Rust 1.97; the crates
           # checked here still declare and build with 1.91.
+          # The Zig port (zig/README.md). `zig build test` also checks the fixtures the
+          # Rust tests generate under zig/testdata/.
+          - name: zig-fmt
+            shell: default
+            run: zig fmt --check build.zig build.zig.zon zig
+          - name: zig-test
+            shell: default
+            run: zig build test --summary all
           - name: msrv
             shell: msrv
             run: cargo check -p editor_protocol -p editor_core -p editor_index -p editor_lsp -p editor_capture -p editor_tui --all-targets --locked

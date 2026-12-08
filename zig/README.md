@@ -1,0 +1,84 @@
+# Zig port
+
+Pilobolus is moving from Rust to Zig, one layer at a time. Until the cutover the Rust
+workspace is the editor people run, and it is also the reference every Zig module is checked
+against. `cargo test --workspace` stays green the whole way.
+
+## Commands
+
+All of these run in the dev shell (`direnv`, or `nix develop`), which provides both Rust and
+Zig 0.17.
+
+| Command | What it does |
+| --- | --- |
+| `zig build test` | Runs the Zig tests, including the checks against Rust-generated fixtures. |
+| `zig fmt build.zig build.zig.zon zig` | Formats the Zig code. CI runs it with `--check`. |
+| `UPDATE_FIXTURES=1 cargo test -p editor_protocol --test wire_fixtures` | Regenerates `testdata/protocol/`. |
+
+## Layout
+
+`build.zig` builds one module, `pilobolus`, rooted at `zig/root.zig`. Each Rust crate gets a
+directory under `zig/` when its port starts (`zig/protocol/`, `zig/tui/`, `zig/sum_tree/`,
+…). The module root is `zig/` rather than `zig/src/` so that `@embedFile` can reach
+`zig/testdata/`.
+
+## Checking the port against Rust
+
+The Zig code is not compared with Rust through FFI. Generic, shared-ownership types such as
+`SumTree<T>` and `Rope` do not cross a C ABI cheaply. Two existing boundaries are used instead:
+
+- **Data**: Rust tests write fixtures to `zig/testdata/`, and Zig tests replay them. Fixtures
+  are generated, never edited by hand. Each generator fails when the checked-in files drift
+  from what the Rust code produces, so a protocol change in Rust shows up in `cargo test`
+  before it breaks the Zig side.
+  - `testdata/protocol/{client,server}_messages.jsonl`: every `ClientMessage` and
+    `ServerMessage` variant, one per line, exactly as `serde_json` writes it. The Zig codec
+    must decode each line and encode it back to the same bytes.
+- **Process**: the client and server talk over a Unix socket with length-prefixed JSON
+  frames (`crates/editor_protocol/src/codec.rs`). A Zig client can drive the Rust server,
+  and later the Zig server must satisfy the same client. End-to-end scenarios are the
+  language-neutral `.snap` files in `crates/pilobolus/tests/fixtures/`, which both
+  implementations run.
+
+## Phases
+
+| Phase | Ports | Done when |
+| --- | --- | --- |
+| P0 | Toolchain, fixtures, benchmark baseline | `zig build test` passes in CI |
+| P1 | `editor_protocol`, `editor_tui`, `editor_capture` | A Zig client edits through the Rust server and passes the `.snap` scenarios |
+| P2 | `clock`, `sum_tree`, `rope`, `text` (faithful port of the Zed code, with its tests) | The Zed tests and the CRDT trace fixtures pass |
+| P3 | `editor_core` | `editor_core/tests/phase0.rs` and the core trace fixtures pass |
+| P4 | Minimal server (IPC, documents, outside-write merging) | The `.snap` scenarios pass against the Zig server |
+| P5 | `editor_lsp`, `editor_index`, navigation, `pb query` | `pb query --json` matches Rust on this repository |
+| P6 | Lua config, new plugin ABI (core wasm), Zig plugin SDK | Plugin tests and the sample plugins pass |
+| P7 | `pb` binary, PTY shell, benchmarks; Rust removed | Benchmarks within reach of `bench/baseline.json` |
+
+The fixtures for CRDT traces (P2) and core key sequences (P3) are designed when those
+phases start, next to the Zig code that reads them.
+
+## Benchmark baseline
+
+`bench/baseline.json` holds the criterion estimates of the Rust implementation (41 benches
+from `rope`, `editor_core` and `pilobolus`), recorded once at the start of the port on an
+Apple M4. Numbers only compare on the same machine. To record it again:
+
+```sh
+cargo bench --locked -p editor_core -p pilobolus
+cargo bench --locked -p rope --bench rope_benchmark   # `-p rope` alone skips it
+zig/bench/collect_baseline.sh . zig/bench/baseline.json
+```
+
+The `phase4_benchmark` report part (corpus build, index size, query latency tables) is not
+in the baseline: at the recorded commit it stops on a consistency check
+(`expected 10 stored references for rs/c2/m1173.rs:4, got 9`). Its criterion benches are
+included; run them alone with `PB_BENCH_REPORT=0`.
+
+## Conventions
+
+- Allocators are passed explicitly. Tests use `std.testing.allocator`, which fails on leaks;
+  this matters most for the reference-counted nodes that replace `Arc` in the CRDT layer.
+- Files ported from Zed (`sum_tree`, `rope`, `text`, `clock`) start with a header naming the
+  upstream file and commit (`zed-industries/zed@344bcda06a42124147911e689684d48a8853ef6b`)
+  and its license.
+- Zig version bumps go in their own pull request: change `pkgs.zig_0_xx` in `flake.nix` and
+  `minimum_zig_version` in `build.zig.zon` together.

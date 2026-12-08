@@ -1,0 +1,177 @@
+{
+  "note": "Criterion estimates of the Rust implementation (cargo bench), for comparing the Zig port at the cutover. Only comparable on the same machine.",
+  "rust_commit": "8c86cc306bd3f2aefe9860e86d9f1c1beaefa8d1",
+  "recorded": "2026-12-08",
+  "machine": {
+    "cpu": "Apple M4",
+    "cores": 10,
+    "memory": "24 GiB",
+    "os": "Darwin 27.0.0"
+  },
+  "benches": {
+    "append many/large to small": {
+      "mean_ns": 19323268,
+      "median_ns": 18902104
+    },
+    "append many/small to large": {
+      "mean_ns": 16836719,
+      "median_ns": 16626202
+    },
+    "append/4096": {
+      "mean_ns": 5599,
+      "median_ns": 5486
+    },
+    "append/65536": {
+      "mean_ns": 9515,
+      "median_ns": 9360
+    },
+    "bytes_in_range/4096": {
+      "mean_ns": 2104,
+      "median_ns": 2075
+    },
+    "bytes_in_range/65536": {
+      "mean_ns": 47388,
+      "median_ns": 46665
+    },
+    "capture_output_append_4kb": {
+      "mean_ns": 36922,
+      "median_ns": 35357
+    },
+    "chars/4096": {
+      "mean_ns": 400,
+      "median_ns": 395
+    },
+    "chars/65536": {
+      "mean_ns": 6688,
+      "median_ns": 6577
+    },
+    "clip_point/4096": {
+      "mean_ns": 30385,
+      "median_ns": 29812
+    },
+    "clip_point/65536": {
+      "mean_ns": 756994,
+      "median_ns": 744594
+    },
+    "cold_open_100kb_rs_treesitter_disabled": {
+      "mean_ns": 353753,
+      "median_ns": 347929
+    },
+    "cold_open_100kb_rs_treesitter_enabled": {
+      "mean_ns": 358727,
+      "median_ns": 352078
+    },
+    "cold_open_first_frame_100kb_unix_socket": {
+      "mean_ns": 486390,
+      "median_ns": 474492
+    },
+    "config_cold_lua_vm_eval": {
+      "mean_ns": 23319,
+      "median_ns": 22820
+    },
+    "config_warm_json_cache_hit": {
+      "mean_ns": 15393,
+      "median_ns": 15147
+    },
+    "cursor/4096": {
+      "mean_ns": 13068,
+      "median_ns": 12830
+    },
+    "cursor/65536": {
+      "mean_ns": 314183,
+      "median_ns": 306819
+    },
+    "external_diff_merge_and_actor_undo_20kb": {
+      "mean_ns": 100572,
+      "median_ns": 101232
+    },
+    "helix_single_keystroke_100kb": {
+      "mean_ns": 1530,
+      "median_ns": 1529
+    },
+    "in_memory_e2e_keystroke_100kb": {
+      "mean_ns": 280136,
+      "median_ns": 276039
+    },
+    "index_grep_literal_400_files": {
+      "mean_ns": 251962,
+      "median_ns": 250808
+    },
+    "index_symbol_exact_400_files": {
+      "mean_ns": 153360,
+      "median_ns": 151678
+    },
+    "index_symbol_fuzzy_400_files": {
+      "mean_ns": 223225,
+      "median_ns": 216138
+    },
+    "ingest_disk_write_20kb_50_hunks": {
+      "mean_ns": 390574,
+      "median_ns": 381365
+    },
+    "keystroke_after_200_outside_writes_1mb_rs": {
+      "mean_ns": 377058,
+      "median_ns": 340554
+    },
+    "keystroke_input_path_100kb_rs_tracking_off": {
+      "mean_ns": 359403,
+      "median_ns": 288267
+    },
+    "keystroke_input_path_100kb_rs_tracking_on": {
+      "mean_ns": 367542,
+      "median_ns": 300972
+    },
+    "keystroke_input_path_10mb_rs": {
+      "mean_ns": 356786,
+      "median_ns": 325326
+    },
+    "keystroke_input_path_1mb_rs": {
+      "mean_ns": 351273,
+      "median_ns": 315233
+    },
+    "local_keystroke_roundtrip_100kb_unix_socket": {
+      "mean_ns": 278222,
+      "median_ns": 273258
+    },
+    "multicursor_100_insert_and_delete": {
+      "mean_ns": 509516,
+      "median_ns": 500398
+    },
+    "multipane_keystroke_broadcast_100kb_rs": {
+      "mean_ns": 1293194,
+      "median_ns": 1261059
+    },
+    "point_to_offset/4096": {
+      "mean_ns": 11209,
+      "median_ns": 10879
+    },
+    "point_to_offset/65536": {
+      "mean_ns": 288637,
+      "median_ns": 282821
+    },
+    "push/4096": {
+      "mean_ns": 35798,
+      "median_ns": 35945
+    },
+    "push/65536": {
+      "mean_ns": 573756,
+      "median_ns": 570786
+    },
+    "slice/4096": {
+      "mean_ns": 17024,
+      "median_ns": 16719
+    },
+    "slice/65536": {
+      "mean_ns": 311731,
+      "median_ns": 305912
+    },
+    "warm_attach_cached_document_100kb_unix_socket": {
+      "mean_ns": 414564,
+      "median_ns": 407857
+    },
+    "warm_attach_second_pane_100kb_rs_unix_socket": {
+      "mean_ns": 284009,
+      "median_ns": 277274
+    }
+  }
+}

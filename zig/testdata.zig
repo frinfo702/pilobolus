@@ -1,0 +1,69 @@
+//! Fixtures the Rust implementation writes for the Zig port to check itself against.
+//!
+//! Files under `testdata/` are generated, never edited by hand:
+//! - `protocol/*.jsonl`: `crates/editor_protocol/tests/wire_fixtures.rs`
+//!   (`UPDATE_FIXTURES=1 cargo test -p editor_protocol --test wire_fixtures`)
+
+const std = @import("std");
+
+pub const client_messages = @embedFile("testdata/protocol/client_messages.jsonl");
+pub const server_messages = @embedFile("testdata/protocol/server_messages.jsonl");
+
+/// Iterates the non-empty lines of a JSON Lines fixture.
+pub fn lines(jsonl: []const u8) std.mem.TokenIterator(u8, .scalar) {
+    return std.mem.tokenizeScalar(u8, jsonl, '\n');
+}
+
+/// Returns the variant name of an externally tagged serde enum value: the string itself for
+/// a unit variant, the single key of the object otherwise.
+fn externalTag(value: std.json.Value) ?[]const u8 {
+    return switch (value) {
+        .string => |s| s,
+        .object => |o| if (o.count() == 1) o.keys()[0] else null,
+        else => null,
+    };
+}
+
+fn expectAllTagged(jsonl: []const u8, variants: []const []const u8) !void {
+    const gpa = std.testing.allocator;
+    var seen = std.StringHashMap(void).init(gpa);
+    defer seen.deinit();
+
+    var it = lines(jsonl);
+    var count: usize = 0;
+    while (it.next()) |line| : (count += 1) {
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, line, .{});
+        defer parsed.deinit();
+        const tag = externalTag(parsed.value) orelse {
+            std.debug.print("not an externally tagged enum: {s}\n", .{line});
+            return error.TestUnexpectedResult;
+        };
+        // Key the map by the name from `variants`: the parsed `tag` is freed with `parsed`.
+        for (variants) |v| {
+            if (std.mem.eql(u8, v, tag)) {
+                try seen.put(v, {});
+                break;
+            }
+        } else {
+            std.debug.print("unknown variant {s}\n", .{tag});
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expect(count > 0);
+    try std.testing.expectEqual(variants.len, seen.count());
+}
+
+test "protocol fixtures parse and cover every message variant" {
+    try expectAllTagged(client_messages, &.{
+        "Hello",           "AttachView", "Input",       "Resize",
+        "RequestFullSync", "Save",       "DetachView",  "Shutdown",
+        "Query",           "Subscribe",  "PostMessage", "Capture",
+        "LspRequest",      "ApplyEdits",
+    });
+    try expectAllTagged(server_messages, &.{
+        "Welcome",      "ClientConfig", "ViewAttached", "ViewDetached",
+        "ViewUpdate",   "Saved",        "Error",        "ShutdownAck",
+        "QueryResult",  "QueryError",   "Event",        "LspResponse",
+        "EditsApplied",
+    });
+}

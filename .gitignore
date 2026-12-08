@@ -10,3 +10,7 @@
 # direnv / nix
 /.direnv/
 /result
+
+# Zig
+/.zig-cache/
+/zig-out/

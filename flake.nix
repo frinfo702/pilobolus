@@ -31,8 +31,13 @@
     in
     {
       devShells = forAllSystems (pkgs: {
+        # Rust and Zig side by side while the code moves to Zig (see zig/README.md). Zig is
+        # pinned by minor version; build.zig.zon's `minimum_zig_version` must match it.
         default = pkgs.mkShell {
-          packages = [ (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml) ];
+          packages = [
+            (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml)
+            pkgs.zig_0_17
+          ];
         };
         # Oldest toolchain `editor_core`'s `rust-version` claims; CI checks it still builds.
         msrv = pkgs.mkShell {
