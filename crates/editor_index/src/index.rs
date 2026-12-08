@@ -199,12 +199,17 @@ fn remove_db(db: &Path) {
     }
 }
 
-/// Lowers the calling thread's scheduling priority where the platform allows it per thread.
+/// Lowers the calling thread's scheduling priority, so indexing yields to the editor: nice 19
+/// on Linux (per thread there), the lowest pthread priority on macOS.
 fn lower_thread_priority() {
     #[cfg(target_os = "linux")]
     {
         let tid = rustix::thread::gettid();
         let _ = rustix::process::setpriority_process(Some(tid), 19);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = thread_priority::set_current_thread_priority(thread_priority::ThreadPriority::Min);
     }
 }
 
@@ -495,11 +500,13 @@ struct Writer {
     tx: mpsc::Sender<Cmd>,
 }
 
-/// Commit after this many files or this many bytes of source.
-const BATCH_FILES: usize = 2000;
-const BATCH_BYTES: u64 = 32 << 20;
-/// Files handed to the extraction pool at a time.
-const CHUNK: usize = 128;
+/// Commit after this many files or this many bytes of source. Extracted data is about three
+/// times its source (trigrams, references), so these and the extraction queue below bound the
+/// writer's memory, whatever the size of the workspace.
+const BATCH_FILES: usize = 1000;
+const BATCH_BYTES: u64 = 12 << 20;
+/// Files handed to the extraction pool at a time (the queue holds two chunks per thread).
+const CHUNK: usize = 32;
 
 impl Writer {
     fn run(mut self, rx: &mpsc::Receiver<Cmd>) {
@@ -568,7 +575,19 @@ impl Writer {
     fn startup(&mut self) -> Result<()> {
         // A damaged segment that still loads is caught here, on the writer thread: queries are
         // already being answered meanwhile, and this pass reads the segments once.
-        if let Err(e) = self.shared.text.verify() {
+        if !self.store.quick_check() {
+            log::warn!("index database failed its check; rebuilding");
+            // Queries already opened readers on the damaged file.
+            self.shared
+                .readers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            remove_db(&self.shared.db_path);
+            self.store = open_writer(&self.shared.db_path)?
+                .context("fresh index database failed to open")?;
+            self.shared.text.clear()?;
+        } else if let Err(e) = self.shared.text.verify() {
             log::warn!("trigram index failed verification ({e:#}); rebuilding");
             self.shared.text.clear()?;
             self.store.clear()?;

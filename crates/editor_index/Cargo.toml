@@ -31,3 +31,6 @@ tempfile.workspace = true
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+thread-priority.workspace = true

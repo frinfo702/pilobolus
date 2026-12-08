@@ -548,4 +548,45 @@ fn a_schema_mismatch_or_damage_rebuilds() {
         )
         .unwrap();
     assert_eq!(g.len(), 1);
+    drop(index);
+    // Damage pages in the middle of the database: only the full check, which runs after the
+    // index has opened, finds them.
+    let db = ws.cache.join("index.db");
+    {
+        // Move everything from the write-ahead log into the file first.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+    }
+    let mut bytes = std::fs::read(&db).unwrap();
+    let page = 4096;
+    let pages = bytes.len() / page;
+    assert!(pages > 4, "{pages} pages");
+    // Page 1 is the schema and page 2 the `meta` table the open reads; the rest is data.
+    for p in 2..pages {
+        bytes[p * page..p * page + 8].fill(0xFF);
+    }
+    std::fs::write(&db, bytes).unwrap();
+    let index = ws.open();
+    let h = index.handle();
+    assert_eq!(
+        h.definitions("Circle", &[], &Overlay::default())
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        h.grep(
+            &GrepQuery {
+                pattern: "self.r".into(),
+                regex: false,
+                case_insensitive: false,
+                limit: 5
+            },
+            &Overlay::default()
+        )
+        .unwrap()
+        .len(),
+        1
+    );
 }

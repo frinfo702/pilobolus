@@ -317,8 +317,8 @@ fn configure(conn: &Connection) -> Result<()> {
 
 /// Opens the database file at `path` for writing, creating it (mode 0600) if needed.
 ///
-/// Returns `Ok(None)` when the file holds another schema version or fails its integrity
-/// check: the caller deletes it and starts over.
+/// Returns `Ok(None)` when the file is not a database or holds another schema version: the
+/// caller deletes it and starts over.
 pub fn open_writer(path: &Path) -> Result<Option<SqliteStore>> {
     if !path.exists() {
         use std::os::unix::fs::OpenOptionsExt;
@@ -339,10 +339,13 @@ pub fn open_writer(path: &Path) -> Result<Option<SqliteStore>> {
             return Ok(None);
         }
     };
+    // Only the header here: opening must not read the whole database (the second launch
+    // has to be fast at any size). The full check runs later, on the writer thread
+    // ([`SqliteStore::quick_check`]).
     let healthy = configure(&conn).is_ok()
         && conn
-            .query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))
-            .is_ok_and(|s| s == "ok");
+            .query_row("PRAGMA schema_version", [], |r| r.get::<_, i64>(0))
+            .is_ok();
     if !healthy {
         log::warn!(
             "index database {} failed its check; rebuilding",
@@ -350,25 +353,32 @@ pub fn open_writer(path: &Path) -> Result<Option<SqliteStore>> {
         );
         return Ok(None);
     }
-    conn.execute_batch(SCHEMA)?;
-    let version: Option<i64> = conn
-        .query_row(
+    let version = conn.execute_batch(SCHEMA).and_then(|()| {
+        conn.query_row(
             "SELECT value FROM meta WHERE key='schema_version'",
             [],
-            |r| r.get(0),
+            |r| r.get::<_, i64>(0),
         )
-        .optional()?;
+        .optional()
+    });
     match version {
-        Some(v) if v == SCHEMA_VERSION => {}
-        Some(v) => {
+        Ok(Some(v)) if v == SCHEMA_VERSION => {}
+        Ok(Some(v)) => {
             log::info!("index schema {v} != {SCHEMA_VERSION}; rebuilding");
             return Ok(None);
         }
-        None => {
+        Ok(None) => {
             conn.execute(
                 "INSERT INTO meta(key, value) VALUES('schema_version', ?1), ('generation', 0)",
                 params![SCHEMA_VERSION],
             )?;
+        }
+        Err(e) => {
+            log::warn!(
+                "index database {} is damaged ({e}); rebuilding",
+                path.display()
+            );
+            return Ok(None);
         }
     }
     Ok(Some(SqliteStore { conn }))
@@ -404,6 +414,15 @@ pub fn open_reader(path: &Path, read_only: bool) -> Result<SqliteReader> {
 /// [`SymbolStore`] on SQLite.
 pub struct SqliteStore {
     conn: Connection,
+}
+
+impl SqliteStore {
+    /// SQLite's `quick_check`: reads every page, so it runs off the open path.
+    pub fn quick_check(&self) -> bool {
+        self.conn
+            .query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))
+            .is_ok_and(|s| s == "ok")
+    }
 }
 
 /// [`SymbolReader`] on SQLite.
