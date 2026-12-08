@@ -33,6 +33,98 @@ pub struct E2eHarness {
     client: TuiClient<MemoryEndpoint>,
     vt: VirtualTerminal,
     services: Option<Arc<Services>>,
+    relay: Option<Relay>,
+}
+
+/// One thing a client did or received, in order: enough to replay the client alone, without
+/// a server, and check it sends and draws what this one did (the Zig port does).
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptEvent {
+    /// `TuiClient::start_session`.
+    Start {
+        client_name: String,
+        document: Option<String>,
+        width: u16,
+        height: u16,
+    },
+    /// `TuiClient::on_input_event` with a key.
+    Key(KeyEvent),
+    /// `TuiClient::on_stdin`.
+    Stdin(Vec<u8>),
+    /// `TuiClient::on_input_event` with a paste.
+    Paste(String),
+    /// The terminal resized: `VirtualTerminal::resize`, then `TuiClient::on_resize`.
+    Resize { width: u16, height: u16 },
+    /// A message the client received, in the order it handled them.
+    Server(ServerMessage),
+    /// A message the client sent, in the order it sent them.
+    Client(ClientMessage),
+    /// The bytes of one frame the client rendered, in the order it rendered them.
+    Frame(String),
+    /// The terminal screen at this point (`ScreenGrid::framed_snapshot`).
+    Screen(String),
+}
+
+/// The terminal the harness client draws to: the virtual terminal, plus each frame's bytes
+/// when recording. The renderer writes a frame in one `write_all` and then flushes.
+struct FrameTap<'a> {
+    vt: &'a mut VirtualTerminal,
+    log: Option<&'a mut Vec<TranscriptEvent>>,
+    frame: Vec<u8>,
+}
+
+impl std::io::Write for FrameTap<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.vt.feed(buf);
+        if self.log.is_some() {
+            self.frame.extend_from_slice(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(log) = self.log.as_mut()
+            && !self.frame.is_empty()
+        {
+            let bytes = std::mem::take(&mut self.frame);
+            let frame = String::from_utf8(bytes)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            log.push(TranscriptEvent::Frame(frame));
+        }
+        Ok(())
+    }
+}
+
+/// Whether an [`E2eHarness`] records a transcript.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Recording {
+    Off,
+    On,
+}
+
+/// Sits between the client and the server connection and records every message crossing.
+struct Relay {
+    /// Connected to the client: receives what it sends.
+    client_side: MemoryEndpoint,
+    /// Connected to the server connection: receives what the server sends.
+    server_side: MemoryEndpoint,
+    log: Vec<TranscriptEvent>,
+}
+
+impl Relay {
+    /// Moves every queued frame across, recording it.
+    fn forward(&mut self) -> Result<()> {
+        while let Some(msg) = self.client_side.try_recv::<ClientMessage>()? {
+            self.server_side.send(&msg)?;
+            self.log.push(TranscriptEvent::Client(msg));
+        }
+        while let Some(msg) = self.server_side.try_recv::<ServerMessage>()? {
+            self.client_side.send(&msg)?;
+            self.log.push(TranscriptEvent::Server(msg));
+        }
+        Ok(())
+    }
 }
 
 impl E2eHarness {
@@ -41,6 +133,40 @@ impl E2eHarness {
         let mut server = WorkspaceServer::new();
         let doc_id = server.open_scratch_document(initial_text);
         Self::attach_to_server(server, doc_id, None, width, height)
+    }
+
+    /// Like [`Self::new`], also recording a [`TranscriptEvent`] log of the client's side.
+    pub fn new_recording(initial_text: &str, width: u16, height: u16) -> Result<Self> {
+        let mut server = WorkspaceServer::new();
+        let doc_id = server.open_scratch_document(initial_text);
+        Self::attach_with(server, doc_id, None, width, height, None, Recording::On)
+    }
+
+    /// Takes the transcript recorded so far (empty unless made with [`Self::new_recording`]).
+    pub fn take_transcript(&mut self) -> Vec<TranscriptEvent> {
+        self.relay
+            .as_mut()
+            .map(|r| std::mem::take(&mut r.log))
+            .unwrap_or_default()
+    }
+
+    /// Records the current screen in the transcript, if recording.
+    pub fn record_screen(&mut self) {
+        let screen = self.snapshot();
+        self.record(TranscriptEvent::Screen(screen));
+    }
+
+    fn record(&mut self, event: TranscriptEvent) {
+        if let Some(r) = self.relay.as_mut() {
+            r.log.push(event);
+        }
+    }
+
+    fn relay_forward(&mut self) -> Result<()> {
+        match self.relay.as_mut() {
+            Some(r) => r.forward(),
+            None => Ok(()),
+        }
     }
 
     /// Creates an in-memory editor session backed by an on-disk `path`.
@@ -65,7 +191,15 @@ impl E2eHarness {
         server.set_workspace_root(services.root().map(Path::to_path_buf));
         let doc_id = server.open_file(path)?;
         let doc_arg = Some(path.to_string_lossy().into_owned());
-        Self::attach_with(server, doc_id, doc_arg, width, height, Some(services))
+        Self::attach_with(
+            server,
+            doc_id,
+            doc_arg,
+            width,
+            height,
+            Some(services),
+            Recording::Off,
+        )
     }
 
     fn attach_to_server(
@@ -75,7 +209,15 @@ impl E2eHarness {
         width: u16,
         height: u16,
     ) -> Result<Self> {
-        Self::attach_with(server, doc_id, document, width, height, None)
+        Self::attach_with(
+            server,
+            doc_id,
+            document,
+            width,
+            height,
+            None,
+            Recording::Off,
+        )
     }
 
     fn attach_with(
@@ -85,24 +227,44 @@ impl E2eHarness {
         width: u16,
         height: u16,
         services: Option<Arc<Services>>,
+        recording: Recording,
     ) -> Result<Self> {
-        let (client_end, server_end) = memory_transport_pair();
+        let (client_end, server_end, relay) = if recording == Recording::On {
+            let (client_end, client_side) = memory_transport_pair();
+            let (server_side, server_end) = memory_transport_pair();
+            let relay = Relay {
+                client_side,
+                server_side,
+                log: Vec::new(),
+            };
+            (client_end, server_end, Some(relay))
+        } else {
+            let (client_end, server_end) = memory_transport_pair();
+            (client_end, server_end, None)
+        };
         let mut conn = ServerConnection::new(server_end);
         if let Some(s) = &services {
             conn = conn.with_services(Arc::clone(s));
         }
-        let mut client = TuiClient::new(client_end);
-        let vt = VirtualTerminal::new(width, height);
-        client.start_session("e2e-harness", document, ViewportSize::new(width, height))?;
-
         let mut harness = Self {
             server,
             doc_id,
             conn,
-            client,
-            vt,
+            client: TuiClient::new(client_end),
+            vt: VirtualTerminal::new(width, height),
             services,
+            relay,
         };
+        let client_name = "e2e-harness";
+        harness.record(TranscriptEvent::Start {
+            client_name: client_name.to_owned(),
+            document: document.clone(),
+            width,
+            height,
+        });
+        harness
+            .client
+            .start_session(client_name, document, ViewportSize::new(width, height))?;
         harness.pump()?;
         Ok(harness)
     }
@@ -110,7 +272,12 @@ impl E2eHarness {
     /// Drives all pending protocol frames across `ServerConnection <-> TuiClient -> VirtualTerminal`.
     pub fn pump(&mut self) -> Result<usize> {
         let mut frames = 0usize;
-        while self.conn.endpoint_mut().has_pending() || self.client.endpoint_mut().has_pending() {
+        loop {
+            self.relay_forward()?;
+            if !self.conn.endpoint_mut().has_pending() && !self.client.endpoint_mut().has_pending()
+            {
+                break;
+            }
             let own_view = self.client.view_id();
             for outcome in self.conn.process_pending(&mut self.server)? {
                 // Answers to the view's own queries arrive as broadcasts to it.
@@ -124,7 +291,13 @@ impl E2eHarness {
             for (_, update) in self.server.parse_syntax_now() {
                 self.conn.endpoint_mut().send(&update)?;
             }
-            frames += self.client.drain_and_render(false, &mut self.vt)?;
+            self.relay_forward()?;
+            let mut out = FrameTap {
+                vt: &mut self.vt,
+                log: self.relay.as_mut().map(|r| &mut r.log),
+                frame: Vec::new(),
+            };
+            frames += self.client.drain_and_render(false, &mut out)?;
         }
         Ok(frames)
     }
@@ -140,7 +313,9 @@ impl E2eHarness {
 
     /// Sends a single normalized [`KeyEvent`] through `TuiClient::on_input_event` and pumps the resulting screen diff.
     pub fn send_key(&mut self, key: KeyEvent) -> Result<()> {
+        self.record(TranscriptEvent::Key(key));
         if self.client.on_input_event(InputEvent::Key(key))? == ClientAction::Quit {
+            self.relay_forward()?;
             self.conn.process_pending(&mut self.server)?;
             return Ok(());
         }
@@ -151,6 +326,7 @@ impl E2eHarness {
     /// Feeds raw terminal bytes (Kitty `CSI u`, CSI arrows, bracketed paste, UTF-8) through
     /// [`TuiClient::on_stdin`] — the exact same path `pb` runs on live stdin.
     pub fn feed_raw_terminal_input(&mut self, bytes: &[u8]) -> Result<()> {
+        self.record(TranscriptEvent::Stdin(bytes.to_vec()));
         let _ = self.client.on_stdin(bytes)?;
         self.pump()?;
         Ok(())
@@ -158,13 +334,16 @@ impl E2eHarness {
 
     /// Sends a pasted string as [`InputEvent::Paste`].
     pub fn send_paste(&mut self, text: impl Into<String>) -> Result<()> {
-        let _ = self.client.on_input_event(InputEvent::Paste(text.into()))?;
+        let text = text.into();
+        self.record(TranscriptEvent::Paste(text.clone()));
+        let _ = self.client.on_input_event(InputEvent::Paste(text))?;
         self.pump()?;
         Ok(())
     }
 
     /// Resizes both the virtual terminal and the remote view.
     pub fn resize(&mut self, width: u16, height: u16) -> Result<()> {
+        self.record(TranscriptEvent::Resize { width, height });
         self.vt.resize(width, height);
         self.client.on_resize(ViewportSize::new(width, height))?;
         self.pump()?;
@@ -301,7 +480,16 @@ impl E2eHarness {
         &mut self.client
     }
 
-    /// Pushes an arbitrary [`ServerMessage`] through `TuiClient::on_server` into [`VirtualTerminal`].
+    /// Sends `msg` to the client as if the server had, through the transport (and the
+    /// transcript, when recording), and renders what follows.
+    pub fn send_from_server(&mut self, msg: &ServerMessage) -> Result<()> {
+        self.conn.endpoint_mut().send(msg)?;
+        self.pump()?;
+        Ok(())
+    }
+
+    /// Pushes an arbitrary [`ServerMessage`] through `TuiClient::on_server` into [`VirtualTerminal`],
+    /// bypassing the transport: it is not recorded (see [`Self::send_from_server`]).
     pub fn inject_server_message(&mut self, msg: ServerMessage) -> Result<ClientAction> {
         self.client.on_server(msg, false, &mut self.vt)
     }

@@ -206,19 +206,23 @@ fn format_fixture_file(cases: &[SnapshotCase]) -> anyhow::Result<String> {
     Ok(out)
 }
 
+fn apply_action(h: &mut E2eHarness, act: &FixtureAction) -> anyhow::Result<()> {
+    match act {
+        FixtureAction::Keys(k) => h.press_keys(k),
+        FixtureAction::Stdin(raw) => h.feed_raw_terminal_input(raw.as_bytes()),
+        FixtureAction::Paste(text) => h.send_paste(text.clone()),
+        FixtureAction::Resize(w, ht) => h.resize(*w, *ht),
+        FixtureAction::ExternalWrite(text) => h.external_write(text),
+        FixtureAction::UndoExternal => h.undo_external(),
+        FixtureAction::RedoExternal => h.redo_external(),
+    }
+}
+
 fn run_fixture_case(case: &SnapshotCase) -> anyhow::Result<(String, String)> {
     let mut h = E2eHarness::new(&case.initial_text, case.width, case.height)?;
     h.assert_full_redraw_equivalence()?;
     for act in &case.actions {
-        match act {
-            FixtureAction::Keys(k) => h.press_keys(k)?,
-            FixtureAction::Stdin(raw) => h.feed_raw_terminal_input(raw.as_bytes())?,
-            FixtureAction::Paste(text) => h.send_paste(text.clone())?,
-            FixtureAction::Resize(w, ht) => h.resize(*w, *ht)?,
-            FixtureAction::ExternalWrite(text) => h.external_write(text)?,
-            FixtureAction::UndoExternal => h.undo_external()?,
-            FixtureAction::RedoExternal => h.redo_external()?,
-        }
+        apply_action(&mut h, act)?;
         if h.status_error().is_none() {
             h.assert_full_redraw_equivalence()?;
         }
@@ -717,4 +721,264 @@ proptest! {
             h.assert_full_redraw_equivalence().unwrap();
         }
     }
+}
+
+/// Replays every snapshot case with the client's side recorded, for the Zig client to replay
+/// without a server (`zig/tui/transcript.zig`): one JSON object per case and line.
+#[test]
+fn client_transcript_fixtures() {
+    let fixtures_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut paths: Vec<_> = fs::read_dir(&fixtures_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|ent| ent.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("snap"))
+        .collect();
+    paths.sort();
+
+    let mut out = String::new();
+    for path in paths {
+        let cases = parse_fixture_file(&fs::read_to_string(&path).unwrap()).unwrap();
+        for case in cases {
+            let mut h =
+                E2eHarness::new_recording(&case.initial_text, case.width, case.height).unwrap();
+            h.record_screen();
+            for act in &case.actions {
+                apply_action(&mut h, act).unwrap();
+                h.record_screen();
+            }
+            let line = serde_json::json!({ "name": case.name, "events": h.take_transcript() });
+            writeln!(out, "{line}").unwrap();
+        }
+    }
+    for (name, text, (width, height), steps) in client_scenarios() {
+        let mut h = E2eHarness::new_recording(text, width, height).unwrap();
+        h.record_screen();
+        for step in steps {
+            match step {
+                ScenarioStep::Keys(k) => h.press_keys(k).unwrap(),
+                ScenarioStep::Server(json) => {
+                    let msg: ServerMessage = serde_json::from_value(json).unwrap();
+                    h.send_from_server(&msg).unwrap();
+                }
+            }
+            h.record_screen();
+        }
+        let line = serde_json::json!({ "name": name, "events": h.take_transcript() });
+        writeln!(out, "{line}").unwrap();
+    }
+
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zig/testdata/tui/transcripts.jsonl");
+    if std::env::var_os("UPDATE_FIXTURES").is_some_and(|v| v == "1") {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &out).unwrap();
+        return;
+    }
+    let current = fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        current == out,
+        "{} is out of date; run `UPDATE_FIXTURES=1 cargo test -p pilobolus --test phase1_e2e client_transcript_fixtures`",
+        path.display()
+    );
+}
+
+enum ScenarioStep {
+    Keys(&'static str),
+    /// A message the client gets as if from the server, written as its JSON.
+    Server(serde_json::Value),
+}
+
+/// A `ViewUpdate` for view 1 of document 1: `fields` over a full diff with no lines.
+fn view_update(fields: serde_json::Value) -> ScenarioStep {
+    let mut diff = serde_json::json!({
+        "view_id": 1, "document_id": 1, "revision": 1, "ack_seq": 0, "is_full": true,
+        "viewport": {"top_line": 0, "sub_line_row_offset": 0, "total_lines": 1,
+                     "size": {"width": 40, "height": 12}},
+        "mode": "Normal", "dirty": false, "title": null, "line_ops": [], "selections": [],
+    });
+    for (k, v) in fields.as_object().unwrap() {
+        diff[k] = v.clone();
+    }
+    ScenarioStep::Server(serde_json::json!({ "ViewUpdate": diff }))
+}
+
+fn lines(lines: serde_json::Value) -> serde_json::Value {
+    serde_json::json!([{"Splice": {"index": 0, "delete_count": 0, "insert": lines}}])
+}
+
+fn sel(start: (u32, u32), end: (u32, u32), cursor: (u32, u32), primary: bool) -> serde_json::Value {
+    let p = |(line, column_byte): (u32, u32)| serde_json::json!({"line": line, "column_byte": column_byte});
+    serde_json::json!({"start": p(start), "end": p(end), "cursor": p(cursor), "is_primary": primary})
+}
+
+/// What the snapshot cases do not reach: the picker, popups, prompts, syntax colors,
+/// diagnostics, indicators, theme and layout settings, resyncs, errors and detaching.
+#[allow(clippy::type_complexity, clippy::too_many_lines)]
+fn client_scenarios() -> Vec<(&'static str, &'static str, (u16, u16), Vec<ScenarioStep>)> {
+    use ScenarioStep::{Keys, Server};
+    use serde_json::json;
+    let config = |layout: serde_json::Value, syntax: bool, theme: serde_json::Value| {
+        Server(json!({"ClientConfig": {"layout": layout, "syntax_colors": syntax, "theme": theme}}))
+    };
+    let layout = |relative: bool, tab: u8| json!({"line_numbers": true, "relative_line_numbers": relative, "statusline": true, "tab_width": tab});
+    let viewport = |top: u32, offset: u16, total: u32, w: u16, h: u16| {
+        json!({"top_line": top, "sub_line_row_offset": offset, "total_lines": total,
+               "size": {"width": w, "height": h}})
+    };
+    vec![
+        (
+            "overlays_styles_and_theme",
+            "x",
+            (40, 12),
+            vec![
+                config(
+                    layout(true, 4),
+                    true,
+                    json!({
+                        "keyword": {"fg": {"Rgb": [200, 100, 0]}, "bold": true},
+                        "gutter_active": {"bold": false, "underline": true},
+                        "selection_primary": {"bg": {"Ansi256": 24}},
+                        "comment": {"fg": "Default", "italic": false, "dim": true},
+                    }),
+                ),
+                view_update(json!({
+                    "revision": 10, "viewport": viewport(0, 0, 4, 40, 12), "mode": "Select",
+                    "dirty": true, "read_only": true, "title": "src/main.rs",
+                    "line_ops": lines(json!([
+                        {"text": "fn main() {", "spans": [
+                            {"start_byte": 0, "end_byte": 2, "kind": "Keyword"},
+                            {"start_byte": 3, "end_byte": 7, "kind": "Function"},
+                            {"start_byte": 10, "end_byte": 11, "kind": "Punctuation"}]},
+                        {"text": "\tlet s = \"日本\"; // note", "spans": [
+                            {"start_byte": 1, "end_byte": 4, "kind": "Keyword"},
+                            {"start_byte": 9, "end_byte": 17, "kind": "String"},
+                            {"start_byte": 19, "end_byte": 26, "kind": "Comment"}],
+                         "marks": [
+                            {"start_byte": 5, "end_byte": 6, "kind": {"diagnostic": "error"}},
+                            {"start_byte": 9, "end_byte": 9, "kind": {"diagnostic": "warning"}}],
+                         "gutter": "error"},
+                        {"text": "    x.push(1);", "spans": [
+                            {"start_byte": 4, "end_byte": 5, "kind": "Variable"},
+                            {"start_byte": 6, "end_byte": 10, "kind": "Property"},
+                            {"start_byte": 11, "end_byte": 12, "kind": "Number"},
+                            {"start_byte": 0, "end_byte": 14, "kind": "Type"}],
+                         "gutter": "hint"},
+                        {"text": "}", "spans": [], "marks": [
+                            {"start_byte": 1, "end_byte": 1, "kind": {"diagnostic": "info"}}]},
+                    ])),
+                    "selections": [
+                        sel((1, 1), (2, 3), (2, 3), true),
+                        sel((0, 3), (0, 4), (0, 3), false),
+                        sel((3, 0), (3, 1), (3, 1), false),
+                    ],
+                    "indicators": [{"text": "idx 40%", "level": "busy"},
+                                   {"text": "rust-analyzer", "level": "error"},
+                                   {"text": "ok", "level": "normal"}],
+                })),
+                view_update(json!({
+                    "revision": 11, "is_full": false, "viewport": viewport(0, 0, 4, 40, 12),
+                    "dirty": true, "read_only": true,
+                    "line_ops": [{"Splice": {"index": 1, "delete_count": 1, "insert": [
+                        {"text": "\tlet s = \"日本語\";", "spans": []}]}}],
+                    "selections": [sel((0, 3), (0, 4), (0, 3), true)],
+                    "status_message": "Saved src/main.rs",
+                    "popup": {"anchor": {"line": 0, "column_byte": 3}, "lines": [
+                        "fn main()",
+                        "A hover line far too long to fit in the box, so it is cut short …",
+                        ""]},
+                })),
+                Server(json!({"Error": {"view_id": 1, "message": "cannot save: read only"}})),
+                Server(json!({"Saved": {"document_id": 1}})),
+                config(layout(false, 4), false, json!({})),
+            ],
+        ),
+        (
+            "picker_prompt_and_detach",
+            "x",
+            (30, 10),
+            vec![
+                view_update(json!({
+                    "revision": 5, "viewport": viewport(0, 0, 2, 30, 10),
+                    "line_ops": lines(json!([{"text": "alpha", "spans": []},
+                                              {"text": "beta", "spans": []}])),
+                    "selections": [sel((0, 0), (0, 1), (0, 0), true)],
+                    "picker": {"title": "Files", "query": "rop 日本", "cursor_byte": 5,
+                               "items": [
+                                   {"label": "crates/rope/src/rope.rs", "detail": "12 KB"},
+                                   {"label": "a/very/long/path/that/needs/truncating.rs",
+                                    "detail": "a long detail"},
+                                   {"label": "漢字.rs", "detail": ""}],
+                               "offset": 0, "selected": 1, "total": 3, "loading": false},
+                })),
+                view_update(json!({
+                    "revision": 6, "is_full": false, "viewport": viewport(0, 0, 2, 30, 10),
+                    "selections": [sel((0, 0), (0, 1), (0, 0), true)],
+                    "picker": {"title": "Symbols", "query": "", "cursor_byte": 0,
+                               "items": [{"label": "main", "detail": "fn"}],
+                               "offset": 2, "selected": 2, "total": 120, "loading": true},
+                })),
+                view_update(json!({
+                    "revision": 7, "is_full": false, "viewport": viewport(0, 0, 2, 30, 10),
+                    "selections": [sel((0, 0), (0, 1), (0, 0), true)],
+                    "prompt": {"prefix": "/", "input": "be日本", "cursor_byte": 4},
+                })),
+                view_update(json!({
+                    "revision": 8, "is_full": false, "viewport": viewport(0, 0, 2, 30, 10),
+                    "mode": "Insert", "selections": [sel((1, 4), (1, 4), (1, 4), true)],
+                    "prompt": {"prefix": ":", "input": "", "cursor_byte": 0},
+                })),
+                Server(json!({"ViewDetached": {"view_id": 1}})),
+            ],
+        ),
+        (
+            "wrapping_offset_and_tabs",
+            "x",
+            (12, 6),
+            vec![
+                config(layout(false, 3), true, json!({})),
+                view_update(json!({
+                    "revision": 3, "viewport": viewport(98, 1, 120, 12, 6),
+                    "line_ops": lines(json!([
+                        {"text": "a\tb\tc 日本語の文章 wrap", "spans": []},
+                        {"text": "\t\t", "spans": []},
+                        {"text": "emoji 👩\u{200d}💻 x", "spans": []}])),
+                    "selections": [
+                        sel((98, 2), (98, 3), (98, 2), true),
+                        sel((99, 2), (99, 2), (99, 2), false),
+                        sel((99, 1), (100, 2), (100, 2), false)],
+                })),
+                config(layout(true, 3), true, json!({})),
+            ],
+        ),
+        (
+            "resync_error_and_quit",
+            "one\ntwo\nthree\n",
+            (24, 6),
+            vec![
+                // A diff that skips a revision: the client asks for a full sync.
+                view_update(json!({
+                    "revision": 99, "is_full": false, "viewport": viewport(0, 0, 4, 24, 6),
+                    "selections": [],
+                })),
+                Keys("j"),
+                // Saving a scratch buffer fails; the error shows until the next diff.
+                Keys("<C-s>"),
+                Keys("j"),
+                Keys("<C-q>"),
+            ],
+        ),
+        (
+            "server_prompts",
+            "alpha beta\ngamma\n",
+            (30, 6),
+            vec![
+                Keys(":"),
+                Keys("wq"),
+                Keys("<left>"),
+                Keys("<esc>"),
+                Keys("/gam"),
+                Keys("<ret>"),
+            ],
+        ),
+    ]
 }
