@@ -45,7 +45,7 @@ fn test_e2e_unix_socket_plugin_command_edits_and_ext_undo_reverts() {
             example = { allow = { "buffer.read", "buffer.edit" } },
             surround = { allow = { "buffer.read", "buffer.edit" } },
             missing = {},
-        } })"#,
+        }, keymap = { helix = { normal = { ["<space>s"] = "surround.add (" } } } })"#,
     )
     .unwrap();
     // The sample plugins as a user installs them: each one's manifest and built component.
@@ -118,7 +118,8 @@ fn test_e2e_unix_socket_plugin_command_edits_and_ext_undo_reverts() {
         lines[0].contains("hello") && lines[1].contains("world")
     });
 
-    // `e` selects `hello`; surround wraps the selection and keeps it on the pair.
+    // `e` selects `hello`; `<space>s`, bound in init.lua, has surround wrap the selection and
+    // keep it on the pair.
     c.on_stdin(b"e").unwrap();
     c.recv_until_rendered(&mut vt).unwrap();
     loop {
@@ -126,7 +127,7 @@ fn test_e2e_unix_socket_plugin_command_edits_and_ext_undo_reverts() {
             std::time::Instant::now() < deadline,
             "surround never loaded"
         );
-        c.on_stdin(b":surround.add (\r").unwrap();
+        c.on_stdin(b" s").unwrap();
         c.recv_until_rendered(&mut vt).unwrap();
         render_until(&mut c, &mut vt, "surround's answer", |vt| {
             let lines = vt.grid().plain_lines();

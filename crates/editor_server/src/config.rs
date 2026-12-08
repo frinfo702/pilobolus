@@ -8,7 +8,10 @@
 use anyhow::{Context, Result, bail};
 use editor_core::{DialectKind, SyntaxOptions};
 use editor_plugin::Permission;
-use editor_protocol::{ClientConfigSpec, LayoutOptions, ThemeWireSpec, WireCellStyle, WireColor};
+use editor_protocol::{
+    ClientConfigSpec, KeyEvent, LayoutOptions, Mode, Modifiers, ThemeWireSpec, WireCellStyle,
+    WireColor, parse_key_notation,
+};
 use mlua::{HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Value, VmState};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -16,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
-const CONFIG_CACHE_SCHEMA_VERSION: u32 = 4;
+const CONFIG_CACHE_SCHEMA_VERSION: u32 = 5;
 const LUA_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 const LUA_INSTRUCTION_LIMIT: u64 = 1_000_000;
 
@@ -115,6 +118,15 @@ pub const LUACATS_DEFINITIONS: &str = r##"---@meta pilobolus
 ---@field enabled? boolean Load it (default `true`)
 ---@field allow? PilobolusPermission[] Host APIs it may use, of those its `plugin.toml` asks for (default none)
 
+---@class PilobolusModeKeymap
+---@field normal? table<string, string> Key notation (`"<space>s"`, `"gx"`) to a command line run as if typed after `:`
+---@field select? table<string, string>
+---@field insert? table<string, string> Only single keys with Ctrl or Alt (`"<C-t>"`)
+
+---@class PilobolusKeymap
+---@field helix? PilobolusModeKeymap
+---@field vim? PilobolusModeKeymap
+
 ---@class PilobolusConfig
 ---@field dialect? PilobolusDialect Active modal keybinding dialect (`"helix"` or `"vim"`, default `"helix"`)
 ---@field editor? PilobolusEditorConfig
@@ -127,6 +139,7 @@ pub const LUACATS_DEFINITIONS: &str = r##"---@meta pilobolus
 ---@field theme? PilobolusThemeConfig
 ---@field plugins? table<string, PilobolusPluginConfig> WebAssembly plugins to load from `plugins/<name>/` next to this file, at server start (`:reload` does not reload them)
 ---@field plugin_workers? integer Threads plugins run on, in `1..=16` (default `2`)
+---@field keymap? PilobolusKeymap Keys bound to commands, per dialect and mode. A binding may not be the start of another
 
 ---@class PilobolusApi
 ---@field config PilobolusConfig
@@ -612,6 +625,111 @@ impl Default for PluginConfig {
     }
 }
 
+/// `keymap`: keys bound to `:` command lines, per dialect and mode.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct KeymapConfig {
+    pub helix: ModeKeymap,
+    pub vim: ModeKeymap,
+}
+
+/// One dialect's bindings: key notation (`"<space>s"`, `"<C-t>"`) to a command line run as if
+/// typed after `:`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ModeKeymap {
+    pub normal: BTreeMap<String, String>,
+    pub select: BTreeMap<String, String>,
+    pub insert: BTreeMap<String, String>,
+}
+
+/// How the keys typed so far relate to a mode's bindings.
+#[derive(Debug, Eq, PartialEq)]
+pub enum KeyMatch<'a> {
+    /// They are a binding: run this command line.
+    Command(&'a str),
+    /// They start one or more bindings: wait for the next key.
+    Prefix,
+    None,
+}
+
+impl KeymapConfig {
+    pub fn bindings(&self, dialect: DialectKind, mode: Mode) -> &BTreeMap<String, String> {
+        let modes = match dialect {
+            DialectKind::Helix => &self.helix,
+            DialectKind::Vim => &self.vim,
+        };
+        match mode {
+            Mode::Normal => &modes.normal,
+            Mode::Select => &modes.select,
+            Mode::Insert => &modes.insert,
+        }
+    }
+
+    /// Looks `keys` up in the bindings of `dialect` in `mode`.
+    // ponytail: parses the notation of every binding per key press, which is nothing next to
+    // a keystroke's render for tens of bindings; parse once per config load if keymaps grow.
+    pub fn lookup(&self, dialect: DialectKind, mode: Mode, keys: &[KeyEvent]) -> KeyMatch<'_> {
+        let mut prefix = false;
+        for (notation, command) in self.bindings(dialect, mode) {
+            let Ok(bound) = parse_key_notation(notation) else {
+                continue;
+            };
+            if bound == keys {
+                return KeyMatch::Command(command);
+            }
+            prefix |= bound.starts_with(keys);
+        }
+        if prefix {
+            KeyMatch::Prefix
+        } else {
+            KeyMatch::None
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        for (dialect, modes) in [("helix", &self.helix), ("vim", &self.vim)] {
+            for (mode, bindings) in [
+                ("normal", &modes.normal),
+                ("select", &modes.select),
+                ("insert", &modes.insert),
+            ] {
+                let mut parsed = Vec::new();
+                for (notation, command) in bindings {
+                    let at = format!("keymap.{dialect}.{mode}[{notation:?}]");
+                    let keys = parse_key_notation(notation)
+                        .ok()
+                        .filter(|k| !k.is_empty())
+                        .with_context(|| format!("{at}: not a key sequence"))?;
+                    if command.trim().is_empty() {
+                        bail!("{at}: the command must not be empty");
+                    }
+                    // Typing must stay typing: only a single key with Ctrl or Alt.
+                    if mode == "insert"
+                        && !(keys.len() == 1
+                            && (keys[0].modifiers.contains(Modifiers::CTRL)
+                                || keys[0].modifiers.contains(Modifiers::ALT)))
+                    {
+                        bail!("{at}: an insert-mode binding must be one key with Ctrl or Alt");
+                    }
+                    parsed.push((notation, keys));
+                }
+                for (a, keys_a) in &parsed {
+                    if let Some((b, _)) = parsed
+                        .iter()
+                        .find(|(b, keys_b)| b != a && keys_b.starts_with(keys_a))
+                    {
+                        bail!(
+                            "keymap.{dialect}.{mode}: {a:?} is the start of {b:?}, so it could never wait for the rest"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Top-level validated Pilobolus configuration schema.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -627,6 +745,7 @@ pub struct EditorConfig {
     pub theme: ThemeSectionConfig,
     pub plugins: BTreeMap<String, PluginConfig>,
     pub plugin_workers: u32,
+    pub keymap: KeymapConfig,
 }
 
 impl Default for EditorConfig {
@@ -643,6 +762,7 @@ impl Default for EditorConfig {
             theme: ThemeSectionConfig::default(),
             plugins: BTreeMap::new(),
             plugin_workers: 2,
+            keymap: KeymapConfig::default(),
         }
     }
 }
@@ -711,6 +831,7 @@ impl EditorConfig {
                 self.plugin_workers
             );
         }
+        self.keymap.validate()?;
         let _ = self.theme.to_wire_spec()?;
         Ok(())
     }
@@ -1122,6 +1243,43 @@ mod tests {
         );
         assert!(eval_lua_config("return { plugins = { demo = { allow = {} } } }").is_ok());
         assert!(eval_lua_config("return { plugin_workers = 0 }").is_err());
+
+        let keys = eval_lua_config(
+            "return { keymap = { helix = { normal = { ['<space>s'] = 'p.up (' }, insert = { ['<C-t>'] = 'w' } } } }",
+        )
+        .unwrap()
+        .keymap;
+        let typed = |k| parse_key_notation(k).unwrap();
+        let (helix, normal) = (DialectKind::Helix, Mode::Normal);
+        assert_eq!(
+            keys.lookup(helix, normal, &typed("<space>")),
+            KeyMatch::Prefix
+        );
+        assert_eq!(
+            keys.lookup(helix, normal, &typed("<space>s")),
+            KeyMatch::Command("p.up (")
+        );
+        assert_eq!(keys.lookup(helix, normal, &typed("x")), KeyMatch::None);
+        assert_eq!(
+            keys.lookup(DialectKind::Vim, normal, &typed("<space>")),
+            KeyMatch::None
+        );
+        assert_eq!(
+            keys.lookup(helix, Mode::Insert, &typed("<C-t>")),
+            KeyMatch::Command("w")
+        );
+        for bad in [
+            "{ helix = { insert = { x = 'w' } } }",
+            "{ helix = { normal = { g = 'w', gx = 'w' } } }",
+            "{ helix = { normal = { gx = ' ' } } }",
+            "{ helix = { normal = { [''] = 'w' } } }",
+            "{ helix = { visual = {} } }",
+        ] {
+            assert!(
+                eval_lua_config(&format!("return {{ keymap = {bad} }}")).is_err(),
+                "{bad}"
+            );
+        }
         assert!(eval_lua_config("return { editor = { tab_width = 99 } }").is_err());
         assert!(eval_lua_config("return { external = { debounce_ms = 251 } }").is_err());
         assert!(eval_lua_config("return { external = { debounce_ms = 250 } }").is_ok());

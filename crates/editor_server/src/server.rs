@@ -1,7 +1,7 @@
 //! Headless workspace server managing CRDT documents, multi-pane views, syntax highlights,
 //! prompts (`:`, `/`), Lua configuration, and incremental `ViewDiff` emission.
 
-use crate::config::{ConfigPaths, EditorConfig, load_config_with_cache};
+use crate::config::{ConfigPaths, EditorConfig, KeyMatch, load_config_with_cache};
 use crate::services::{Job, MessageLog, OpenDoc, QueryContext};
 
 #[path = "capture.rs"]
@@ -145,6 +145,8 @@ struct ViewSession {
     prompt: Option<ActivePrompt>,
     status_message: Option<String>,
     nav: nav::NavState,
+    /// Keys typed so far that start a `keymap` binding.
+    keys_pending: Vec<editor_protocol::KeyEvent>,
 }
 
 /// Result of processing a single [`ClientMessage`].
@@ -165,6 +167,19 @@ pub struct HandleOutcome {
 impl HandleOutcome {
     pub fn none() -> Self {
         Self::default()
+    }
+
+    /// Adds what `later` does after this outcome's own replies and work.
+    fn then(mut self, later: Self) -> Self {
+        self.direct_replies.extend(later.direct_replies);
+        self.broadcasts.extend(later.broadcasts);
+        self.global_broadcasts.extend(later.global_broadcasts);
+        self.attached_view = later.attached_view.or(self.attached_view);
+        self.detached_view = later.detached_view.or(self.detached_view);
+        self.should_shutdown |= later.should_shutdown;
+        self.jobs.extend(later.jobs);
+        self.subscribe = later.subscribe.or(self.subscribe);
+        self
     }
 
     pub fn reply(msg: ServerMessage) -> Self {
@@ -1025,6 +1040,7 @@ impl WorkspaceServer {
                 prompt: None,
                 status_message: None,
                 nav: nav::NavState::default(),
+                keys_pending: Vec::new(),
             },
         );
 
@@ -1047,6 +1063,17 @@ impl WorkspaceServer {
     }
 
     fn handle_input(&mut self, view_id: ViewId, seq: u64, event: InputEvent) -> HandleOutcome {
+        self.handle_input_with(view_id, seq, event, true)
+    }
+
+    /// Handles `event`, matching keys against `keymap` first when `keymap` is set.
+    fn handle_input_with(
+        &mut self,
+        view_id: ViewId,
+        seq: u64,
+        event: InputEvent,
+        keymap: bool,
+    ) -> HandleOutcome {
         let Some(doc_id) = self.views.get(&view_id).map(|v| v.document_id) else {
             return HandleOutcome::error(Some(view_id), format!("unknown view {view_id}"));
         };
@@ -1065,6 +1092,40 @@ impl WorkspaceServer {
             }
             if view.prompt.is_some() {
                 return self.handle_prompt_input(view_id, event);
+            }
+            if keymap
+                && let InputEvent::Key(key) = event
+                && !view.dialect.has_pending_input()
+            {
+                let mode = view.dialect.mode();
+                view.keys_pending.push(key);
+                match self
+                    .config
+                    .keymap
+                    .lookup(view.dialect_kind, mode, &view.keys_pending)
+                {
+                    KeyMatch::Command(line) => {
+                        let line = line.to_owned();
+                        view.keys_pending.clear();
+                        return self.execute_command_prompt(view_id, &line);
+                    }
+                    KeyMatch::Prefix => return self.reply_view_diff(view_id),
+                    KeyMatch::None => {
+                        // Keys that started a binding but did not finish one go to the
+                        // editor as typed; the last may start another binding.
+                        let mut keys = std::mem::take(&mut view.keys_pending);
+                        keys.pop();
+                        if !keys.is_empty() {
+                            let mut outcome = HandleOutcome::none();
+                            for k in keys {
+                                let replayed =
+                                    self.handle_input_with(view_id, seq, InputEvent::Key(k), false);
+                                outcome = outcome.then(replayed);
+                            }
+                            return outcome.then(self.handle_input_with(view_id, seq, event, true));
+                        }
+                    }
+                }
             }
             if view.dialect.mode() == Mode::Normal
                 && !view.dialect.has_pending_input()
@@ -2402,6 +2463,35 @@ mod tests {
             event: InputEvent::Key(enter),
         });
         assert!(out.jobs.is_empty());
+    }
+
+    #[test]
+    fn keymap_runs_a_command_and_replays_keys_that_bind_nothing() {
+        let config = crate::config::eval_lua_config(
+            "return { keymap = { helix = { normal = { gx = 'p.up a b' } } } }",
+        )
+        .unwrap();
+        let mut server = WorkspaceServer::with_config(config, None);
+        let doc_id = server.open_scratch_document("one\ntwo\n");
+        let vid = attach_scratch(&mut server);
+        server.register_plugin_command("p", "up").unwrap();
+
+        // `g` waits; `x` finishes the binding, which runs like `:p.up a b`.
+        type_keys(&mut server, vid, "g");
+        let x = editor_protocol::parse_key_notation("x").unwrap()[0];
+        let out = server.handle_client_message(ClientMessage::Input {
+            view_id: vid,
+            seq: 10,
+            event: InputEvent::Key(x),
+        });
+        let [Job::Plugin { command, ctx, .. }] = &out.jobs[..] else {
+            panic!("expected one plugin job, got {:?}", out.jobs);
+        };
+        assert_eq!((&**command, &*ctx.args), ("up", "a b"));
+
+        // `gg` binds nothing: both keys reach Helix, which goes to the top.
+        type_keys(&mut server, vid, "jggix<esc>");
+        assert_eq!(server.document_text(doc_id).as_deref(), Some("xone\ntwo\n"));
     }
 
     #[test]
