@@ -26,9 +26,11 @@ jobs:
           - name: test
             shell: default
             run: cargo test --workspace --locked
+          # editor_server and pilobolus embed Wasmtime, which needs Rust 1.97; the crates
+          # checked here still build with 1.91.
           - name: msrv
             shell: msrv
-            run: cargo check -p editor_protocol -p editor_core -p editor_server -p editor_tui -p pilobolus --all-targets --locked
+            run: cargo check -p editor_protocol -p editor_core -p editor_tui --all-targets --locked
     steps:
       - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v31

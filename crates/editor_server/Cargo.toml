@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-rust-version = "1.91"
+rust-version = "1.97"
 
 [dependencies]
 anyhow.workspace = true
@@ -12,6 +12,7 @@ clock.workspace = true
 editor_core.workspace = true
 editor_index.workspace = true
 editor_lsp.workspace = true
+editor_plugin.workspace = true
 editor_protocol.workspace = true
 log.workspace = true
 mlua.workspace = true

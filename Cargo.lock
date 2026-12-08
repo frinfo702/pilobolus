@@ -758,6 +758,7 @@ dependencies = [
  "editor_core",
  "editor_index",
  "editor_lsp",
+ "editor_plugin",
  "editor_protocol",
  "log",
  "mlua",

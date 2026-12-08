@@ -70,6 +70,14 @@ pub enum Job {
         request: ViewRequest,
         ctx: QueryContext,
     },
+    /// A plugin command a view ran; it runs on the plugin runtime and the result goes to
+    /// [`crate::WorkspaceServer::finish_plugin_call`].
+    Plugin {
+        view: editor_protocol::ViewId,
+        plugin: String,
+        command: String,
+        ctx: editor_plugin::CommandContext,
+    },
 }
 
 /// What a view asked for.
@@ -101,6 +109,12 @@ impl std::fmt::Debug for Job {
                 request,
                 ..
             } => write!(f, "View {view} #{token} {request:?}"),
+            Self::Plugin {
+                view,
+                plugin,
+                command,
+                ..
+            } => write!(f, "Plugin {view} {plugin}.{command}"),
         }
     }
 }
@@ -351,6 +365,7 @@ pub struct Services {
     lsp: RwLock<Option<Arc<editor_lsp::LspManager>>>,
     pub messages: Arc<MessageLog>,
     overlay_cache: Mutex<FxHashMap<DocumentId, (clock::Global, Arc<OverlayFile>)>>,
+    pub(crate) plugins: std::sync::OnceLock<crate::ipc::Plugins>,
 }
 
 impl Services {
@@ -368,6 +383,7 @@ impl Services {
             lsp: RwLock::new(None),
             messages: Arc::new(MessageLog::new(2000)),
             overlay_cache: Mutex::new(FxHashMap::default()),
+            plugins: std::sync::OnceLock::new(),
         }
     }
 

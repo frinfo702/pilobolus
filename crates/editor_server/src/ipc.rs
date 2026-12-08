@@ -20,7 +20,7 @@ use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -81,6 +81,98 @@ fn deliver_event(peers: &Mutex<PeerRegistry>, event: Event) {
             let _ = sender.send(msg.clone());
         }
     }
+}
+
+/// The loaded WebAssembly plugins and the runtime they run on.
+pub(crate) struct Plugins {
+    runtime: editor_plugin::Runtime,
+    by_name: FxHashMap<String, editor_plugin::Plugin>,
+}
+
+/// The editor as plugins see it: each host call takes the server lock just long enough to read
+/// or edit a buffer.
+struct PluginBridge {
+    server: Arc<Mutex<WorkspaceServer>>,
+    peers: Arc<Mutex<PeerRegistry>>,
+    /// Weak: the services own the plugin runtime, which owns this bridge.
+    services: Weak<Services>,
+    syntax_jobs: mpsc::Sender<SyntaxJob>,
+    messages: Arc<MessageLog>,
+}
+
+impl editor_plugin::Host for PluginBridge {
+    fn info(&self, buffer: u64) -> Result<editor_plugin::BufferInfo, String> {
+        let mut srv = self.server.lock().map_err(|_| "the server stopped")?;
+        srv.plugin_buffer_info(buffer)
+    }
+
+    fn lines(&self, buffer: u64, start: u32, end: u32) -> Result<Vec<String>, String> {
+        let srv = self.server.lock().map_err(|_| "the server stopped")?;
+        srv.plugin_buffer_lines(buffer, start, end)
+    }
+
+    fn apply(
+        &self,
+        buffer: u64,
+        version: u64,
+        edits: Vec<editor_plugin::TextEdit>,
+    ) -> Result<u64, editor_plugin::EditError> {
+        let mut srv = self
+            .server
+            .lock()
+            .map_err(|_| editor_plugin::EditError::Unavailable("the server stopped".to_owned()))?;
+        let (version, updates) = srv.apply_plugin_buffer_edits(buffer, version, &edits)?;
+        deliver(&self.peers, &updates, &[]);
+        if let Some(services) = self.services.upgrade() {
+            services.sync_lsp(&mut srv);
+        }
+        if queue_syntax_jobs(&mut srv, &self.syntax_jobs) > 0 {
+            log::error!("syntax worker has exited; a plugin edit's reparse was skipped");
+        }
+        Ok(version)
+    }
+
+    fn message(&self, plugin: &str, level: editor_plugin::Level, text: &str) {
+        let level = match level {
+            editor_plugin::Level::Info => MessageLevel::Info,
+            editor_plugin::Level::Warning => MessageLevel::Warning,
+            editor_plugin::Level::Error => MessageLevel::Error,
+        };
+        let show = level != MessageLevel::Info;
+        self.messages
+            .post(level, &format!("plugin:{plugin}"), text, show);
+    }
+}
+
+/// Runs a plugin command on the plugin runtime and shows its result in the view that ran it.
+fn run_plugin_command(
+    services: &Services,
+    server: Arc<Mutex<WorkspaceServer>>,
+    peers: Arc<Mutex<PeerRegistry>>,
+    (view, plugin, command, ctx): (ViewId, String, String, editor_plugin::CommandContext),
+) {
+    let finish = move |plugin: &str, result| {
+        let Ok(mut srv) = server.lock() else { return };
+        let updates = srv.finish_plugin_call(view, plugin, result);
+        deliver(&peers, &updates, &[]);
+    };
+    let Some((runtime, loaded)) = services
+        .plugins
+        .get()
+        .and_then(|p| Some((&p.runtime, p.by_name.get(&plugin)?.clone())))
+    else {
+        finish(&plugin, Err("the plugin is not running".to_owned()));
+        return;
+    };
+    runtime.spawn(async move {
+        let started = Instant::now();
+        let result = loaded.run(&command, ctx).await;
+        log::debug!(
+            "plugin {plugin} ran {command} ({:?}): {result:?}",
+            started.elapsed()
+        );
+        finish(&plugin, result);
+    });
 }
 
 /// Runs a job from a message off the server lock, on its own thread: a query that waits on a
@@ -156,6 +248,17 @@ fn spawn_job(
                         let _ = queue_syntax_jobs(&mut srv, &syntax_jobs);
                         next.extend(outcome.jobs);
                     }
+                    Job::Plugin {
+                        view,
+                        plugin,
+                        command,
+                        ctx,
+                    } => run_plugin_command(
+                        &services,
+                        Arc::clone(&server),
+                        Arc::clone(&peers),
+                        (view, plugin, command, ctx),
+                    ),
                 }
             }
         });
@@ -633,6 +736,7 @@ impl UnixSocketServer {
         }
         let watcher = WatcherStopGuard(self.start_fs_watcher(&syntax_tx));
         self.start_indicator_poller();
+        self.start_plugins(&syntax_tx);
         let mut handles = Vec::new();
         for stream_res in self.listener.incoming() {
             if self.shutdown.load(Ordering::Acquire) {
@@ -764,6 +868,88 @@ impl UnixSocketServer {
         self.services.set_lsp(Arc::new(manager));
         srv.set_lsp_tracking(true);
         self.services.sync_lsp(&mut srv);
+    }
+
+    /// Loads the plugins `init.lua` enables from `plugins/<name>/` next to it and registers
+    /// their commands. A plugin that fails to load is logged and skipped. Runs before the
+    /// first client is accepted, so the commands are there from the start; `:reload` does not
+    /// come back here.
+    // ponytail: only the config directory is searched. Workspace-local `.pilobolus/plugins/`
+    // waits for workspace trust (P2): loading code from a cloned repository needs consent.
+    fn start_plugins(&self, syntax_tx: &mpsc::Sender<SyntaxJob>) {
+        let (wanted, dir, workers) = {
+            let Ok(srv) = self.server.lock() else { return };
+            let config = srv.config();
+            let wanted: Vec<_> = config
+                .plugins
+                .iter()
+                .filter(|(_, p)| p.enabled)
+                .map(|(name, p)| (name.clone(), p.allow.clone()))
+                .collect();
+            let dir = srv
+                .config_paths()
+                .and_then(|p| p.config_path.parent())
+                .map(|d| d.join("plugins"));
+            (wanted, dir, config.plugin_workers as usize)
+        };
+        if wanted.is_empty() {
+            return;
+        }
+        let Some(dir) = dir else {
+            log::warn!("plugins not loaded: no config directory to load them from");
+            return;
+        };
+        let bridge = Arc::new(PluginBridge {
+            server: Arc::clone(&self.server),
+            peers: Arc::clone(&self.peers),
+            services: Arc::downgrade(&self.services),
+            syntax_jobs: syntax_tx.clone(),
+            messages: Arc::clone(&self.services.messages),
+        });
+        let runtime =
+            match editor_plugin::Runtime::new(bridge, workers, editor_plugin::Limits::default()) {
+                Ok(r) => r,
+                Err(e) => {
+                    log::warn!("plugins not loaded: {e:#}");
+                    return;
+                }
+            };
+        let mut by_name = FxHashMap::default();
+        for (name, allow) in wanted {
+            // Not under the server lock: loading runs the plugin, which may post a message.
+            let plugin = match runtime.load(&dir.join(&name), &allow) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.services.messages.post(
+                        MessageLevel::Warning,
+                        &format!("plugin:{name}"),
+                        &format!("not loaded: {e:#}"),
+                        true,
+                    );
+                    continue;
+                }
+            };
+            let Ok(mut srv) = self.server.lock() else {
+                return;
+            };
+            for command in plugin.commands() {
+                if let Err(e) = srv.register_plugin_command(&name, command) {
+                    log::warn!("plugin {name}: {e}");
+                }
+            }
+            log::info!(
+                "plugin {name} loaded: commands [{}], granted [{}]",
+                plugin.commands().join(", "),
+                plugin
+                    .granted()
+                    .iter()
+                    .map(|p| p.name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            by_name.insert(name, plugin);
+        }
+        let _ = self.services.plugins.set(Plugins { runtime, by_name });
     }
 
     /// Keeps the statusline indicators (index progress, language servers) current: every
