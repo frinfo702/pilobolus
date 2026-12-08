@@ -157,6 +157,7 @@ impl editor_plugin::Host for PluginBridge {
     fn select(
         &self,
         view: u64,
+        buffer: u64,
         version: u64,
         selections: Vec<editor_plugin::Selection>,
         primary: u32,
@@ -165,7 +166,7 @@ impl editor_plugin::Host for PluginBridge {
             .server
             .lock()
             .map_err(|_| editor_plugin::EditError::Unavailable("the server stopped".to_owned()))?;
-        let updates = srv.plugin_select(view, version, &selections, primary)?;
+        let updates = srv.plugin_select(view, buffer, version, &selections, primary)?;
         deliver(&self.peers, &updates, &[]);
         Ok(())
     }
@@ -187,6 +188,11 @@ impl editor_plugin::Host for PluginBridge {
     }
 
     fn lsp(&self, path: &str, method: &str, params: &str) -> Result<String, String> {
+        // The editor runs the servers' lifecycle; a plugin restarting or stopping one would
+        // break it for everyone.
+        if matches!(method, "initialize" | "shutdown" | "exit") || method.starts_with("$/") {
+            return Err(format!("plugins may not send {method}"));
+        }
         let params =
             serde_json::from_str(params).map_err(|e| format!("params are not JSON: {e}"))?;
         let services = self.services.upgrade().ok_or("the server stopped")?;

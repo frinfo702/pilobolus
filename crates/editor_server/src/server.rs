@@ -164,6 +164,10 @@ pub struct HandleOutcome {
     pub subscribe: Option<Vec<Topic>>,
 }
 
+fn event_is_key(event: &InputEvent) -> bool {
+    matches!(event, InputEvent::Key(_))
+}
+
 impl HandleOutcome {
     pub fn none() -> Self {
         Self::default()
@@ -1086,6 +1090,10 @@ impl WorkspaceServer {
                 && matches!(&event, InputEvent::Key(k) if k.code == KeyCode::Escape)
             {
                 return self.reply_view_diff(view_id);
+            }
+            // A binding is typed in one go: a picker, a prompt or a paste in between ends it.
+            if view.nav.picker.is_some() || view.prompt.is_some() || !event_is_key(&event) {
+                view.keys_pending.clear();
             }
             if view.nav.picker.is_some() {
                 return self.handle_picker_input(view_id, event);
@@ -2403,11 +2411,15 @@ mod tests {
             head: pos(0, 3),
         };
         assert!(matches!(
-            server.plugin_select(vid.0, info.version, &[word], 0),
+            server.plugin_select(vid.0, doc_id.0, info.version, &[word], 0),
             Err(EditError::Stale(_))
         ));
         assert!(matches!(
-            server.plugin_select(vid.0, v2, &[word], 1),
+            server.plugin_select(vid.0, doc_id.0 + 1, v2, &[word], 0),
+            Err(EditError::Unavailable(_))
+        ));
+        assert!(matches!(
+            server.plugin_select(vid.0, doc_id.0, v2, &[word], 1),
             Err(EditError::Invalid(_))
         ));
         let past = Selection {
@@ -2415,12 +2427,12 @@ mod tests {
             head: pos(0, 9),
         };
         assert!(matches!(
-            server.plugin_select(vid.0, v2, &[past], 0),
+            server.plugin_select(vid.0, doc_id.0, v2, &[past], 0),
             Err(EditError::Invalid(_))
         ));
         assert!(
             !server
-                .plugin_select(vid.0, v2, &[word], 0)
+                .plugin_select(vid.0, doc_id.0, v2, &[word], 0)
                 .unwrap()
                 .is_empty()
         );

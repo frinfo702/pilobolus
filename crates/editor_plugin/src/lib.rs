@@ -47,6 +47,10 @@ const EPOCH_TICK: Duration = Duration::from_millis(10);
 const MAX_MESSAGE_BYTES: usize = 4096;
 /// Messages one call can post; later ones are dropped.
 const MAX_MESSAGES_PER_CALL: u32 = 100;
+/// Queries and language server requests a plugin may have running at once.
+const MAX_BLOCKING_CALLS: usize = 2;
+/// How often a plugin's failing event handler may post its error.
+const EVENT_ERROR_EVERY: Duration = Duration::from_secs(10);
 
 /// What the editor gives plugins. The buffer methods run on a plugin worker and should return
 /// quickly: take a lock, copy or change what is asked, release it. `query` and `lsp` may wait
@@ -58,6 +62,7 @@ pub trait Host: Send + Sync + 'static {
     fn select(
         &self,
         view: u64,
+        buffer: u64,
         version: u64,
         selections: Vec<Selection>,
         primary: u32,
@@ -189,6 +194,7 @@ impl Runtime {
             host: Arc::clone(&self.host),
             limits: self.limits,
             live: tokio::sync::Mutex::new(None),
+            blocking_slots: Arc::new(tokio::sync::Semaphore::new(MAX_BLOCKING_CALLS)),
         });
         let Registration { commands, events } = self.block_on(inner.register())?;
         if let Some(bad) = commands.iter().find(|c| !is_valid_name(c)) {
@@ -267,6 +273,8 @@ const EVENT_QUEUE: usize = 1024;
 
 /// Where a plugin's buffer events go: queued, and handed to it in order, one call at a time.
 /// Cheap to clone; the plugin stops getting events when the last clone is dropped.
+// ponytail: an event dropped on a full queue is only logged, so a plugin that mirrors a
+// buffer can drift; send a resync (`lagged`, then Opened/Focused again) if one ever does.
 #[derive(Clone)]
 pub struct EventQueue {
     kinds: Vec<EventKind>,
@@ -299,9 +307,28 @@ impl Runtime {
         let host = Arc::clone(&self.host);
         let target = plugin.clone();
         self.spawn(async move {
+            let mut last_posted: Option<std::time::Instant> = None;
             while let Some(event) = rx.recv().await {
-                if let Err(e) = target.on_event(event).await {
-                    host.message(target.name(), Level::Error, &format!("on-event: {e}"));
+                let Err(e) = target.on_event(event).await else {
+                    continue;
+                };
+                // A handler that ran out of time would likely do so again for each event
+                // waiting: drop them rather than hold its commands up for minutes.
+                let mut dropped = 0;
+                if e.contains("time limit") {
+                    while rx.try_recv().is_ok() {
+                        dropped += 1;
+                    }
+                }
+                let text = match dropped {
+                    0 => format!("on-event: {e}"),
+                    n => format!("on-event: {e}; dropped the {n} event(s) waiting"),
+                };
+                if last_posted.is_none_or(|t| t.elapsed() >= EVENT_ERROR_EVERY) {
+                    last_posted = Some(std::time::Instant::now());
+                    host.message(target.name(), Level::Error, &text);
+                } else {
+                    log::warn!("plugin {}: {text}", target.name());
                 }
             }
         });
@@ -321,6 +348,7 @@ struct Inner {
     limits: Limits,
     /// The running instance, if any. Held across a call, so calls run one at a time.
     live: tokio::sync::Mutex<Option<Live>>,
+    blocking_slots: Arc<tokio::sync::Semaphore>,
 }
 
 struct Live {
@@ -346,6 +374,7 @@ impl Inner {
                     .table_elements(100_000)
                     .build(),
                 messages: 0,
+                blocking_slots: Arc::clone(&self.blocking_slots),
             },
         );
         store.limiter(|s| &mut s.limits);
@@ -483,6 +512,8 @@ struct State {
     limits: StoreLimits,
     /// Messages posted in the current call.
     messages: u32,
+    /// Shared by the plugin's instances: see [`blocking`].
+    blocking_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl wasmtime_wasi::WasiView for State {
@@ -549,29 +580,46 @@ impl buffer_edit::HostWithStore<State> for HasSelf<State> {
     async fn select(
         acc: &Accessor<State, Self>,
         view: u64,
+        buffer: u64,
         version: u64,
         selections: Vec<Selection>,
         primary: u32,
     ) -> Result<(), EditError> {
-        host_of(acc).select(view, version, selections, primary)
+        host_of(acc).select(view, buffer, version, selections, primary)
     }
 }
 
-/// Runs `f` on a blocking thread: queries and language servers may take a while.
-async fn blocking<T: Send + 'static>(
-    host: Arc<dyn Host>,
+/// Runs `f` on a blocking thread: queries and language servers may take a while. At most
+/// [`MAX_BLOCKING_CALLS`] run per plugin; a call left running after its plugin's time limit
+/// still holds its slot until it ends.
+async fn blocking<T: Send + 'static, D>(
+    acc: &Accessor<State, D>,
     f: impl FnOnce(&dyn Host) -> Result<T, String> + Send + 'static,
-) -> Result<T, String> {
-    tokio::task::spawn_blocking(move || f(&*host))
+) -> Result<T, String>
+where
+    D: wasmtime::component::HasData,
+{
+    let (host, slots) = acc.with(|mut a| {
+        let state = a.data_mut();
+        (Arc::clone(&state.host), Arc::clone(&state.blocking_slots))
+    });
+    let slot = slots
+        .acquire_owned()
         .await
-        .unwrap_or_else(|e| Err(format!("the host failed: {e}")))
+        .map_err(|_| "the host stopped".to_owned())?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        f(&*host)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("the host failed: {e}")))
 }
 
 impl query::Host for State {}
 
 impl query::HostWithStore<State> for HasSelf<State> {
     async fn run(acc: &Accessor<State, Self>, request: String) -> Result<String, String> {
-        blocking(host_of(acc), move |h| h.query(&request)).await
+        blocking(acc, move |h| h.query(&request)).await
     }
 }
 
@@ -584,7 +632,7 @@ impl lsp::HostWithStore<State> for HasSelf<State> {
         method: String,
         params: String,
     ) -> Result<String, String> {
-        blocking(host_of(acc), move |h| h.lsp(&path, &method, &params)).await
+        blocking(acc, move |h| h.lsp(&path, &method, &params)).await
     }
 }
 
@@ -604,6 +652,7 @@ mod tests {
             table: ResourceTable::new(),
             limits: StoreLimitsBuilder::new().build(),
             messages: 0,
+            blocking_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         state.message(Level::Info, "é".repeat(MAX_MESSAGE_BYTES));
         let first = &host.messages()[0].2;

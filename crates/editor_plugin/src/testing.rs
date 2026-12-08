@@ -105,6 +105,7 @@ impl MockHost {
             buffer,
             view: buffer,
             args: String::new(),
+            version: self.state.lock().unwrap().buffers[&buffer].version,
             cursor: head,
             selections,
             primary,
@@ -183,10 +184,16 @@ impl Host for MockHost {
     fn select(
         &self,
         view: u64,
+        buffer: u64,
         version: u64,
         selections: Vec<Selection>,
         primary: u32,
     ) -> Result<(), EditError> {
+        if view != buffer {
+            return Err(EditError::Unavailable(
+                "the view shows another buffer".to_owned(),
+            ));
+        }
         let mut s = self.state.lock().unwrap();
         let b = s
             .buffers
@@ -358,7 +365,7 @@ mod tests {
             head: pos(0, 1),
         };
         assert!(matches!(
-            host.select(buf, 2, vec![sel], 0),
+            host.select(buf, buf, 2, vec![sel], 0),
             Err(EditError::Stale(3))
         ));
     }
@@ -374,7 +381,7 @@ mod tests {
         let select = |a: Position, h: Position| Selection { anchor: a, head: h };
         // `one` forwards and `two` backwards.
         let sels = vec![select(pos(0, 0), pos(0, 3)), select(pos(0, 7), pos(0, 4))];
-        host.select(buf, 1, sels, 1).unwrap();
+        host.select(buf, buf, 1, sels, 1).unwrap();
 
         let ctx = |args: &str| CommandContext {
             args: args.to_owned(),
@@ -397,6 +404,27 @@ mod tests {
 
         let out = rt.block_on(plugin.run("add", ctx("abc")));
         assert!(out.is_err_and(|e| e.contains("usage")));
+
+        // Touching selections share a column: each keeps its own pair.
+        let buf = host.open("helloworld\n");
+        let sels = vec![select(pos(0, 0), pos(0, 5)), select(pos(0, 5), pos(0, 10))];
+        host.select(buf, buf, 1, sels, 0).unwrap();
+        let ctx = CommandContext {
+            args: "(".to_owned(),
+            ..host.context(buf)
+        };
+        rt.block_on(plugin.run("add", ctx)).unwrap();
+        assert_eq!(host.text(buf), "(hello)(world)\n");
+        assert_eq!(
+            host.selections(buf).0,
+            [select(pos(0, 0), pos(0, 7)), select(pos(0, 7), pos(0, 14))]
+        );
+
+        // Selections from a version the buffer has moved past are refused, not misapplied.
+        let stale = host.context(buf);
+        host.set_text(buf, "x(hello)(world)\n");
+        let out = rt.block_on(plugin.run("delete", stale));
+        assert!(out.is_err_and(|e| e.contains("changed")));
     }
 
     #[test]

@@ -137,12 +137,16 @@ impl WorkspaceServer {
             }
             return self.reply_view_diff(view_id);
         };
-        let Some(view) = self.views.get(&view_id) else {
-            return HandleOutcome::error(Some(view_id), format!("unknown view {view_id}"));
-        };
-        let Some(managed) = self.documents.get(&view.document_id) else {
+        let Some(version) = self
+            .views
+            .get(&view_id)
+            .map(|v| v.document_id)
+            .and_then(|doc| self.plugin_version(doc))
+        else {
             return HandleOutcome::error(Some(view_id), "the view has no document");
         };
+        let view = &self.views[&view_id];
+        let managed = &self.documents[&view.document_id];
         let rope = managed.doc.rope();
         let set = managed.doc.selections_for(&view.view_ctx);
         let job = Job::Plugin {
@@ -153,6 +157,7 @@ impl WorkspaceServer {
                 buffer: managed.id.0,
                 view: view_id.0,
                 args: args.to_owned(),
+                version,
                 cursor: position(rope, set.primary().cursor(rope)),
                 selections: set
                     .ranges()
@@ -281,6 +286,7 @@ impl WorkspaceServer {
     pub fn plugin_select(
         &mut self,
         view: u64,
+        buffer: u64,
         version: u64,
         selections: &[Selection],
         primary: u32,
@@ -292,6 +298,11 @@ impl WorkspaceServer {
             .get(&view_id)
             .ok_or_else(|| unavailable("view"))?
             .document_id;
+        if doc_id.0 != buffer {
+            return Err(EditError::Unavailable(
+                "the view shows another buffer now".to_owned(),
+            ));
+        }
         let current = self
             .plugin_version(doc_id)
             .ok_or_else(|| unavailable("buffer"))?;
@@ -394,7 +405,10 @@ impl WorkspaceServer {
         events.focus.retain(|view, _| self.views.contains_key(view));
         for (view_id, view) in &self.views {
             let doc = view.document_id;
-            if events.seen.contains_key(&doc) && events.focus.insert(*view_id, doc) != Some(doc) {
+            if !events.seen.contains_key(&doc) {
+                // A read-only buffer: forget the last one, so coming back says so.
+                events.focus.remove(view_id);
+            } else if events.focus.insert(*view_id, doc) != Some(doc) {
                 out.push(BufferEvent::Focused(BufferFocused {
                     view: view_id.0,
                     buffer: doc.0,

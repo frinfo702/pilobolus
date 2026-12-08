@@ -88,4 +88,8 @@ the next start, not on `:reload`.
   starts fresh on its next call.
 - **Messages:** a call's messages are cut at 4 KiB each, and only its first 100 are kept.
 - **Event queue:** up to 1024 buffer events wait per plugin. Past that, new ones are dropped.
+  An event handler that runs out of time drops the events waiting behind it, and its errors
+  are shown at most once every 10 s.
+- **Host calls:** a plugin runs at most 2 queries or language server requests at once.
+  `lsp` may not send `initialize`, `shutdown`, `exit` or `$/` methods.
 - **WASI:** filesystem and sockets are never linked.

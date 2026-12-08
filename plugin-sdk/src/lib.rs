@@ -42,7 +42,9 @@ pub mod bindings {
     });
 }
 
-pub use bindings::{BufferEvent, CommandContext, Guest, Registration, export_plugin, pilobolus, wasi};
+pub use bindings::{
+    BufferEvent, CommandContext, Guest, Registration, export_plugin, pilobolus, wasi,
+};
 pub use pilobolus::plugin::types::{
     BufferChanged, BufferFocused, BufferId, BufferInfo, Change, EditError, EventKind, Position,
     Range, Selection, TextEdit, ViewId,

@@ -9,8 +9,8 @@ use anyhow::{Context, Result, bail};
 use editor_core::{DialectKind, SyntaxOptions};
 use editor_plugin::Permission;
 use editor_protocol::{
-    ClientConfigSpec, KeyEvent, LayoutOptions, Mode, Modifiers, ThemeWireSpec, WireCellStyle,
-    WireColor, parse_key_notation,
+    ClientConfigSpec, KeyCode, KeyEvent, LayoutOptions, Mode, Modifiers, ThemeWireSpec,
+    WireCellStyle, WireColor, parse_key_notation,
 };
 use mlua::{HookTriggers, Lua, LuaOptions, LuaSerdeExt, StdLib, Value, VmState};
 use serde::{Deserialize, Serialize};
@@ -704,6 +704,18 @@ impl KeymapConfig {
                     if command.trim().is_empty() {
                         bail!("{at}: the command must not be empty");
                     }
+                    // The terminal sends Shift with a character as the character itself.
+                    if keys.iter().any(|k| {
+                        matches!(k.code, KeyCode::Char(_)) && k.modifiers.contains(Modifiers::SHIFT)
+                    }) {
+                        bail!("{at}: write the shifted character (`X`, not `<S-x>`)");
+                    }
+                    // An unknown `<name>` parses as its letters, starting with a literal `<`.
+                    if notation.replace("<lt>", "").contains('<')
+                        && keys.iter().any(|k| k.code == KeyCode::Char('<'))
+                    {
+                        bail!("{at}: unknown key name; write `<lt>` for `<`");
+                    }
                     // Typing must stay typing: only a single key with Ctrl or Alt.
                     if mode == "insert"
                         && !(keys.len() == 1
@@ -715,10 +727,13 @@ impl KeymapConfig {
                     parsed.push((notation, keys));
                 }
                 for (a, keys_a) in &parsed {
-                    if let Some((b, _)) = parsed
+                    if let Some((b, keys_b)) = parsed
                         .iter()
                         .find(|(b, keys_b)| b != a && keys_b.starts_with(keys_a))
                     {
+                        if keys_b == keys_a {
+                            bail!("keymap.{dialect}.{mode}: {a:?} and {b:?} are the same keys");
+                        }
                         bail!(
                             "keymap.{dialect}.{mode}: {a:?} is the start of {b:?}, so it could never wait for the rest"
                         );
@@ -1274,6 +1289,9 @@ mod tests {
             "{ helix = { normal = { gx = ' ' } } }",
             "{ helix = { normal = { [''] = 'w' } } }",
             "{ helix = { visual = {} } }",
+            "{ helix = { normal = { ['<S-x>'] = 'w' } } }",
+            "{ helix = { normal = { ['<D-s>'] = 'w' } } }",
+            "{ helix = { normal = { [' s'] = 'w', ['<space>s'] = 'w' } } }",
         ] {
             assert!(
                 eval_lua_config(&format!("return {{ keymap = {bad} }}")).is_err(),

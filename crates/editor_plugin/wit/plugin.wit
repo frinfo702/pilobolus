@@ -38,6 +38,9 @@ interface types {
         view: view-id,
         /// Text after the command name, trimmed; empty when none.
         args: string,
+        /// The buffer's version when the command ran: `cursor` and `selections` are positions
+        /// in it, so pass it to `buffer-edit` to act on them.
+        version: u64,
         /// The primary cursor (the left edge of the block cursor).
         cursor: position,
         /// Every selection of the view, and which one is primary.
@@ -143,9 +146,9 @@ interface buffer-edit {
     /// edits change nothing.
     apply: async func(buffer: buffer-id, version: u64, edits: list<text-edit>) -> result<u64, edit-error>;
 
-    /// Replaces the selections of `view`, if its buffer is still at `version`. `primary`
-    /// indexes `selections`, which must not be empty.
-    select: async func(view: view-id, version: u64, selections: list<selection>, primary: u32) -> result<_, edit-error>;
+    /// Replaces the selections of `view`, if it still shows `buffer` and that is still at
+    /// `version`. `primary` indexes `selections`, which must not be empty.
+    select: async func(view: view-id, buffer: buffer-id, version: u64, selections: list<selection>, primary: u32) -> result<_, edit-error>;
 }
 
 /// The workspace index, with the `query` permission: what `pb query` answers.
