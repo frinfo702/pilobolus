@@ -227,7 +227,8 @@ pub struct SegmentStore {
     dir: PathBuf,
     disk: RwLock<Arc<DiskState>>,
     mem: RwLock<MemSegment>,
-    /// Serializes flushes and merges, which both replace the manifest.
+    /// Held for every change to `disk` (flushes, merges, removals, clears), each of which
+    /// clones the current state, edits it and publishes it.
     writer: Mutex<()>,
     flush_files: u64,
 }
@@ -452,6 +453,13 @@ impl TextIndex for SegmentStore {
                 return;
             }
         }
+        // Every change to the disk state is a clone, edit and publish under `writer`: without
+        // it, a merge committing in between would be undone by this publish (its segment
+        // dropped, the files it replaced listed again after their unlinking).
+        let _w = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut state = (*self.disk()).clone();
         if state.segments.iter().any(|s| s.covered.contains(file_id))
             && state.tombstones.insert(file_id)
@@ -709,6 +717,48 @@ mod tests {
         assert_eq!(ids(store.candidates(&q).unwrap()), before);
         assert!(!store.live_files().contains(1));
         assert_eq!(store.live_files().len(), 21);
+    }
+
+    /// Removals on the writer thread while the merger commits merges: no removal may undo a
+    /// merge (and send `next_segment` backwards), and no merge may lose a removal.
+    #[test]
+    fn removals_during_merges_lose_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SegmentStore::open(dir.path()).unwrap());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let merger = {
+            let (store, stop) = (Arc::clone(&store), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    store.merge_step().unwrap();
+                }
+            })
+        };
+        let q = TrigramQuery::literal("shared_text");
+        let mut live = std::collections::BTreeSet::new();
+        for round in 0..400u32 {
+            for k in 0..3 {
+                let id = round * 3 + k;
+                add(&store, id, &format!("fn shared_text_{id}() {{}}"));
+                live.insert(id);
+            }
+            store.flush().unwrap();
+            // Remove a file that is on disk by now.
+            if round >= 2 {
+                let gone = (round - 2) * 3 + round % 3;
+                store.remove(gone);
+                live.remove(&gone);
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        merger.join().unwrap();
+        store.flush().unwrap();
+        let want: Vec<u32> = live.iter().copied().collect();
+        assert_eq!(ids(store.candidates(&q).unwrap()), want);
+        drop(store);
+        let store = SegmentStore::open(dir.path()).expect("the manifest lists only live segments");
+        assert_eq!(ids(store.candidates(&q).unwrap()), want);
+        store.verify().unwrap();
     }
 
     #[test]
