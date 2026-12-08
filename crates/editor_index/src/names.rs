@@ -133,7 +133,8 @@ impl NameTableBuilder {
         let name = |e: &Entry| &arena[e.off as usize..e.off as usize + usize::from(e.len)];
         entries.par_sort_unstable_by(|a, b| cmp_entry(name(a), name(b)));
         *masks = entries.iter().map(|e| mask_of(name(e))).collect();
-        arena.shrink_to_fit();
+        // No `shrink_to_fit`: capacity the arena never wrote to is never touched, so it costs
+        // address space, not memory, while shrinking may copy it and hold both buffers.
         self.base.index();
         NameTable {
             base: Arc::new(self.base),

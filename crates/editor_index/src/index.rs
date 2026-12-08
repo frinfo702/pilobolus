@@ -596,7 +596,9 @@ impl Writer {
         let mut builder = crate::names::NameTableBuilder::default();
         self.store
             .for_each_name(&mut |id, name| builder.push(id, name))?;
-        let table = builder.finish();
+        // The sort runs on the index pool's low-priority threads, not rayon's global pool:
+        // on a cold start it is the largest burst of CPU the index takes at once.
+        let table = self.pool.install(|| builder.finish());
         self.next_name_id = table.max_id() + 1;
         *self
             .shared
