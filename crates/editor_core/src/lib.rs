@@ -12,8 +12,8 @@ pub mod syntax;
 
 pub use command::{
     Actor, CaseMode, Command, DialectKind, Direction, EditCommand, HistoryCommand, Mode,
-    MoveBehavior, SelectionTransform, SyntaxNodeKind, SyntaxProvider, TextObject, TextObjectScope,
-    VimMotionOp, VimWordTarget, WordKind,
+    MoveBehavior, NavCommand, SelectionTransform, SyntaxNodeKind, SyntaxProvider, TextObject,
+    TextObjectScope, VimMotionOp, VimWordTarget, WordKind,
 };
 pub use dialect::{Dialect, HelixDialect, VimDialect, create_dialect};
 pub use document::{Document, RegisterBank, RegisterValue, ViewContext};

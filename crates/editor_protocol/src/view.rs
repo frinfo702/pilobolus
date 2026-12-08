@@ -1,12 +1,14 @@
 //! Semantic, cell-grid-free view protocol between the headless server and view clients.
 
+use crate::events::{CaptureEvent, Event, FileEdits, Severity, Topic};
 use crate::input::{InputEvent, Mode};
 use crate::layout::LayoutOptions;
+use crate::query::{MessageLevel, Query, QueryReply};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Wire protocol version negotiated during `Hello` / `Welcome`.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Stable client view identifier assigned by the server.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
@@ -198,11 +200,32 @@ pub struct SemanticSpan {
     pub kind: SpanKind,
 }
 
+/// What a [`MarkSpan`] marks. Marks are drawn over syntax colors (underline for diagnostics).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkKind {
+    Diagnostic(Severity),
+}
+
+/// A byte range of a [`VisibleLine`] carrying a mark. Unlike [`SemanticSpan`]s, marks may
+/// overlap syntax spans and each other; an empty range marks the end of the line.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
+pub struct MarkSpan {
+    pub start_byte: u32,
+    pub end_byte: u32,
+    pub kind: MarkKind,
+}
+
 /// One visible logical line of text (without trailing newline) and its semantic spans.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct VisibleLine {
     pub text: String,
     pub spans: Vec<SemanticSpan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<MarkSpan>,
+    /// The most severe diagnostic on the line, for the gutter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gutter: Option<Severity>,
 }
 
 impl VisibleLine {
@@ -210,8 +233,65 @@ impl VisibleLine {
         Self {
             text: text.into(),
             spans: Vec::new(),
+            marks: Vec::new(),
+            gutter: None,
         }
     }
+
+    pub fn with_spans(text: impl Into<String>, spans: Vec<SemanticSpan>) -> Self {
+        Self {
+            text: text.into(),
+            spans,
+            marks: Vec::new(),
+            gutter: None,
+        }
+    }
+}
+
+/// One row of a [`PickerView`].
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct PickerItem {
+    pub label: String,
+    /// Shown dimmed after the label (a location, a kind).
+    pub detail: String,
+}
+
+/// A floating list that filters as the user types (symbols, references, grep results).
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct PickerView {
+    pub title: String,
+    pub query: String,
+    pub cursor_byte: u32,
+    /// The rows around the selection; `offset` is the index of the first one.
+    pub items: Vec<PickerItem>,
+    pub offset: u32,
+    pub selected: u32,
+    pub total: u32,
+    /// Results are still coming.
+    pub loading: bool,
+}
+
+/// A floating box of text anchored at a buffer position (hover).
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct PopupView {
+    pub anchor: TextPoint,
+    pub lines: Vec<String>,
+}
+
+/// How a [`StatusIndicator`] is drawn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IndicatorLevel {
+    Normal,
+    Busy,
+    Error,
+}
+
+/// A short piece of background state for the statusline (index progress, LSP state).
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub struct StatusIndicator {
+    pub text: String,
+    pub level: IndicatorLevel,
 }
 
 /// Incremental patch operation over the client's cached `visible_lines` slice.
@@ -251,6 +331,15 @@ pub struct ViewDiff {
     pub prompt: Option<PromptView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picker: Option<PickerView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popup: Option<PopupView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub indicators: Vec<StatusIndicator>,
+    /// The document rejects edits (captured command output).
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 /// Messages sent from a view client to the headless server.
@@ -283,6 +372,39 @@ pub enum ClientMessage {
         view_id: ViewId,
     },
     Shutdown,
+    /// Asks a question of the index and language servers; answered by
+    /// [`ServerMessage::QueryResult`] or [`ServerMessage::QueryError`] with the same `id`.
+    Query {
+        id: u64,
+        query: Query,
+    },
+    /// Starts sending [`ServerMessage::Event`]s for these topics (replacing earlier ones).
+    Subscribe {
+        topics: Vec<Topic>,
+    },
+    /// Records a message from a tool or plugin in the server's message history.
+    PostMessage {
+        level: MessageLevel,
+        source: String,
+        text: String,
+    },
+    /// Streams a command capture into the server.
+    Capture(CaptureEvent),
+    /// Sends `method` with `params` to the language server for `path` (the plugin hook for
+    /// completion, rename, code actions, formatting, …); answered by
+    /// [`ServerMessage::LspResponse`].
+    LspRequest {
+        id: u64,
+        path: String,
+        method: String,
+        params: serde_json::Value,
+    },
+    /// Applies edits to open buffers (opening them if needed) as one undo step each;
+    /// answered by [`ServerMessage::EditsApplied`].
+    ApplyEdits {
+        id: u64,
+        edits: Vec<FileEdits>,
+    },
 }
 
 /// Messages sent from the headless server to a view client.
@@ -308,6 +430,27 @@ pub enum ServerMessage {
         message: String,
     },
     ShutdownAck,
+    QueryResult {
+        id: u64,
+        reply: QueryReply,
+    },
+    QueryError {
+        id: u64,
+        message: String,
+    },
+    Event(Box<Event>),
+    LspResponse {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    EditsApplied {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
 }
 
 /// One-line summary for logs. Pasted text is shown by length only; `{:?}` has the full message.
@@ -342,6 +485,26 @@ impl fmt::Display for ClientMessage {
             Self::Save { view_id } => write!(f, "save {view_id}"),
             Self::DetachView { view_id } => write!(f, "detach {view_id}"),
             Self::Shutdown => f.write_str("shutdown"),
+            Self::Query { id, query } => write!(f, "query #{id} {query:?}"),
+            Self::Subscribe { topics } => write!(f, "subscribe {topics:?}"),
+            Self::PostMessage {
+                level,
+                source,
+                text,
+            } => {
+                write!(f, "post-message {level:?} {source} bytes={}", text.len())
+            }
+            Self::Capture(CaptureEvent::Start { id, .. }) => write!(f, "capture-start #{id}"),
+            Self::Capture(CaptureEvent::Output { id, text }) => {
+                write!(f, "capture-output #{id} bytes={}", text.len())
+            }
+            Self::Capture(CaptureEvent::End { id, exit_code }) => {
+                write!(f, "capture-end #{id} exit={exit_code:?}")
+            }
+            Self::LspRequest {
+                id, path, method, ..
+            } => write!(f, "lsp-request #{id} {method} {path}"),
+            Self::ApplyEdits { id, edits } => write!(f, "apply-edits #{id} files={}", edits.len()),
         }
     }
 }
@@ -394,6 +557,33 @@ impl fmt::Display for ServerMessage {
                 None => write!(f, "error: {message}"),
             },
             Self::ShutdownAck => f.write_str("shutdown-ack"),
+            Self::QueryResult { id, reply } => {
+                let n = match reply {
+                    QueryReply::Hits(v) => v.len(),
+                    QueryReply::Deps(v) => v.len(),
+                    QueryReply::Status(_) => 1,
+                    QueryReply::Messages(v) => v.len(),
+                };
+                write!(f, "query-result #{id} items={n}")
+            }
+            Self::QueryError { id, message } => write!(f, "query-error #{id}: {message}"),
+            Self::Event(e) => match e.as_ref() {
+                Event::Message(m) => {
+                    write!(f, "event message #{} {:?} {}", m.seq, m.level, m.source)
+                }
+                Event::Diagnostics { path, items } => {
+                    write!(f, "event diagnostics {path} items={}", items.len())
+                }
+                Event::Capture(r) => write!(f, "event capture #{} exit={:?}", r.id, r.exit_code),
+            },
+            Self::LspResponse { id, error, .. } => match error {
+                Some(e) => write!(f, "lsp-response #{id} error: {e}"),
+                None => write!(f, "lsp-response #{id}"),
+            },
+            Self::EditsApplied { id, error } => match error {
+                Some(e) => write!(f, "edits-applied #{id} error: {e}"),
+                None => write!(f, "edits-applied #{id}"),
+            },
         }
     }
 }

@@ -1,5 +1,8 @@
 //! Thin `pb` CLI runtime helpers and deterministic in-memory E2E verification harness.
 
+pub mod query_cli;
+pub mod shell;
+
 use anyhow::{Context, Result};
 use editor_core::LanguageId;
 use editor_protocol::{
@@ -8,7 +11,8 @@ use editor_protocol::{
     parse_key_notation,
 };
 use editor_server::{
-    ConfigPaths, EditorConfig, ServerConnection, WorkspaceServer, connect_unix, read_disk_text,
+    ConfigPaths, EditorConfig, ServerConnection, Services, WorkspaceServer, connect_unix,
+    read_disk_text,
 };
 use editor_tui::{
     AnsiRenderer, ClientAction, ClientViewState, ScreenGrid, TuiClient, VirtualTerminal,
@@ -16,6 +20,7 @@ use editor_tui::{
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,6 +32,7 @@ pub struct E2eHarness {
     conn: ServerConnection<MemoryEndpoint>,
     client: TuiClient<MemoryEndpoint>,
     vt: VirtualTerminal,
+    services: Option<Arc<Services>>,
 }
 
 impl E2eHarness {
@@ -45,6 +51,23 @@ impl E2eHarness {
         Self::attach_to_server(server, doc_id, doc_arg, width, height)
     }
 
+    /// Opens `path` in a server for the workspace `services` covers (its index and language
+    /// servers answer navigation, synchronously, as part of each step).
+    pub fn open_in_workspace(
+        path: &Path,
+        services: Arc<Services>,
+        config: EditorConfig,
+        width: u16,
+        height: u16,
+    ) -> Result<Self> {
+        let mut server = WorkspaceServer::with_config(config, None);
+        server.set_message_log(Arc::clone(&services.messages));
+        server.set_workspace_root(services.root().map(Path::to_path_buf));
+        let doc_id = server.open_file(path)?;
+        let doc_arg = Some(path.to_string_lossy().into_owned());
+        Self::attach_with(server, doc_id, doc_arg, width, height, Some(services))
+    }
+
     fn attach_to_server(
         server: WorkspaceServer,
         doc_id: DocumentId,
@@ -52,8 +75,22 @@ impl E2eHarness {
         width: u16,
         height: u16,
     ) -> Result<Self> {
+        Self::attach_with(server, doc_id, document, width, height, None)
+    }
+
+    fn attach_with(
+        server: WorkspaceServer,
+        doc_id: DocumentId,
+        document: Option<String>,
+        width: u16,
+        height: u16,
+        services: Option<Arc<Services>>,
+    ) -> Result<Self> {
         let (client_end, server_end) = memory_transport_pair();
-        let conn = ServerConnection::new(server_end);
+        let mut conn = ServerConnection::new(server_end);
+        if let Some(s) = &services {
+            conn = conn.with_services(Arc::clone(s));
+        }
         let mut client = TuiClient::new(client_end);
         let vt = VirtualTerminal::new(width, height);
         client.start_session("e2e-harness", document, ViewportSize::new(width, height))?;
@@ -64,6 +101,7 @@ impl E2eHarness {
             conn,
             client,
             vt,
+            services,
         };
         harness.pump()?;
         Ok(harness)
@@ -73,7 +111,15 @@ impl E2eHarness {
     pub fn pump(&mut self) -> Result<usize> {
         let mut frames = 0usize;
         while self.conn.endpoint_mut().has_pending() || self.client.endpoint_mut().has_pending() {
-            self.conn.process_pending(&mut self.server)?;
+            let own_view = self.client.view_id();
+            for outcome in self.conn.process_pending(&mut self.server)? {
+                // Answers to the view's own queries arrive as broadcasts to it.
+                for (vid, msg) in outcome.broadcasts {
+                    if Some(vid) == own_view {
+                        self.conn.endpoint_mut().send(&msg)?;
+                    }
+                }
+            }
             // The live server parses on a worker thread; here parsing finishes before rendering.
             for (_, update) in self.server.parse_syntax_now() {
                 self.conn.endpoint_mut().send(&update)?;
@@ -168,6 +214,78 @@ impl E2eHarness {
 
     pub fn has_exited(&self) -> bool {
         self.client.has_exited()
+    }
+
+    /// Runs `query` against the server's current state, as `pb query` would.
+    pub fn query(&self, query: &editor_protocol::Query) -> Result<editor_protocol::QueryReply> {
+        let services = self
+            .services
+            .as_ref()
+            .context("the harness has no workspace services")?;
+        services.run_query(query, &self.server.query_context())
+    }
+
+    /// Replaces the statusline indicators and renders the result.
+    pub fn set_indicators(
+        &mut self,
+        indicators: Vec<editor_protocol::StatusIndicator>,
+    ) -> Result<()> {
+        for (_, msg) in self.server.set_indicators(indicators) {
+            self.conn.endpoint_mut().send(&msg)?;
+        }
+        self.pump()?;
+        Ok(())
+    }
+
+    /// Delivers a language server's diagnostics, as the LSP bridge would, and renders them.
+    pub fn apply_diagnostics(&mut self, d: &editor_lsp::FileDiagnostics) -> Result<()> {
+        let (updates, _) = self.server.set_diagnostics("test", d);
+        for (_, msg) in updates {
+            self.conn.endpoint_mut().send(&msg)?;
+        }
+        self.pump()?;
+        Ok(())
+    }
+
+    /// Feeds a capture event, as `pb shell` or a host terminal would, and renders the result.
+    pub fn capture(&mut self, ev: editor_protocol::CaptureEvent) -> Result<()> {
+        let own = self.client.view_id();
+        let outcome = self.server.handle_capture(ev);
+        if let Some(ServerMessage::Error { message, .. }) = outcome.direct_replies.first() {
+            anyhow::bail!("{message}");
+        }
+        for (vid, msg) in outcome.broadcasts {
+            if Some(vid) == own {
+                self.conn.endpoint_mut().send(&msg)?;
+            }
+        }
+        self.pump()?;
+        Ok(())
+    }
+
+    /// Applies a plugin's edits, as `ApplyEdits` would, and renders them.
+    pub fn apply_plugin_edits(&mut self, edits: &[editor_protocol::FileEdits]) -> Result<()> {
+        for (_, msg) in self.server.apply_plugin_edits(edits)? {
+            self.conn.endpoint_mut().send(&msg)?;
+        }
+        self.pump()?;
+        Ok(())
+    }
+
+    /// The document the view shows now (it changes when navigation opens another file).
+    pub fn current_document_text(&self) -> String {
+        self.server
+            .view_document(self.view_id())
+            .and_then(|d| self.server.document_text(d))
+            .unwrap_or_default()
+    }
+
+    pub fn server(&self) -> &WorkspaceServer {
+        &self.server
+    }
+
+    pub fn server_mut(&mut self) -> &mut WorkspaceServer {
+        &mut self.server
     }
 
     pub fn status_error(&self) -> Option<&str> {

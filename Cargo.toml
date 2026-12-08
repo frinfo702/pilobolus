@@ -11,6 +11,9 @@ members = [
     "crates/text",
     "crates/editor_protocol",
     "crates/editor_core",
+    "crates/editor_index",
+    "crates/editor_lsp",
+    "crates/editor_capture",
     "crates/editor_server",
     "crates/editor_tui",
     "crates/pilobolus",
@@ -48,6 +51,12 @@ rope = { path = "crates/rope" }
 text = { path = "crates/text" }
 editor_protocol = { path = "crates/editor_protocol" }
 editor_core = { path = "crates/editor_core" }
+editor_index = { path = "crates/editor_index" }
+editor_lsp = { path = "crates/editor_lsp" }
+editor_capture = { path = "crates/editor_capture" }
+portable-pty = "0.8"
+thread-priority = "3"
+nix = { version = "0.25", default-features = false, features = ["term", "resource"] }
 editor_server = { path = "crates/editor_server" }
 editor_tui = { path = "crates/editor_tui" }
 
@@ -55,6 +64,8 @@ editor_tui = { path = "crates/editor_tui" }
 anyhow = "1.0"
 criterion = { version = "0.8", features = ["html_reports"] }
 env_logger = "0.11"
+fst = "0.4"
+ignore = "0.4"
 heapless = "0.9.2"
 log = { version = "0.4", default-features = false, features = ["std"] }
 notify = "9"
@@ -65,6 +76,9 @@ proptest = { version = "1.12", features = ["attr-macro"] }
 rand = { version = "0.9", default-features = false, features = ["std", "std_rng", "os_rng"] }
 rayon = "1.10"
 regex = { version = "1.11", default-features = false, features = ["std", "perf"] }
+regex-syntax = { version = "0.8", default-features = false, features = ["std"] }
+roaring = "0.12"
+rusqlite = { version = "0.40", features = ["bundled"] }
 rustc-hash = "2.1"
 rustix = { version = "1.1", features = ["process", "stdio", "termios"] }
 serde = { version = "1.0", features = ["derive", "rc"] }
@@ -75,10 +89,12 @@ tempfile = "3.27"
 tree-sitter = "0.25"
 tree-sitter-json = "0.24"
 tree-sitter-lua = "0.4"
+tree-sitter-python = "0.25"
 tree-sitter-rust = "0.24"
 tree-sitter-toml-ng = "0.7"
 unicode-segmentation = "1.12"
 utf8parse = "0.2"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [profile.release]
 debug = "limited"

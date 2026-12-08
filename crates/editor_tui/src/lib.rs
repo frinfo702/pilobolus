@@ -14,5 +14,5 @@ pub use grid::{Cell, CellKind, ScreenGrid};
 pub use input_decoder::{DecodedInput, InputDecoder};
 pub use renderer::AnsiRenderer;
 pub use style::{CellAttrs, CellStyle, Color, CursorShape, Theme};
-pub use terminal::RawTerminalGuard;
+pub use terminal::{RawModeGuard, RawTerminalGuard};
 pub use vt::VirtualTerminal;

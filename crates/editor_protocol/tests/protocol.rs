@@ -115,6 +115,10 @@ fn frame_codec_round_trips_and_rejects_oversized_frames() {
         }],
         prompt: None,
         status_message: None,
+        picker: None,
+        popup: None,
+        indicators: Vec::new(),
+        read_only: false,
     }));
 
     let mut wire = Vec::new();
@@ -239,6 +243,10 @@ fn messages_summarize_on_one_line() {
         selections: Vec::new(),
         prompt: None,
         status_message: None,
+        picker: None,
+        popup: None,
+        indicators: Vec::new(),
+        read_only: false,
     }));
     assert_eq!(
         update.to_string(),
@@ -313,6 +321,10 @@ fn phase2_protocol_messages_round_trip() {
             cursor_byte: 2,
         }),
         status_message: Some("written".to_owned()),
+        picker: None,
+        popup: None,
+        indicators: Vec::new(),
+        read_only: false,
     }));
 
     for msg in [cfg, detached, prompt_diff] {

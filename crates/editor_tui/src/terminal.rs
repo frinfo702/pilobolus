@@ -55,3 +55,32 @@ impl Drop for RawTerminalGuard {
         );
     }
 }
+
+/// Raw mode only, for passing a terminal through to a child (`pb shell`): the screen, paste
+/// and keyboard modes stay as the child sets them. Restored on [`Drop`].
+pub struct RawModeGuard {
+    original_termios: Termios,
+}
+
+impl RawModeGuard {
+    pub fn enter() -> Result<Self> {
+        let stdin = io::stdin();
+        let original_termios =
+            tcgetattr(stdin.as_fd()).context("failed to read terminal termios attributes")?;
+        let mut raw = original_termios.clone();
+        raw.make_raw();
+        tcsetattr(stdin.as_fd(), OptionalActions::Drain, &raw)
+            .context("failed to switch terminal into raw mode")?;
+        Ok(Self { original_termios })
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        let _ = tcsetattr(
+            io::stdin().as_fd(),
+            OptionalActions::Drain,
+            &self.original_termios,
+        );
+    }
+}

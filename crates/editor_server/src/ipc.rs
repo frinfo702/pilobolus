@@ -5,10 +5,13 @@ use crate::server::{
     DiskWatchTarget, HandleOutcome, WatchChange, WorkspaceServer, canonicalize_or_normalize,
     read_disk_text,
 };
+use crate::services::{IndexSettings, Job, MessageLog, Services};
 use anyhow::{Context, Result};
 use editor_core::ParseJob;
+use editor_protocol::MessageLevel;
 use editor_protocol::{
-    ClientMessage, DocumentId, ServerMessage, StreamEndpoint, ViewId, read_frame, write_frame,
+    ClientMessage, DocumentId, Event, ServerMessage, StreamEndpoint, Topic, ViewId, read_frame,
+    write_frame,
 };
 use notify::Watcher as _;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -28,6 +31,137 @@ static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
 struct PeerRegistry {
     by_conn: FxHashMap<u64, mpsc::Sender<ServerMessage>>,
     by_view: FxHashMap<ViewId, mpsc::Sender<ServerMessage>>,
+    topics: FxHashMap<u64, Vec<Topic>>,
+}
+
+fn event_topic(event: &Event) -> Topic {
+    match event {
+        Event::Message(_) => Topic::Messages,
+        Event::Diagnostics { .. } => Topic::Diagnostics,
+        Event::Capture(_) => Topic::Capture,
+    }
+}
+
+/// Language server events, delivered into the server and to subscribers.
+struct LspBridge {
+    server: Arc<Mutex<WorkspaceServer>>,
+    peers: Arc<Mutex<PeerRegistry>>,
+    messages: Arc<MessageLog>,
+}
+
+impl editor_lsp::LspEvents for LspBridge {
+    fn diagnostics(&self, language: &str, d: editor_lsp::FileDiagnostics) {
+        let event = {
+            let Ok(mut srv) = self.server.lock() else {
+                return;
+            };
+            let (updates, event) = srv.set_diagnostics(language, &d);
+            deliver(&self.peers, &updates, &[]);
+            event
+        };
+        deliver_event(&self.peers, event);
+    }
+
+    fn message(&self, level: MessageLevel, source: &str, text: &str, show: bool) {
+        self.messages.post(level, source, text, show);
+    }
+}
+
+/// Sends `event` to every connection subscribed to its topic.
+fn deliver_event(peers: &Mutex<PeerRegistry>, event: Event) {
+    let topic = event_topic(&event);
+    let Ok(reg) = peers.lock() else {
+        return;
+    };
+    let msg = ServerMessage::Event(Box::new(event));
+    for (conn, topics) in &reg.topics {
+        if topics.contains(&topic)
+            && let Some(sender) = reg.by_conn.get(conn)
+        {
+            let _ = sender.send(msg.clone());
+        }
+    }
+}
+
+/// Runs a job from a message off the server lock, on its own thread: a query that waits on a
+/// language server must not hold up the next keystroke, nor other queries.
+fn spawn_job(
+    job: Job,
+    services: &Arc<Services>,
+    server: &Arc<Mutex<WorkspaceServer>>,
+    peers: &Arc<Mutex<PeerRegistry>>,
+    syntax_jobs: &mpsc::Sender<SyntaxJob>,
+    reply: &mpsc::Sender<ServerMessage>,
+    conn: u64,
+) {
+    let services = Arc::clone(services);
+    let server = Arc::clone(server);
+    let peers = Arc::clone(peers);
+    let syntax_jobs = syntax_jobs.clone();
+    let reply = reply.clone();
+    let spawned = thread::Builder::new()
+        .name("pb-query".into())
+        .spawn(move || {
+            let mut next = vec![job];
+            while let Some(job) = next.pop() {
+                let started = Instant::now();
+                match job {
+                    Job::Query { id, query, ctx } => {
+                        let msg = match services.run_query(&query, &ctx) {
+                            Ok(reply) => ServerMessage::QueryResult { id, reply },
+                            Err(e) => ServerMessage::QueryError {
+                                id,
+                                message: format!("{e:#}"),
+                            },
+                        };
+                        log::debug!("conn={conn} -> {msg} ({:?})", started.elapsed());
+                        let _ = reply.send(msg);
+                    }
+                    Job::Lsp {
+                        id,
+                        path,
+                        method,
+                        params,
+                    } => {
+                        let msg = match services.lsp_raw(&path, &method, params) {
+                            Ok(result) => ServerMessage::LspResponse {
+                                id,
+                                result: Some(result),
+                                error: None,
+                            },
+                            Err(e) => ServerMessage::LspResponse {
+                                id,
+                                result: None,
+                                error: Some(format!("{e:#}")),
+                            },
+                        };
+                        log::debug!("conn={conn} -> {msg} ({:?})", started.elapsed());
+                        let _ = reply.send(msg);
+                    }
+                    Job::View {
+                        view,
+                        token,
+                        request,
+                        ctx,
+                    } => {
+                        let result = services.run_view_request(&request, &ctx);
+                        log::debug!("{view} query #{token} done ({:?})", started.elapsed());
+                        let Ok(mut srv) = server.lock() else { return };
+                        let outcome = srv.finish_view_query(view, token, result);
+                        services.sync_lsp(&mut srv);
+                        deliver(&peers, &outcome.broadcasts, &outcome.global_broadcasts);
+                        for msg in outcome.direct_replies {
+                            let _ = reply.send(msg);
+                        }
+                        let _ = queue_syntax_jobs(&mut srv, &syntax_jobs);
+                        next.extend(outcome.jobs);
+                    }
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        log::error!("conn={conn} cannot start a query thread: {e}");
+    }
 }
 
 /// A reparse handed out by [`WorkspaceServer::take_syntax_jobs`], queued for the syntax worker.
@@ -94,8 +228,9 @@ fn deliver(
     reason = "a connection passes its own handles along with the server's shared ones"
 )]
 fn process_message(
-    server: &Mutex<WorkspaceServer>,
-    peers: &Mutex<PeerRegistry>,
+    server: &Arc<Mutex<WorkspaceServer>>,
+    peers: &Arc<Mutex<PeerRegistry>>,
+    services: &Arc<Services>,
     syntax_jobs: &mpsc::Sender<SyntaxJob>,
     watch: Option<&mpsc::Sender<WatchMsg>>,
     conn: u64,
@@ -124,6 +259,9 @@ fn process_message(
                 owned_views.retain(|&v| v != vid);
                 reg.by_view.remove(&vid);
             }
+            if let Some(topics) = &outcome.subscribe {
+                reg.topics.insert(conn, topics.clone());
+            }
         }
         for reply in &outcome.direct_replies {
             if tx.send(reply.clone()).is_err() {
@@ -131,10 +269,15 @@ fn process_message(
             }
         }
         deliver(peers, &outcome.broadcasts, &outcome.global_broadcasts);
+        services.sync_lsp(&mut srv);
         let lost_jobs = queue_syntax_jobs(&mut srv, syntax_jobs);
         forward_watch_changes(&mut srv, watch);
         (outcome, took, lost_jobs)
     };
+    let mut outcome = outcome;
+    for job in std::mem::take(&mut outcome.jobs) {
+        spawn_job(job, services, server, peers, syntax_jobs, tx, conn);
+    }
     if lost_jobs > 0 {
         log::error!("conn={conn} syntax worker has exited; {lost_jobs} reparse(s) skipped");
     }
@@ -188,6 +331,10 @@ fn forward_watch_changes(srv: &mut WorkspaceServer, watch: Option<&mpsc::Sender<
 /// new one (but no longer than [`MAX_WATCH_BATCH_DELAY`]), since an editor or an agent often
 /// writes a file in several steps. Each changed file is read off the server lock, then merged
 /// under it and its diffs delivered like any other edit.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the watcher's shared handles and settings"
+)]
 fn run_fs_watcher(
     server: &Mutex<WorkspaceServer>,
     peers: &Mutex<PeerRegistry>,
@@ -195,6 +342,8 @@ fn run_fs_watcher(
     events_tx: mpsc::Sender<WatchMsg>,
     rx: &mpsc::Receiver<WatchMsg>,
     debounce: Duration,
+    services: &Services,
+    watch: WatchScope,
 ) {
     let mut watcher = match notify::recommended_watcher(move |event| {
         let _ = events_tx.send(WatchMsg::Event(event));
@@ -206,6 +355,28 @@ fn run_fs_watcher(
         }
     };
 
+    if let Some(root) = watch.workspace.as_deref() {
+        // The index follows every file of the workspace, not only the open ones.
+        match watcher.watch(root, notify::RecursiveMode::Recursive) {
+            Ok(()) => log::info!("watching {} for the index", root.display()),
+            Err(e) => log::warn!("cannot watch {} for the index: {e}", root.display()),
+        }
+    }
+    let flush = |pending: &mut FxHashSet<PathBuf>| {
+        let paths: Vec<PathBuf> = pending.drain().collect();
+        if watch.workspace.is_some() {
+            services.notify_paths(
+                paths
+                    .iter()
+                    .filter(|p| !p.components().any(|c| c.as_os_str() == ".git"))
+                    .cloned()
+                    .collect(),
+            );
+        }
+        if watch.open_files {
+            ingest_changed_files(server, peers, services, syntax_jobs, paths.into_iter());
+        }
+    };
     let mut pending: FxHashSet<PathBuf> = FxHashSet::default();
     let mut batch_started = Instant::now();
     loop {
@@ -223,7 +394,7 @@ fn run_fs_watcher(
             match received {
                 Ok(msg) => Some(msg),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    ingest_changed_files(server, peers, syntax_jobs, pending.drain());
+                    flush(&mut pending);
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => None,
@@ -265,10 +436,20 @@ fn run_fs_watcher(
     }
 }
 
+/// What the file watcher follows.
+#[derive(Clone, Debug, Default)]
+struct WatchScope {
+    /// Merge outside writes into open documents (`external.watch`).
+    open_files: bool,
+    /// Report every change under this root to the index (`index.enabled`).
+    workspace: Option<PathBuf>,
+}
+
 /// Merges the current content of each changed path that belongs to an open document.
 fn ingest_changed_files(
     server: &Mutex<WorkspaceServer>,
     peers: &Mutex<PeerRegistry>,
+    services: &Services,
     syntax_jobs: &mpsc::Sender<SyntaxJob>,
     paths: impl Iterator<Item = PathBuf>,
 ) {
@@ -302,6 +483,7 @@ fn ingest_changed_files(
                 continue;
             }
             deliver(peers, &updates, &[]);
+            services.sync_lsp(&mut srv);
             (updates, queue_syntax_jobs(&mut srv, syntax_jobs))
         };
         if lost_jobs > 0 {
@@ -346,6 +528,7 @@ fn cleanup_connection(
 ) {
     if let Ok(mut reg) = peers.lock() {
         reg.by_conn.remove(&conn);
+        reg.topics.remove(&conn);
         for vid in &owned_views {
             reg.by_view.remove(vid);
         }
@@ -360,6 +543,7 @@ pub struct UnixSocketServer {
     socket_path: PathBuf,
     listener: UnixListener,
     server: Arc<Mutex<WorkspaceServer>>,
+    services: Arc<Services>,
     peers: Arc<Mutex<PeerRegistry>>,
     active_streams: Arc<Mutex<Vec<UnixStream>>>,
     shutdown: Arc<AtomicBool>,
@@ -368,6 +552,21 @@ pub struct UnixSocketServer {
 impl UnixSocketServer {
     /// Binds a Unix socket at `socket_path`, removing an orphaned stale socket if nothing listens on it.
     pub fn bind(socket_path: impl AsRef<Path>, server: WorkspaceServer) -> Result<Self> {
+        Self::bind_with_services(socket_path, server, Services::new(None))
+    }
+
+    /// Like [`Self::bind`], with services for the workspace at `services.root()`: the index
+    /// (if `index.enabled`) opens in the background once [`Self::run`] starts.
+    pub fn bind_with_services(
+        socket_path: impl AsRef<Path>,
+        mut server: WorkspaceServer,
+        mut services: Services,
+    ) -> Result<Self> {
+        if server.config().index.enabled && services.root().is_some() {
+            services.expect_index();
+        }
+        server.set_message_log(Arc::clone(&services.messages));
+        server.set_workspace_root(services.root().map(Path::to_path_buf));
         let socket_path = socket_path.as_ref().to_path_buf();
         if let Some(parent) = socket_path.parent()
             && !parent.as_os_str().is_empty()
@@ -398,6 +597,7 @@ impl UnixSocketServer {
             socket_path,
             listener,
             server: Arc::new(Mutex::new(server)),
+            services: Arc::new(services),
             peers: Arc::new(Mutex::new(PeerRegistry::default())),
             active_streams: Arc::new(Mutex::new(Vec::new())),
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -415,6 +615,14 @@ impl UnixSocketServer {
             self.socket_path.display(),
             std::process::id()
         );
+        {
+            let peers = Arc::clone(&self.peers);
+            self.services
+                .messages
+                .set_sink(Box::new(move |event| deliver_event(&peers, event)));
+        }
+        self.start_index();
+        self.start_lsp();
         let (syntax_tx, syntax_rx) = mpsc::channel::<SyntaxJob>();
         {
             let server = Arc::clone(&self.server);
@@ -424,6 +632,7 @@ impl UnixSocketServer {
             thread::spawn(move || run_syntax_worker(&server, &peers, &syntax_rx));
         }
         let watcher = WatcherStopGuard(self.start_fs_watcher(&syntax_tx));
+        self.start_indicator_poller();
         let mut handles = Vec::new();
         for stream_res in self.listener.incoming() {
             if self.shutdown.load(Ordering::Acquire) {
@@ -445,6 +654,7 @@ impl UnixSocketServer {
             }
             let server = Arc::clone(&self.server);
             let peers = Arc::clone(&self.peers);
+            let services = Arc::clone(&self.services);
             let syntax_tx = syntax_tx.clone();
             let watch_tx = watcher.0.clone();
             let active_streams = Arc::clone(&self.active_streams);
@@ -458,6 +668,7 @@ impl UnixSocketServer {
                     stream,
                     server,
                     peers,
+                    services,
                     syntax_tx,
                     watch_tx,
                     active_streams,
@@ -479,8 +690,119 @@ impl UnixSocketServer {
         }
         drop(syntax_tx);
         drop(watcher);
+        self.services.shutdown();
         log::info!("shut down");
         Ok(())
+    }
+
+    /// Opens the index on its own thread when `index.enabled`: the previous run's index
+    /// answers queries as soon as it is open, and the first frame never waits for it.
+    fn start_index(&self) {
+        let Ok(srv) = self.server.lock() else { return };
+        let cfg = srv.config().index.clone();
+        drop(srv);
+        if !cfg.enabled || self.services.root().is_none() {
+            return;
+        }
+        let settings = IndexSettings {
+            enabled: true,
+            exclude: cfg.exclude,
+            threads: usize::from(cfg.threads),
+            cache_base: self.services.cache_base().map(Path::to_path_buf),
+        };
+        let services = Arc::clone(&self.services);
+        let spawned = thread::Builder::new()
+            .name("pb-index-open".into())
+            .spawn(move || services.start_index(&settings));
+        if let Err(e) = spawned {
+            log::error!("cannot start the index: {e}");
+        }
+    }
+
+    /// Sets up the language servers when `lsp.enabled` (none starts before a document of its
+    /// language opens) and turns on change tracking for them.
+    fn start_lsp(&self) {
+        let Ok(mut srv) = self.server.lock() else {
+            return;
+        };
+        let cfg = srv.config().lsp.clone();
+        let Some(root) = self.services.root().map(Path::to_path_buf) else {
+            return;
+        };
+        let servers: Vec<editor_lsp::ServerSpec> = cfg
+            .resolved_servers()
+            .into_iter()
+            .map(|s| editor_lsp::ServerSpec {
+                language: s.language,
+                command: s.command,
+                args: s.args,
+                root_markers: s.root_markers,
+                init_options: s.init_options,
+                settings: s.settings,
+            })
+            .collect();
+        if servers.is_empty() {
+            return;
+        }
+        let bridge = Arc::new(LspBridge {
+            server: Arc::clone(&self.server),
+            peers: Arc::clone(&self.peers),
+            messages: Arc::clone(&self.services.messages),
+        });
+        let manager = editor_lsp::LspManager::new(
+            editor_lsp::LspConfig {
+                root,
+                timeout: Duration::from_millis(u64::from(cfg.timeout_ms)),
+                max_restarts: cfg.max_restarts,
+                servers,
+                language_of: Arc::new(|p: &Path| {
+                    editor_core::LanguageId::from_path(p).map(|l| l.name().to_owned())
+                }),
+            },
+            bridge,
+        );
+        self.services.set_lsp(Arc::new(manager));
+        srv.set_lsp_tracking(true);
+        self.services.sync_lsp(&mut srv);
+    }
+
+    /// Keeps the statusline indicators (index progress, language servers) current: every
+    /// 250 ms while something is busy, every 2 s otherwise. It takes the server lock only when
+    /// an indicator changed, and does nothing at all with the index and LSP off.
+    fn start_indicator_poller(&self) {
+        let enabled = self.server.lock().is_ok_and(|srv| {
+            (srv.config().index.enabled && self.services.root().is_some())
+                || srv.config().lsp.enabled
+        });
+        if !enabled {
+            return;
+        }
+        let server = Arc::clone(&self.server);
+        let peers = Arc::clone(&self.peers);
+        let services = Arc::clone(&self.services);
+        let shutdown = Arc::clone(&self.shutdown);
+        let spawned = thread::Builder::new()
+            .name("pb-indicators".into())
+            .spawn(move || {
+                let mut last = Vec::new();
+                while !shutdown.load(Ordering::Acquire) {
+                    let indicators = services.indicators();
+                    let busy = indicators
+                        .iter()
+                        .any(|i| i.level == editor_protocol::IndicatorLevel::Busy);
+                    if indicators != last {
+                        last.clone_from(&indicators);
+                        if let Ok(mut srv) = server.lock() {
+                            let updates = srv.set_indicators(indicators);
+                            deliver(&peers, &updates, &[]);
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(if busy { 250 } else { 2000 }));
+                }
+            });
+        if let Err(e) = spawned {
+            log::error!("cannot start the indicator poller: {e}");
+        }
     }
 
     /// Starts the file watcher if `external.watch` is on, and hands it the directories of the
@@ -491,7 +813,16 @@ impl UnixSocketServer {
     ) -> Option<mpsc::Sender<WatchMsg>> {
         let mut srv = self.server.lock().ok()?;
         let external = srv.config().external;
-        if !external.watch {
+        let scope = WatchScope {
+            open_files: external.watch,
+            workspace: srv
+                .config()
+                .index
+                .enabled
+                .then(|| self.services.root().map(Path::to_path_buf))
+                .flatten(),
+        };
+        if !scope.open_files && scope.workspace.is_none() {
             let _ = srv.take_watch_changes();
             return None;
         }
@@ -501,12 +832,15 @@ impl UnixSocketServer {
 
         let server = Arc::clone(&self.server);
         let peers = Arc::clone(&self.peers);
+        let services = Arc::clone(&self.services);
         let syntax_tx = syntax_tx.clone();
         let events_tx = watch_tx.clone();
         let debounce = Duration::from_millis(u64::from(external.debounce_ms));
         // Detached like the syntax worker; `run` sends Stop when it returns.
         thread::spawn(move || {
-            run_fs_watcher(&server, &peers, &syntax_tx, events_tx, &watch_rx, debounce);
+            run_fs_watcher(
+                &server, &peers, &syntax_tx, events_tx, &watch_rx, debounce, &services, scope,
+            );
         });
         Some(watch_tx)
     }
@@ -609,6 +943,7 @@ fn handle_client_stream(
     stream: UnixStream,
     server: Arc<Mutex<WorkspaceServer>>,
     peers: Arc<Mutex<PeerRegistry>>,
+    services: Arc<Services>,
     syntax_tx: mpsc::Sender<SyntaxJob>,
     watch_tx: Option<mpsc::Sender<WatchMsg>>,
     active_streams: Arc<Mutex<Vec<UnixStream>>>,
@@ -640,6 +975,7 @@ fn handle_client_stream(
             let should_shutdown = process_message(
                 &server,
                 &peers,
+                &services,
                 &syntax_tx,
                 watch_tx.as_ref(),
                 conn,

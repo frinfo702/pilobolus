@@ -2,6 +2,14 @@
 //! prompts (`:`, `/`), Lua configuration, and incremental `ViewDiff` emission.
 
 use crate::config::{ConfigPaths, EditorConfig, load_config_with_cache};
+use crate::services::{Job, MessageLog, OpenDoc, QueryContext};
+
+#[path = "capture.rs"]
+mod capture;
+#[path = "lsp_sync.rs"]
+mod lsp_sync;
+#[path = "nav.rs"]
+mod nav;
 use crate::diff::compute_line_ops;
 use anyhow::{Context, Result, anyhow, bail};
 use editor_core::{
@@ -15,9 +23,11 @@ use editor_protocol::{
     ViewportSize, ViewportState, VisibleLine, byte_col_to_visual_pos_with_tab, editor_rows_for,
     text_area_width_for, visual_row_count_with_tab,
 };
+use editor_protocol::{MessageLevel, StatusIndicator, Topic};
 use rope::{Point, Rope};
 use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 struct ManagedDocument {
     id: DocumentId,
@@ -30,6 +40,10 @@ struct ManagedDocument {
     /// after `:w <other path>` until the first save there, so neither the watcher nor a save
     /// merges an unrelated file into the buffer.
     disk_synced: bool,
+    /// Rejects edits (captured command output).
+    read_only: bool,
+    /// The latest diagnostics language servers sent for it.
+    diagnostics: Vec<lsp_sync::StoredDiagnostic>,
 }
 
 /// A directory the file watcher should start or stop observing.
@@ -126,6 +140,7 @@ struct ViewSession {
     sent_state: Option<SentViewSnapshot>,
     prompt: Option<ActivePrompt>,
     status_message: Option<String>,
+    nav: nav::NavState,
 }
 
 /// Result of processing a single [`ClientMessage`].
@@ -137,6 +152,10 @@ pub struct HandleOutcome {
     pub attached_view: Option<ViewId>,
     pub detached_view: Option<ViewId>,
     pub should_shutdown: bool,
+    /// Work to run off the server lock (queries); see [`Job`].
+    pub jobs: Vec<Job>,
+    /// The connection's new event subscriptions.
+    pub subscribe: Option<Vec<Topic>>,
 }
 
 impl HandleOutcome {
@@ -179,6 +198,12 @@ pub struct WorkspaceServer {
     /// Open documents per watched directory.
     watched_dirs: FxHashMap<PathBuf, usize>,
     watch_changes: Vec<WatchChange>,
+    messages: Arc<MessageLog>,
+    next_query_token: u64,
+    capture: capture::CaptureStore,
+    lsp: lsp_sync::LspTracking,
+    workspace_root: Option<PathBuf>,
+    indicators: Vec<StatusIndicator>,
 }
 
 impl Default for WorkspaceServer {
@@ -205,6 +230,133 @@ impl WorkspaceServer {
             config_paths,
             watched_dirs: FxHashMap::default(),
             watch_changes: Vec::new(),
+            messages: Arc::new(MessageLog::new(2000)),
+            next_query_token: 0,
+            capture: capture::CaptureStore::default(),
+            lsp: lsp_sync::LspTracking::default(),
+            workspace_root: None,
+            indicators: Vec::new(),
+        }
+    }
+
+    /// The workspace root, for showing and resolving relative paths.
+    pub fn set_workspace_root(&mut self, root: Option<PathBuf>) {
+        self.workspace_root = root;
+    }
+
+    /// Replaces the statusline indicators (index progress, language servers) and returns the
+    /// updates for every view when they changed.
+    pub fn set_indicators(
+        &mut self,
+        indicators: Vec<StatusIndicator>,
+    ) -> Vec<(ViewId, ServerMessage)> {
+        if indicators == self.indicators {
+            return Vec::new();
+        }
+        self.indicators = indicators;
+        let ids: Vec<ViewId> = self.views.keys().copied().collect();
+        ids.into_iter()
+            .filter_map(|vid| {
+                self.build_view_diff(vid)
+                    .ok()
+                    .map(|d| (vid, ServerMessage::ViewUpdate(Box::new(d))))
+            })
+            .collect()
+    }
+
+    /// Applies a plugin's edits (rename, code actions, formatting answers) to the files they
+    /// name, opening those not open yet; nothing is saved. Every range is checked before any
+    /// file changes. Edits land as outside-actor transactions, so the human's undo skips them
+    /// and outside undo takes them back.
+    pub fn apply_plugin_edits(
+        &mut self,
+        edits: &[editor_protocol::FileEdits],
+    ) -> Result<Vec<(ViewId, ServerMessage)>> {
+        let mut planned = Vec::new();
+        for file in edits {
+            let doc_id = self.open_file(Path::new(&file.path))?;
+            let managed = self
+                .documents
+                .get(&doc_id)
+                .ok_or_else(|| anyhow!("{} did not open", file.path))?;
+            if managed.read_only {
+                bail!("{} is read-only", file.path);
+            }
+            let rope = managed.doc.rope();
+            let max = rope.max_point();
+            let offset = |line: u32, col: u32| -> Result<usize> {
+                if line > max.row || col > rope.line_len(line) {
+                    bail!("{}:{}:{} is outside the file", file.path, line + 1, col + 1);
+                }
+                Ok(rope.point_to_offset(Point::new(line, col)))
+            };
+            let ranges = file
+                .edits
+                .iter()
+                .map(|e| {
+                    Ok((
+                        offset(e.line, e.col)?..offset(e.end_line, e.end_col)?,
+                        e.text.clone(),
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            planned.push((doc_id, managed.doc.snapshot().clone(), ranges));
+        }
+        let mut touched = Vec::new();
+        for (doc_id, snapshot, ranges) in planned {
+            if let Some(managed) = self.documents.get_mut(&doc_id) {
+                managed.doc.apply_external_edits(&snapshot, ranges)?;
+                touched.push(doc_id);
+            }
+        }
+        let mut out = Vec::new();
+        for doc_id in touched {
+            let views: Vec<ViewId> = self
+                .views
+                .values()
+                .filter(|v| v.document_id == doc_id)
+                .map(|v| v.id)
+                .collect();
+            for vid in views {
+                if let Ok(diff) = self.build_view_diff(vid) {
+                    out.push((vid, ServerMessage::ViewUpdate(Box::new(diff))));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The values in a register (`"` is the default one).
+    pub fn register_values(&self, register: char) -> Option<&[String]> {
+        self.registers.values(register)
+    }
+
+    /// Shares the message history with the services (which keep it).
+    pub fn set_message_log(&mut self, log: Arc<MessageLog>) {
+        self.messages = log;
+    }
+
+    pub fn messages(&self) -> &Arc<MessageLog> {
+        &self.messages
+    }
+
+    /// What a query needs from the open documents: cheap clones of their ropes.
+    pub fn query_context(&self) -> QueryContext {
+        QueryContext {
+            docs: self
+                .documents
+                .values()
+                .filter_map(|m| {
+                    Some(OpenDoc {
+                        id: m.id,
+                        path: m.path.clone()?,
+                        version: m.doc.snapshot().version().clone(),
+                        rope: m.doc.rope().clone(),
+                        dirty: m.doc.is_dirty(),
+                    })
+                })
+                .collect(),
+            capture: self.capture_status(),
         }
     }
 
@@ -244,6 +396,8 @@ impl WorkspaceServer {
                 doc,
                 disk_generation: 0,
                 disk_synced: false,
+                read_only: false,
+                diagnostics: Vec::new(),
             },
         );
         id
@@ -345,6 +499,8 @@ impl WorkspaceServer {
                 doc,
                 disk_generation: 0,
                 disk_synced: true,
+                read_only: false,
+                diagnostics: Vec::new(),
             },
         );
         self.watch_dir_of(&canonical);
@@ -504,6 +660,7 @@ impl WorkspaceServer {
         managed.doc.reset_disk_snapshot_to_buffer();
         managed.disk_generation += 1;
         managed.disk_synced = true;
+        self.lsp.note_saved(doc_id);
         // The watcher could not watch the directory while it was missing, and the count says it
         // is watched, so nothing else would ask again.
         if let Some(dir) = created_dir {
@@ -692,6 +849,10 @@ impl WorkspaceServer {
             selections: snapshot.selections,
             prompt: view.prompt.as_ref().map(ActivePrompt::to_view),
             status_message: view.status_message.clone(),
+            picker: view.nav.picker.as_ref().map(nav::Picker::to_view),
+            popup: view.nav.popup.clone(),
+            indicators: self.indicators.clone(),
+            read_only: managed.read_only,
         })
     }
 
@@ -733,6 +894,57 @@ impl WorkspaceServer {
                 direct_replies: vec![ServerMessage::ShutdownAck],
                 should_shutdown: true,
                 ..HandleOutcome::default()
+            },
+            ClientMessage::Query { id, query } => HandleOutcome {
+                jobs: vec![Job::Query {
+                    id,
+                    query,
+                    ctx: self.query_context(),
+                }],
+                ..HandleOutcome::default()
+            },
+            ClientMessage::Subscribe { topics } => HandleOutcome {
+                subscribe: Some(topics),
+                ..HandleOutcome::default()
+            },
+            ClientMessage::PostMessage {
+                level,
+                source,
+                text,
+            } => {
+                self.messages.post(
+                    level,
+                    &format!("client:{source}"),
+                    &text,
+                    level <= MessageLevel::Warning,
+                );
+                HandleOutcome::none()
+            }
+            ClientMessage::Capture(ev) => self.handle_capture(ev),
+            ClientMessage::LspRequest {
+                id,
+                path,
+                method,
+                params,
+            } => HandleOutcome {
+                jobs: vec![Job::Lsp {
+                    id,
+                    path: PathBuf::from(path),
+                    method,
+                    params,
+                }],
+                ..HandleOutcome::default()
+            },
+            ClientMessage::ApplyEdits { id, edits } => match self.apply_plugin_edits(&edits) {
+                Ok(broadcasts) => HandleOutcome {
+                    direct_replies: vec![ServerMessage::EditsApplied { id, error: None }],
+                    broadcasts,
+                    ..HandleOutcome::default()
+                },
+                Err(e) => HandleOutcome::reply(ServerMessage::EditsApplied {
+                    id,
+                    error: Some(format!("{e:#}")),
+                }),
             },
         }
     }
@@ -783,6 +995,7 @@ impl WorkspaceServer {
                 sent_state: None,
                 prompt: None,
                 status_message: None,
+                nav: nav::NavState::default(),
             },
         );
 
@@ -813,6 +1026,14 @@ impl WorkspaceServer {
         if let Some(view) = self.views.get_mut(&view_id) {
             view.ack_seq = seq;
             view.status_message = None;
+            if view.nav.popup.take().is_some()
+                && matches!(&event, InputEvent::Key(k) if k.code == KeyCode::Escape)
+            {
+                return self.reply_view_diff(view_id);
+            }
+            if view.nav.picker.is_some() {
+                return self.handle_picker_input(view_id, event);
+            }
             if view.prompt.is_some() {
                 return self.handle_prompt_input(view_id, event);
             }
@@ -833,6 +1054,7 @@ impl WorkspaceServer {
             }
         }
 
+        let mut nav_cmds: Vec<editor_core::NavCommand> = Vec::new();
         let (before_version, before_dirty) = {
             let Some(view) = self.views.get_mut(&view_id) else {
                 return HandleOutcome::error(Some(view_id), format!("unknown view {view_id}"));
@@ -845,10 +1067,35 @@ impl WorkspaceServer {
 
             match event {
                 InputEvent::Key(key) => {
-                    let cmds = view.dialect.on_key(key);
+                    let mut cmds = view.dialect.on_key(key);
+                    if managed.read_only {
+                        let before = cmds.len();
+                        cmds.retain(|c| match c {
+                            Command::Edit(
+                                EditCommand::Yank { .. } | EditCommand::YankLinewise { .. },
+                            ) => true,
+                            Command::Edit(_) | Command::History(_) => false,
+                            Command::SetMode(m) => *m != Mode::Insert,
+                            _ => true,
+                        });
+                        if cmds.len() != before {
+                            view.dialect.reset();
+                            view.status_message = Some(format!("{} is read-only", managed.title));
+                        }
+                    }
+                    let (navs, cmds): (Vec<Command>, Vec<Command>) = cmds
+                        .into_iter()
+                        .partition(|c| matches!(c, Command::Navigate(_)));
                     managed
                         .doc
                         .execute_all_for(&mut view.view_ctx, &mut self.registers, cmds);
+                    nav_cmds.extend(navs.into_iter().filter_map(|c| match c {
+                        Command::Navigate(n) => Some(n),
+                        _ => None,
+                    }));
+                }
+                InputEvent::Paste(_) if managed.read_only => {
+                    view.status_message = Some(format!("{} is read-only", managed.title));
                 }
                 InputEvent::Paste(text) => {
                     if !text.is_empty() {
@@ -878,6 +1125,10 @@ impl WorkspaceServer {
         let doc_changed = self.documents.get(&doc_id).is_some_and(|m| {
             m.doc.snapshot().version != before_version || m.doc.is_dirty() != before_dirty
         });
+        let mut jobs = Vec::new();
+        for nav in nav_cmds {
+            jobs.extend(self.run_nav(view_id, nav));
+        }
 
         let diff = match self.build_view_diff(view_id) {
             Ok(d) => d,
@@ -887,6 +1138,7 @@ impl WorkspaceServer {
         if doc_changed {
             outcome.broadcasts = self.broadcasts_for_other_views(doc_id, view_id);
         }
+        outcome.jobs = jobs;
         outcome
     }
 
@@ -1131,6 +1383,7 @@ impl WorkspaceServer {
                 self.reply_view_diff(view_id)
             }
             "reload" => self.handle_config_reload(view_id),
+            "output" | "capture" => self.show_capture(view_id),
             "ext" => self.handle_external_history(view_id, arg),
             other => HandleOutcome::error(Some(view_id), format!("unknown command: {other}")),
         }
@@ -1452,6 +1705,10 @@ impl WorkspaceServer {
             selections: snapshot.selections,
             prompt: view.prompt.as_ref().map(ActivePrompt::to_view),
             status_message: view.status_message.clone(),
+            picker: view.nav.picker.as_ref().map(nav::Picker::to_view),
+            popup: view.nav.popup.clone(),
+            indicators: self.indicators.clone(),
+            read_only: managed.read_only,
         })
     }
 }
@@ -1528,13 +1785,21 @@ fn compute_view_snapshot(
     }
 
     let syntax_spans_per_line = doc.highlight_lines(*top_line, row);
+    let mut marks = lsp_sync::diagnostic_marks(managed, *top_line, row_texts.len());
 
     let visible_lines = row_texts
         .into_iter()
         .enumerate()
-        .map(|(idx, text)| VisibleLine {
-            text,
-            spans: syntax_spans_per_line.get(idx).cloned().unwrap_or_default(),
+        .map(|(idx, text)| {
+            let mut line = VisibleLine::with_spans(
+                text,
+                syntax_spans_per_line.get(idx).cloned().unwrap_or_default(),
+            );
+            if let Some((m, g)) = marks.get_mut(idx) {
+                line.marks = std::mem::take(m);
+                line.gutter = *g;
+            }
+            line
         })
         .collect();
 

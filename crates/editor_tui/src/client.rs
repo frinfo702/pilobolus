@@ -6,9 +6,10 @@ use crate::renderer::AnsiRenderer;
 use crate::style::{CellStyle, CursorShape, Theme};
 use anyhow::{Result, bail};
 use editor_protocol::{
-    ClientMessage, DocumentId, InputEvent, KeyCode, LayoutOptions, LinePatchOp, MemoryEndpoint,
-    MessageReceiver, MessageSender, Mode, Modifiers, PROTOCOL_VERSION, PromptView, SemanticSpan,
-    ServerMessage, TAB_WIDTH, TextPoint, ViewDiff, ViewId, ViewSelection, ViewportSize,
+    ClientMessage, DocumentId, IndicatorLevel, InputEvent, KeyCode, LayoutOptions, LinePatchOp,
+    MarkKind, MarkSpan, MemoryEndpoint, MessageReceiver, MessageSender, Mode, Modifiers,
+    PROTOCOL_VERSION, PickerView, PopupView, PromptView, SemanticSpan, ServerMessage,
+    StatusIndicator, TAB_WIDTH, TextPoint, ViewDiff, ViewId, ViewSelection, ViewportSize,
     ViewportState, VisibleLine, byte_col_to_visual_pos_with_tab, editor_rows_for,
     grapheme_clusters, gutter_width_for, has_statusline_for, sanitize_grapheme_for_display,
     str_display_width_with_tab, text_area_width_for, wrap_line_with_tab,
@@ -41,6 +42,10 @@ pub struct ClientViewState {
     pub prompt: Option<PromptView>,
     pub status_message: Option<String>,
     pub status_error: Option<String>,
+    pub picker: Option<PickerView>,
+    pub popup: Option<PopupView>,
+    pub indicators: Vec<StatusIndicator>,
+    pub read_only: bool,
 }
 
 impl ClientViewState {
@@ -66,6 +71,10 @@ impl ClientViewState {
             prompt: None,
             status_message: None,
             status_error: None,
+            picker: None,
+            popup: None,
+            indicators: Vec::new(),
+            read_only: false,
         }
     }
 
@@ -124,6 +133,10 @@ impl ClientViewState {
         self.prompt = diff.prompt;
         self.status_message = diff.status_message;
         self.status_error = None;
+        self.picker = diff.picker;
+        self.popup = diff.popup;
+        self.indicators = diff.indicators;
+        self.read_only = diff.read_only;
         Ok(())
     }
 
@@ -168,11 +181,14 @@ impl ClientViewState {
 
                 // 1. Line number gutter
                 if gutter_w > 0 {
-                    let g_style = if primary_line == Some(logical_line) {
+                    let mut g_style = if primary_line == Some(logical_line) {
                         theme.gutter_active
                     } else {
                         theme.gutter
                     };
+                    if let Some(sev) = line.gutter {
+                        g_style.fg = theme.diagnostic(sev).fg;
+                    }
                     if sub_row == 0 {
                         let num_w = usize::from(gutter_w - 1);
                         let display_num = if self.layout.relative_line_numbers {
@@ -196,7 +212,7 @@ impl ClientViewState {
                         logical_line,
                         cell.byte_start,
                         cell.byte_end,
-                        &line.spans,
+                        (&line.spans, &line.marks),
                         highlight_primary_sel,
                         theme,
                     );
@@ -273,7 +289,60 @@ impl ClientViewState {
             self.render_statusline(&mut grid, h - 1, primary_sel, theme);
         }
 
+        if let Some(popup) = &self.popup {
+            self.render_popup(&mut grid, popup, ed_rows, gutter_w, theme);
+        }
+        if let Some(picker) = &self.picker {
+            render_picker(&mut grid, picker, ed_rows, theme);
+        }
+
         grid
+    }
+
+    /// Draws a hover box below (or above) the anchor line.
+    fn render_popup(
+        &self,
+        grid: &mut ScreenGrid,
+        popup: &PopupView,
+        ed_rows: u16,
+        gutter_w: u16,
+        theme: &Theme,
+    ) {
+        let w = grid.width();
+        if popup.lines.is_empty() || w < 4 || ed_rows < 3 {
+            return;
+        }
+        let rows = (popup.lines.len() as u16)
+            .min(ed_rows.saturating_sub(1))
+            .min(12);
+        let width = popup
+            .lines
+            .iter()
+            .map(|l| editor_protocol::str_display_width(l) as u16)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(2)
+            .min(w.saturating_sub(gutter_w).max(4))
+            .min(80);
+        let anchor_row = popup.anchor.line.saturating_sub(self.viewport.top_line) as u16;
+        let top = if anchor_row + 1 + rows <= ed_rows {
+            anchor_row + 1
+        } else {
+            anchor_row.saturating_sub(rows)
+        };
+        let left = gutter_w.min(w.saturating_sub(width));
+        for (i, line) in popup.lines.iter().take(usize::from(rows)).enumerate() {
+            let row = top + i as u16;
+            grid.fill_rect(row, left, width, 1, theme.popup);
+            write_truncated_text(
+                grid,
+                row,
+                left + 1,
+                width.saturating_sub(2),
+                line,
+                theme.popup,
+            );
+        }
     }
 
     fn selection_spans_multiple_cells(&self, sel: &ViewSelection) -> bool {
@@ -296,7 +365,7 @@ impl ClientViewState {
         line: u32,
         byte_start: u32,
         byte_end: u32,
-        spans: &[SemanticSpan],
+        (spans, marks): (&[SemanticSpan], &[MarkSpan]),
         highlight_primary_sel: bool,
         theme: &Theme,
     ) -> CellStyle {
@@ -307,6 +376,20 @@ impl ClientViewState {
                 && let Some(s) = theme.style_for_span(span.kind, self.syntax_colors)
             {
                 style = s;
+            }
+        }
+        // Marks come most severe last from the server; the last one touching the cell wins.
+        for mark in marks {
+            let touches = if mark.start_byte == mark.end_byte {
+                byte_start == mark.start_byte
+            } else {
+                mark.end_byte > byte_start && mark.start_byte < byte_end
+            };
+            if touches {
+                let MarkKind::Diagnostic(sev) = mark.kind;
+                let d = theme.diagnostic(sev);
+                style.fg = d.fg;
+                style.attrs = style.attrs.union(d.attrs);
             }
         }
 
@@ -392,6 +475,16 @@ impl ClientViewState {
 
         let tab_size = u32::from(self.layout.tab_width.max(1));
         let mut right = String::new();
+        for ind in &self.indicators {
+            right.push(' ');
+            right.push_str(&ind.text);
+            if ind.level == IndicatorLevel::Error {
+                right.push('!');
+            }
+        }
+        if self.read_only {
+            right.push_str(" [RO]");
+        }
         if self.dirty {
             right.push_str(" [+]");
         }
@@ -424,6 +517,92 @@ impl ClientViewState {
             let fit = right_w.min(rem);
             let right_col = w - fit;
             write_clipped_text(grid, row, right_col, fit, &right, theme.statusline);
+        }
+    }
+}
+
+/// Draws the floating picker: a title bar, the query line, and the rows around the selection.
+fn render_picker(grid: &mut ScreenGrid, picker: &PickerView, ed_rows: u16, theme: &Theme) {
+    let w = grid.width();
+    if w < 10 || ed_rows < 4 {
+        return;
+    }
+    let width = w.saturating_sub(4).clamp(10, 110);
+    let left = (w - width) / 2;
+    let item_rows = (picker.items.len() as u16)
+        .max(1)
+        .min(ed_rows.saturating_sub(3));
+    let height = item_rows + 2;
+    let top = ed_rows.saturating_sub(height) / 3;
+
+    // Title bar.
+    grid.fill_rect(top, left, width, 1, theme.picker_border);
+    let count = if picker.loading {
+        format!(" {} … {} ", picker.title, picker.total)
+    } else {
+        format!(
+            " {} {}/{} ",
+            picker.title,
+            (picker.selected + 1).min(picker.total),
+            picker.total
+        )
+    };
+    write_truncated_text(
+        grid,
+        top,
+        left + 1,
+        width.saturating_sub(2),
+        &count,
+        theme.picker_border,
+    );
+
+    // Query line.
+    let qrow = top + 1;
+    grid.fill_rect(qrow, left, width, 1, theme.picker);
+    let prompt = format!("> {}", picker.query);
+    write_clipped_text(
+        grid,
+        qrow,
+        left + 1,
+        width.saturating_sub(2),
+        &prompt,
+        theme.picker,
+    );
+    let byte_end = picker
+        .query
+        .floor_char_boundary((picker.cursor_byte as usize).min(picker.query.len()));
+    let cursor_col =
+        left + 3 + editor_protocol::str_display_width(&picker.query[..byte_end]) as u16;
+    grid.cursor_pos = Some((qrow, cursor_col.min(left + width - 1)));
+    grid.cursor_shape = CursorShape::Bar;
+
+    // Items.
+    for i in 0..item_rows {
+        let row = qrow + 1 + i;
+        let Some(item) = picker.items.get(usize::from(i)) else {
+            grid.fill_rect(row, left, width, 1, theme.picker);
+            continue;
+        };
+        let selected = picker.offset + u32::from(i) == picker.selected;
+        let (style, detail_style) = if selected {
+            (theme.picker_selected, theme.picker_selected)
+        } else {
+            (theme.picker, theme.picker_detail)
+        };
+        grid.fill_rect(row, left, width, 1, style);
+        let inner = width.saturating_sub(2);
+        let detail_w = (editor_protocol::str_display_width(&item.detail) as u16).min(inner / 2);
+        let label_w = inner.saturating_sub(detail_w).saturating_sub(1);
+        write_truncated_text(grid, row, left + 1, label_w, &item.label, style);
+        if detail_w > 0 {
+            write_truncated_text(
+                grid,
+                row,
+                left + 1 + inner - detail_w,
+                detail_w,
+                &item.detail,
+                detail_style,
+            );
         }
     }
 }
@@ -757,6 +936,13 @@ where
                     bail!("server error: {message}");
                 }
             }
+            // The terminal client asks no queries, subscribes to nothing and sends no plugin
+            // requests; everything it shows arrives in view diffs.
+            ServerMessage::QueryResult { .. }
+            | ServerMessage::QueryError { .. }
+            | ServerMessage::Event(_)
+            | ServerMessage::LspResponse { .. }
+            | ServerMessage::EditsApplied { .. } => Ok(ClientAction::Continue),
         }
     }
 }

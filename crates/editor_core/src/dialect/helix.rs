@@ -6,7 +6,7 @@
 use super::Dialect;
 use crate::command::{
     Actor, CaseMode, Command, Direction, EditCommand, HistoryCommand, Mode, MoveBehavior,
-    SelectionTransform, SyntaxNodeKind, TextObject, TextObjectScope, WordKind,
+    NavCommand, SelectionTransform, SyntaxNodeKind, TextObject, TextObjectScope, WordKind,
 };
 use crate::input::{KeyCode, KeyEvent, Modifiers};
 use smallvec::{SmallVec, smallvec};
@@ -24,6 +24,8 @@ enum PendingState {
         inclusive: bool,
     },
     ReplaceChar,
+    Space,
+    Bracket(Direction),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -191,7 +193,31 @@ impl HelixDialect {
                             behavior,
                         }));
                     }
+                    Some('d') => cmds.push(Command::Navigate(NavCommand::Definition)),
+                    Some('y') => cmds.push(Command::Navigate(NavCommand::TypeDefinition)),
+                    Some('i') => cmds.push(Command::Navigate(NavCommand::Implementation)),
+                    Some('r') => cmds.push(Command::Navigate(NavCommand::References)),
+                    Some('f') => cmds.push(Command::Navigate(NavCommand::FileAtCursor)),
                     _ => {}
+                }
+            }
+            PendingState::Space => {
+                self.clear_prefixes();
+                match plain_char(key) {
+                    Some('s') => cmds.push(Command::Navigate(NavCommand::DocumentSymbols)),
+                    Some('S') => cmds.push(Command::Navigate(NavCommand::WorkspaceSymbols)),
+                    Some('/') => cmds.push(Command::Navigate(NavCommand::Grep)),
+                    Some('k') => cmds.push(Command::Navigate(NavCommand::Hover)),
+                    _ => {}
+                }
+            }
+            PendingState::Bracket(dir) => {
+                self.clear_prefixes();
+                if plain_char(key) == Some('p') {
+                    cmds.push(Command::Navigate(match dir {
+                        Direction::Backward => NavCommand::PrevPrompt,
+                        Direction::Forward => NavCommand::NextPrompt,
+                    }));
                 }
             }
             PendingState::Match => match plain_char(key) {
@@ -313,6 +339,23 @@ impl Dialect for HelixDialect {
             }
             (KeyCode::Char('g'), false, false) => {
                 self.pending = PendingState::Goto;
+            }
+            (KeyCode::Char(' '), false, false) => {
+                self.pending = PendingState::Space;
+            }
+            (KeyCode::Char('['), false, false) => {
+                self.pending = PendingState::Bracket(Direction::Backward);
+            }
+            (KeyCode::Char(']'), false, false) => {
+                self.pending = PendingState::Bracket(Direction::Forward);
+            }
+            (KeyCode::Char('o'), false, true) => {
+                self.clear_prefixes();
+                cmds.push(Command::Navigate(NavCommand::JumpBack));
+            }
+            (KeyCode::Char('i'), false, true) | (KeyCode::Tab, false, false) => {
+                self.clear_prefixes();
+                cmds.push(Command::Navigate(NavCommand::JumpForward));
             }
             (KeyCode::Char('m'), false, false) => {
                 self.pending = PendingState::Match;

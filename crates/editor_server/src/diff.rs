@@ -107,27 +107,27 @@ mod tests {
     #[test]
     fn splice_ops_handle_duplicate_prefix_insert() {
         let old = vec![
-            VisibleLine {
-                text: "b".into(),
-                spans: vec![editor_protocol::SemanticSpan {
+            VisibleLine::with_spans(
+                "b",
+                vec![editor_protocol::SemanticSpan {
                     start_byte: 0,
                     end_byte: 1,
                     kind: editor_protocol::SpanKind::Keyword,
                 }],
-            },
+            ),
             VisibleLine::plain("pa"),
             VisibleLine::plain("stbeta"),
         ];
         let new = vec![
             VisibleLine::plain("pa"),
-            VisibleLine {
-                text: "stb".into(),
-                spans: vec![editor_protocol::SemanticSpan {
+            VisibleLine::with_spans(
+                "stb",
+                vec![editor_protocol::SemanticSpan {
                     start_byte: 2,
                     end_byte: 3,
                     kind: editor_protocol::SpanKind::Keyword,
                 }],
-            },
+            ),
             VisibleLine::plain("pa"),
             VisibleLine::plain("stbeta"),
         ];

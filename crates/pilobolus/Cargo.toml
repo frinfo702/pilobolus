@@ -22,18 +22,31 @@ harness = false
 name = "phase3_benchmark"
 harness = false
 
+[[bench]]
+name = "phase4_benchmark"
+harness = false
+
 [dependencies]
 anyhow.workspace = true
+editor_capture.workspace = true
 editor_core.workspace = true
+editor_index.workspace = true
+editor_lsp.workspace = true
 editor_protocol.workspace = true
 editor_server.workspace = true
 editor_tui.workspace = true
 env_logger.workspace = true
+portable-pty.workspace = true
+nix.workspace = true
 rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
 proptest.workspace = true
+rope.workspace = true
+text.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 
