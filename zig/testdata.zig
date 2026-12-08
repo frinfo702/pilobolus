@@ -6,6 +6,8 @@
 //! - `protocol/{width,layout}.jsonl`: `crates/editor_protocol/tests/layout_fixtures.rs`
 //!
 //!   (`UPDATE_FIXTURES=1 cargo test -p editor_protocol` rewrites both.)
+//! - `tui/transcripts.jsonl`: `crates/pilobolus/tests/phase1_e2e.rs`
+//!   (`UPDATE_FIXTURES=1 cargo test -p pilobolus --test phase1_e2e client_transcript_fixtures`)
 //! - `unicode/GraphemeBreakTest.txt`: copied unchanged from the Unicode Character Database,
 //!   same version as `unicode/grapheme_tables.zig`
 
@@ -16,6 +18,7 @@ pub const server_messages = @embedFile("testdata/protocol/server_messages.jsonl"
 pub const key_notation = @embedFile("testdata/protocol/key_notation.jsonl");
 pub const width = @embedFile("testdata/protocol/width.jsonl");
 pub const layout = @embedFile("testdata/protocol/layout.jsonl");
+pub const tui_transcripts = @embedFile("testdata/tui/transcripts.jsonl");
 pub const grapheme_break_test = @embedFile("testdata/unicode/GraphemeBreakTest.txt");
 
 /// Iterates the non-empty lines of a JSON Lines fixture.

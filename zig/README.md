@@ -14,6 +14,7 @@ Zig 0.17.
 | `zig build test` | Runs the Zig tests, including the checks against Rust-generated fixtures. |
 | `zig fmt build.zig build.zig.zon zig` | Formats the Zig code. CI runs it with `--check`. |
 | `UPDATE_FIXTURES=1 cargo test -p editor_protocol` | Regenerates `testdata/protocol/`. |
+| `UPDATE_FIXTURES=1 cargo test -p pilobolus --test phase1_e2e client_transcript_fixtures` | Regenerates `testdata/tui/transcripts.jsonl`. |
 | `python3 zig/tools/gen_grapheme_tables.py <ucd-dir> > zig/unicode/grapheme_tables.zig` | Regenerates the grapheme tables; the script says which UCD files and version. |
 
 ## Layout
@@ -48,11 +49,19 @@ The Zig code is not compared with Rust through FFI. Generic, shared-ownership ty
     lines split into clusters and render.
   - `testdata/protocol/layout.jsonl`: soft-wrapped rows, cells and cursor positions of
     sample lines at several widths and tab sizes.
+  - `testdata/tui/transcripts.jsonl`: the client's side of an E2E session, one case per
+    line: what it was given (keys, terminal bytes, pastes, resizes, server messages), what
+    it sent, the bytes of each frame it drew, and the screen after each step. The cases are
+    the `.snap` scenarios plus `client_scenarios` in `crates/pilobolus/tests/phase1_e2e.rs`,
+    which reach the picker, popups, prompts, diagnostics, syntax colors, theme and layout
+    settings, resyncs and errors. The Zig client replays them without a server
+    (`zig/tui/transcript_test.zig`) and must send and draw the same bytes.
 - **Process**: the client and server talk over a Unix socket with length-prefixed JSON
   frames (`crates/editor_protocol/src/codec.rs`). A Zig client can drive the Rust server,
   and later the Zig server must satisfy the same client. End-to-end scenarios are the
   language-neutral `.snap` files in `crates/pilobolus/tests/fixtures/`, which both
-  implementations run.
+  implementations run. Until there is a Zig server, the client's half of them is checked
+  through the transcripts above.
 
 ## Phases
 

@@ -21,6 +21,19 @@ pub const ViewportSize = struct {
 pub const TextPoint = struct {
     line: u32,
     column_byte: u32,
+
+    /// Document order: by line, then by byte in the line.
+    pub fn order(a: TextPoint, b: TextPoint) std.math.Order {
+        return switch (std.math.order(a.line, b.line)) {
+            .eq => std.math.order(a.column_byte, b.column_byte),
+            else => |o| o,
+        };
+    }
+
+    /// Whether `start <= p < end`.
+    pub fn within(p: TextPoint, start: TextPoint, end: TextPoint) bool {
+        return p.order(start) != .lt and p.order(end) == .lt;
+    }
 };
 
 pub const ViewSelection = struct {

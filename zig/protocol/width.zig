@@ -111,7 +111,7 @@ fn isEmojiPresentationDefault(cp: u21) bool {
 }
 
 /// General category Cc: C0 controls, DEL and C1 controls.
-fn isControl(cp: u21) bool {
+pub fn isControl(cp: u21) bool {
     return cp < 0x20 or (cp >= 0x7F and cp <= 0x9F);
 }
 

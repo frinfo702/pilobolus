@@ -9,6 +9,7 @@ pub const events = @import("events.zig");
 pub const query = @import("query.zig");
 pub const view = @import("view.zig");
 pub const codec = @import("codec.zig");
+pub const clone = @import("clone.zig");
 
 pub const ClientMessage = view.ClientMessage;
 pub const ServerMessage = view.ServerMessage;
