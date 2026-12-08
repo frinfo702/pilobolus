@@ -160,7 +160,7 @@ pub fn wrap_line_with_tab(line: &str, text_width: u16, tab_size: u32) -> Vec<Wra
                     row_byte_start = byte_start;
                     col = 0;
                     let (d2, w2) = sanitize_grapheme_for_display(grapheme, 0, tab_size);
-                    width = w2.min(max_w as u8);
+                    width = w2.min(u8::try_from(max_w).unwrap_or(u8::MAX));
                     display = match d2 {
                         Cow::Borrowed(s) => Cow::Borrowed(&s[..usize::from(width)]),
                         Cow::Owned(mut s) => {

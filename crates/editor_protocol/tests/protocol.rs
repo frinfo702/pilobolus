@@ -77,6 +77,17 @@ fn soft_wrap_handles_exact_width_wide_chars_and_width_one() {
 }
 
 #[test]
+fn soft_wrap_keeps_a_wrapped_tab_visible_on_rows_256_cells_or_wider() {
+    // At col 255 of a 256-cell row a 3-wide tab does not fit and wraps to the next row,
+    // where it must keep its full width.
+    let line = format!("{}\t", "a".repeat(255));
+    let rows = wrap_line_with_tab(&line, 256, 3);
+    let tab = &rows[1].cells[0];
+    assert_eq!((tab.col, tab.width, &*tab.display), (0, 3, "   "));
+    assert_eq!(rows[1].eol_col, 3);
+}
+
+#[test]
 fn frame_codec_round_trips_and_rejects_oversized_frames() {
     let (mut client_end, mut server_end) = memory_transport_pair();
     let hello = ClientMessage::Hello {
