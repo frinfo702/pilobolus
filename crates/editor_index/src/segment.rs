@@ -453,6 +453,9 @@ impl TextIndex for SegmentStore {
                 return;
             }
         }
+        // Taken only after the `mem` guard above is dropped: `flush` takes `mem` while it
+        // holds `writer`, so the other order would deadlock against it.
+        //
         // Every change to the disk state is a clone, edit and publish under `writer`: without
         // it, a merge committing in between would be undone by this publish (its segment
         // dropped, the files it replaced listed again after their unlinking).
