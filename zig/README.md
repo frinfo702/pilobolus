@@ -24,6 +24,7 @@ Zig 0.17.
 | `python3 zig/tools/gen_char_tables.py <ucd-dir> > zig/unicode/char_tables.zig` | Regenerates the character property and case tables; the script says which UCD files and version. |
 | `python3 zig/tools/gen_regex_tables.py <regex-syntax-dir> > zig/core/syntax/regex_tables.zig` | Regenerates the `\d` table of the query regexes from the `regex-syntax` crate Cargo.lock pins. |
 | `UPDATE_FIXTURES=1 cargo test -p editor_core --test zig_fixtures` | Regenerates the `editor_core` fixtures (`testdata/unicode/chars.jsonl`, `testdata/core/*.jsonl`). |
+| `UPDATE_FIXTURES=1 cargo test -p editor_server --test zig_fixtures` | Regenerates `testdata/server/server.jsonl`. |
 
 ## Layout
 
@@ -56,7 +57,10 @@ regex engine covering only the syntax the queries use.
 `zig/diff/` is the part of the `similar` crate (2.7) the editor uses: Myers' diff and the
 hooks `similar` runs after it, which decide among the equally short edit scripts. Line diffs
 of outside rewrites and the server's line patches depend on which script comes out, so the
-port follows `similar` step by step rather than any Myers.
+port follows `similar` step by step rather than any Myers. Its quirks come along: the
+`Compact` pass slides deletions and insertions without updating the other side's index (a
+delete's `new_index`, an insert's `old_index`), so callers place ops by the lengths of the
+ops before them.
 
 `zig/unicode/` splits text into grapheme clusters like the `unicode-segmentation` crate,
 from tables generated for the same Unicode version (17.0.0). Bump both together. Its
@@ -122,6 +126,12 @@ The Zig code is not compared with Rust through FFI. Generic, shared-ownership ty
     between them: after each step the selections, mode, dirtiness, outside history,
     registers and deferred ops (text, disk text and registers when they changed), and the
     highlights at the end.
+  - `testdata/server/server.jsonl`: sessions with the server over a scratch document
+    (plain text, or Rust for highlighting): keys, pastes, `:` and `/` prompts, resizes,
+    full syncs, saves, views attached and detached, unknown views, outside writes and their
+    undo and redo; each message's replies, broadcasts and attach or detach, and the views
+    the next parse refreshed. The generator drops steps that reach what the port has yet to
+    do (pickers, popups, index and plugin work) and replays the session without them.
 - **Process**: the client and server talk over a Unix socket with length-prefixed JSON
   frames (`crates/editor_protocol/src/codec.rs`). A Zig client can drive the Rust server,
   and later the Zig server must satisfy the same client. End-to-end scenarios are the

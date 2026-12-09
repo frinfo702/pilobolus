@@ -1,0 +1,17 @@
+//! The headless server. Port of `crates/editor_server`, starting with its core: documents,
+//! views and their diffs, prompts and outside writes.
+
+const std = @import("std");
+
+pub const line_ops = @import("line_ops.zig");
+pub const viewport = @import("viewport.zig");
+pub const server = @import("server.zig");
+pub const Server = server.Server;
+pub const Outcome = server.Outcome;
+
+test {
+    std.testing.refAllDecls(@This());
+    std.testing.refAllDecls(server);
+    _ = @import("server_test.zig");
+    _ = @import("fixture_test.zig");
+}

@@ -35,6 +35,7 @@ pub const core_regex = @embedFile("testdata/core/regex.jsonl");
 pub const core_syntax = @embedFile("testdata/core/syntax.jsonl");
 pub const core_diff = @embedFile("testdata/core/diff.jsonl");
 pub const core_document = @embedFile("testdata/core/document.jsonl");
+pub const server_sessions = @embedFile("testdata/server/server.jsonl");
 pub const grapheme_break_test = @embedFile("testdata/unicode/GraphemeBreakTest.txt");
 pub const unicode_chars = @embedFile("testdata/unicode/chars.jsonl");
 

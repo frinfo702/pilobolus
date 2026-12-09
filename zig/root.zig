@@ -13,6 +13,7 @@ pub const rope = @import("rope/root.zig");
 pub const text = @import("text/root.zig");
 pub const diff = @import("diff/diff.zig");
 pub const core = @import("core/root.zig");
+pub const server = @import("server/root.zig");
 pub const app = @import("app/root.zig");
 
 test {

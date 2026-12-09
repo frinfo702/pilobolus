@@ -1,0 +1,1189 @@
+//! The headless workspace server: documents, the views attached to them, prompts (`:`, `/`),
+//! outside writes, and the incremental `ViewDiff`s each view is sent. Port of the core of
+//! `crates/editor_server/src/server.rs`, unconfigured: no Lua config, index, language
+//! servers, capture or plugins yet (navigation that needs them says so in the status line).
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const view_ = @import("../protocol/view.zig");
+const input = @import("../protocol/input.zig");
+const layout = @import("../protocol/layout.zig");
+const ViewId = view_.ViewId;
+const DocumentId = view_.DocumentId;
+const ServerMessage = view_.ServerMessage;
+const ClientMessage = view_.ClientMessage;
+const ViewDiff = view_.ViewDiff;
+const VisibleLine = view_.VisibleLine;
+const clone = @import("../protocol/clone.zig");
+const command = @import("../core/command.zig");
+const Command = command.Command;
+const DialectKind = command.DialectKind;
+const Dialect = @import("../core/dialect/dialect.zig").Dialect;
+const document = @import("../core/document.zig");
+const Document = document.Document;
+const ViewContext = document.ViewContext;
+const RegisterBank = document.RegisterBank;
+const syntax = @import("../core/syntax/syntax.zig");
+const LanguageId = syntax.LanguageId;
+const chars = @import("../unicode/chars.zig");
+const viewport = @import("viewport.zig");
+const line_ops = @import("line_ops.zig");
+
+/// The settings the server runs with: Rust's `EditorConfig::default()` for what this port
+/// covers.
+pub const Config = struct {
+    dialect: DialectKind = .helix,
+    tab_width: u8 = 4,
+    insert_spaces: bool = true,
+    syntax: syntax.SyntaxOptions = .{},
+    line_numbers: bool = true,
+    relative_line_numbers: bool = false,
+    statusline: bool = true,
+    syntax_colors: bool = true,
+
+    pub fn layoutOptions(c: Config) layout.LayoutOptions {
+        return .{
+            .line_numbers = c.line_numbers,
+            .relative_line_numbers = c.relative_line_numbers,
+            .statusline = c.statusline,
+            .tab_width = c.tab_width,
+        };
+    }
+
+    pub fn clientSpec(c: Config) view_.ClientConfigSpec {
+        return .{ .layout = c.layoutOptions(), .syntax_colors = c.syntax_colors, .theme = .{} };
+    }
+};
+
+const ManagedDocument = struct {
+    id: DocumentId,
+    /// Canonical; owned.
+    path: ?[]u8,
+    /// Owned.
+    title: []u8,
+    doc: Document,
+    /// Bumped whenever the server syncs `doc` with its file (a save or an ingested write).
+    disk_generation: u64 = 0,
+    /// Whether `doc`'s disk snapshot is the content of `path`: false for a scratch buffer and
+    /// after `:w <other path>` until the first save there, so that neither the watcher nor a
+    /// save merges an unrelated file into the buffer.
+    disk_synced: bool,
+    /// Rejects edits.
+    read_only: bool = false,
+};
+
+/// A directory the file watcher should start or stop observing (the path is owned by the
+/// server until `takeWatchChanges` hands it over).
+pub const WatchChange = union(enum) {
+    watch: []u8,
+    unwatch: []u8,
+
+    pub fn path(c: WatchChange) []u8 {
+        return switch (c) {
+            inline else => |p| p,
+        };
+    }
+};
+
+/// The open document a changed path maps to, as `diskWatchTarget` saw it. `generation` lets
+/// `ingestDiskChange` drop a read that a save or another ingest overtook in the meantime.
+pub const DiskWatchTarget = struct {
+    document_id: DocumentId,
+    generation: u64,
+};
+
+const PromptKind = enum {
+    command,
+    search,
+
+    fn prefix(k: PromptKind) u21 {
+        return switch (k) {
+            .command => ':',
+            .search => '/',
+        };
+    }
+};
+
+const Prompt = struct {
+    kind: PromptKind,
+    input: std.ArrayList(u8) = .empty,
+    cursor_byte: usize = 0,
+};
+
+/// What a view was last sent (owned).
+const Sent = struct {
+    lines: []const VisibleLine,
+    title: []u8,
+};
+
+const ViewSession = struct {
+    id: ViewId,
+    document_id: DocumentId,
+    ctx: ViewContext,
+    dialect_kind: DialectKind,
+    dialect: Dialect,
+    size: view_.ViewportSize,
+    scroll: viewport.Scroll = .{},
+    revision: u64 = 0,
+    ack_seq: u64 = 0,
+    sent: ?Sent = null,
+    prompt: ?Prompt = null,
+    /// Owned.
+    status_message: ?[]u8 = null,
+};
+
+pub const Broadcast = struct { view_id: ViewId, msg: ServerMessage };
+
+/// What handling one client message produced. Everything in it lives in its arena.
+pub const Outcome = struct {
+    arena_state: std.heap.ArenaAllocator,
+    direct_replies: std.ArrayList(ServerMessage) = .empty,
+    /// Updates for other views (of the same document, mostly), in view order.
+    broadcasts: std.ArrayList(Broadcast) = .empty,
+    /// Messages for every connection.
+    global_broadcasts: std.ArrayList(ServerMessage) = .empty,
+    attached_view: ?ViewId = null,
+    detached_view: ?ViewId = null,
+    should_shutdown: bool = false,
+
+    pub fn init(gpa: Allocator) Outcome {
+        return .{ .arena_state = .init(gpa) };
+    }
+
+    pub fn deinit(o: *Outcome) void {
+        o.arena_state.deinit();
+        o.* = undefined;
+    }
+
+    pub fn arena(o: *Outcome) Allocator {
+        return o.arena_state.allocator();
+    }
+
+    fn reply(o: *Outcome, msg: ServerMessage) void {
+        o.direct_replies.append(o.arena(), msg) catch oom();
+    }
+
+    fn broadcast(o: *Outcome, view_id: ViewId, msg: ServerMessage) void {
+        o.broadcasts.append(o.arena(), .{ .view_id = view_id, .msg = msg }) catch oom();
+    }
+
+    fn fail(o: *Outcome, view_id: ?ViewId, comptime fmt: []const u8, args: anytype) void {
+        o.reply(.{ .@"error" = .{ .view_id = view_id, .message = std.fmt.allocPrint(o.arena(), fmt, args) catch oom() } });
+    }
+};
+
+/// Why an operation failed, for the error reply (in the outcome's arena).
+const Failure = error{Failed};
+
+fn failWith(o: *Outcome, why: *[]const u8, comptime fmt: []const u8, args: anytype) Failure {
+    why.* = std.fmt.allocPrint(o.arena(), fmt, args) catch oom();
+    return error.Failed;
+}
+
+const ViewFmt = struct {
+    id: ViewId,
+    pub fn format(v: ViewFmt, w: *Io.Writer) Io.Writer.Error!void {
+        try w.print("view-{d}", .{@backingInt(v.id)});
+    }
+};
+
+const DocFmt = struct {
+    id: DocumentId,
+    pub fn format(d: DocFmt, w: *Io.Writer) Io.Writer.Error!void {
+        try w.print("doc-{d}", .{@backingInt(d.id)});
+    }
+};
+
+fn vfmt(id: ViewId) ViewFmt {
+    return .{ .id = id };
+}
+
+fn dfmt(id: DocumentId) DocFmt {
+    return .{ .id = id };
+}
+
+/// A headless single-workspace editor server hosting documents and their views.
+pub const Server = struct {
+    gpa: Allocator,
+    io: Io,
+    config: Config = .{},
+    next_doc_id: u64 = 1,
+    next_view_id: u64 = 1,
+    documents: std.AutoArrayHashMapUnmanaged(DocumentId, *ManagedDocument) = .empty,
+    /// Keys are the documents' own paths.
+    path_index: std.StringHashMapUnmanaged(DocumentId) = .empty,
+    views: std.AutoArrayHashMapUnmanaged(ViewId, *ViewSession) = .empty,
+    registers: RegisterBank = .{},
+    /// Open documents per watched directory (keys owned).
+    watched_dirs: std.StringHashMapUnmanaged(usize) = .empty,
+    watch_changes: std.ArrayList(WatchChange) = .empty,
+
+    pub fn init(gpa: Allocator, io: Io) Server {
+        return .{ .gpa = gpa, .io = io };
+    }
+
+    pub fn deinit(s: *Server) void {
+        const gpa = s.gpa;
+        for (s.views.values()) |v| s.freeView(v);
+        s.views.deinit(gpa);
+        for (s.documents.values()) |m| freeDocument(gpa, m);
+        s.documents.deinit(gpa);
+        s.path_index.deinit(gpa);
+        s.registers.deinit(gpa);
+        var dirs = s.watched_dirs.keyIterator();
+        while (dirs.next()) |k| gpa.free(k.*);
+        s.watched_dirs.deinit(gpa);
+        for (s.watch_changes.items) |c| gpa.free(c.path());
+        s.watch_changes.deinit(gpa);
+        s.* = undefined;
+    }
+
+    fn freeDocument(gpa: Allocator, m: *ManagedDocument) void {
+        if (m.path) |p| gpa.free(p);
+        gpa.free(m.title);
+        m.doc.deinit();
+        gpa.destroy(m);
+    }
+
+    fn freeView(s: *Server, v: *ViewSession) void {
+        const gpa = s.gpa;
+        v.ctx.deinit(gpa);
+        v.dialect.deinit(gpa);
+        if (v.sent) |sent| freeSent(gpa, sent);
+        if (v.prompt) |*p| p.input.deinit(gpa);
+        if (v.status_message) |m| gpa.free(m);
+        gpa.destroy(v);
+    }
+
+    fn freeSent(gpa: Allocator, sent: Sent) void {
+        clone.free([]const VisibleLine, gpa, sent.lines);
+        gpa.free(sent.title);
+    }
+
+    fn newDocument(s: *Server, text: []const u8, path: ?[]u8, title: []u8) *ManagedDocument {
+        const gpa = s.gpa;
+        const id: DocumentId = @fromBackingInt(@intCast(s.next_doc_id));
+        s.next_doc_id += 1;
+        const m = gpa.create(ManagedDocument) catch oom();
+        m.* = .{ .id = id, .path = path, .title = title, .doc = .init(gpa, text), .disk_synced = path != null };
+        m.doc.setSyntaxOptions(s.config.syntax);
+        m.doc.setTabConfig(s.config.tab_width, s.config.insert_spaces);
+        s.documents.put(gpa, id, m) catch oom();
+        return m;
+    }
+
+    /// Opens an in-memory scratch document holding `text`.
+    pub fn openScratchDocument(s: *Server, text: []const u8) DocumentId {
+        return s.newDocument(text, null, s.gpa.dupe(u8, "[scratch]") catch oom()).id;
+    }
+
+    /// Sets the tree-sitter language of an open document (a scratch buffer, say).
+    pub fn setDocumentLanguage(s: *Server, doc_id: DocumentId, language: ?LanguageId) void {
+        if (s.documents.get(doc_id)) |m| m.doc.setLanguage(language);
+    }
+
+    pub fn document(s: *const Server, doc_id: DocumentId) ?*Document {
+        const m = s.documents.get(doc_id) orelse return null;
+        return &m.doc;
+    }
+
+    pub fn viewDocument(s: *const Server, view_id: ViewId) ?DocumentId {
+        const v = s.views.get(view_id) orelse return null;
+        return v.document_id;
+    }
+
+    /// Runs every pending parse on the calling thread and adds the refreshed views to `o`
+    /// (deterministic harnesses and tests).
+    pub fn parseSyntaxNow(s: *Server, o: *Outcome) void {
+        while (true) {
+            var any = false;
+            for (s.documents.keys(), s.documents.values()) |id, m| {
+                const job = m.doc.takeParseJob() orelse continue;
+                any = true;
+                if (m.doc.finishParse(job.run(s.gpa))) s.buildDiffsForDocument(o, id);
+            }
+            if (!any) return;
+        }
+    }
+
+    // ----------------------------------------------------------------------------------
+    // Files
+
+    /// Opens a file (or an empty buffer bound to `path` if it does not exist yet).
+    pub fn openFile(s: *Server, o: *Outcome, path: []const u8, why: *[]const u8) Failure!DocumentId {
+        const gpa = s.gpa;
+        const canonical = s.canonicalizeOrNormalize(path);
+        if (s.path_index.get(canonical)) |existing| {
+            gpa.free(canonical);
+            return existing;
+        }
+        const text = Io.Dir.cwd().readFileAlloc(s.io, canonical, gpa, .unlimited) catch |e| switch (e) {
+            error.FileNotFound => gpa.dupe(u8, "") catch oom(),
+            else => {
+                defer gpa.free(canonical);
+                return failWith(o, why, "failed to read {s}", .{canonical});
+            },
+        };
+        defer gpa.free(text);
+        if (!std.unicode.utf8ValidateSlice(text)) {
+            defer gpa.free(canonical);
+            return failWith(o, why, "failed to read {s}", .{canonical});
+        }
+        const m = s.newDocument(text, canonical, titleOf(gpa, canonical));
+        m.doc.setLanguage(LanguageId.fromPath(canonical));
+        s.watchDirOf(canonical);
+        s.path_index.put(gpa, canonical, m.id) catch oom();
+        return m.id;
+    }
+
+    fn titleOf(gpa: Allocator, canonical: []const u8) []u8 {
+        const name = std.fs.path.basename(canonical);
+        return gpa.dupe(u8, if (name.len > 0) name else canonical) catch oom();
+    }
+
+    /// Canonicalizes `path`, or for a file that does not exist yet, its nearest existing
+    /// ancestor with the rest appended, so that the key matches the path the watcher reports
+    /// once the file is created (even under a symlinked directory). Caller owns it.
+    pub fn canonicalizeOrNormalize(s: *const Server, path: []const u8) []u8 {
+        const gpa = s.gpa;
+        if (Io.Dir.cwd().realPathFileAlloc(s.io, path, gpa)) |real| {
+            defer gpa.free(real);
+            return gpa.dupe(u8, real) catch oom();
+        } else |_| {}
+        const name = std.fs.path.basename(path);
+        if (std.fs.path.dirname(path)) |parent| {
+            if (parent.len > 0 and name.len > 0) {
+                const base = s.canonicalizeOrNormalize(parent);
+                defer gpa.free(base);
+                return std.fs.path.join(gpa, &.{ base, name }) catch oom();
+            }
+        }
+        if (std.fs.path.isAbsolute(path)) return gpa.dupe(u8, path) catch oom();
+        const cwd = Io.Dir.cwd().realPathFileAlloc(s.io, ".", gpa) catch return gpa.dupe(u8, path) catch oom();
+        defer gpa.free(cwd);
+        return std.fs.path.join(gpa, &.{ cwd, path }) catch oom();
+    }
+
+    /// Drops `doc_id` and stops tracking its file.
+    pub fn removeDocument(s: *Server, doc_id: DocumentId) void {
+        const m = (s.documents.fetchOrderedRemove(doc_id) orelse return).value;
+        if (m.path) |p| {
+            _ = s.path_index.remove(p);
+            s.unwatchDirOf(p);
+        }
+        freeDocument(s.gpa, m);
+    }
+
+    fn watchDirOf(s: *Server, path: []const u8) void {
+        const gpa = s.gpa;
+        const dir = std.fs.path.dirname(path) orelse return;
+        const entry = s.watched_dirs.getOrPut(gpa, dir) catch oom();
+        if (!entry.found_existing) {
+            entry.key_ptr.* = gpa.dupe(u8, dir) catch oom();
+            entry.value_ptr.* = 0;
+        }
+        entry.value_ptr.* += 1;
+        if (entry.value_ptr.* == 1) s.watch_changes.append(gpa, .{ .watch = gpa.dupe(u8, dir) catch oom() }) catch oom();
+    }
+
+    fn unwatchDirOf(s: *Server, path: []const u8) void {
+        const gpa = s.gpa;
+        const dir = std.fs.path.dirname(path) orelse return;
+        const count = s.watched_dirs.getPtr(dir) orelse return;
+        count.* -= 1;
+        if (count.* == 0) {
+            const kv = s.watched_dirs.fetchRemove(dir).?;
+            gpa.free(kv.key);
+            s.watch_changes.append(gpa, .{ .unwatch = gpa.dupe(u8, dir) catch oom() }) catch oom();
+        }
+    }
+
+    /// The directories to start or stop watching since the last call, in order; the caller
+    /// owns them (free each `path()` and the slice with the server's allocator).
+    pub fn takeWatchChanges(s: *Server) []WatchChange {
+        return s.watch_changes.toOwnedSlice(s.gpa) catch oom();
+    }
+
+    /// The files of the open documents directly inside `dir` (borrowed from the server).
+    pub fn documentPathsIn(s: *const Server, gpa: Allocator, dir: []const u8) [][]const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        var it = s.path_index.keyIterator();
+        while (it.next()) |p| {
+            const parent = std.fs.path.dirname(p.*) orelse continue;
+            if (std.mem.eql(u8, parent, dir)) out.append(gpa, p.*) catch oom();
+        }
+        return out.toOwnedSlice(gpa) catch oom();
+    }
+
+    /// The open document bound to `path`, as given or canonicalized.
+    pub fn diskWatchTarget(s: *const Server, path: []const u8) ?DiskWatchTarget {
+        if (s.diskWatchTargetOfKey(path)) |target| return target;
+        const canonical = s.canonicalizeOrNormalize(path);
+        defer s.gpa.free(canonical);
+        return s.diskWatchTargetOfKey(canonical);
+    }
+
+    /// The open document bound to `key`, a path already canonicalized; never touches the
+    /// filesystem, so the watcher can call it under the server lock.
+    pub fn diskWatchTargetOfKey(s: *const Server, key: []const u8) ?DiskWatchTarget {
+        const id = s.path_index.get(key) orelse return null;
+        const m = s.documents.get(id) orelse return null;
+        return .{ .document_id = id, .generation = m.disk_generation };
+    }
+
+    /// Merges `disk_text`, read from the file behind `target`, into its document as the
+    /// outside actor, and adds the updates of every view showing it to `o`. Unsaved human
+    /// edits stay. A read a save or another ingest overtook is dropped; our own saves come
+    /// back equal to the snapshot and change nothing.
+    pub fn ingestDiskChange(s: *Server, o: *Outcome, target: DiskWatchTarget, disk_text: []const u8) void {
+        const m = s.documents.get(target.document_id) orelse return;
+        if (!m.disk_synced or m.disk_generation != target.generation) return;
+        if (m.doc.applyExternalDiskWrite(disk_text) == null) return;
+        m.disk_generation += 1;
+        s.buildDiffsForDocument(o, target.document_id);
+    }
+
+    /// Merges an outside rewrite of the file behind `doc_id` and adds the updates of every
+    /// view showing it to `o`.
+    pub fn applyExternalWrite(s: *Server, o: *Outcome, doc_id: DocumentId, new_disk_text: []const u8) void {
+        const m = s.documents.get(doc_id) orelse return;
+        if (m.doc.applyExternalDiskWrite(new_disk_text) == null) return;
+        m.disk_generation += 1;
+        s.buildDiffsForDocument(o, doc_id);
+    }
+
+    /// Undoes the latest outside transaction on `doc_id` and adds the updates of its views.
+    pub fn undoExternal(s: *Server, o: *Outcome, doc_id: DocumentId) void {
+        const m = s.documents.get(doc_id) orelse return;
+        if (!m.doc.undoActor(.external)) return;
+        s.buildDiffsForDocument(o, doc_id);
+    }
+
+    /// Redoes the latest undone outside transaction on `doc_id` and adds the updates of its
+    /// views.
+    pub fn redoExternal(s: *Server, o: *Outcome, doc_id: DocumentId) void {
+        const m = s.documents.get(doc_id) orelse return;
+        if (!m.doc.redoActor(.external)) return;
+        s.buildDiffsForDocument(o, doc_id);
+    }
+
+    /// Reads `path` as the watcher and a save see it: null when it is gone or not UTF-8.
+    /// Caller owns it.
+    pub fn readDiskText(s: *const Server, path: []const u8) ?[]u8 {
+        const text = Io.Dir.cwd().readFileAlloc(s.io, path, s.gpa, .unlimited) catch |e| {
+            if (e != error.FileNotFound) std.log.warn("cannot read {s}: {t}", .{ path, e });
+            return null;
+        };
+        if (!std.unicode.utf8ValidateSlice(text)) {
+            std.log.warn("cannot read {s}: not UTF-8", .{path});
+            s.gpa.free(text);
+            return null;
+        }
+        return text;
+    }
+
+    /// Saves `doc_id` to its file, first merging a write the watcher has not delivered, and
+    /// moves its disk branch to the buffer.
+    pub fn saveDocument(s: *Server, o: *Outcome, doc_id: DocumentId, why: *[]const u8) Failure!void {
+        const gpa = s.gpa;
+        const m = s.documents.get(doc_id) orelse return failWith(o, why, "unknown document {f}", .{dfmt(doc_id)});
+        const path = m.path orelse return failWith(o, why, "scratch buffer {f} has no file path", .{dfmt(doc_id)});
+        var created_dir: ?[]const u8 = null;
+        if (std.fs.path.dirname(path)) |parent| {
+            const is_dir = if (Io.Dir.cwd().statFile(s.io, parent, .{})) |st| st.kind == .directory else |_| false;
+            if (parent.len > 0 and !is_dir) {
+                Io.Dir.cwd().createDirPath(s.io, parent) catch
+                    return failWith(o, why, "failed to create parent directory {s}", .{parent});
+                created_dir = parent;
+            }
+        }
+        // Merge a write the watcher has not delivered yet, so that saving does not overwrite
+        // it. A write landing between this read and the write below is still lost.
+        if (m.disk_synced) {
+            if (s.readDiskText(path)) |on_disk| {
+                defer gpa.free(on_disk);
+                _ = m.doc.applyExternalDiskWrite(on_disk);
+            }
+        }
+        const text = m.doc.text(gpa);
+        defer gpa.free(text);
+        Io.Dir.cwd().writeFile(s.io, .{ .sub_path = path, .data = text }) catch
+            return failWith(o, why, "failed to write {s}", .{path});
+        m.doc.resetDiskSnapshotToBuffer();
+        m.disk_generation += 1;
+        m.disk_synced = true;
+        // The watcher could not watch the directory while it was missing, and the count says
+        // it is watched, so nothing else would ask again.
+        if (created_dir) |dir| {
+            for (s.watch_changes.items) |c| {
+                if (c == .watch and std.mem.eql(u8, c.watch, dir)) break;
+            } else s.watch_changes.append(gpa, .{ .watch = gpa.dupe(u8, dir) catch oom() }) catch oom();
+        }
+    }
+
+    /// Binds `doc_id` to `path` (`:w <path>`).
+    fn bindDocumentPath(s: *Server, o: *Outcome, doc_id: DocumentId, path: []const u8, why: *[]const u8) Failure!void {
+        const gpa = s.gpa;
+        const canonical = s.canonicalizeOrNormalize(path);
+        // Two documents on one file would make the save merge and the watcher's routing
+        // ambiguous, and dropping either would unbind the other's path.
+        if (s.path_index.get(canonical)) |other| {
+            if (other != doc_id) {
+                defer gpa.free(canonical);
+                return failWith(o, why, "{s} is already open in another buffer", .{canonical});
+            }
+        }
+        const m = s.documents.get(doc_id) orelse {
+            gpa.free(canonical);
+            return failWith(o, why, "unknown document {f}", .{dfmt(doc_id)});
+        };
+        gpa.free(m.title);
+        m.title = titleOf(gpa, canonical);
+        m.doc.setLanguage(LanguageId.fromPath(canonical));
+        if (m.path) |old| {
+            // `:w <its own path>` keeps the binding; unwatching first would drop the
+            // directory's count to zero and make the watcher reinstall the watch.
+            if (std.mem.eql(u8, old, canonical)) {
+                gpa.free(canonical);
+                return;
+            }
+            _ = s.path_index.remove(old);
+            s.unwatchDirOf(old);
+            gpa.free(old);
+        }
+        m.path = canonical;
+        m.disk_synced = false;
+        s.watchDirOf(canonical);
+        s.path_index.put(gpa, canonical, doc_id) catch oom();
+    }
+
+    // ----------------------------------------------------------------------------------
+    // Views
+
+    /// Removes a view, closing its transaction state on its document.
+    pub fn detachView(s: *Server, view_id: ViewId) bool {
+        const v = (s.views.fetchOrderedRemove(view_id) orelse return false).value;
+        if (s.documents.get(v.document_id)) |m| m.doc.closeViewContext(&v.ctx);
+        s.freeView(v);
+        return true;
+    }
+
+    pub fn activeViewCount(s: *const Server) usize {
+        return s.views.count();
+    }
+
+    /// Handles one client message.
+    pub fn handle(s: *Server, msg: ClientMessage) Outcome {
+        var o: Outcome = .init(s.gpa);
+        switch (msg) {
+            .hello => |h| {
+                if (h.protocol_version != view_.protocol_version) {
+                    o.fail(null, "protocol version mismatch: client={d}, server={d}", .{ h.protocol_version, view_.protocol_version });
+                } else {
+                    o.reply(.{ .welcome = .{ .protocol_version = view_.protocol_version } });
+                    o.reply(.{ .client_config = s.config.clientSpec() });
+                }
+            },
+            .attach_view => |a| s.handleAttachView(&o, a.document, a.size),
+            .input => |i| s.handleInput(&o, i.view_id, i.seq, i.event),
+            .resize => |r| {
+                const v = s.views.get(r.view_id) orelse return failed(&o, r.view_id);
+                v.size = clampSize(r.size);
+                s.replyViewDiff(&o, r.view_id);
+            },
+            .request_full_sync => |r| {
+                const v = s.views.get(r.view_id) orelse return failed(&o, r.view_id);
+                if (v.sent) |sent| freeSent(s.gpa, sent);
+                v.sent = null;
+                s.replyViewDiff(&o, r.view_id);
+            },
+            .save => |r| {
+                const v = s.views.get(r.view_id) orelse return failed(&o, r.view_id);
+                s.finishSaveForView(&o, r.view_id, v.document_id, false);
+            },
+            .detach_view => |d| {
+                if (s.detachView(d.view_id)) o.detached_view = d.view_id;
+            },
+            .shutdown => {
+                o.reply(.shutdown_ack);
+                o.should_shutdown = true;
+            },
+            .query => |q| o.reply(.{ .query_error = .{ .id = q.id, .message = "queries need the workspace index, which this server does not have yet" } }),
+            .lsp_request => |l| o.reply(.{ .lsp_response = .{ .id = l.id, .@"error" = "this server does not run language servers yet" } }),
+            .apply_edits => |a| o.reply(.{ .edits_applied = .{ .id = a.id, .@"error" = "this server does not apply plugin edits yet" } }),
+            .subscribe, .post_message, .capture => {},
+        }
+        return o;
+    }
+
+    fn failed(o: *Outcome, view_id: ViewId) Outcome {
+        o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+        return o.*;
+    }
+
+    fn clampSize(size: view_.ViewportSize) view_.ViewportSize {
+        return .{ .width = @max(size.width, 1), .height = @max(size.height, 1) };
+    }
+
+    fn handleAttachView(s: *Server, o: *Outcome, path: ?[]const u8, size: view_.ViewportSize) void {
+        const gpa = s.gpa;
+        var why: []const u8 = "";
+        const doc_id = if (path) |p|
+            s.openFile(o, p, &why) catch return o.fail(null, "{s}", .{why})
+        else if (s.documents.count() > 0)
+            minId(s.documents.keys())
+        else
+            s.openScratchDocument("");
+        const m = s.documents.get(doc_id) orelse return o.fail(null, "unknown document {f}", .{dfmt(doc_id)});
+
+        const id: ViewId = @fromBackingInt(@intCast(s.next_view_id));
+        s.next_view_id += 1;
+        const v = gpa.create(ViewSession) catch oom();
+        v.* = .{
+            .id = id,
+            .document_id = doc_id,
+            .ctx = m.doc.newViewContext(),
+            .dialect_kind = s.config.dialect,
+            .dialect = .init(s.config.dialect),
+            .size = clampSize(size),
+        };
+        s.views.put(gpa, id, v) catch oom();
+        const diff = s.buildViewDiff(o, id) orelse return o.fail(id, "unknown view {f}", .{vfmt(id)});
+        o.reply(.{ .view_attached = .{ .view_id = id, .document_id = doc_id } });
+        o.reply(.{ .view_update = diff });
+        o.attached_view = id;
+    }
+
+    fn setStatus(s: *Server, v: *ViewSession, comptime fmt: []const u8, args: anytype) void {
+        if (v.status_message) |old| s.gpa.free(old);
+        v.status_message = std.fmt.allocPrint(s.gpa, fmt, args) catch oom();
+    }
+
+    fn handleInput(s: *Server, o: *Outcome, view_id: ViewId, seq: u64, event: input.InputEvent) void {
+        const gpa = s.gpa;
+        const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+        v.ack_seq = seq;
+        if (v.status_message) |m| gpa.free(m);
+        v.status_message = null;
+        if (v.prompt != null) return s.handlePromptInput(o, v, event);
+        if (v.dialect.mode() == .normal and !v.dialect.hasPendingInput() and event == .key) {
+            const key = event.key;
+            if (!key.modifiers.ctrl and !key.modifiers.alt and key.code == .char) {
+                const kind: ?PromptKind = switch (key.code.char.cp) {
+                    ':' => .command,
+                    '/' => .search,
+                    else => null,
+                };
+                if (kind) |k| {
+                    v.prompt = .{ .kind = k };
+                    return s.replyViewDiff(o, view_id);
+                }
+            }
+        }
+
+        const doc_id = v.document_id;
+        const m = s.documents.get(doc_id) orelse return o.fail(view_id, "unknown document {f}", .{dfmt(doc_id)});
+        var before_version = m.doc.snapshot().version.clone(gpa) catch oom();
+        defer before_version.deinit(gpa);
+        const before_dirty = m.doc.isDirty();
+
+        var navs: std.ArrayList(command.NavCommand) = .empty;
+        defer navs.deinit(gpa);
+        switch (event) {
+            .key => |key| {
+                var cmds: std.ArrayList(Command) = .empty;
+                defer cmds.deinit(gpa);
+                v.dialect.onKey(gpa, key, &cmds);
+                if (m.read_only) {
+                    const before = cmds.items.len;
+                    var kept: usize = 0;
+                    for (cmds.items) |c| {
+                        const keep = switch (c) {
+                            .edit => |e| e == .yank or e == .yank_linewise,
+                            .history => false,
+                            .set_mode => |mode| mode != .insert,
+                            else => true,
+                        };
+                        if (keep) {
+                            cmds.items[kept] = c;
+                            kept += 1;
+                        }
+                    }
+                    cmds.shrinkRetainingCapacity(kept);
+                    if (kept != before) {
+                        v.dialect.reset();
+                        s.setStatus(v, "{s} is read-only", .{m.title});
+                    }
+                }
+                var kept: usize = 0;
+                for (cmds.items) |c| switch (c) {
+                    .navigate => |n| navs.append(gpa, n) catch oom(),
+                    else => {
+                        cmds.items[kept] = c;
+                        kept += 1;
+                    },
+                };
+                m.doc.executeAllFor(&v.ctx, &s.registers, cmds.items[0..kept]);
+            },
+            .paste => |text| if (m.read_only) {
+                s.setStatus(v, "{s} is read-only", .{m.title});
+            } else if (text.len > 0) {
+                if (v.dialect.mode() == .insert) {
+                    m.doc.executeFor(&v.ctx, &s.registers, .{ .edit = .{ .insert_text = text } });
+                } else {
+                    m.doc.executeAllFor(&v.ctx, &s.registers, &.{
+                        .{ .history = .begin_transaction },
+                        .{ .edit = .{ .insert_text = text } },
+                        .{ .history = .commit_transaction },
+                    });
+                }
+            },
+        }
+        const doc_changed = !m.doc.snapshot().version.eql(&before_version) or m.doc.isDirty() != before_dirty;
+        for (navs.items) |n| s.runNav(v, m, n);
+
+        const diff = s.buildViewDiff(o, view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+        o.reply(.{ .view_update = diff });
+        if (doc_changed) s.broadcastsForOtherViews(o, doc_id, view_id);
+    }
+
+    /// Navigation this server can do; the rest needs the index or language servers (P5).
+    fn runNav(s: *Server, v: *ViewSession, m: *ManagedDocument, nav: command.NavCommand) void {
+        switch (nav) {
+            // Only navigation records jumps, and this server has none yet.
+            .jump_back => s.setStatus(v, "no earlier jump", .{}),
+            .jump_forward => s.setStatus(v, "no later jump", .{}),
+            .prev_prompt, .next_prompt => s.setStatus(v, "no commands in this buffer (see :output)", .{}),
+            .definition, .type_definition, .implementation, .references, .hover, .document_symbols => if (m.path == null) {
+                s.setStatus(v, "the buffer has no file", .{});
+            } else {
+                s.setStatus(v, "{t} needs the workspace index, which this server does not have yet", .{nav});
+            },
+            .file_at_cursor => s.fileAtCursor(v, m),
+            .workspace_symbols, .grep => s.setStatus(v, "{t} needs the workspace index, which this server does not have yet", .{nav}),
+        }
+    }
+
+    /// Looks for the `path:line:col` under the cursor. Jumping there needs the jump list
+    /// navigation brings (P5); until then a file that exists is only reported.
+    fn fileAtCursor(s: *Server, v: *ViewSession, m: *ManagedDocument) void {
+        const gpa = s.gpa;
+        const rope = m.doc.rope();
+        var sel = m.doc.selectionsFor(&v.ctx);
+        defer sel.deinit(gpa);
+        const point = rope.offsetToPoint(sel.primary().cursor(rope));
+        const start = rope.pointToOffset(.{ .row = point.row, .column = 0 });
+        var line_buf: std.ArrayList(u8) = .empty;
+        defer line_buf.deinit(gpa);
+        var it = rope.chunksInRange(start, start + rope.lineLen(point.row));
+        while (it.next()) |chunk| line_buf.appendSlice(gpa, chunk) catch oom();
+        const line = line_buf.items;
+        const loc = parseLocationAt(line, point.column) orelse return s.setStatus(v, "no path under the cursor", .{});
+        const resolved: ?[]u8 = if (std.fs.path.isAbsolute(loc.path))
+            gpa.dupe(u8, loc.path) catch oom()
+        else if (m.path) |own| blk: {
+            const dir = std.fs.path.dirname(own) orelse break :blk null;
+            break :blk std.fs.path.join(gpa, &.{ dir, loc.path }) catch oom();
+        } else null;
+        defer if (resolved) |r| gpa.free(r);
+        const is_file = if (resolved) |r|
+            if (Io.Dir.cwd().statFile(s.io, r, .{})) |st| st.kind == .file else |_| false
+        else
+            false;
+        if (!is_file) return s.setStatus(v, "no file {s}", .{loc.path});
+        s.setStatus(v, "opening files under the cursor needs the jump list, which this server does not have yet", .{});
+    }
+
+    fn handlePromptInput(s: *Server, o: *Outcome, v: *ViewSession, event: input.InputEvent) void {
+        const gpa = s.gpa;
+        const p = &(v.prompt.?);
+        var submit = false;
+        switch (event) {
+            .paste => |text| {
+                const line = gpa.dupe(u8, text) catch oom();
+                defer gpa.free(line);
+                for (line) |*c| if (c.* == '\r' or c.* == '\n') {
+                    c.* = ' ';
+                };
+                p.input.insertSlice(gpa, p.cursor_byte, line) catch oom();
+                p.cursor_byte += line.len;
+            },
+            .key => |key| switch (key.code) {
+                .escape => return s.closePrompt(o, v, false),
+                .enter => submit = true,
+                .backspace => if (p.input.items.len == 0) {
+                    return s.closePrompt(o, v, false);
+                } else if (p.cursor_byte > 0) {
+                    const prev = prevCharStart(p.input.items, p.cursor_byte);
+                    p.input.replaceRangeAssumeCapacity(prev, p.cursor_byte - prev, &.{});
+                    p.cursor_byte = prev;
+                },
+                .delete => if (p.cursor_byte < p.input.items.len) {
+                    const n = charLenAt(p.input.items, p.cursor_byte);
+                    p.input.replaceRangeAssumeCapacity(p.cursor_byte, n, &.{});
+                },
+                .left => if (p.cursor_byte > 0) {
+                    p.cursor_byte = prevCharStart(p.input.items, p.cursor_byte);
+                },
+                .right => if (p.cursor_byte < p.input.items.len) {
+                    p.cursor_byte += charLenAt(p.input.items, p.cursor_byte);
+                },
+                .home => p.cursor_byte = 0,
+                .end => p.cursor_byte = p.input.items.len,
+                .char => |c| if (!key.modifiers.ctrl and !key.modifiers.alt) {
+                    var buf: [4]u8 = undefined;
+                    const n = std.unicode.utf8Encode(c.cp, &buf) catch unreachable;
+                    p.input.insertSlice(gpa, p.cursor_byte, buf[0..n]) catch oom();
+                    p.cursor_byte += n;
+                },
+                else => {},
+            },
+        }
+        if (!submit) return s.replyViewDiff(o, v.id);
+        s.closePrompt(o, v, true);
+    }
+
+    /// Closes the view's prompt, running what it holds when `submit` is set.
+    fn closePrompt(s: *Server, o: *Outcome, v: *ViewSession, submit: bool) void {
+        var p = v.prompt.?;
+        v.prompt = null;
+        defer p.input.deinit(s.gpa);
+        if (!submit) return s.replyViewDiff(o, v.id);
+        const text = o.arena().dupe(u8, p.input.items) catch oom();
+        switch (p.kind) {
+            .search => s.executeSearchPrompt(o, v.id, text),
+            .command => s.executeCommandPrompt(o, v.id, text),
+        }
+    }
+
+    fn executeSearchPrompt(s: *Server, o: *Outcome, view_id: ViewId, query: []const u8) void {
+        if (query.len > 0) {
+            s.registers.setSearchPattern(s.gpa, query);
+            if (s.views.get(view_id)) |v| if (s.documents.get(v.document_id)) |m| {
+                m.doc.executeFor(&v.ctx, &s.registers, .{ .select = .{ .search_next = .{ .dir = .forward, .count = 1, .behavior = .move } } });
+                if (v.dialect_kind == .vim) m.doc.executeFor(&v.ctx, &s.registers, .{ .select = .place_point_at_start });
+            };
+        }
+        s.replyViewDiff(o, view_id);
+    }
+
+    fn executeCommandPrompt(s: *Server, o: *Outcome, view_id: ViewId, raw: []const u8) void {
+        const trimmed = trimWhitespace(raw);
+        if (trimmed.len == 0) return s.replyViewDiff(o, view_id);
+        const split = splitAtWhitespace(trimmed);
+        const cmd = split[0];
+        const arg: ?[]const u8 = if (split[1]) |rest| blk: {
+            const a = trimWhitespace(rest);
+            break :blk if (a.len > 0) a else null;
+        } else null;
+        var why: []const u8 = "";
+
+        if (eqlAny(cmd, &.{ "w", "write", "wq", "x" })) {
+            const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+            if (arg) |target| s.bindDocumentPath(o, v.document_id, target, &why) catch return o.fail(view_id, "{s}", .{why});
+            return s.finishSaveForView(o, view_id, v.document_id, eqlAny(cmd, &.{ "wq", "x" }));
+        }
+        if (eqlAny(cmd, &.{ "q", "quit", "q!", "quit!" })) {
+            if (!std.mem.endsWith(u8, cmd, "!") and s.abandonsUnsavedChanges(view_id))
+                return o.fail(view_id, "unsaved changes (add ! to override)", .{});
+            _ = s.detachView(view_id);
+            o.reply(.{ .view_detached = .{ .view_id = view_id } });
+            o.detached_view = view_id;
+            return;
+        }
+        if (eqlAny(cmd, &.{ "e", "edit", "e!", "edit!" })) {
+            const path = arg orelse return o.fail(view_id, "usage: :e <path>", .{});
+            const discard_old = s.abandonsUnsavedChanges(view_id);
+            if (discard_old and !std.mem.endsWith(u8, cmd, "!"))
+                return o.fail(view_id, "unsaved changes (add ! to override)", .{});
+            const new_doc_id = s.openFile(o, path, &why) catch return o.fail(view_id, "{s}", .{why});
+            const new_doc = s.documents.get(new_doc_id) orelse return o.fail(view_id, "failed to open document", .{});
+            if (s.views.get(view_id)) |v| {
+                const old_doc_id = v.document_id;
+                if (old_doc_id != new_doc_id) {
+                    if (s.documents.get(old_doc_id)) |old| old.doc.closeViewContext(&v.ctx);
+                }
+                v.ctx.deinit(s.gpa);
+                v.ctx = new_doc.doc.newViewContext();
+                v.document_id = new_doc_id;
+                v.dialect.reset();
+                v.scroll = .{};
+                if (v.sent) |sent| freeSent(s.gpa, sent);
+                v.sent = null;
+                // `:e!` throws the unsaved changes away; the next `:e` rereads the file.
+                if (discard_old and old_doc_id != new_doc_id) s.removeDocument(old_doc_id);
+            }
+            return s.replyViewDiff(o, view_id);
+        }
+        if (std.mem.eql(u8, cmd, "dialect")) {
+            const kind: DialectKind = if (arg != null and std.mem.eql(u8, arg.?, "helix"))
+                .helix
+            else if (arg != null and std.mem.eql(u8, arg.?, "vim"))
+                .vim
+            else
+                return o.fail(view_id, "usage: :dialect <helix|vim>", .{});
+            if (s.views.get(view_id)) |v| {
+                if (s.documents.get(v.document_id)) |m| m.doc.closeViewContext(&v.ctx);
+                v.dialect.deinit(s.gpa);
+                v.dialect_kind = kind;
+                v.dialect = .init(kind);
+                s.setStatus(v, "dialect: {t}", .{kind});
+            }
+            return s.replyViewDiff(o, view_id);
+        }
+        if (std.mem.eql(u8, cmd, "reload")) return o.fail(view_id, "no config path configured", .{});
+        if (eqlAny(cmd, &.{ "output", "capture" })) return o.fail(view_id, "capture is not in this server yet", .{});
+        if (std.mem.eql(u8, cmd, "ext")) return s.handleExternalHistory(o, view_id, arg);
+        o.fail(view_id, "unknown command: {s}", .{cmd});
+    }
+
+    /// `:ext undo` / `:ext redo`: steps through the writes other programs made to the
+    /// view's file, leaving the human's edits and undo history alone.
+    fn handleExternalHistory(s: *Server, o: *Outcome, view_id: ViewId, arg: ?[]const u8) void {
+        const redo = if (arg != null and std.mem.eql(u8, arg.?, "undo"))
+            false
+        else if (arg != null and std.mem.eql(u8, arg.?, "redo"))
+            true
+        else
+            return o.fail(view_id, "usage: :ext <undo|redo>", .{});
+        const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+        const doc_id = v.document_id;
+        const m = s.documents.get(doc_id) orelse return o.fail(view_id, "unknown document {f}", .{dfmt(doc_id)});
+        const changed = if (redo) m.doc.redoActorFor(&v.ctx, .external) else m.doc.undoActorFor(&v.ctx, .external);
+        s.setStatus(v, "{s}", .{if (redo)
+            (if (changed) "redid an outside write" else "no outside write to redo")
+        else
+            (if (changed) "undid an outside write" else "no outside write to undo")});
+        s.replyViewDiff(o, view_id);
+        if (changed) s.broadcastsForOtherViews(o, doc_id, view_id);
+    }
+
+    fn finishSaveForView(s: *Server, o: *Outcome, view_id: ViewId, doc_id: DocumentId, detach_after: bool) void {
+        var why: []const u8 = "";
+        s.saveDocument(o, doc_id, &why) catch return o.fail(view_id, "{s}", .{why});
+        o.reply(.{ .saved = .{ .document_id = doc_id } });
+        if (detach_after) {
+            _ = s.detachView(view_id);
+            o.reply(.{ .view_detached = .{ .view_id = view_id } });
+            o.detached_view = view_id;
+        } else {
+            if (s.views.get(view_id)) |v| if (s.documents.get(doc_id)) |m| s.setStatus(v, "written {s}", .{m.title});
+            const diff = s.buildViewDiff(o, view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+            o.reply(.{ .view_update = diff });
+        }
+        // Other panes on the document see it clean now, and see any write the save merged.
+        s.broadcastsForOtherViews(o, doc_id, view_id);
+    }
+
+    /// Whether `view_id` is the last view on a document with unsaved changes, so that
+    /// leaving it would strand them in a buffer no pane shows.
+    fn abandonsUnsavedChanges(s: *const Server, view_id: ViewId) bool {
+        const v = s.views.get(view_id) orelse return false;
+        const m = s.documents.get(v.document_id) orelse return false;
+        if (!m.doc.isDirty()) return false;
+        for (s.views.values()) |other| {
+            if (other.document_id == v.document_id and other.id != view_id) return false;
+        }
+        return true;
+    }
+
+    fn replyViewDiff(s: *Server, o: *Outcome, view_id: ViewId) void {
+        const diff = s.buildViewDiff(o, view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+        o.reply(.{ .view_update = diff });
+    }
+
+    fn broadcastsForOtherViews(s: *Server, o: *Outcome, doc_id: DocumentId, exclude: ViewId) void {
+        for (s.views.values()) |v| {
+            if (v.document_id != doc_id or v.id == exclude) continue;
+            if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
+        }
+    }
+
+    fn buildDiffsForDocument(s: *Server, o: *Outcome, doc_id: DocumentId) void {
+        for (s.views.values()) |v| {
+            if (v.document_id != doc_id) continue;
+            if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
+        }
+    }
+
+    /// The view's next update: what changed since it was last sent (everything, the first
+    /// time or after a full sync). Null for an unknown view or document.
+    fn buildViewDiff(s: *Server, o: *Outcome, view_id: ViewId) ?ViewDiff {
+        const gpa = s.gpa;
+        const arena = o.arena();
+        const v = s.views.get(view_id) orelse return null;
+        const m = s.documents.get(v.document_id) orelse return null;
+        const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, s.config.layoutOptions(), &v.scroll);
+
+        v.revision += 1;
+        var is_full = false;
+        var title: ?[]const u8 = null;
+        var ops: []const view_.LinePatchOp = undefined;
+        if (v.sent) |prev| {
+            ops = line_ops.computeLineOps(arena, prev.lines, snap.visible_lines);
+            if (!std.mem.eql(u8, prev.title, m.title)) title = arena.dupe(u8, m.title) catch oom();
+            freeSent(gpa, prev);
+        } else {
+            is_full = true;
+            const one = arena.alloc(view_.LinePatchOp, 1) catch oom();
+            one[0] = .{ .splice = .{ .index = 0, .delete_count = 0, .insert = snap.visible_lines } };
+            ops = one;
+            title = arena.dupe(u8, m.title) catch oom();
+        }
+        v.sent = .{
+            .lines = clone.clone([]const VisibleLine, gpa, snap.visible_lines) catch oom(),
+            .title = gpa.dupe(u8, m.title) catch oom(),
+        };
+
+        return .{
+            .view_id = v.id,
+            .document_id = m.id,
+            .revision = v.revision,
+            .ack_seq = v.ack_seq,
+            .is_full = is_full,
+            .viewport = .{
+                .top_line = v.scroll.top_line,
+                .sub_line_row_offset = v.scroll.sub_line_row_offset,
+                .total_lines = snap.total_lines,
+                .size = v.size,
+            },
+            .mode = v.ctx.mode,
+            .dirty = m.doc.isDirty(),
+            .title = title,
+            .line_ops = ops,
+            .selections = snap.selections,
+            .prompt = if (v.prompt) |p| .{
+                .prefix = .of(p.kind.prefix()),
+                .input = arena.dupe(u8, p.input.items) catch oom(),
+                .cursor_byte = @intCast(p.cursor_byte),
+            } else null,
+            .status_message = if (v.status_message) |msg| arena.dupe(u8, msg) catch oom() else null,
+            .read_only = m.read_only,
+        };
+    }
+};
+
+const Location = struct { path: []const u8, line: ?u32, col: ?u32 };
+
+/// `parse_location_at`: the `path`, `path:line` or `path:line:col` around byte `col` of
+/// `line`.
+fn parseLocationAt(line: []const u8, col_in: u32) ?Location {
+    const col: usize = @min(@as(usize, col_in), line.len);
+    if (col < line.len and line[col] & 0xC0 == 0x80) return null;
+    var start = col;
+    while (start > 0) {
+        const at = prevCharStart(line, start);
+        if (!isPathChar(std.unicode.utf8Decode(line[at..start]) catch return null)) break;
+        start = at;
+    }
+    var end = col;
+    while (end < line.len) {
+        const n = charLenAt(line, end);
+        if (!isPathChar(std.unicode.utf8Decode(line[end..][0..n]) catch return null)) break;
+        end += n;
+    }
+    const token = std.mem.trimEnd(u8, line[start..end], ".:;");
+    if (token.len == 0) return null;
+    var parts = std.mem.splitScalar(u8, token, ':');
+    const path = parts.first();
+    if (path.len == 0) return null;
+    return .{
+        .path = path,
+        .line = if (parts.next()) |p| parseU32(p) else null,
+        .col = if (parts.next()) |p| parseU32(p) else null,
+    };
+}
+
+/// Rust's `str::parse::<u32>`: an optional `+`, then decimal digits only (`parseInt` would
+/// also take `_` between them).
+fn parseU32(s: []const u8) ?u32 {
+    const digits = if (std.mem.startsWith(u8, s, "+")) s[1..] else s;
+    if (digits.len == 0) return null;
+    for (digits) |c| if (!std.ascii.isDigit(c)) return null;
+    return std.fmt.parseInt(u32, digits, 10) catch null;
+}
+
+test "locations under the cursor" {
+    const expectLocation = struct {
+        fn f(want: ?Location, line: []const u8, col: u32) !void {
+            const got = parseLocationAt(line, col);
+            if (want == null or got == null) return std.testing.expectEqual(want == null, got == null);
+            try std.testing.expectEqualStrings(want.?.path, got.?.path);
+            try std.testing.expectEqual(want.?.line, got.?.line);
+            try std.testing.expectEqual(want.?.col, got.?.col);
+        }
+    }.f;
+    try expectLocation(.{ .path = "src/lib.rs", .line = 12, .col = 5 }, "error: src/lib.rs:12:5: expected `;`", 10);
+    try expectLocation(.{ .path = "a/b.py", .line = 3, .col = null }, "  --> a/b.py:3", 8);
+    try expectLocation(.{ .path = "README.md", .line = null, .col = null }, "see README.md.", 6);
+    try expectLocation(null, "   ", 1);
+    // Not Rust numbers.
+    try expectLocation(.{ .path = "a", .line = null, .col = 7 }, "a:1_0:+7", 0);
+    try expectLocation(.{ .path = "a", .line = null, .col = null }, "a:-1:99999999999", 0);
+    // Inside a character.
+    try expectLocation(null, "é", 1);
+}
+
+fn isPathChar(c: u21) bool {
+    return !chars.isWhitespace(c) and switch (c) {
+        '"', '\'', '(', ')', '<', '>', '[', ']', ',', '`' => false,
+        else => true,
+    };
+}
+
+fn minId(ids: []const DocumentId) DocumentId {
+    var min = ids[0];
+    for (ids[1..]) |id| {
+        if (@backingInt(id) < @backingInt(min)) min = id;
+    }
+    return min;
+}
+
+fn eqlAny(s: []const u8, options: []const []const u8) bool {
+    for (options) |o| if (std.mem.eql(u8, s, o)) return true;
+    return false;
+}
+
+/// Rust's `str::trim`: without leading and trailing Unicode white space.
+fn trimWhitespace(s: []const u8) []const u8 {
+    var start: usize = 0;
+    var it = std.unicode.Utf8View.initUnchecked(s).iterator();
+    while (it.nextCodepointSlice()) |c| {
+        if (!chars.isWhitespace(std.unicode.utf8Decode(c) catch unreachable)) break;
+        start = it.i;
+    }
+    var end = s.len;
+    while (end > start) {
+        const at = prevCharStart(s, end);
+        if (!chars.isWhitespace(std.unicode.utf8Decode(s[at..end]) catch unreachable)) break;
+        end = at;
+    }
+    return s[start..end];
+}
+
+/// `splitn(2, char::is_whitespace)`: the text before the first white space, and what follows
+/// that character, if there is one.
+fn splitAtWhitespace(s: []const u8) struct { []const u8, ?[]const u8 } {
+    var it = std.unicode.Utf8View.initUnchecked(s).iterator();
+    var at: usize = 0;
+    while (it.nextCodepointSlice()) |c| {
+        if (chars.isWhitespace(std.unicode.utf8Decode(c) catch unreachable)) return .{ s[0..at], s[it.i..] };
+        at = it.i;
+    }
+    return .{ s, null };
+}
+
+fn prevCharStart(s: []const u8, end: usize) usize {
+    var i = end - 1;
+    while (i > 0 and s[i] & 0xC0 == 0x80) i -= 1;
+    return i;
+}
+
+fn charLenAt(s: []const u8, at: usize) usize {
+    return std.unicode.utf8ByteSequenceLength(s[at]) catch 1;
+}
+
+fn oom() noreturn {
+    @panic("out of memory");
+}
