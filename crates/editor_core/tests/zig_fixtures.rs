@@ -4,8 +4,8 @@
 
 use editor_core::grapheme::*;
 use editor_core::{
-    Direction, Mode, SelectionRange, SelectionSet, TextObjectScope, VimMotionOp, VimWordTarget,
-    WordKind,
+    DialectKind, Direction, KeyCode, KeyEvent, Mode, Modifiers, SelectionRange, SelectionSet,
+    TextObjectScope, VimMotionOp, VimWordTarget, WordKind, create_dialect,
 };
 use rope::Rope;
 use serde_json::{Value, json};
@@ -397,4 +397,242 @@ fn grapheme_fixtures_are_current() {
         })
     });
     check_or_write("core/grapheme.jsonl", cases);
+}
+
+fn random_key(rng: &mut Rng) -> KeyEvent {
+    const COMMAND_CHARS: &str =
+        "hjklwWbBeEggxX%G;,CsSoOiIaAvVcdyYpP><J~`uUrRfFtTnNmM.\"[]{}()0^$ Kq";
+    const TEXT_CHARS: &[char] = &['a', 'z', ' ', 'é', '日', '🏀', '\'', '"', '<', '>'];
+    match rng.below(20) {
+        0..=10 => {
+            let chars: Vec<char> = COMMAND_CHARS.chars().collect();
+            KeyEvent::new(KeyCode::Char(rng.pick(&chars)), Modifiers::NONE)
+        }
+        11 | 12 => KeyEvent::new(
+            KeyCode::Char(char::from(b'0' + u8::try_from(rng.below(10)).unwrap())),
+            Modifiers::NONE,
+        ),
+        13 => KeyEvent::new(KeyCode::Char(rng.pick(TEXT_CHARS)), Modifiers::NONE),
+        14 | 15 => KeyEvent::new(KeyCode::Escape, Modifiers::NONE),
+        16 => KeyEvent::new(
+            rng.pick(&[
+                KeyCode::Enter,
+                KeyCode::Backspace,
+                KeyCode::Delete,
+                KeyCode::Tab,
+                KeyCode::Up,
+                KeyCode::Down,
+                KeyCode::Left,
+                KeyCode::Right,
+                KeyCode::Home,
+                KeyCode::End,
+                KeyCode::PageUp,
+                KeyCode::PageDown,
+            ]),
+            if rng.below(4) == 0 {
+                Modifiers::SHIFT
+            } else {
+                Modifiers::NONE
+            },
+        ),
+        17 => KeyEvent::new(
+            KeyCode::Char(rng.pick(&['b', 'f', 'u', 'd', 'o', 'i', 'r', 'x'])),
+            Modifiers::CTRL,
+        ),
+        18 => KeyEvent::new(
+            KeyCode::Char(rng.pick(&['.', ';', 'C', 's', 'o', 'i', 'c', 'd', '`', 'x'])),
+            Modifiers::ALT,
+        ),
+        _ => KeyEvent::new(
+            KeyCode::Char(rng.pick(&['W', 'G', 'A', 'J'])),
+            Modifiers::SHIFT,
+        ),
+    }
+}
+
+/// The keys a spliced sequence spells: characters, with `⎋` `⏎` `←` `→` `↓` for Escape,
+/// Enter and arrows, `⇓` for Shift+Down, and `⌃`/`⌥` adding Ctrl/Alt to the next character.
+fn sequence_keys(s: &str) -> Vec<KeyEvent> {
+    let mut keys = Vec::new();
+    let mut mods = Modifiers::NONE;
+    for c in s.chars() {
+        let (code, extra) = match c {
+            '⌃' => {
+                mods = Modifiers::CTRL;
+                continue;
+            }
+            '⌥' => {
+                mods = Modifiers::ALT;
+                continue;
+            }
+            '⎋' => (KeyCode::Escape, Modifiers::NONE),
+            '⏎' => (KeyCode::Enter, Modifiers::NONE),
+            '←' => (KeyCode::Left, Modifiers::NONE),
+            '→' => (KeyCode::Right, Modifiers::NONE),
+            '↓' => (KeyCode::Down, Modifiers::NONE),
+            '⇓' => (KeyCode::Down, Modifiers::SHIFT),
+            c => (KeyCode::Char(c), Modifiers::NONE),
+        };
+        keys.push(KeyEvent::new(code, mods | extra));
+        mods = Modifiers::NONE;
+    }
+    keys
+}
+
+/// Random key sequences through each dialect: after each key, the commands it emitted (as
+/// their `Debug` text), the mode, and whether input is pending; sometimes a `reset` instead.
+#[test]
+fn dialect_fixtures_are_current() {
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let cases = (0..300).map(|i| {
+        let kind = if i % 2 == 0 {
+            DialectKind::Helix
+        } else {
+            DialectKind::Vim
+        };
+        let mut dialect = create_dialect(kind);
+        // Random keys, with multi-key commands spliced in so operators, text objects,
+        // prefixes and repeats are reached often.
+        const SEQUENCES: &[&str] = &[
+            "diw",
+            "daW",
+            "ci(",
+            "ca\"",
+            "yi{",
+            "di'",
+            "da`",
+            "dib",
+            "ciB",
+            "dap",
+            "dif",
+            "cia",
+            "mi(",
+            "ma[",
+            "mip",
+            "mif",
+            "mm",
+            "viw",
+            "va(",
+            "vi\"",
+            "grr",
+            "gri",
+            "grt",
+            "gd",
+            "gy",
+            "gi",
+            "gr",
+            "gf",
+            "gO",
+            "gW",
+            "g/",
+            " s",
+            " S",
+            " /",
+            " k",
+            "[p",
+            "]p",
+            "dj",
+            "dk",
+            "cc",
+            "dd",
+            "yy",
+            ">>",
+            "<<",
+            "g~~",
+            "guu",
+            "gUU",
+            "g~w",
+            "gUiw",
+            "dgg",
+            "dG",
+            "cG",
+            "dge",
+            "cgE",
+            "\"ayy",
+            "\"bdw",
+            "\"_x",
+            "3dw",
+            "2d3w",
+            "d2w",
+            "c3e",
+            "3.",
+            "x.",
+            "dw..",
+            "fxdfx",
+            "tx;,",
+            "Vjd",
+            "Vkc",
+            "vjy",
+            "vj>",
+            "v2wd",
+            "V~",
+            "vgg",
+            "vge",
+            "vfx",
+            "vtx",
+            "\"ay",
+            "5G",
+            "12gg",
+            "3gg",
+            "ge",
+            "gE",
+            "3r_",
+            "rx",
+            "R",
+            // Special keys: an insert broken by a cursor key is not repeated by `.`.
+            "ifoo←⎋.",
+            "ab⎋.",
+            "Abar↓⎋j.",
+            "3ix⎋.",
+            "cwnew⎋w.",
+            "ox⏎y⎋.",
+            "ix→⎋ab⎋.",
+            // Linewise only without modifiers.
+            "d⇓",
+            "y⇓",
+            "2d⇓",
+            "d↓",
+            "c↓",
+            "d⌃d",
+            "d⌥w",
+            "v⇓d",
+            "V↓y",
+            "%d",
+            "x⇓",
+        ];
+        let mut keys: Vec<KeyEvent> = Vec::new();
+        while keys.len() < 60 {
+            if rng.below(3) == 0 {
+                keys.extend(sequence_keys(rng.pick(SEQUENCES)));
+            } else {
+                keys.push(random_key(&mut rng));
+            }
+        }
+        let steps: Vec<Value> = keys
+            .into_iter()
+            .map(|key| {
+                if rng.below(40) == 0 {
+                    dialect.reset();
+                    return json!({
+                        "reset": true,
+                        "mode": format!("{:?}", dialect.mode()),
+                        "pending": dialect.has_pending_input(),
+                    });
+                }
+                let cmds: Vec<String> = dialect
+                    .on_key(key)
+                    .iter()
+                    .map(|c| format!("{c:?}"))
+                    .collect();
+                json!({
+                    "key": serde_json::to_value(key).unwrap(),
+                    "cmds": cmds,
+                    "mode": format!("{:?}", dialect.mode()),
+                    "pending": dialect.has_pending_input(),
+                })
+            })
+            .collect();
+        json!({ "dialect": format!("{kind:?}"), "steps": steps })
+    });
+    check_or_write("core/dialects.jsonl", cases);
 }

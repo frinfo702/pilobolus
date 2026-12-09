@@ -30,6 +30,7 @@ pub const crdt_clock = @embedFile("testdata/crdt/clock.jsonl");
 pub const crdt_rope = @embedFile("testdata/crdt/rope.jsonl");
 pub const crdt_text = @embedFile("testdata/crdt/text.jsonl");
 pub const core_grapheme = @embedFile("testdata/core/grapheme.jsonl");
+pub const core_dialects = @embedFile("testdata/core/dialects.jsonl");
 pub const grapheme_break_test = @embedFile("testdata/unicode/GraphemeBreakTest.txt");
 pub const unicode_chars = @embedFile("testdata/unicode/chars.jsonl");
 

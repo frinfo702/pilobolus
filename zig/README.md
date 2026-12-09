@@ -88,6 +88,10 @@ The Zig code is not compared with Rust through FFI. Generic, shared-ownership ty
     returns: cluster boundaries at every byte, columns, word moves and Vim word motions,
     `f`/`t` finds, bracket matching, text objects, paragraphs, search, and selections
     normalized, made grapheme-aligned and carried through edits by anchors.
+  - `testdata/core/dialects.jsonl`: random key sequences through the Helix and Vim
+    dialects, with operators, text objects, prefixes, counts, registers, insert sessions and
+    `.` spliced in: after each key, the commands emitted (as their Rust `Debug` text), the
+    mode and whether input is pending.
 - **Process**: the client and server talk over a Unix socket with length-prefixed JSON
   frames (`crates/editor_protocol/src/codec.rs`). A Zig client can drive the Rust server,
   and later the Zig server must satisfy the same client. End-to-end scenarios are the
