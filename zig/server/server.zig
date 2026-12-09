@@ -229,6 +229,8 @@ pub const Server = struct {
     /// Bumped whenever the set of open files changes, which the file watcher follows
     /// beyond the directories `watch_changes` names.
     paths_generation: u64 = 0,
+    /// Where relative paths under the cursor are looked up last (owned).
+    workspace_root: ?[]u8 = null,
 
     pub fn init(gpa: Allocator, io: Io) Server {
         return .{ .gpa = gpa, .io = io };
@@ -247,6 +249,7 @@ pub const Server = struct {
         s.watched_dirs.deinit(gpa);
         for (s.watch_changes.items) |c| gpa.free(c.path());
         s.watch_changes.deinit(gpa);
+        if (s.workspace_root) |r| gpa.free(r);
         s.* = undefined;
     }
 
@@ -282,6 +285,11 @@ pub const Server = struct {
         m.doc.setTabConfig(s.config.tab_width, s.config.insert_spaces);
         s.documents.put(gpa, id, m) catch oom();
         return m;
+    }
+
+    pub fn setWorkspaceRoot(s: *Server, root: ?[]const u8) void {
+        if (s.workspace_root) |r| s.gpa.free(r);
+        s.workspace_root = if (root) |r| s.gpa.dupe(u8, r) catch oom() else null;
     }
 
     /// Opens an in-memory scratch document holding `text`.
@@ -819,19 +827,21 @@ pub const Server = struct {
         while (it.next()) |chunk| line_buf.appendSlice(gpa, chunk) catch oom();
         const line = line_buf.items;
         const loc = parseLocationAt(line, point.column) orelse return s.setStatus(v, "no path under the cursor", .{});
-        const resolved: ?[]u8 = if (std.fs.path.isAbsolute(loc.path))
-            gpa.dupe(u8, loc.path) catch oom()
-        else if (m.path) |own| blk: {
-            const dir = std.fs.path.dirname(own) orelse break :blk null;
-            break :blk std.fs.path.join(gpa, &.{ dir, loc.path }) catch oom();
-        } else null;
-        defer if (resolved) |r| gpa.free(r);
-        const is_file = if (resolved) |r|
-            if (Io.Dir.cwd().statFile(s.io, r, .{})) |st| st.kind == .file else |_| false
-        else
-            false;
-        if (!is_file) return s.setStatus(v, "no file {s}", .{loc.path});
+        // Relative to the document's directory, else the workspace root.
+        const bases = [_]?[]const u8{ if (m.path) |own| std.fs.path.dirname(own) else null, s.workspace_root };
+        const found = if (std.fs.path.isAbsolute(loc.path)) s.isFile(loc.path) else for (bases) |base| {
+            const b = base orelse continue;
+            const joined = std.fs.path.join(gpa, &.{ b, loc.path }) catch oom();
+            defer gpa.free(joined);
+            if (s.isFile(joined)) break true;
+        } else false;
+        if (!found) return s.setStatus(v, "no file {s}", .{loc.path});
         s.setStatus(v, "opening files under the cursor needs the jump list, which this server does not have yet", .{});
+    }
+
+    fn isFile(s: *const Server, path: []const u8) bool {
+        const st = Io.Dir.cwd().statFile(s.io, path, .{}) catch return false;
+        return st.kind == .file;
     }
 
     fn handlePromptInput(s: *Server, o: *Outcome, v: *ViewSession, event: input.InputEvent) void {

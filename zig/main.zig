@@ -1,6 +1,7 @@
-//! `pb-zig`: the Zig terminal client. Until there is a Zig server it attaches to the Rust
-//! one, `pb --server`, sharing the socket a `pb` client in the same workspace would use, and
-//! starting it when none is running.
+//! `pb-zig`: the Zig terminal client, and with `--server`, the Zig workspace server. The
+//! client attaches to the server on the socket a `pb` client in the same workspace would
+//! use, starting `pb --server` (the Rust one, unless `--server-exe` names another) when none
+//! is running.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -17,10 +18,15 @@ const usage =
     \\
     \\USAGE:
     \\    pb-zig [--socket <path>] [--config <path>] [--server-exe <pb>] [file]
+    \\    pb-zig --server [--socket <path>]
     \\    pb-zig --log-path [--socket <path>]
     \\
     \\Attaches to the workspace's server, starting `pb --server` when none is running.
-    \\--server-exe names the Rust `pb` to start (default: `pb` on PATH, or $PB_SERVER_EXE).
+    \\--server-exe names the server to start (default: `pb` on PATH, or $PB_SERVER_EXE;
+    \\`pb-zig` itself works too).
+    \\
+    \\--server runs the Zig server, which has no index, language servers, Lua configuration
+    \\or plugins yet. It logs to stderr.
     \\
     \\KEYBINDINGS:
     \\    Ctrl+S   Save current file
@@ -35,6 +41,8 @@ const Args = struct {
     file: ?[]const u8 = null,
     /// Print where a started server logs, as `pb --log-path` does, and exit.
     log_path: bool = false,
+    /// Run the server instead of the client.
+    server: bool = false,
 };
 
 /// Why the arguments were refused, for the caller to print.
@@ -48,6 +56,10 @@ fn parseArgs(argv: []const [:0]const u8, why: *ArgError) error{InvalidArgs}!?Arg
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) return null;
         if (std.mem.eql(u8, arg, "--log-path")) {
             a.log_path = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--server")) {
+            a.server = true;
             continue;
         }
         const value: *?[]const u8 = if (std.mem.eql(u8, arg, "--socket"))
@@ -74,6 +86,14 @@ fn parseArgs(argv: []const [:0]const u8, why: *ArgError) error{InvalidArgs}!?Arg
         }
         value.* = argv[i];
     }
+    if (a.server and a.log_path) {
+        why.* = .{ .message = "--server and --log-path cannot be combined" };
+        return error.InvalidArgs;
+    }
+    if ((a.server or a.log_path) and a.file != null) {
+        why.* = .{ .message = "--server and --log-path take no file, got", .arg = a.file.? };
+        return error.InvalidArgs;
+    }
     return a;
 }
 
@@ -93,12 +113,11 @@ pub fn main(init: std.process.Init) !u8 {
 
     const cwd = try Io.Dir.cwd().realPathFileAlloc(io, ".", gpa);
     defer gpa.free(cwd);
-    const socket = if (args.socket) |s| try gpa.dupe(u8, s) else socket: {
-        const root = try paths.detectWorkspaceRoot(gpa, io, cwd);
-        defer gpa.free(root);
-        break :socket try paths.defaultSocketPath(gpa, io, root, init.environ_map.get("XDG_RUNTIME_DIR"));
-    };
+    const root = try paths.detectWorkspaceRoot(gpa, io, cwd);
+    defer gpa.free(root);
+    const socket = if (args.socket) |s| try gpa.dupe(u8, s) else try paths.defaultSocketPath(gpa, io, root, init.environ_map.get("XDG_RUNTIME_DIR"));
     defer gpa.free(socket);
+    if (args.server) return runServer(gpa, io, socket, root, args.config);
     if (args.log_path) {
         const log = try paths.serverLogPath(gpa, socket);
         defer gpa.free(log);
@@ -132,6 +151,24 @@ pub fn main(init: std.process.Init) !u8 {
         if (client_session.client.fatal_message) |m| std.log.err("server error: {s}", .{m});
         return err;
     };
+    return 0;
+}
+
+/// Serves the workspace at `root` on `socket` until a client shuts the server down.
+fn runServer(gpa: Allocator, io: Io, socket: []const u8, root: []const u8, config: ?[]const u8) !u8 {
+    if (config) |c| std.log.warn("the Zig server reads no Lua configuration yet; ignoring {s}, using the defaults", .{c});
+    var server: pb.server.Server = .init(gpa, io);
+    server.setWorkspaceRoot(root);
+    const s = pb.server.ipc.SocketServer.bind(gpa, io, socket, server) catch |e| {
+        server.deinit();
+        switch (e) {
+            error.AlreadyListening => std.log.err("an active editor server is already listening on {s}", .{socket}),
+            else => std.log.err("cannot serve on {s}: {t}", .{ socket, e }),
+        }
+        return 1;
+    };
+    defer s.destroy();
+    try s.run();
     return 0;
 }
 
@@ -272,4 +309,7 @@ test "arguments" {
     try t.expectEqualStrings("b", why.arg);
     try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb-zig", "--socket" }, &why));
     try t.expectEqualStrings("--socket", why.arg);
+    try t.expect((try parseArgs(&.{ "pb-zig", "--server", "--socket", "/s" }, &why)).?.server);
+    try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb-zig", "--server", "--log-path" }, &why));
+    try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb-zig", "--server", "notes.txt" }, &why));
 }

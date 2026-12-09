@@ -383,3 +383,26 @@ test "gf says what it could not open" {
     try sendKeys(&s, v, "h");
     try expectStatus(&s, v, null);
 }
+
+test "gf looks in the workspace root after the document's directory" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const sub = try d.path("sub");
+    defer t.allocator.free(sub);
+    try std.Io.Dir.cwd().createDirPath(t.io, sub);
+    const notes = try d.path("sub/notes.txt");
+    defer t.allocator.free(notes);
+    try writeFile(notes, "see top.txt\n");
+    const top = try d.path("top.txt");
+    defer t.allocator.free(top);
+    try writeFile(top, "top\n");
+
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attach(&s, notes);
+    try sendKeys(&s, v, "wwgf");
+    try expectStatus(&s, v, "no file top.txt");
+    s.setWorkspaceRoot(d.root);
+    try sendKeys(&s, v, "gf");
+    try expectStatus(&s, v, "opening files under the cursor needs the jump list, which this server does not have yet");
+}

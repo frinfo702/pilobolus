@@ -18,4 +18,5 @@ test {
     _ = @import("fixture_test.zig");
     _ = @import("ipc_test.zig");
     _ = @import("watcher.zig");
+    _ = @import("snap_test.zig");
 }

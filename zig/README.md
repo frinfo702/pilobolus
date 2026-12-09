@@ -15,7 +15,8 @@ Zig 0.17.
 | `zig build test -Dtest-filter=<text>` | Runs only the tests whose names contain `<text>`; the full-size build runs only when the filter names its tests (`… at full size`). |
 | `zig build` | Builds `zig-out/bin/pb-zig`, the Zig client. |
 | `zig build run -- [file]` | Runs `pb-zig`: it attaches to the workspace's server, or starts the Rust `pb --server` (`--server-exe`, `$PB_SERVER_EXE`, else `pb` on `PATH`). |
-| `python3 zig/tools/pty_smoke.py zig-out/bin/pb-zig target/debug/pb` | Edits, saves, resizes and quits in a real terminal against the Rust server. |
+| `zig build run -- --server [--socket <path>]` | Runs the Zig server (no index, language servers, Lua configuration or plugins yet). |
+| `python3 zig/tools/pty_smoke.py zig-out/bin/pb-zig target/debug/pb` | Edits, saves, resizes and quits in a real terminal against the Rust server; pass `zig-out/bin/pb-zig` as the second argument to run it against the Zig server. |
 | `zig fmt build.zig build.zig.zon zig` | Formats the Zig code. CI runs it with `--check`. |
 | `UPDATE_FIXTURES=1 cargo test -p editor_protocol` | Regenerates `testdata/protocol/`. |
 | `UPDATE_FIXTURES=1 cargo test -p pilobolus --test phase1_e2e client_transcript_fixtures` | Regenerates `testdata/tui/transcripts.jsonl`. |
@@ -144,8 +145,10 @@ The Zig code is not compared with Rust through FFI. Generic, shared-ownership ty
   frames (`crates/editor_protocol/src/codec.rs`). A Zig client can drive the Rust server,
   and later the Zig server must satisfy the same client. End-to-end scenarios are the
   language-neutral `.snap` files in `crates/pilobolus/tests/fixtures/`, which both
-  implementations run. Until there is a Zig server, the client's half of them is checked
-  through the transcripts above.
+  implementations run: `zig/server/snap_test.zig` drives the Zig client, terminal and
+  server through each case as `E2eHarness` does the Rust ones (reading the files at run
+  time through the `snap_dir` build option), and the transcripts above check the client
+  against what the Rust client sent and drew.
 
 ## Phases
 

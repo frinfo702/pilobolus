@@ -1,7 +1,8 @@
-"""Smoke test of pb-zig in a real terminal, against the Rust server.
+"""Smoke test of pb-zig in a real terminal, against the Rust server or the Zig one.
 
     zig build && cargo build -p pilobolus --bin pb
     python3 zig/tools/pty_smoke.py zig-out/bin/pb-zig target/debug/pb
+    python3 zig/tools/pty_smoke.py zig-out/bin/pb-zig zig-out/bin/pb-zig
 
 Starts pb-zig in a PTY on a scratch file (it starts its own `pb --server` on a private
 socket), types an edit, saves, resizes the terminal and quits. Passes when pb-zig exits
