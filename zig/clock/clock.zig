@@ -18,6 +18,10 @@ pub const ReplicaId = enum(u16) {
     agent = 2,
     /// A local branch.
     local_branch = 3,
+    /// Outside edits other than disk writes (plugins, captures), which reach the live buffer
+    /// but not its disk branch. Kept apart from `agent`, whose disk writes reach both, so
+    /// that the branch never holds an `agent` operation without those before it.
+    external_edits = 4,
     /// The first collaborative replica ID; any replica equal or greater is a collaborative one.
     first_collab = 8,
     _,
@@ -34,13 +38,15 @@ pub const ReplicaId = enum(u16) {
         return r == .remote_server or r.int() >= ReplicaId.first_collab.int();
     }
 
-    /// As Rust's `Debug`: `<local>`, `<remote>`, `<agent>`, `<branch>`, or the number.
+    /// As Rust's `Debug`: `<local>`, `<remote>`, `<agent>`, `<branch>`, `<external>`, or the
+    /// number.
     pub fn format(r: ReplicaId, w: *Writer) Writer.Error!void {
         switch (r) {
             .local => try w.writeAll("<local>"),
             .remote_server => try w.writeAll("<remote>"),
             .agent => try w.writeAll("<agent>"),
             .local_branch => try w.writeAll("<branch>"),
+            .external_edits => try w.writeAll("<external>"),
             else => try w.print("{d}", .{r.int()}),
         }
     }

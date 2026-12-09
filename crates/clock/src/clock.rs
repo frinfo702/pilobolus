@@ -22,6 +22,10 @@ impl ReplicaId {
     pub const AGENT: ReplicaId = ReplicaId(2);
     /// A local branch.
     pub const LOCAL_BRANCH: ReplicaId = ReplicaId(3);
+    /// Outside edits other than disk writes (plugins, captures), which reach the live buffer
+    /// but not its disk branch. Kept apart from [`ReplicaId::AGENT`], whose disk writes reach
+    /// both, so that the branch never holds an `AGENT` operation without those before it.
+    pub const EXTERNAL_EDITS: ReplicaId = ReplicaId(4);
     /// The first collaborative replica ID, any replica equal or greater than this is a collaborative replica.
     pub const FIRST_COLLAB_ID: ReplicaId = ReplicaId(8);
 
@@ -48,6 +52,8 @@ impl fmt::Debug for ReplicaId {
             write!(f, "<agent>")
         } else if *self == ReplicaId::LOCAL_BRANCH {
             write!(f, "<branch>")
+        } else if *self == ReplicaId::EXTERNAL_EDITS {
+            write!(f, "<external>")
         } else {
             write!(f, "{}", self.0)
         }

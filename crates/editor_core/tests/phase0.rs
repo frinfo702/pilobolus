@@ -637,3 +637,26 @@ fn test_disk_write_after_external_undo_applies_at_once() {
     assert_eq!(doc.text(), "a\nB\n");
     assert_eq!(doc.disk_text(), "A\nB\n");
 }
+
+#[test]
+fn test_outside_edits_do_not_shift_later_disk_writes() {
+    // An outside edit reaches the buffer but not the disk branch; the disk writes after it
+    // must still delete what they deleted on disk.
+    let mut doc = Document::new("ab\nc");
+    let base = doc.snapshot().clone();
+    doc.apply_external_edits(&base, [(0..0, "xyz\n")]).unwrap();
+    doc.apply_external_disk_write("c").expect("first write");
+    assert_eq!(doc.text(), "xyz\nc");
+    doc.apply_external_disk_write("").expect("second write");
+    assert_eq!(doc.text(), "xyz\n");
+    assert_eq!(doc.disk_text(), "");
+
+    // Placed off by the outside insertion, the second write used to split a character.
+    let mut doc = Document::new("ab\n ");
+    let base = doc.snapshot().clone();
+    doc.apply_external_text_diff(&base, "日本\nab\n ");
+    doc.apply_external_disk_write(" ").expect("first write");
+    doc.apply_external_disk_write("").expect("second write");
+    assert_eq!(doc.text(), "日本\n");
+    assert!(!doc.has_deferred_ops());
+}

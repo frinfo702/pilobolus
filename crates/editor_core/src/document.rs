@@ -2,7 +2,8 @@
 //!
 //! Models two editing actors on the shared CRDT buffer:
 //! - [`Actor::Human`] (`ReplicaId::LOCAL`), driving modal commands and selections.
-//! - [`Actor::External`] (`ReplicaId::AGENT`), merging filesystem snapshot diffs concurrently.
+//! - [`Actor::External`], merging disk writes (`ReplicaId::AGENT`) and other outside edits
+//!   (`ReplicaId::EXTERNAL_EDITS`) concurrently.
 //!
 //! Both actors have independent CRDT-isolated Undo/Redo stacks.
 
@@ -147,9 +148,15 @@ pub struct Document {
     /// Set by a human undo; the next committed transaction clears the buffer's redo stack.
     human_redo_pending: bool,
 
-    // External actor (`ReplicaId::AGENT`) CRDT tracking
+    // External actor CRDT tracking
     disk_buffer: Buffer,
+    /// Stamps disk writes, which reach `buffer` and `disk_buffer` alike.
     external_clock: clock::Lamport,
+    /// Stamps the other outside edits, which reach `buffer` alone. Under `AGENT` they would
+    /// leave gaps in the `AGENT` operations `disk_buffer` holds, while its version, counting
+    /// per replica, would claim them: a disk write made after them would then be placed as
+    /// if its author had seen them, and land on the wrong text.
+    external_edit_clock: clock::Lamport,
     next_external_tx_id: u64,
     external_undo_stack: Vec<ExternalTransaction>,
     external_redo_stack: Vec<ExternalTransaction>,
@@ -169,6 +176,8 @@ impl Document {
 
         let mut external_clock = clock::Lamport::new(ReplicaId::AGENT);
         external_clock.observe(buffer.lamport_clock);
+        let mut external_edit_clock = clock::Lamport::new(ReplicaId::EXTERNAL_EDITS);
+        external_edit_clock.observe(buffer.lamport_clock);
 
         Self {
             buffer,
@@ -183,6 +192,7 @@ impl Document {
             human_redo_pending: false,
             disk_buffer,
             external_clock,
+            external_edit_clock,
             next_external_tx_id: 1,
             external_undo_stack: Vec::new(),
             external_redo_stack: Vec::new(),
@@ -1881,8 +1891,9 @@ impl Document {
         res
     }
 
-    /// Applies concurrent edits authored by [`Actor::External`] (`ReplicaId::AGENT`) anchored
-    /// against an earlier `base_snapshot` (e.g. the last disk snapshot seen by an external agent).
+    /// Applies concurrent edits authored by [`Actor::External`] (`ReplicaId::EXTERNAL_EDITS`)
+    /// anchored against an earlier `base_snapshot` (e.g. the last disk snapshot seen by an
+    /// external agent).
     ///
     /// Edits may be given in any order. Returns the assigned external transaction ID, or
     /// `None` if every edit was empty.
@@ -1942,8 +1953,8 @@ impl Document {
         let old_rope = self
             .needs_syntax_sync()
             .then(|| self.buffer.as_rope().clone());
-        self.external_clock.observe(self.buffer.lamport_clock);
-        let timestamp = self.external_clock.tick();
+        self.external_edit_clock.observe(self.buffer.lamport_clock);
+        let timestamp = self.external_edit_clock.tick();
         let edit_op = base_snapshot.create_edit_operation(edits, timestamp);
         self.buffer.apply_ops([Operation::Edit(edit_op)]);
 
@@ -1960,7 +1971,8 @@ impl Document {
     }
 
     /// Computes minimal CRDT operations from an external file rewrite (`new_text`) relative to
-    /// `base_snapshot` and merges them concurrently into the live buffer under `ReplicaId::AGENT`.
+    /// `base_snapshot` and merges them concurrently into the live buffer under
+    /// `ReplicaId::EXTERNAL_EDITS`.
     pub fn apply_external_text_diff(
         &mut self,
         base_snapshot: &BufferSnapshot,
