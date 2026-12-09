@@ -16,6 +16,7 @@
 //! sequence is lost with it.
 
 const std = @import("std");
+const unicode_chars = @import("../unicode/chars.zig");
 const Allocator = std.mem.Allocator;
 const CaptureEvent = @import("../protocol/root.zig").events.CaptureEvent;
 
@@ -489,7 +490,7 @@ pub const Recorder = struct {
             r.cmdline = null;
             try r.start(command, null); // In the last reported directory.
         } else if (std.mem.eql(u8, kind, "D")) {
-            const exit: ?i32 = if (fields.next()) |f| parseSigned(trimUnicode(f)) else null;
+            const exit: ?i32 = if (fields.next()) |f| parseSigned(unicode_chars.trimWhitespace(f)) else null;
             if (r.current != null) try r.end(exit);
             r.phase = .idle;
         }
@@ -508,7 +509,7 @@ pub const Recorder = struct {
         errdefer out.deinit(r.gpa);
         var lines = std.mem.splitScalar(u8, typed, '\n');
         while (lines.next()) |raw| {
-            const line = trimUnicode(raw); // Also takes the `\r` of a `\r\n`, as `str::lines` would.
+            const line = unicode_chars.trimWhitespace(raw); // Also takes the `\r` of a `\r\n`, as `str::lines` would.
             if (line.len == 0) continue;
             if (out.items.len > 0) try out.append(r.gpa, ' ');
             try out.appendSlice(r.gpa, line);
@@ -548,31 +549,6 @@ fn hexByte(h: []const u8) ?u8 {
     const hi = std.fmt.charToDigit(h[0], 16) catch return null;
     const lo = std.fmt.charToDigit(h[1], 16) catch return null;
     return hi * 16 + lo;
-}
-
-/// Rust's `str::trim`: strips Unicode White_Space from both ends of valid UTF-8.
-fn trimUnicode(s: []const u8) []const u8 {
-    var start: usize = 0;
-    var end = s.len;
-    var it = std.unicode.Utf8View.initUnchecked(s).iterator();
-    while (it.nextCodepointSlice()) |cs| {
-        if (!isWhiteSpace(std.unicode.utf8Decode(cs) catch replacement)) break;
-        start += cs.len;
-    }
-    while (end > start) {
-        var i = end - 1;
-        while (i > start and s[i] & 0xC0 == 0x80) i -= 1;
-        if (!isWhiteSpace(std.unicode.utf8Decode(s[i..end]) catch replacement)) break;
-        end = i;
-    }
-    return s[start..end];
-}
-
-fn isWhiteSpace(cp: u21) bool {
-    return switch (cp) {
-        0x09...0x0D, 0x20, 0x85, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000 => true,
-        else => false,
-    };
 }
 
 /// The path of an OSC 7 `file://host/path` URL.
@@ -635,7 +611,7 @@ test "percent decoding leaves short or bad escapes alone" {
 }
 
 test "trim and parse like Rust" {
-    try testing.expectEqualStrings("a b", trimUnicode("\u{3000} a b\u{A0}\t"));
+    try testing.expectEqualStrings("a b", unicode_chars.trimWhitespace("\u{3000} a b\u{A0}\t"));
     try testing.expectEqual(-7, parseSigned("-7"));
     try testing.expectEqual(3, parseSigned("+3"));
     try testing.expectEqual(null, parseSigned("-+3"));

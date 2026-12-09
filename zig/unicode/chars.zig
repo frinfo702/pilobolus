@@ -96,7 +96,36 @@ pub fn toUppercase(cp: u21) Mapped {
     return lookup(&tables.upper, cp);
 }
 
+/// Rust's `str::trim`: `s` without leading and trailing White_Space. `s` is UTF-8; a byte
+/// that does not decode ends the white space.
+pub fn trimWhitespace(s: []const u8) []const u8 {
+    var start: usize = 0;
+    while (start < s.len) {
+        const len = std.unicode.utf8ByteSequenceLength(s[start]) catch break;
+        if (start + len > s.len) break;
+        const c = std.unicode.utf8Decode(s[start..][0..len]) catch break;
+        if (!isWhitespace(c)) break;
+        start += len;
+    }
+    var end = s.len;
+    while (end > start) {
+        var i = end - 1;
+        while (i > start and s[i] & 0xC0 == 0x80) i -= 1;
+        const c = std.unicode.utf8Decode(s[i..end]) catch break;
+        if (!isWhitespace(c)) break;
+        end = i;
+    }
+    return s[start..end];
+}
+
 const testing = std.testing;
+
+test trimWhitespace {
+    try testing.expectEqualStrings("a b", trimWhitespace("\u{3000} a b\u{A0}\t\u{85}"));
+    try testing.expectEqualStrings("", trimWhitespace(" \u{2028}\n"));
+    try testing.expectEqualStrings("x\u{200B}", trimWhitespace("x\u{200B}"));
+    try testing.expectEqualStrings("\xff", trimWhitespace(" \xff "));
+}
 
 test "examples" {
     try testing.expect(isAlphanumeric('a') and isAlphanumeric('7') and isAlphanumeric('é'));

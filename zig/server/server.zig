@@ -918,12 +918,12 @@ pub const Server = struct {
     }
 
     fn executeCommandPrompt(s: *Server, o: *Outcome, view_id: ViewId, raw: []const u8) void {
-        const trimmed = trimWhitespace(raw);
+        const trimmed = chars.trimWhitespace(raw);
         if (trimmed.len == 0) return s.replyViewDiff(o, view_id);
         const split = splitAtWhitespace(trimmed);
         const cmd = split[0];
         const arg: ?[]const u8 = if (split[1]) |rest| blk: {
-            const a = trimWhitespace(rest);
+            const a = chars.trimWhitespace(rest);
             break :blk if (a.len > 0) a else null;
         } else null;
         var why: []const u8 = "";
@@ -1218,23 +1218,6 @@ fn minId(ids: []const DocumentId) DocumentId {
 fn eqlAny(s: []const u8, options: []const []const u8) bool {
     for (options) |o| if (std.mem.eql(u8, s, o)) return true;
     return false;
-}
-
-/// Rust's `str::trim`: without leading and trailing Unicode white space.
-fn trimWhitespace(s: []const u8) []const u8 {
-    var start: usize = 0;
-    var it = std.unicode.Utf8View.initUnchecked(s).iterator();
-    while (it.nextCodepointSlice()) |c| {
-        if (!chars.isWhitespace(std.unicode.utf8Decode(c) catch unreachable)) break;
-        start = it.i;
-    }
-    var end = s.len;
-    while (end > start) {
-        const at = prevCharStart(s, end);
-        if (!chars.isWhitespace(std.unicode.utf8Decode(s[at..end]) catch unreachable)) break;
-        end = at;
-    }
-    return s[start..end];
 }
 
 /// `splitn(2, char::is_whitespace)`: the text before the first white space, and what follows

@@ -49,7 +49,7 @@ pub const LanguageId = enum {
     /// The language a name (`"rust"`, `"lua"`, `"toml"`, `"json"`, `"python"`, or `"rs"`,
     /// `"py"`) stands for, ignoring case and surrounding whitespace.
     pub fn fromName(name_: []const u8) ?LanguageId {
-        return matchName(trimWhitespace(name_), &.{
+        return matchName(chars.trimWhitespace(name_), &.{
             .{ "rust", .rust }, .{ "rs", .rust },       .{ "lua", .lua },   .{ "toml", .toml },
             .{ "json", .json }, .{ "python", .python }, .{ "py", .python },
         });
@@ -133,25 +133,6 @@ pub const LanguageId = enum {
 };
 
 var grammar_slots: [LanguageId.all.len]std.atomic.Value(?*const Grammar) = @splat(.init(null));
-
-/// Like Rust's `str::trim`: strips Unicode whitespace from both ends.
-fn trimWhitespace(s: []const u8) []const u8 {
-    var start: usize = 0;
-    var it: std.unicode.Utf8Iterator = .{ .bytes = s, .i = 0 };
-    while (it.nextCodepoint()) |c| {
-        if (!chars.isWhitespace(c)) break;
-        start = it.i;
-    }
-    var end = s.len;
-    while (end > start) {
-        var i = end - 1;
-        while (i > start and s[i] & 0xC0 == 0x80) i -= 1;
-        const c = std.unicode.utf8Decode(s[i..end]) catch break;
-        if (!chars.isWhitespace(c)) break;
-        end = i;
-    }
-    return s[start..end];
-}
 
 /// Switches for parsing, highlighting and syntax selection. With `enabled` off, nothing is
 /// parsed and no tree is kept.
