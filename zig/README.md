@@ -72,7 +72,10 @@ file replaced by a rename is a new file). The watcher tests run on the host's ba
 CI's Linux job covers inotify.
 
 `zig/index/` is the workspace index, ported bottom up: so far what is extracted from each
-file (`lang.zig`, `extract.zig`, and trigram extraction in `trigram.zig`).
+file (`lang.zig`, `extract.zig`, and trigram extraction in `trigram.zig`) and finding the
+files (`scan.zig`). The Rust walk is the `ignore` crate's, so `ignore.zig` ports its
+gitignore rules and `globset`'s globs from their sources, down to matching a glob as the byte
+regex `globset` would build. The walk is sequential for now.
 
 `zig/unicode/` splits text into grapheme clusters like the `unicode-segmentation` crate,
 from tables generated for the same Unicode version (17.0.0). Bump both together. Its
@@ -149,6 +152,12 @@ The Zig code is not compared with Rust through FFI. Generic, shared-ownership ty
     snippets, random pieces of Rust, size tiers and binary content): tags with their kinds
     and spans, imports with their keys and relative stems, and the trigrams (by count and
     hash), plus import keys for each language.
+  - `testdata/index/gitignore.jsonl`: random gitignore and `index.exclude` lines (every glob
+    form, escapes, broken syntax) matched by the `ignore` crate against random paths.
+  - `testdata/index/walk.jsonl`: random workspaces (nested `.gitignore` and `.ignore` files,
+    a repository's `info/exclude`, hidden entries, symlinks) with the files the walk found
+    and what the single-path rules say of each entry. The trees avoid names the generating
+    machine's global gitignore matches; the Zig side reads none.
 - **Process**: the client and server talk over a Unix socket with length-prefixed JSON
   frames (`crates/editor_protocol/src/codec.rs`). A Zig client can drive the Rust server,
   and later the Zig server must satisfy the same client. End-to-end scenarios are the

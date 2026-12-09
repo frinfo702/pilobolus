@@ -228,3 +228,286 @@ fn import_key_fixtures() {
     }
     check_or_write("index/import_keys.jsonl", cases);
 }
+
+/// Pieces of gitignore lines, put together at random: globs of every kind, escapes,
+/// negations, anchors, directory markers, comments and broken syntax.
+const GLOB_PIECES: &[&str] = &[
+    "a",
+    "b",
+    "ab",
+    ".rs",
+    ".log",
+    "dir",
+    "x",
+    "日本",
+    "*",
+    "?",
+    "**",
+    "/",
+    "[ab]",
+    "[!a]",
+    "[^b]",
+    "[a-c]",
+    "[]a]",
+    "[-x]",
+    "[x-]",
+    "[[:digit:]]",
+    "[[:bogus:]]",
+    "[/]",
+    "[",
+    "{a,b}",
+    "{,x}",
+    "{a,{b,c}}",
+    "}",
+    ",",
+    "\\*",
+    "\\",
+    "\\ ",
+    " ",
+    ".",
+    "..",
+    "#",
+];
+
+const PATH_PIECES: &[&str] = &[
+    "a", "b", "ab", "ab.rs", "x.log", "dir", ".hidden", "日本", "a b", "[x]", "{a,b}", "*", "x",
+    "1", "-", "a\\b", "#c",
+];
+
+fn random_line(rng: &mut Rng) -> String {
+    let mut line = String::new();
+    match rng.below(8) {
+        0 => line.push('!'),
+        1 => line.push('/'),
+        2 => line.push_str("\\!"),
+        3 => line.push_str("**/"),
+        _ => {}
+    }
+    for _ in 0..1 + rng.below(4) {
+        line.push_str(GLOB_PIECES[rng.below(GLOB_PIECES.len())]);
+    }
+    match rng.below(6) {
+        0 => line.push('/'),
+        1 => line.push_str("/**"),
+        2 => line.push_str("  "),
+        _ => {}
+    }
+    line
+}
+
+fn random_rel(rng: &mut Rng) -> String {
+    let n = 1 + rng.below(4);
+    (0..n)
+        .map(|_| PATH_PIECES[rng.below(PATH_PIECES.len())])
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn match_name<T>(m: ignore::Match<T>) -> &'static str {
+    match m {
+        ignore::Match::None => "none",
+        ignore::Match::Ignore(_) => "ignore",
+        ignore::Match::Whitelist(_) => "whitelist",
+    }
+}
+
+/// Gitignore files and `index.exclude` overrides, each line built at random, matched
+/// against random paths under the root (and the root itself).
+#[test]
+fn gitignore_fixtures() {
+    use ignore::gitignore::GitignoreBuilder;
+    use ignore::overrides::OverrideBuilder;
+    let mut rng = Rng(0x67_6974_6967);
+    let root = Path::new("/r");
+    let mut cases = Vec::new();
+    for _ in 0..300 {
+        let lines: Vec<String> = (0..1 + rng.below(5))
+            .map(|_| random_line(&mut rng))
+            .collect();
+        let mut queries: Vec<(String, bool)> = (0..12)
+            .map(|_| (random_rel(&mut rng), rng.below(2) == 0))
+            .collect();
+        queries.push((String::new(), true));
+
+        let mut gb = GitignoreBuilder::new(root);
+        for l in &lines {
+            let _ = gb.add_line(None, l);
+        }
+        let gi = gb.build().unwrap();
+        let mut ob = OverrideBuilder::new(root);
+        let overrides_ok = lines.iter().all(|l| ob.add(l).is_ok());
+        let ov = overrides_ok.then(|| ob.build().unwrap());
+
+        let results: Vec<Value> = queries
+            .iter()
+            .map(|(rel, is_dir)| {
+                let path = if rel.is_empty() {
+                    root.to_path_buf()
+                } else {
+                    root.join(rel)
+                };
+                json!({
+                    "rel": rel,
+                    "is_dir": is_dir,
+                    "matched": match_name(gi.matched(&path, *is_dir)),
+                    "any_parents": match_name(gi.matched_path_or_any_parents(&path, *is_dir)),
+                    "override": ov.as_ref().map(|o| match_name(o.matched(&path, *is_dir))),
+                })
+            })
+            .collect();
+        cases.push(json!({ "lines": lines, "queries": results }));
+    }
+    check_or_write("index/gitignore.jsonl", cases);
+}
+
+const TREE_FILES: &[&str] = &[
+    "a.rs",
+    "b.txt",
+    "c.log",
+    "d.md",
+    ".hidden.rs",
+    "keep.log",
+    "x",
+    "日本.rs",
+];
+const TREE_DIRS: &[&str] = &["src", "target", "sub", "vendor", ".hidden", "docs", "deep"];
+const TREE_RULES: &[&str] = &[
+    "*.log",
+    "!keep.log",
+    "target/",
+    "/docs",
+    "sub/*.txt",
+    "vendor",
+    "!.hidden",
+    "**/deep/**",
+    "*.md",
+    "!*.md",
+    "src/",
+    "!src/a.rs",
+    "a.*",
+    "日本*",
+    "/x",
+    "d*/",
+    "# c",
+    "!/target",
+];
+
+/// Random workspaces: nested directories, `.gitignore` and `.ignore` files, a repository's
+/// `info/exclude`, hidden entries and symlinks. Records the files `walk` finds and what
+/// `IgnoreRules` says of every path, for given `index.exclude` patterns.
+#[test]
+fn walk_fixtures() {
+    use editor_index::scan::{IgnoreRules, walk};
+    let mut rng = Rng(0x7761_6c6b);
+    let mut cases = Vec::new();
+    for _ in 0..40 {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        // Entries as (kind, rel, content): kinds are dir, file, link (to a file or dir).
+        let mut entries: Vec<(String, String, String)> = Vec::new();
+        let mut dirs = vec![String::new()];
+        for _ in 0..2 + rng.below(4) {
+            let parent = dirs[rng.below(dirs.len())].clone();
+            let name = TREE_DIRS[rng.below(TREE_DIRS.len())];
+            let rel = if parent.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{parent}/{name}")
+            };
+            if !dirs.contains(&rel) {
+                entries.push(("dir".into(), rel.clone(), String::new()));
+                dirs.push(rel);
+            }
+        }
+        for _ in 0..4 + rng.below(10) {
+            let parent = &dirs[rng.below(dirs.len())];
+            let name = TREE_FILES[rng.below(TREE_FILES.len())];
+            let rel = if parent.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{parent}/{name}")
+            };
+            entries.push(("file".into(), rel, "x".into()));
+        }
+        for _ in 0..rng.below(4) {
+            let parent = &dirs[rng.below(dirs.len())];
+            let name = [".gitignore", ".ignore"][rng.below(2)];
+            let rel = if parent.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{parent}/{name}")
+            };
+            let content: Vec<&str> = (0..1 + rng.below(4))
+                .map(|_| TREE_RULES[rng.below(TREE_RULES.len())])
+                .collect();
+            entries.push(("file".into(), rel, content.join("\n") + "\n"));
+        }
+        if rng.below(3) == 0 {
+            let parent = &dirs[rng.below(dirs.len())];
+            let git = if parent.is_empty() {
+                ".git".to_owned()
+            } else {
+                format!("{parent}/.git")
+            };
+            entries.push(("dir".into(), git.clone(), String::new()));
+            entries.push(("dir".into(), format!("{git}/info"), String::new()));
+            let rule = TREE_RULES[rng.below(TREE_RULES.len())];
+            entries.push((
+                "file".into(),
+                format!("{git}/info/exclude"),
+                format!("{rule}\n"),
+            ));
+        }
+        if rng.below(3) == 0 {
+            let target = entries[rng.below(entries.len())].1.clone();
+            let parent = &dirs[rng.below(dirs.len())];
+            let rel = if parent.is_empty() {
+                "link".to_owned()
+            } else {
+                format!("{parent}/link")
+            };
+            entries.push(("link".into(), rel, target));
+        }
+        for (kind, rel, content) in &entries {
+            let path = root.join(rel);
+            match kind.as_str() {
+                "dir" => fs::create_dir_all(&path).unwrap(),
+                "file" => {
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(&path, content).unwrap();
+                }
+                _ => {
+                    let _ = std::os::unix::fs::symlink(root.join(content), &path);
+                }
+            }
+        }
+        let exclude: Vec<String> = match rng.below(3) {
+            0 => vec![],
+            1 => vec!["vendor/".into()],
+            _ => vec!["*.txt".into(), "deep".into()],
+        };
+        let found: Vec<String> = walk(&root, &exclude, 2)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.rel)
+            .collect();
+        let mut rules = IgnoreRules::new(&root, &exclude).unwrap();
+        let mut probes: Vec<(String, bool)> = entries
+            .iter()
+            .map(|(kind, rel, _)| (rel.clone(), kind == "dir"))
+            .collect();
+        probes.sort();
+        probes.dedup();
+        let ignored: Vec<Value> = probes
+            .iter()
+            .map(|(rel, is_dir)| json!([rel, is_dir, rules.is_ignored(&root.join(rel), *is_dir)]))
+            .collect();
+        cases.push(json!({
+            "entries": entries.iter().map(|(k, r, c)| json!([k, r, c])).collect::<Vec<_>>(),
+            "exclude": exclude,
+            "found": found,
+            "ignored": ignored,
+        }));
+    }
+    check_or_write("index/walk.jsonl", cases);
+}
