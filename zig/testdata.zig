@@ -42,6 +42,7 @@ pub const index_extract = @embedFile("testdata/index/extract.jsonl");
 pub const index_import_keys = @embedFile("testdata/index/import_keys.jsonl");
 pub const index_gitignore = @embedFile("testdata/index/gitignore.jsonl");
 pub const index_walk = @embedFile("testdata/index/walk.jsonl");
+pub const index_store = @embedFile("testdata/index/store.jsonl");
 pub const grapheme_break_test = @embedFile("testdata/unicode/GraphemeBreakTest.txt");
 pub const unicode_chars = @embedFile("testdata/unicode/chars.jsonl");
 

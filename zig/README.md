@@ -51,7 +51,9 @@ it), or build texts too large for the small chunks.
 C dependencies are compiled from source by `build.zig`, never taken prebuilt. tree-sitter and
 its grammars come from the very crates.io tarballs Cargo.lock pins (`build.zig.zon` fetches
 them by URL and hash), so both ports parse with the same C code and highlight with the same
-queries; bump them together. The C API is bound by hand in `zig/core/syntax/ts.zig`. The
+queries; bump them together. SQLite is the amalgamation in the `libsqlite3-sys` tarball,
+built with the flags rusqlite's `bundled` feature passes. The C API is bound by hand in
+`zig/core/syntax/ts.zig`. The
 Rust binding filters query matches by text predicates (`#eq?`, `#match?`, `#any-of?`)
 itself, with the `regex` crate; `zig/core/syntax/query.zig` and `regex.zig` do the same, the
 regex engine covering only the syntax the queries use.
@@ -75,7 +77,9 @@ CI's Linux job covers inotify.
 file (`lang.zig`, `extract.zig`, and trigram extraction in `trigram.zig`) and finding the
 files (`scan.zig`). The Rust walk is the `ignore` crate's, so `ignore.zig` ports its
 gitignore rules and `globset`'s globs from their sources, down to matching a glob as the byte
-regex `globset` would build. The walk is sequential for now.
+regex `globset` would build. The walk is sequential for now. `store.zig` keeps symbols,
+references, imports and LSP edges in SQLite with Rust's schema and statements (bound by hand
+in `sqlite.zig`), and `paths.zig` places the database in the private cache directory.
 
 `zig/unicode/` splits text into grapheme clusters like the `unicode-segmentation` crate,
 from tables generated for the same Unicode version (17.0.0). Bump both together. Its
@@ -158,6 +162,10 @@ The Zig code is not compared with Rust through FFI. Generic, shared-ownership ty
     a repository's `info/exclude`, hidden entries, symlinks) with the files the walk found
     and what the single-path rules say of each entry. The trees avoid names the generating
     machine's global gitignore matches; the Zig side reads none.
+  - `testdata/index/store.jsonl`: random commits, edge writes and clears through the SQLite
+    store, each followed by its outcome and the answer to every read the index makes (on
+    paths, names, ids and positions biased toward what was written), plus the SCIP symbol
+    of each edge.
 - **Process**: the client and server talk over a Unix socket with length-prefixed JSON
   frames (`crates/editor_protocol/src/codec.rs`). A Zig client can drive the Rust server,
   and later the Zig server must satisfy the same client. End-to-end scenarios are the

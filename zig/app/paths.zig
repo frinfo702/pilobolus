@@ -71,7 +71,12 @@ fn ensurePrivateDir(gpa: Allocator, io: Io, dir: []const u8, uid: std.c.uid_t) !
         error.PathAlreadyExists => {},
         else => |e| return e,
     };
+    try checkPrivateDir(gpa, dir, uid);
+}
 
+/// Insists `dir` is a real directory (not a symlink) owned by `uid` that no one else can
+/// open, tightening its mode if needed.
+pub fn checkPrivateDir(gpa: Allocator, dir: []const u8, uid: std.c.uid_t) !void {
     const z = try gpa.dupeSentinel(u8, dir, 0);
     defer gpa.free(z);
     var st = try lstat(z);

@@ -511,3 +511,353 @@ fn walk_fixtures() {
     }
     check_or_write("index/walk.jsonl", cases);
 }
+
+fn span_json(s: &editor_index::Span) -> Value {
+    json!([s.line, s.col, s.end_line, s.end_col])
+}
+
+fn file_json(f: &editor_index::store::FileState) -> Value {
+    let tier = match f.tier {
+        Tier::Full => "full",
+        Tier::TrigramOnly => "trigram_only",
+    };
+    json!([
+        f.id,
+        f.path,
+        f.mtime_ns,
+        f.size,
+        f.hash.to_string(),
+        tier,
+        f.lang
+    ])
+}
+
+fn def_json(d: &editor_index::store::DefRow) -> Value {
+    json!([
+        d.file_id,
+        d.path,
+        d.name,
+        d.kind.as_str(),
+        span_json(&d.span)
+    ])
+}
+
+fn import_json(i: &editor_index::store::ImportRow) -> Value {
+    json!([i.file_id, i.path, i.module, i.key, i.target, i.line])
+}
+
+fn edge_kind_name(k: editor_index::EdgeKind) -> &'static str {
+    use editor_index::EdgeKind;
+    match k {
+        EdgeKind::Definition => "definition",
+        EdgeKind::Reference => "reference",
+        EdgeKind::TypeDefinition => "type_definition",
+        EdgeKind::Implementation => "implementation",
+    }
+}
+
+fn site_json(s: &editor_index::Site) -> Value {
+    json!([s.path, span_json(&s.span), s.hash.to_string()])
+}
+
+fn edge_json(e: &editor_index::Edge) -> Value {
+    json!([
+        edge_kind_name(e.kind),
+        e.name,
+        site_json(&e.def),
+        site_json(&e.site)
+    ])
+}
+
+/// Random batches, edge writes and clears through the SQLite store, each followed by the
+/// outcome and by the answer to every read the index makes.
+#[test]
+fn store_fixtures() {
+    use editor_index::store::{
+        FileWrite, RefEntry, SymbolReader, SymbolStore, WriteBatch, open_reader, open_writer,
+    };
+    use editor_index::{Edge, EdgeKind, Site, Span, SymbolKind};
+    const PATHS: &[&str] = &[
+        "src/a.rs",
+        "src/b.rs",
+        "lib/c.py",
+        "d.lua",
+        "src/a b.rs",
+        "日本.rs",
+        "my-dir/e.rs",
+    ];
+    const NAMES: &[&str] = &[
+        "parse",
+        "Parse",
+        "parse_all",
+        "run",
+        "x",
+        "a%b",
+        "a_b",
+        "a\\b",
+        "名前",
+        "ab",
+        "f`g",
+        "a.b",
+        "a-b$",
+    ];
+    const MODULES: &[&str] = &["a", "b", "c", "geo"];
+    const KEYS: &[&str] = &[
+        "geo",
+        "geo.shape",
+        "geo.shape.Circle",
+        "geox",
+        "geo/x",
+        "a.b",
+    ];
+    const KINDS: [EdgeKind; 4] = [
+        EdgeKind::Definition,
+        EdgeKind::Reference,
+        EdgeKind::TypeDefinition,
+        EdgeKind::Implementation,
+    ];
+    let mut rng = Rng(0x73_746f_7265);
+    let mut cases = Vec::new();
+    for _ in 0..12 {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.db");
+        let mut store = open_writer(&db).unwrap().unwrap();
+        let reader = open_reader(&db, false).unwrap();
+        let mut next_name = 0u32;
+        let mut named: Vec<(u32, &str)> = Vec::new();
+        let mut written: Vec<Edge> = Vec::new();
+        let mut file_ids: Vec<u32> = Vec::new();
+        let mut steps = Vec::new();
+        let span = |rng: &mut Rng| {
+            let line = rng.below(5) as u32;
+            let col = rng.below(9) as u32;
+            Span {
+                line,
+                col,
+                end_line: line + rng.below(2) as u32,
+                end_col: col + rng.below(6) as u32,
+            }
+        };
+        let site = |rng: &mut Rng| Site {
+            path: PATHS[rng.below(PATHS.len())].to_owned(),
+            span: span(rng),
+            hash: rng.next(),
+        };
+        for _ in 0..25 {
+            let op = match rng.below(10) {
+                0 => {
+                    store.clear().unwrap();
+                    named.clear();
+                    json!({ "clear": true })
+                }
+                1 | 2 => {
+                    let edges: Vec<Edge> = (0..rng.below(4))
+                        .map(|_| Edge {
+                            kind: KINDS[rng.below(4)],
+                            name: NAMES[rng.below(NAMES.len())].to_owned(),
+                            def: site(&mut rng),
+                            site: site(&mut rng),
+                        })
+                        .collect();
+                    // Mostly queries some recorded edge answered: its definition for the
+                    // reference-like kinds, its site for the others (and now and then the
+                    // wrong one of the two, which must delete nothing of that edge).
+                    let replace: Vec<(EdgeKind, Site)> = (0..rng.below(3))
+                        .map(|_| {
+                            if written.is_empty() || rng.below(4) == 0 {
+                                return (KINDS[rng.below(4)], site(&mut rng));
+                            }
+                            let e = &written[rng.below(written.len())];
+                            let by_def =
+                                matches!(e.kind, EdgeKind::Reference | EdgeKind::Implementation);
+                            let s = if by_def != (rng.below(5) == 0) {
+                                &e.def
+                            } else {
+                                &e.site
+                            };
+                            (e.kind, s.clone())
+                        })
+                        .collect();
+                    store.write_edges(&edges, &replace).unwrap();
+                    written.extend(edges.iter().cloned());
+                    json!({ "edges": {
+                        "edges": edges.iter().map(edge_json).collect::<Vec<_>>(),
+                        "symbols": edges.iter().map(|e| Edge::scip_symbol(&e.def.path, &e.name)).collect::<Vec<_>>(),
+                        "replace": replace.iter().map(|(k, s)| json!([edge_kind_name(*k), site_json(s)])).collect::<Vec<_>>(),
+                    }})
+                }
+                _ => {
+                    let mut batch = WriteBatch::default();
+                    for _ in 0..rng.below(3) {
+                        let name = NAMES[rng.below(NAMES.len())];
+                        if !named.iter().any(|(_, n)| *n == name) {
+                            next_name += 1;
+                            named.push((next_name, name));
+                            batch.names.push((next_name, name.to_owned()));
+                        }
+                    }
+                    for _ in 0..rng.below(3) {
+                        let name_id = |rng: &mut Rng| {
+                            if named.is_empty() {
+                                999
+                            } else {
+                                named[rng.below(named.len())].0
+                            }
+                        };
+                        let mut refs: Vec<RefEntry> = (0..rng.below(4))
+                            .map(|_| RefEntry {
+                                name_id: name_id(&mut rng),
+                                kind: SymbolKind::ALL[rng.below(SymbolKind::ALL.len())],
+                                line: rng.below(300) as u32,
+                                col: rng.below(200) as u32,
+                            })
+                            .collect();
+                        refs.sort_by_key(|r| (r.line, r.col));
+                        batch.upserts.push(FileWrite {
+                            path: PATHS[rng.below(PATHS.len())].to_owned(),
+                            mtime_ns: rng.next() as i64 >> 8,
+                            size: rng.below(5000) as u64,
+                            hash: rng.next(),
+                            tier: [Some(Tier::Full), Some(Tier::TrigramOnly), None][rng.below(3)],
+                            lang: (rng.below(2) == 0).then(|| "rust".to_owned()),
+                            module: (rng.below(2) == 0)
+                                .then(|| MODULES[rng.below(MODULES.len())].to_owned()),
+                            defs: (0..rng.below(4))
+                                .map(|_| {
+                                    (
+                                        name_id(&mut rng),
+                                        SymbolKind::ALL[rng.below(11)],
+                                        span(&mut rng),
+                                    )
+                                })
+                                .collect(),
+                            refs,
+                            imports: (0..rng.below(3))
+                                .map(|_| {
+                                    let key = KEYS[rng.below(KEYS.len())];
+                                    let target = (rng.below(2) == 0).then(|| "src/geo".to_owned());
+                                    (
+                                        format!("m:{key}"),
+                                        key.to_owned(),
+                                        target,
+                                        rng.below(50) as u32,
+                                    )
+                                })
+                                .collect(),
+                        });
+                    }
+                    for _ in 0..rng.below(2) {
+                        batch.touches.push((
+                            PATHS[rng.below(PATHS.len())].to_owned(),
+                            rng.below(1000) as i64,
+                        ));
+                    }
+                    for _ in 0..rng.below(2) {
+                        batch.removes.push(PATHS[rng.below(PATHS.len())].to_owned());
+                    }
+                    let out = store.commit(&batch).unwrap();
+                    file_ids.extend(out.inserted.iter().map(|(_, id)| *id));
+                    json!({
+                        "commit": {
+                            "names": batch.names.iter().map(|(i, n)| json!([i, n])).collect::<Vec<_>>(),
+                            "upserts": batch.upserts.iter().map(|w| json!({
+                                "path": w.path, "mtime_ns": w.mtime_ns, "size": w.size,
+                                "hash": w.hash.to_string(),
+                                "tier": w.tier.map(|t| match t { Tier::Full => "full", Tier::TrigramOnly => "trigram_only" }),
+                                "lang": w.lang, "module": w.module,
+                                "defs": w.defs.iter().map(|(n, k, s)| json!([n, k.as_str(), span_json(s)])).collect::<Vec<_>>(),
+                                "refs": w.refs.iter().map(|r| json!([r.name_id, r.kind.as_str(), r.line, r.col])).collect::<Vec<_>>(),
+                                "imports": w.imports.iter().map(|(m, k, t, l)| json!([m, k, t, l])).collect::<Vec<_>>(),
+                            })).collect::<Vec<_>>(),
+                            "touches": batch.touches.iter().map(|(p, m)| json!([p, m])).collect::<Vec<_>>(),
+                            "removes": batch.removes,
+                        },
+                        "outcome": {
+                            "generation": out.generation,
+                            "inserted": out.inserted.iter().map(|(p, i)| json!([p, i])).collect::<Vec<_>>(),
+                            "removed": out.removed,
+                        },
+                    })
+                }
+            };
+            // Every read, on paths, names and positions the step may have touched.
+            let mut states = store.file_states().unwrap();
+            states.sort_by(|a, b| a.path.cmp(&b.path));
+            let mut names = Vec::new();
+            store
+                .for_each_name(&mut |i, n| names.push(json!([i, n])))
+                .unwrap();
+            let ids: Vec<u32> = (0..4).map(|_| rng.below(12) as u32).collect();
+            let kinds: Vec<SymbolKind> = (0..rng.below(3))
+                .map(|_| SymbolKind::ALL[rng.below(11)])
+                .collect();
+            let limit = 1 + rng.below(6);
+            let path = PATHS[rng.below(PATHS.len())];
+            let file_id = if file_ids.is_empty() || rng.below(4) == 0 {
+                rng.below(30) as u32
+            } else {
+                file_ids[rng.below(file_ids.len())]
+            };
+            let module = MODULES[rng.below(MODULES.len())];
+            let keys: Vec<String> = (0..rng.below(3))
+                .map(|_| KEYS[rng.below(KEYS.len())].to_owned())
+                .collect();
+            let target = ["src/geo", "src/a"][rng.below(2)];
+            let (probe, kind) = if written.is_empty() || rng.below(4) == 0 {
+                (site(&mut rng), KINDS[rng.below(4)])
+            } else {
+                let e = &written[rng.below(written.len())];
+                let mut s = if rng.below(2) == 0 {
+                    e.def.clone()
+                } else {
+                    e.site.clone()
+                };
+                // Inside the span too, for edges_at_site.
+                s.span.col += rng.below(3) as u32;
+                (
+                    s,
+                    if rng.below(4) == 0 {
+                        KINDS[rng.below(4)]
+                    } else {
+                        e.kind
+                    },
+                )
+            };
+            let name = NAMES[rng.below(NAMES.len())];
+            let like = ["pa", "PA", "a%", "a_", "a\\", "", "名"][rng.below(7)];
+            let prefix = rng.below(2) == 0;
+            let mut all = Vec::new();
+            reader
+                .all_names(&mut |i, n| all.push(json!([i, n])))
+                .unwrap();
+            let stats = reader.stats().unwrap();
+            let reads = json!({
+                "generation": reader.generation().unwrap(),
+                "file_states": states.iter().map(file_json).collect::<Vec<_>>(),
+                "for_each_name": names,
+                "defs_for_names": [ids, kinds.iter().map(|k| k.as_str()).collect::<Vec<_>>(), limit,
+                    reader.defs_for_names(&ids, &kinds, limit).unwrap().iter().map(def_json).collect::<Vec<_>>()],
+                "defs_in_file": [path, reader.defs_in_file(path).unwrap().iter().map(def_json).collect::<Vec<_>>()],
+                "refs_of_file": [file_id, reader.refs_of_file(file_id).unwrap().iter()
+                    .map(|r| json!([r.name_id, r.kind.as_str(), r.line, r.col])).collect::<Vec<_>>()],
+                "file": [path, reader.file(path).unwrap().as_ref().map(file_json)],
+                "file_by_id": [file_id, reader.file_by_id(file_id).unwrap().as_ref().map(file_json)],
+                "files_with_module": [module, reader.files_with_module(module).unwrap()],
+                "imports_of": [path, reader.imports_of(path).unwrap().iter().map(import_json).collect::<Vec<_>>()],
+                "importers": [keys, target, reader.importers(&keys, target).unwrap().iter().map(import_json).collect::<Vec<_>>()],
+                "edges_for_def": [site_json(&probe), edge_kind_name(kind), reader
+                    .edges_for_def(&probe.path, probe.span.line, probe.span.col, kind).unwrap().iter().map(edge_json).collect::<Vec<_>>()],
+                "edges_at_site": [site_json(&probe), edge_kind_name(kind), reader
+                    .edges_at_site(&probe.path, probe.span.line, probe.span.col, kind).unwrap().iter().map(edge_json).collect::<Vec<_>>()],
+                "name_id": [name, reader.name_id(name).unwrap()],
+                "names_like": [like, prefix, limit, reader.names_like(like, prefix, limit).unwrap()
+                    .iter().map(|(i, n)| json!([i, n])).collect::<Vec<_>>()],
+                "all_names": all,
+                "stats": [stats.files, stats.defs, stats.edges],
+            });
+            steps.push(json!({ "op": op, "reads": reads }));
+        }
+        cases.push(json!({ "steps": steps }));
+    }
+    check_or_write("index/store.jsonl", cases);
+}

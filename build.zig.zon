@@ -31,6 +31,11 @@
             .url = "https://static.crates.io/crates/tree-sitter-toml-ng/tree-sitter-toml-ng-0.7.0.crate",
             .hash = "N-V-__8AAJTuAgAjblMPkbuVCRoBso3TyvpQCRr6AtC67Lh8",
         },
+        // SQLite: the amalgamation rusqlite's `bundled` feature compiles, from the same crate.
+        .libsqlite3_sys = .{
+            .url = "https://static.crates.io/crates/libsqlite3-sys/libsqlite3-sys-0.38.2.crate",
+            .hash = "N-V-__8AAIf1SQH0eH8btL6KKgSm6gqkpYAsYl4i9u9xrcjh",
+        },
     },
     .paths = .{
         "build.zig",

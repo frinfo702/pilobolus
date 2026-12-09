@@ -13,13 +13,15 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("zig/root.zig"),
         .target = target,
         .optimize = optimize,
-        // The terminal, sockets and the C dependencies (tree-sitter, later SQLite and Lua)
-        // go through libc.
+        // The terminal, sockets and the C dependencies (tree-sitter, SQLite, later Lua) go
+        // through libc.
         .link_libc = true,
     });
     mod.addOptions("build_options", buildOptions(b, true));
     const tree_sitter = treeSitter(b, target, optimize);
     tree_sitter.addTo(mod);
+    const sqlite = sqlite3(b, target, optimize);
+    mod.linkLibrary(sqlite);
 
     // `pb-zig`, the client, until it replaces `pb` at the cutover.
     const exe_mod = b.createModule(.{
@@ -53,6 +55,7 @@ pub fn build(b: *std.Build) void {
     });
     full_size.addOptions("build_options", buildOptions(b, false));
     tree_sitter.addTo(full_size);
+    full_size.linkLibrary(sqlite);
     // Filters match any of them, so a narrower one replaces "at full size" only when it
     // names full-size tests itself.
     const full_size_filter = test_filter orelse "at full size";
@@ -133,4 +136,42 @@ fn treeSitter(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     }
     const root = queries.add("queries.zig", source.items);
     return .{ .lib = lib, .queries = b.createModule(.{ .root_source_file = root }) };
+}
+
+/// SQLite, from the amalgamation `libsqlite3-sys` bundles (the version Cargo.lock pins), with
+/// the flags its `build.rs` passes for rusqlite's `bundled` feature, but without loadable
+/// extensions, which the index never loads.
+fn sqlite3(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    const lib = b.addLibrary(.{
+        .name = "sqlite3",
+        .linkage = .static,
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+    });
+    const dep = b.dependency("libsqlite3_sys", .{});
+    lib.root_module.addCSourceFile(.{
+        .file = dep.path("sqlite3/sqlite3.c"),
+        .flags = &.{
+            "-DSQLITE_CORE",
+            "-DSQLITE_DEFAULT_FOREIGN_KEYS=1",
+            "-DSQLITE_ENABLE_API_ARMOR",
+            "-DSQLITE_ENABLE_COLUMN_METADATA",
+            "-DSQLITE_ENABLE_DBSTAT_VTAB",
+            "-DSQLITE_ENABLE_FTS3",
+            "-DSQLITE_ENABLE_FTS3_PARENTHESIS",
+            "-DSQLITE_ENABLE_FTS5",
+            "-DSQLITE_ENABLE_JSON1",
+            "-DSQLITE_OMIT_LOAD_EXTENSION",
+            "-DSQLITE_ENABLE_MEMORY_MANAGEMENT",
+            "-DSQLITE_ENABLE_RTREE",
+            "-DSQLITE_ENABLE_STAT4",
+            "-DSQLITE_SOUNDEX",
+            "-DSQLITE_THREADSAFE=1",
+            "-DSQLITE_USE_URI",
+            "-DHAVE_USLEEP=1",
+            "-DHAVE_ISNAN",
+            "-DHAVE_LOCALTIME_R",
+            "-D_POSIX_THREAD_SAFE_FUNCTIONS",
+        },
+    });
+    return lib;
 }
