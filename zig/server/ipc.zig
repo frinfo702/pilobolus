@@ -1,0 +1,412 @@
+//! The Unix socket listener hosting a `Server`. Port of `crates/editor_server/src/ipc.rs`,
+//! without the index, language servers and plugins.
+//!
+//! One thread accepts connections. Each connection has a thread reading its frames and one
+//! writing its outbox, so a slow client stalls only itself. The server sits behind one lock;
+//! replies and broadcasts are encoded and queued while it is held, so each view gets its
+//! diffs in the order they were built (every diff is incremental on the one before). A
+//! syntax worker parses stale documents off the lock and pushes the refreshed highlights.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const protocol = @import("../protocol/root.zig");
+const codec = protocol.codec;
+const serde = protocol.serde;
+const ViewId = protocol.view.ViewId;
+const ServerMessage = protocol.view.ServerMessage;
+const ClientMessage = protocol.view.ClientMessage;
+const server_ = @import("server.zig");
+const Server = server_.Server;
+const Outcome = server_.Outcome;
+const SyntaxJob = server_.SyntaxJob;
+
+const log = std.log.scoped(.server);
+
+/// Frames waiting to be written to one connection.
+const Outbox = struct {
+    mutex: Io.Mutex = .init,
+    cond: Io.Condition = .init,
+    frames: std.ArrayList(Frame) = .empty,
+    closed: bool = false,
+
+    const Frame = struct {
+        bytes: []u8,
+        /// The writer stops after it (`ShutdownAck`).
+        last: bool = false,
+    };
+
+    /// Queues `bytes` (owned by the outbox from here); dropped once the outbox is closed.
+    fn push(ob: *Outbox, gpa: Allocator, io: Io, frame: Frame) void {
+        ob.mutex.lockUncancelable(io);
+        defer ob.mutex.unlock(io);
+        if (ob.closed) return gpa.free(frame.bytes);
+        ob.frames.append(gpa, frame) catch oom();
+        ob.cond.signal(io);
+    }
+
+    /// The next frame, waiting for one; null once closed and drained.
+    fn pop(ob: *Outbox, io: Io) ?Frame {
+        ob.mutex.lockUncancelable(io);
+        defer ob.mutex.unlock(io);
+        while (ob.frames.items.len == 0) {
+            if (ob.closed) return null;
+            ob.cond.waitUncancelable(io, &ob.mutex);
+        }
+        return ob.frames.orderedRemove(0);
+    }
+
+    fn close(ob: *Outbox, io: Io) void {
+        ob.mutex.lockUncancelable(io);
+        defer ob.mutex.unlock(io);
+        ob.closed = true;
+        ob.cond.broadcast(io);
+    }
+
+    fn deinit(ob: *Outbox, gpa: Allocator) void {
+        for (ob.frames.items) |f| gpa.free(f.bytes);
+        ob.frames.deinit(gpa);
+    }
+};
+
+const Connection = struct {
+    id: u64,
+    stream: Io.net.Stream,
+    outbox: Outbox = .{},
+    /// The views this connection attached and has not detached; only its reader thread
+    /// touches it.
+    views: std.ArrayList(ViewId) = .empty,
+};
+
+/// Reparses waiting for the syntax worker.
+const SyntaxQueue = struct {
+    mutex: Io.Mutex = .init,
+    cond: Io.Condition = .init,
+    jobs: std.ArrayList(SyntaxJob) = .empty,
+    closed: bool = false,
+};
+
+pub const BindError = error{ AlreadyListening, BindFailed };
+
+/// A headless workspace server accepting view clients over a Unix domain socket.
+pub const SocketServer = struct {
+    gpa: Allocator,
+    io: Io,
+    socket_path: []u8,
+    listener: Io.net.Server,
+    /// Guards `server`. Taken before `peers_mutex`, which is taken before any outbox's.
+    server_mutex: Io.Mutex = .init,
+    server: Server,
+    peers_mutex: Io.Mutex = .init,
+    /// Every open connection, by id.
+    connections: std.AutoArrayHashMapUnmanaged(u64, *Connection) = .empty,
+    /// The connection each view belongs to.
+    by_view: std.AutoHashMapUnmanaged(ViewId, *Connection) = .empty,
+    next_connection: u64 = 1,
+    syntax: SyntaxQueue = .{},
+    shutting_down: std.atomic.Value(bool) = .init(false),
+    /// The connection that sent `Shutdown` (0: none): its writer still owes the client the
+    /// `ShutdownAck`, so only its reads are cut.
+    shutdown_requester: std.atomic.Value(u64) = .init(0),
+
+    /// Binds a socket at `socket_path`, removing a stale socket nothing listens on, and takes
+    /// over `server`. `error.AlreadyListening` when another server is listening there (for
+    /// the caller to report); other failures are logged.
+    pub fn bind(gpa: Allocator, io: Io, socket_path: []const u8, server: Server) (BindError || Allocator.Error)!*SocketServer {
+        if (std.fs.path.dirname(socket_path)) |parent| {
+            if (parent.len > 0) Io.Dir.cwd().createDirPath(io, parent) catch |e| {
+                log.warn("failed to create socket directory {s}: {t}", .{ parent, e });
+                return error.BindFailed;
+            };
+        }
+        const addr = Io.net.UnixAddress.init(socket_path) catch return error.BindFailed;
+        if (Io.Dir.cwd().statFile(io, socket_path, .{})) |st| {
+            // Connecting to anything but a socket is a usage error to `connect`.
+            if (st.kind == .unix_domain_socket) {
+                if (addr.connect(io)) |stream| {
+                    stream.close(io);
+                    return error.AlreadyListening;
+                } else |_| {}
+            }
+            Io.Dir.cwd().deleteFile(io, socket_path) catch {};
+        } else |_| {}
+        const listener = addr.listen(io, .{}) catch |e| {
+            log.warn("failed to bind Unix socket {s}: {t}", .{ socket_path, e });
+            return error.BindFailed;
+        };
+        const s = try gpa.create(SocketServer);
+        s.* = .{
+            .gpa = gpa,
+            .io = io,
+            .socket_path = try gpa.dupe(u8, socket_path),
+            .listener = listener,
+            .server = server,
+        };
+        return s;
+    }
+
+    /// Closes the listener, removes the socket file and frees everything, the server
+    /// included. Call after `run` returned (or instead of it).
+    pub fn destroy(s: *SocketServer) void {
+        const gpa = s.gpa;
+        s.listener.deinit(s.io);
+        Io.Dir.cwd().deleteFile(s.io, s.socket_path) catch {};
+        gpa.free(s.socket_path);
+        for (s.syntax.jobs.items) |j| s.server.cancelSyntaxJob(j.document_id, j.job);
+        s.syntax.jobs.deinit(gpa);
+        s.server.deinit();
+        s.connections.deinit(gpa);
+        s.by_view.deinit(gpa);
+        gpa.destroy(s);
+    }
+
+    /// Accepts connections until a client sends `Shutdown` or `requestShutdown` is called,
+    /// then closes every connection and waits for their threads.
+    pub fn run(s: *SocketServer) !void {
+        log.info("listening on {s}", .{s.socket_path});
+        const syntax_worker = try std.Thread.spawn(.{}, runSyntaxWorker, .{s});
+        var threads: std.ArrayList(std.Thread) = .empty;
+        defer threads.deinit(s.gpa);
+        while (!s.shutting_down.load(.acquire)) {
+            const stream = s.listener.accept(s.io) catch |e| switch (e) {
+                error.ConnectionAborted => continue,
+                else => {
+                    log.err("accept failed: {t}", .{e});
+                    break;
+                },
+            };
+            if (s.shutting_down.load(.acquire)) {
+                stream.close(s.io);
+                break;
+            }
+            const conn = s.gpa.create(Connection) catch oom();
+            s.peers_mutex.lockUncancelable(s.io);
+            conn.* = .{ .id = s.next_connection, .stream = stream };
+            s.next_connection += 1;
+            s.connections.put(s.gpa, conn.id, conn) catch oom();
+            s.peers_mutex.unlock(s.io);
+            log.info("conn={d} connected", .{conn.id});
+            const thread = std.Thread.spawn(.{}, handleConnection, .{ s, conn }) catch |e| {
+                log.err("conn={d} cannot start its thread: {t}", .{ conn.id, e });
+                s.removeConnection(conn);
+                continue;
+            };
+            threads.append(s.gpa, thread) catch oom();
+        }
+
+        s.closeAllStreams();
+        for (threads.items) |t| t.join();
+        {
+            s.syntax.mutex.lockUncancelable(s.io);
+            defer s.syntax.mutex.unlock(s.io);
+            s.syntax.closed = true;
+            s.syntax.cond.broadcast(s.io);
+        }
+        syntax_worker.join();
+        log.info("shut down", .{});
+    }
+
+    /// Stops `run` from another thread (tests, signals).
+    pub fn requestShutdown(s: *SocketServer) void {
+        if (s.shutting_down.swap(true, .acq_rel)) return;
+        s.closeAllStreams();
+        s.wakeAccept();
+    }
+
+    /// Ends every connection, so its threads wind down (a writer blocked on a client that
+    /// stopped reading included); the shutdown requester keeps its writes.
+    fn closeAllStreams(s: *SocketServer) void {
+        const requester = s.shutdown_requester.load(.acquire);
+        s.peers_mutex.lockUncancelable(s.io);
+        defer s.peers_mutex.unlock(s.io);
+        for (s.connections.values()) |c| {
+            c.stream.shutdown(s.io, if (c.id == requester) .recv else .both) catch {};
+        }
+    }
+
+    /// Unblocks `accept` by connecting to ourselves.
+    fn wakeAccept(s: *SocketServer) void {
+        const addr = Io.net.UnixAddress.init(s.socket_path) catch return;
+        if (addr.connect(s.io)) |stream| stream.close(s.io) else |_| {}
+    }
+
+    fn removeConnection(s: *SocketServer, conn: *Connection) void {
+        s.peers_mutex.lockUncancelable(s.io);
+        _ = s.connections.orderedRemove(conn.id);
+        s.peers_mutex.unlock(s.io);
+        conn.stream.close(s.io);
+        conn.outbox.deinit(s.gpa);
+        conn.views.deinit(s.gpa);
+        s.gpa.destroy(conn);
+    }
+
+    fn handleConnection(s: *SocketServer, conn: *Connection) void {
+        const writer = std.Thread.spawn(.{}, runWriter, .{ s, conn }) catch |e| {
+            log.err("conn={d} cannot start its writer: {t}", .{ conn.id, e });
+            return s.removeConnection(conn);
+        };
+        s.readLoop(conn) catch |e| log.warn("conn={d} ended with error: {t}", .{ conn.id, e });
+
+        log.info("conn={d} closed, releasing {d} view(s)", .{ conn.id, conn.views.items.len });
+        {
+            s.server_mutex.lockUncancelable(s.io);
+            defer s.server_mutex.unlock(s.io);
+            s.peers_mutex.lockUncancelable(s.io);
+            for (conn.views.items) |v| _ = s.by_view.remove(v);
+            s.peers_mutex.unlock(s.io);
+            for (conn.views.items) |v| _ = s.server.detachView(v);
+        }
+        conn.outbox.close(s.io);
+        writer.join();
+        s.removeConnection(conn);
+    }
+
+    fn readLoop(s: *SocketServer, conn: *Connection) !void {
+        var buf: [16 * 1024]u8 = undefined;
+        var reader = conn.stream.reader(s.io, &buf);
+        while (try codec.readFrame(&reader.interface, s.gpa)) |payload| {
+            defer s.gpa.free(payload);
+            const msg = try serde.parse(ClientMessage, s.gpa, payload);
+            defer msg.deinit();
+            if (s.process(conn, msg.value)) {
+                s.shutdown_requester.store(conn.id, .release);
+                s.shutting_down.store(true, .release);
+                s.closeAllStreams();
+                s.wakeAccept();
+                return;
+            }
+        }
+    }
+
+    /// Applies one client message: replies to `conn`, broadcasts to the views' connections
+    /// and queues reparses. True when the client asked the server to shut down.
+    fn process(s: *SocketServer, conn: *Connection, msg: ClientMessage) bool {
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        var o = s.server.handle(msg);
+        defer o.deinit();
+        {
+            s.peers_mutex.lockUncancelable(s.io);
+            defer s.peers_mutex.unlock(s.io);
+            if (o.attached_view) |v| {
+                if (std.mem.indexOfScalar(ViewId, conn.views.items, v) == null) conn.views.append(s.gpa, v) catch oom();
+                s.by_view.put(s.gpa, v, conn) catch oom();
+            }
+            if (o.detached_view) |v| {
+                if (std.mem.indexOfScalar(ViewId, conn.views.items, v)) |i| _ = conn.views.orderedRemove(i);
+                _ = s.by_view.remove(v);
+            }
+            for (o.direct_replies.items) |reply| {
+                conn.outbox.push(s.gpa, s.io, .{ .bytes = s.encode(reply), .last = reply == .shutdown_ack });
+            }
+            s.deliverLocked(&o);
+        }
+        s.queueSyntaxJobs();
+        s.dropWatchChanges();
+        return o.should_shutdown;
+    }
+
+    /// Queues `o`'s broadcasts and global messages. Hold `server_mutex` and `peers_mutex`.
+    fn deliverLocked(s: *SocketServer, o: *const Outcome) void {
+        for (o.global_broadcasts.items) |msg| {
+            const bytes = s.encode(msg);
+            defer s.gpa.free(bytes);
+            for (s.connections.values()) |c| c.outbox.push(s.gpa, s.io, .{ .bytes = s.gpa.dupe(u8, bytes) catch oom() });
+        }
+        for (o.broadcasts.items) |b| {
+            const c = s.by_view.get(b.view_id) orelse continue;
+            c.outbox.push(s.gpa, s.io, .{ .bytes = s.encode(b.msg) });
+        }
+    }
+
+    /// `deliverLocked`, taking `peers_mutex`. Hold `server_mutex`.
+    fn deliver(s: *SocketServer, o: *const Outcome) void {
+        if (o.broadcasts.items.len == 0 and o.global_broadcasts.items.len == 0) return;
+        s.peers_mutex.lockUncancelable(s.io);
+        defer s.peers_mutex.unlock(s.io);
+        s.deliverLocked(o);
+    }
+
+    /// One frame holding `msg`.
+    fn encode(s: *SocketServer, msg: ServerMessage) []u8 {
+        var out: Io.Writer.Allocating = .init(s.gpa);
+        defer out.deinit();
+        var enc: codec.Encoder = .init(s.gpa);
+        defer enc.deinit();
+        enc.writeFrame(&out.writer, msg) catch |e| switch (e) {
+            error.FrameTooLarge => {
+                log.err("dropping a message over {d} bytes", .{codec.max_frame_bytes});
+                return s.gpa.alloc(u8, 0) catch oom();
+            },
+            error.WriteFailed, error.TruncatedFrame => oom(),
+        };
+        return out.toOwnedSlice() catch oom();
+    }
+
+    /// Hands the server's stale syntax trees to the syntax worker. Hold `server_mutex`.
+    fn queueSyntaxJobs(s: *SocketServer) void {
+        s.syntax.mutex.lockUncancelable(s.io);
+        defer s.syntax.mutex.unlock(s.io);
+        if (s.syntax.closed) return;
+        const before = s.syntax.jobs.items.len;
+        s.server.takeSyntaxJobs(&s.syntax.jobs);
+        if (s.syntax.jobs.items.len != before) s.syntax.cond.signal(s.io);
+    }
+
+    /// Until the file watcher exists, the directories it would watch are dropped.
+    fn dropWatchChanges(s: *SocketServer) void {
+        const changes = s.server.takeWatchChanges();
+        for (changes) |c| s.gpa.free(c.path());
+        s.gpa.free(changes);
+    }
+
+    fn runWriter(s: *SocketServer, conn: *Connection) void {
+        var buf: [16 * 1024]u8 = undefined;
+        var writer = conn.stream.writer(s.io, &buf);
+        while (conn.outbox.pop(s.io)) |frame| {
+            defer s.gpa.free(frame.bytes);
+            writer.interface.writeAll(frame.bytes) catch break;
+            // Flush once the queue is drained, batching what piled up meanwhile.
+            if (frame.last or s.outboxEmpty(conn)) writer.interface.flush() catch break;
+            if (frame.last) break;
+        }
+    }
+
+    fn outboxEmpty(s: *SocketServer, conn: *Connection) bool {
+        conn.outbox.mutex.lockUncancelable(s.io);
+        defer conn.outbox.mutex.unlock(s.io);
+        return conn.outbox.frames.items.len == 0;
+    }
+
+    /// Parses stale documents one job at a time, off the server lock, and pushes the
+    /// refreshed highlights to every view showing the document.
+    fn runSyntaxWorker(s: *SocketServer) void {
+        var pending: std.ArrayList(SyntaxJob) = .empty;
+        defer pending.deinit(s.gpa);
+        while (true) {
+            {
+                s.syntax.mutex.lockUncancelable(s.io);
+                defer s.syntax.mutex.unlock(s.io);
+                while (s.syntax.jobs.items.len == 0 and !s.syntax.closed) s.syntax.cond.waitUncancelable(s.io, &s.syntax.mutex);
+                if (s.syntax.closed) return;
+                pending.appendSlice(s.gpa, s.syntax.jobs.items) catch oom();
+                s.syntax.jobs.clearRetainingCapacity();
+            }
+            while (pending.pop()) |j| {
+                const parsed = j.job.run(s.gpa);
+                s.server_mutex.lockUncancelable(s.io);
+                defer s.server_mutex.unlock(s.io);
+                var o: Outcome = .init(s.gpa);
+                defer o.deinit();
+                s.server.finishSyntaxJob(&o, j.document_id, parsed);
+                s.deliver(&o);
+                // Edits that landed while parsing leave the tree stale again.
+                s.server.takeSyntaxJobs(&pending);
+            }
+        }
+    }
+};
+
+fn oom() noreturn {
+    @panic("out of memory");
+}

@@ -25,6 +25,7 @@ const Document = document.Document;
 const ViewContext = document.ViewContext;
 const RegisterBank = document.RegisterBank;
 const syntax = @import("../core/syntax/syntax.zig");
+const ts = @import("../core/syntax/ts.zig");
 const LanguageId = syntax.LanguageId;
 const chars = @import("../unicode/chars.zig");
 const viewport = @import("viewport.zig");
@@ -134,6 +135,9 @@ const ViewSession = struct {
 };
 
 pub const Broadcast = struct { view_id: ViewId, msg: ServerMessage };
+
+/// A reparse handed out by `Server.takeSyntaxJobs`.
+pub const SyntaxJob = struct { document_id: DocumentId, job: syntax.ParseJob };
 
 /// What handling one client message produced. Everything in it lives in its arena.
 pub const Outcome = struct {
@@ -293,17 +297,42 @@ pub const Server = struct {
         return v.document_id;
     }
 
+    /// Hands out a reparse for every document whose syntax tree is stale, appended to
+    /// `out`. Each must come back through `finishSyntaxJob` or `cancelSyntaxJob`.
+    pub fn takeSyntaxJobs(s: *Server, out: *std.ArrayList(SyntaxJob)) void {
+        for (s.documents.keys(), s.documents.values()) |id, m| {
+            const job = m.doc.takeParseJob() orelse continue;
+            out.append(s.gpa, .{ .document_id = id, .job = job }) catch oom();
+        }
+    }
+
+    /// Installs a finished parse and adds the refreshed views of its document to `o`. The
+    /// tree is dropped if the document closed meanwhile.
+    pub fn finishSyntaxJob(s: *Server, o: *Outcome, doc_id: DocumentId, parsed: syntax.ParsedTree) void {
+        const m = s.documents.get(doc_id) orelse {
+            if (parsed.tree) |tree| ts.ts_tree_delete(tree);
+            return;
+        };
+        if (m.doc.finishParse(parsed)) s.buildDiffsForDocument(o, doc_id);
+    }
+
+    /// Takes back a job from `takeSyntaxJobs` that will not run.
+    pub fn cancelSyntaxJob(s: *Server, doc_id: DocumentId, job: syntax.ParseJob) void {
+        if (s.documents.get(doc_id)) |m| return m.doc.cancelParse(job);
+        var j = job;
+        j.deinit(s.gpa);
+    }
+
     /// Runs every pending parse on the calling thread and adds the refreshed views to `o`
     /// (deterministic harnesses and tests).
     pub fn parseSyntaxNow(s: *Server, o: *Outcome) void {
+        var jobs: std.ArrayList(SyntaxJob) = .empty;
+        defer jobs.deinit(s.gpa);
         while (true) {
-            var any = false;
-            for (s.documents.keys(), s.documents.values()) |id, m| {
-                const job = m.doc.takeParseJob() orelse continue;
-                any = true;
-                if (m.doc.finishParse(job.run(s.gpa))) s.buildDiffsForDocument(o, id);
-            }
-            if (!any) return;
+            s.takeSyntaxJobs(&jobs);
+            if (jobs.items.len == 0) return;
+            for (jobs.items) |j| s.finishSyntaxJob(o, j.document_id, j.job.run(s.gpa));
+            jobs.clearRetainingCapacity();
         }
     }
 

@@ -1,0 +1,210 @@
+//! The socket server end to end: real connections on a socket under `.zig-cache/tmp`.
+
+const std = @import("std");
+const t = std.testing;
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const posix = std.posix;
+const protocol = @import("../protocol/root.zig");
+const codec = protocol.codec;
+const view = protocol.view;
+const ServerMessage = view.ServerMessage;
+const ClientMessage = view.ClientMessage;
+const Server = @import("server.zig").Server;
+const ipc = @import("ipc.zig");
+const SocketServer = ipc.SocketServer;
+
+const Client = struct {
+    stream: Io.net.Stream,
+    rbuf: [64 * 1024]u8 = undefined,
+    wbuf: [4096]u8 = undefined,
+    reader: Io.net.Stream.Reader = undefined,
+    writer: Io.net.Stream.Writer = undefined,
+    enc: codec.Encoder,
+
+    fn connect(path: []const u8) !*Client {
+        const addr: Io.net.UnixAddress = try .init(path);
+        const stream = try addr.connect(t.io);
+        // A server that never answers fails the test instead of hanging it.
+        const timeout: posix.timeval = .{ .sec = 5, .usec = 0 };
+        try posix.setsockopt(stream.socket.handle, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
+        const c = try t.allocator.create(Client);
+        c.* = .{ .stream = stream, .enc = .init(t.allocator) };
+        c.reader = stream.reader(t.io, &c.rbuf);
+        c.writer = stream.writer(t.io, &c.wbuf);
+        return c;
+    }
+
+    fn close(c: *Client) void {
+        c.enc.deinit();
+        c.stream.close(t.io);
+        t.allocator.destroy(c);
+    }
+
+    fn send(c: *Client, msg: ClientMessage) !void {
+        try c.enc.writeFrame(&c.writer.interface, msg);
+    }
+
+    fn recv(c: *Client) !protocol.serde.Parsed(ServerMessage) {
+        return try codec.readMessage(ServerMessage, &c.reader.interface, t.allocator) orelse error.EndOfStream;
+    }
+
+    /// The next message, which must be a `tag`.
+    fn expect(c: *Client, comptime tag: std.meta.Tag(ServerMessage)) !protocol.serde.Parsed(ServerMessage) {
+        const msg = try c.recv();
+        if (msg.value != tag) {
+            std.debug.print("expected {t}, got {t}\n", .{ tag, msg.value });
+            msg.deinit();
+            return error.UnexpectedMessage;
+        }
+        return msg;
+    }
+
+    fn expectUpdate(c: *Client) !protocol.serde.Parsed(ServerMessage) {
+        return c.expect(.view_update);
+    }
+
+    fn key(c: *Client, v: view.ViewId, seq: u64, ch: u21) !void {
+        try c.send(.{ .input = .{ .view_id = v, .seq = seq, .event = .{ .key = .{ .code = .{ .char = .of(ch) }, .modifiers = .{} } } } });
+    }
+};
+
+/// A socket path under a fresh scratch directory, short enough for `sun_path`.
+const Scratch = struct {
+    tmp: t.TmpDir,
+    buf: [96]u8 = undefined,
+
+    fn path(sc: *Scratch, name: []const u8) []const u8 {
+        return std.fmt.bufPrint(&sc.buf, ".zig-cache/tmp/{s}/{s}", .{ &sc.tmp.sub_path, name }) catch unreachable;
+    }
+};
+
+fn startServer(path: []const u8, text: ?[]const u8) !struct { *SocketServer, std.Thread } {
+    var server: Server = .init(t.allocator, t.io);
+    if (text) |txt| _ = server.openScratchDocument(txt);
+    const s = SocketServer.bind(t.allocator, t.io, path, server) catch |e| {
+        server.deinit();
+        return e;
+    };
+    return .{ s, try std.Thread.spawn(.{}, SocketServer.run, .{s}) };
+}
+
+fn viewCount(s: *SocketServer) usize {
+    s.server_mutex.lockUncancelable(t.io);
+    defer s.server_mutex.unlock(t.io);
+    return s.server.activeViewCount();
+}
+
+test "clients attach, edit one document together, and shut the server down" {
+    var sc: Scratch = .{ .tmp = t.tmpDir(.{}) };
+    defer sc.tmp.cleanup();
+    const path = sc.path("pb.sock");
+    const s, const thread = try startServer(path, "hello\n");
+    defer s.destroy();
+
+    const a = try Client.connect(path);
+    defer a.close();
+    try a.send(.{ .hello = .{ .protocol_version = view.protocol_version, .client_name = "a" } });
+    (try a.expect(.welcome)).deinit();
+    (try a.expect(.client_config)).deinit();
+    try a.send(.{ .attach_view = .{ .document = null, .size = .{ .width = 20, .height = 5 } } });
+    const attached = try a.expect(.view_attached);
+    const va = attached.value.view_attached.view_id;
+    attached.deinit();
+    {
+        const first = try a.expectUpdate();
+        defer first.deinit();
+        try t.expect(first.value.view_update.is_full);
+    }
+    try a.key(va, 1, 'i');
+    (try a.expectUpdate()).deinit();
+    try a.key(va, 2, 'x');
+    {
+        const u = try a.expectUpdate();
+        defer u.deinit();
+        try t.expectEqual(2, u.value.view_update.ack_seq);
+        try t.expect(u.value.view_update.dirty);
+    }
+
+    // A second client on the same document sees the first one's typing.
+    const b = try Client.connect(path);
+    try b.send(.{ .attach_view = .{ .document = null, .size = .{ .width = 20, .height = 5 } } });
+    const b_attached = try b.expect(.view_attached);
+    try t.expect(b_attached.value.view_attached.view_id != va);
+    b_attached.deinit();
+    {
+        const u = try b.expectUpdate();
+        defer u.deinit();
+        try t.expectEqualStrings("xhello", u.value.view_update.line_ops[0].splice.insert[0].text);
+    }
+    try a.key(va, 3, 'y');
+    (try a.expectUpdate()).deinit();
+    {
+        const u = try b.expectUpdate();
+        defer u.deinit();
+        try t.expectEqualStrings("xyhello", u.value.view_update.line_ops[0].splice.insert[0].text);
+    }
+
+    // Closing a connection releases its views.
+    b.close();
+    var waited: usize = 0;
+    while (viewCount(s) != 1) : (waited += 1) {
+        if (waited > 500) return error.ViewNotReleased;
+        try t.io.sleep(.fromMilliseconds(10), .awake);
+    }
+
+    try a.send(.shutdown);
+    (try a.expect(.shutdown_ack)).deinit();
+    thread.join();
+}
+
+test "the syntax worker pushes highlights once a file is parsed" {
+    var sc: Scratch = .{ .tmp = t.tmpDir(.{}) };
+    defer sc.tmp.cleanup();
+    try sc.tmp.dir.writeFile(t.io, .{ .sub_path = "a.rs", .data = "fn main() {}\n" });
+    var file_buf: [96]u8 = undefined;
+    const file = try std.fmt.bufPrint(&file_buf, ".zig-cache/tmp/{s}/a.rs", .{&sc.tmp.sub_path});
+    const path = sc.path("pb.sock");
+    const s, const thread = try startServer(path, null);
+    defer s.destroy();
+    defer thread.join();
+    defer s.requestShutdown();
+
+    const c = try Client.connect(path);
+    defer c.close();
+    try c.send(.{ .attach_view = .{ .document = file, .size = .{ .width = 20, .height = 5 } } });
+    (try c.expect(.view_attached)).deinit();
+    {
+        const first = try c.expectUpdate();
+        defer first.deinit();
+        try t.expectEqual(0, first.value.view_update.line_ops[0].splice.insert[0].spans.len);
+    }
+    const highlighted = try c.expectUpdate();
+    defer highlighted.deinit();
+    const ops = highlighted.value.view_update.line_ops;
+    try t.expectEqual(1, ops.len);
+    try t.expect(ops[0].splice.insert[0].spans.len > 0);
+}
+
+test "binding refuses a socket a server listens on and replaces a stale one" {
+    var sc: Scratch = .{ .tmp = t.tmpDir(.{}) };
+    defer sc.tmp.cleanup();
+    const path = sc.path("pb.sock");
+    {
+        const s, const thread = try startServer(path, null);
+        defer s.destroy();
+        defer thread.join();
+        defer s.requestShutdown();
+        try t.expectError(error.AlreadyListening, startServer(path, null));
+    }
+    // Something else left at the path, which nothing listens on.
+    try sc.tmp.dir.writeFile(t.io, .{ .sub_path = "pb.sock", .data = "" });
+    const s, const thread = try startServer(path, null);
+    defer s.destroy();
+    defer thread.join();
+    defer s.requestShutdown();
+    const c = try Client.connect(path);
+    defer c.close();
+    try c.send(.{ .hello = .{ .protocol_version = view.protocol_version, .client_name = "c" } });
+    (try c.expect(.welcome)).deinit();
+}

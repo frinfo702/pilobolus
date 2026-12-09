@@ -6,6 +6,7 @@ const std = @import("std");
 pub const line_ops = @import("line_ops.zig");
 pub const viewport = @import("viewport.zig");
 pub const server = @import("server.zig");
+pub const ipc = @import("ipc.zig");
 pub const Server = server.Server;
 pub const Outcome = server.Outcome;
 
@@ -14,4 +15,5 @@ test {
     std.testing.refAllDecls(server);
     _ = @import("server_test.zig");
     _ = @import("fixture_test.zig");
+    _ = @import("ipc_test.zig");
 }

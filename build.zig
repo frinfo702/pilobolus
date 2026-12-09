@@ -36,8 +36,10 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_exe.step);
 
     const test_step = b.step("test", "Run the Zig port's tests");
+    const test_filter = b.option([]const u8, "test-filter", "Run only the tests whose names contain this");
+    const filters: []const []const u8 = if (test_filter) |f| b.dupeStrings(&.{f}) else &.{};
     for ([_]*std.Build.Module{ mod, exe_mod }) |m| {
-        const tests = b.addTest(.{ .root_module = m });
+        const tests = b.addTest(.{ .root_module = m, .filters = filters });
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
 
@@ -51,8 +53,13 @@ pub fn build(b: *std.Build) void {
     });
     full_size.addOptions("build_options", buildOptions(b, false));
     tree_sitter.addTo(full_size);
-    const full_size_tests = b.addTest(.{ .root_module = full_size, .filters = &.{"at full size"} });
-    test_step.dependOn(&b.addRunArtifact(full_size_tests).step);
+    // Filters match any of them, so a narrower one replaces "at full size" only when it
+    // names full-size tests itself.
+    const full_size_filter = test_filter orelse "at full size";
+    if (std.mem.indexOf(u8, full_size_filter, "at full size") != null) {
+        const full_size_tests = b.addTest(.{ .root_module = full_size, .filters = b.dupeStrings(&.{full_size_filter}) });
+        test_step.dependOn(&b.addRunArtifact(full_size_tests).step);
+    }
 }
 
 /// `small_sizes`: in tests, shrink the rope's chunks as upstream's tests do, so that short

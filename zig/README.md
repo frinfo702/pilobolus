@@ -12,6 +12,7 @@ Zig 0.17.
 | Command | What it does |
 | --- | --- |
 | `zig build test` | Runs the Zig tests, including the checks against Rust-generated fixtures. |
+| `zig build test -Dtest-filter=<text>` | Runs only the tests whose names contain `<text>`; the full-size build runs only when the filter names its tests (`… at full size`). |
 | `zig build` | Builds `zig-out/bin/pb-zig`, the Zig client. |
 | `zig build run -- [file]` | Runs `pb-zig`: it attaches to the workspace's server, or starts the Rust `pb --server` (`--server-exe`, `$PB_SERVER_EXE`, else `pb` on `PATH`). |
 | `python3 zig/tools/pty_smoke.py zig-out/bin/pb-zig target/debug/pb` | Edits, saves, resizes and quits in a real terminal against the Rust server. |
