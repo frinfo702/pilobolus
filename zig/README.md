@@ -22,6 +22,7 @@ Zig 0.17.
 | `UPDATE_FIXTURES=1 cargo test -p editor_core --test crdt_fixtures` | Regenerates `testdata/crdt/*.jsonl` (`clock`, `rope`, `text`). |
 | `python3 zig/tools/gen_grapheme_tables.py <ucd-dir> > zig/unicode/grapheme_tables.zig` | Regenerates the grapheme tables; the script says which UCD files and version. |
 | `python3 zig/tools/gen_char_tables.py <ucd-dir> > zig/unicode/char_tables.zig` | Regenerates the character property and case tables; the script says which UCD files and version. |
+| `python3 zig/tools/gen_regex_tables.py <regex-syntax-dir> > zig/core/syntax/regex_tables.zig` | Regenerates the `\d` table of the query regexes from the `regex-syntax` crate Cargo.lock pins. |
 | `UPDATE_FIXTURES=1 cargo test -p editor_core --test zig_fixtures` | Regenerates the `editor_core` fixtures (`testdata/unicode/chars.jsonl`, `testdata/core/*.jsonl`). |
 
 ## Layout
@@ -40,7 +41,16 @@ Tests build the module twice. The first build shrinks sizes as upstream's tests 
 rope chunks, 2-wide tree nodes) so that short texts exercise the multi-chunk paths; the
 second, the `build_options.small_sizes = false` build, keeps the shipping sizes and runs only
 the tests named `… at full size`: those replay Rust fixtures whose answers depend on the
-sizes (where a rope chunk ends decides how `clipPoint` sees a grapheme cluster).
+sizes (where a rope chunk ends decides how `clipPoint` sees a grapheme cluster), or build
+texts too large for the small chunks.
+
+C dependencies are compiled from source by `build.zig`, never taken prebuilt. tree-sitter and
+its grammars come from the very crates.io tarballs Cargo.lock pins (`build.zig.zon` fetches
+them by URL and hash), so both ports parse with the same C code and highlight with the same
+queries; bump them together. The C API is bound by hand in `zig/core/syntax/ts.zig`. The
+Rust binding filters query matches by text predicates (`#eq?`, `#match?`, `#any-of?`)
+itself, with the `regex` crate; `zig/core/syntax/query.zig` and `regex.zig` do the same, the
+regex engine covering only the syntax the queries use.
 
 `zig/unicode/` splits text into grapheme clusters like the `unicode-segmentation` crate,
 from tables generated for the same Unicode version (17.0.0). Bump both together. Its
@@ -92,6 +102,12 @@ The Zig code is not compared with Rust through FFI. Generic, shared-ownership ty
     dialects, with operators, text objects, prefixes, counts, registers, insert sessions and
     `.` spliced in: after each key, the commands emitted (as their Rust `Debug` text), the
     mode and whether input is pending.
+  - `testdata/core/regex.jsonl`: what the `regex` crate answers for the query regexes and
+    the syntax around them, and which scalars its `\d` matches.
+  - `testdata/core/syntax.jsonl`: each grammar on samples and damaged copies of them:
+    highlights of every line and of viewports, syntax text objects, expanding and shrinking
+    selections, and highlights through incremental edits (the tree shifted, then reparsed,
+    and an edit made while a parse job ran).
 - **Process**: the client and server talk over a Unix socket with length-prefixed JSON
   frames (`crates/editor_protocol/src/codec.rs`). A Zig client can drive the Rust server,
   and later the Zig server must satisfy the same client. End-to-end scenarios are the

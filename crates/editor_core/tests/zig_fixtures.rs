@@ -4,8 +4,9 @@
 
 use editor_core::grapheme::*;
 use editor_core::{
-    DialectKind, Direction, KeyCode, KeyEvent, Mode, Modifiers, SelectionRange, SelectionSet,
-    TextObjectScope, VimMotionOp, VimWordTarget, WordKind, create_dialect,
+    DialectKind, Direction, DocumentSyntax, KeyCode, KeyEvent, LanguageId, Mode, Modifiers,
+    SelectionRange, SelectionSet, SyntaxNodeKind, SyntaxOptions, TextObjectScope, VimMotionOp,
+    VimWordTarget, WordKind, create_dialect,
 };
 use rope::Rope;
 use serde_json::{Value, json};
@@ -635,4 +636,468 @@ fn dialect_fixtures_are_current() {
         json!({ "dialect": format!("{kind:?}"), "steps": steps })
     });
     check_or_write("core/dialects.jsonl", cases);
+}
+
+/// What Rust's `regex` crate answers for the patterns tree-sitter queries' `#match?` uses
+/// (and the syntax around them the Zig engine supports), on strings built from pieces those
+/// patterns care about; then `\d` on every scalar, as runs.
+#[test]
+fn regex_fixtures_are_current() {
+    const PATTERNS: &[&str] = &[
+        "^[A-Z]",
+        "^[A-Z][A-Z_0-9]*$",
+        "^[A-Z][A-Z_]*$",
+        "^[A-Z][A-Z\\d_]+$'",
+        "^[A-Z][A-Z\\d_]+$",
+        "^(abs|all|any|ascii|bin|bool|print|range|__import__)$",
+        "b+c",
+        "ab?c",
+        "a(?:bc)*d",
+        "x*",
+        "$",
+        "^$",
+        "a.c",
+        "[^a-c]",
+        "[]x]",
+        "[a-]",
+        "\\D",
+        "[\\D_]",
+        "(a|)b",
+        "(a*)*b",
+        "x+?y",
+        "\\.",
+        "^_+[a-z]",
+    ];
+    const PIECES: &[&str] = &[
+        "A",
+        "Z",
+        "M",
+        "a",
+        "b",
+        "c",
+        "d",
+        "x",
+        "y",
+        "_",
+        "0",
+        "9",
+        "\u{663}",
+        "\u{2163}",
+        "\u{FF11}",
+        "\u{1D7CE}",
+        "'",
+        ".",
+        "-",
+        "]",
+        "\n",
+        "é",
+        "日",
+        "abs",
+        "any",
+        "print",
+        "__import__",
+        " ",
+    ];
+    let mut rng = Rng(0x5eed_1234_abcd_ef01);
+    let mut cases: Vec<Value> = PATTERNS
+        .iter()
+        .map(|pattern| {
+            let re = regex::Regex::new(pattern).unwrap();
+            let checks: Vec<Value> = (0..120)
+                .map(|_| {
+                    let text: String = (0..rng.below(6)).map(|_| rng.pick(PIECES)).collect();
+                    json!([text, re.is_match(&text)])
+                })
+                .collect();
+            json!({ "pattern": pattern, "checks": checks })
+        })
+        .collect();
+    let digit = regex::Regex::new("^\\d$").unwrap();
+    let is_digit =
+        |cp: u32| char::from_u32(cp).is_some_and(|c| digit.is_match(c.encode_utf8(&mut [0; 4])));
+    let mut runs = Vec::new();
+    let mut start = 0u32;
+    for cp in 1..=0x11_0000u32 {
+        if cp <= 0x10_FFFF && is_digit(cp) == is_digit(start) {
+            continue;
+        }
+        if is_digit(start) {
+            runs.push(json!([start, cp - 1]));
+        }
+        start = cp;
+    }
+    cases.push(json!({ "digit_runs": runs }));
+    check_or_write("core/regex.jsonl", cases);
+}
+
+const SYNTAX_SAMPLES: &[(LanguageId, &str)] = &[
+    (
+        LanguageId::Rust,
+        r#"//! Module docs.
+use std::collections::{HashMap, HashSet};
+mod nested;
+
+/// A point.
+#[derive(Debug, Clone)]
+pub struct Point<'a, T: Copy> { x: i32, name: &'a str, extra: Option<T> }
+
+enum Shape { Circle(f64), Rect { w: f64, h: f64 } }
+
+const MAX_SIZE: usize = 0x10;
+static GREETING: &str = "hi\n";
+
+trait Area { fn area(&self) -> f64; }
+
+impl Area for Shape {
+    fn area(&self) -> f64 {
+        match self {
+            Shape::Circle(r) => 3.14 * r * r, // pi r^2
+            Shape::Rect { w, h } => w * h,
+        }
+    }
+}
+
+fn main() {
+    let mut v = vec![1, 2, 3];
+    let add = |a: i32, b| a + b;
+    for i in 0..v.len() { if i % 2 == 0 { v[i] += add(1, 2); } }
+    while let Some(x) = v.pop() { println!("{x} {}", 'c'); }
+    /* block
+       comment */
+    loop { break; }
+    return;
+}
+"#,
+    ),
+    (
+        LanguageId::Lua,
+        r#"-- config
+local util = require("util")
+local M = {}
+local MAX_ITEMS = 10
+
+function M.setup(opts, ...)
+  opts = opts or { enabled = true, count = 3 }
+  for i = 1, #opts do
+    print(i, opts[i], self)
+  end
+  while false do end
+  repeat local x = 1 until x > 0
+  if type(opts) == "table" then
+    return setmetatable(opts, { __index = M })
+  elseif opts == nil then
+    error("missing")
+  end
+  local f = function(a, b) return a .. b end
+  do local y <const> = 2 end
+  return f("a", [[long
+string]])
+end
+
+return M
+"#,
+    ),
+    (
+        LanguageId::Toml,
+        r#"# Cargo manifest
+[package]
+name = "pilobolus"
+version = "0.1.0"
+authors = ["a", 'b']
+edition = 2024
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+enabled = true
+ratio = 0.5
+when = 1979-05-27T07:32:00Z
+
+[[bin]]
+name = "pb"
+path = "src/main.rs"
+"#,
+    ),
+    (
+        LanguageId::Json,
+        r#"{
+  "name": "pilobolus",
+  "version": 1.5e3,
+  "tags": ["editor", "zig", null, false],
+  "nested": { "a": { "b": [1, 2, {"c": true}] } },
+  "escaped": "line\nbreak é"
+}
+"#,
+    ),
+    (
+        LanguageId::Python,
+        r#"""Module docstring."""
+import os
+import numpy as np
+from .sub import thing as other
+
+MAX_RETRIES = 3
+
+@dataclass
+class Widget(Base):
+    """A widget."""
+    count: int = 0
+
+    def __init__(self, name, *args, **kwargs):
+        super().__init__()
+        self.name = name  # the name
+
+    @property
+    def size(self) -> int:
+        return len(self.name)
+
+def main(argv=None):
+    items = [x * 2 for x in range(10) if x % 2]
+    data = {"a": 1, 'b': (2, 3), "c": {4, 5}}
+    with open("f") as fh:
+        try:
+            print(fh.read(), f"{items!r}")
+        except OSError as e:
+            raise ValueError("bad") from e
+    while True:
+        break
+    return lambda y: y + 1
+"#,
+    ),
+];
+
+/// Snippets spliced into samples to break and rebuild their syntax.
+const SYNTAX_PIECES: &[&str] = &[
+    "{",
+    "}",
+    "(",
+    ")",
+    "[",
+    "]",
+    "\"",
+    "'",
+    ",",
+    ";",
+    "\n",
+    " ",
+    "fn x() {}",
+    "let",
+    "=",
+    "end",
+    "def",
+    ":",
+    "#",
+    "//",
+    "/*",
+    "-- c",
+    "[[",
+    "]]",
+    "日本",
+    "é",
+    "🏀",
+    "MAX",
+    "self",
+    "print",
+    "\t",
+    "x = 1\n",
+    "a, b",
+];
+
+fn kind_name(kind: editor_protocol::SpanKind) -> String {
+    format!("{kind:?}")
+}
+
+fn lines_json(syn: &DocumentSyntax, rope: &Rope, start: u32, end: u32) -> Value {
+    let spans: Vec<Value> = syn
+        .highlight_lines(rope, start, end)
+        .iter()
+        .map(|line| {
+            line.iter()
+                .map(|s| json!([s.start_byte, s.end_byte, kind_name(s.kind)]))
+                .collect()
+        })
+        .collect();
+    Value::Array(spans)
+}
+
+fn highlight_json(syn: &DocumentSyntax, rope: &Rope) -> Value {
+    lines_json(syn, rope, 0, rope.max_point().row + 1)
+}
+
+fn parse_now(syn: &mut DocumentSyntax, rope: &Rope) {
+    if let Some(job) = syn.take_parse_job(rope) {
+        assert!(syn.finish_parse(job.run()));
+    }
+}
+
+/// A random edit of `text` at character boundaries: the old range and the inserted text.
+fn random_edit(rng: &mut Rng, text: &str) -> (std::ops::Range<usize>, String) {
+    let offsets = char_offsets(text);
+    let a = rng.pick(&offsets);
+    let b = rng.pick(&offsets);
+    let (start, mut end) = (a.min(b), a.max(b));
+    if rng.below(3) > 0 {
+        // Mostly short deletions.
+        end = end.min(start + 6);
+        while !text.is_char_boundary(end) {
+            end += 1;
+        }
+    }
+    let insert: String = (0..rng.below(3)).map(|_| rng.pick(SYNTAX_PIECES)).collect();
+    (start..end, insert)
+}
+
+/// `text` with the sorted, disjoint `patch` applied: the new text and the edits, their new
+/// ranges in new-text coordinates.
+fn splice(
+    text: &str,
+    patch: &[(std::ops::Range<usize>, String)],
+) -> (String, Vec<text::Edit<usize>>) {
+    let mut out = String::new();
+    let mut edits = Vec::new();
+    let mut prev = 0;
+    for (range, insert) in patch {
+        out.push_str(&text[prev..range.start]);
+        let new_start = out.len();
+        out.push_str(insert);
+        edits.push(text::Edit {
+            old: range.clone(),
+            new: new_start..out.len(),
+        });
+        prev = range.end;
+    }
+    out.push_str(&text[prev..]);
+    (out, edits)
+}
+
+/// Each grammar on samples and damaged copies of them: the highlights of every line,
+/// syntax text objects, expanding and shrinking selections, and the highlights through a
+/// sequence of incremental edits (with the tree only shifted, then reparsed, and once with
+/// an edit made while a parse job ran).
+#[test]
+fn syntax_fixtures_are_current() {
+    let mut rng = Rng(0xfeed_face_cafe_beef);
+    let kinds = [
+        SyntaxNodeKind::Function,
+        SyntaxNodeKind::Parameter,
+        SyntaxNodeKind::Block,
+        SyntaxNodeKind::Type,
+        SyntaxNodeKind::Statement,
+        SyntaxNodeKind::Comment,
+    ];
+    let mut cases = Vec::new();
+    for &(lang, sample) in SYNTAX_SAMPLES {
+        for variant in 0..8 {
+            let mut text = sample.to_string();
+            for _ in 0..variant {
+                let (range, insert) = random_edit(&mut rng, &text);
+                text.replace_range(range, &insert);
+            }
+            let rope = Rope::from(text.as_str());
+            let mut syn = DocumentSyntax::new(SyntaxOptions::default());
+            syn.set_language(Some(lang));
+            parse_now(&mut syn, &rope);
+            let offsets = char_offsets(&text);
+
+            let objects: Vec<Value> = (0..40)
+                .map(|_| {
+                    let o = rng.pick(&offsets);
+                    let k = rng.below(kinds.len());
+                    let around = rng.bool();
+                    let r = syn.syntax_object_range(&rope, o, kinds[k], scope(around));
+                    json!([o, k, around, r.map(|r| json!([r.start, r.end]))])
+                })
+                .collect();
+            let ranges = |rng: &mut Rng| {
+                let a = rng.pick(&offsets);
+                let b = rng.pick(&offsets);
+                a.min(b)..a.max(b)
+            };
+            let expands: Vec<Value> = (0..15)
+                .map(|_| {
+                    let r = ranges(&mut rng);
+                    let out = syn.expand_syntax_selection(r.clone());
+                    json!([r.start, r.end, out.map(|r| json!([r.start, r.end]))])
+                })
+                .collect();
+            let shrinks: Vec<Value> = (0..15)
+                .map(|_| {
+                    let r = ranges(&mut rng);
+                    let out = syn.shrink_syntax_selection(r.clone());
+                    json!([r.start, r.end, out.map(|r| json!([r.start, r.end]))])
+                })
+                .collect();
+            let highlight = highlight_json(&syn, &rope);
+            // Viewports: line windows, some past the end.
+            let rows = rope.max_point().row + 1;
+            let windows: Vec<Value> = (0..6)
+                .map(|_| {
+                    let start = u32::try_from(rng.below(rows as usize + 2)).unwrap();
+                    let end = start + u32::try_from(rng.below(6)).unwrap();
+                    json!([start, end, lines_json(&syn, &rope, start, end)])
+                })
+                .collect();
+
+            // Incremental edits: patch (the tree only shifts), look, reparse, look. In step
+            // 1 a job is taken after a first patch and a second lands while it runs; step 2
+            // is one patch of two edits.
+            let mut steps = Vec::new();
+            let mut cur_text = text.clone();
+            let mut cur = rope.clone();
+            for step in 0..4 {
+                let patches = if step == 1 { 2 } else { 1 };
+                let mut job = None;
+                let mut recorded = Vec::new();
+                for p in 0..patches {
+                    let mut patch = vec![random_edit(&mut rng, &cur_text)];
+                    if step == 2 {
+                        // A second edit after the first, in old coordinates.
+                        let after = patch[0].0.end;
+                        let (range, insert) = random_edit(&mut rng, &cur_text[after..]);
+                        patch.push((range.start + after..range.end + after, insert));
+                    }
+                    let (next_text, edits) = splice(&cur_text, &patch);
+                    let next = Rope::from(next_text.as_str());
+                    syn.apply_patch(&cur, &next, &edits);
+                    recorded.push(Value::Array(
+                        patch
+                            .iter()
+                            .map(|(r, i)| json!([r.start, r.end, i]))
+                            .collect(),
+                    ));
+                    cur_text = next_text;
+                    cur = next;
+                    if step == 1 && p == 0 {
+                        job = Some(
+                            syn.take_parse_job(&cur)
+                                .expect("a job for the patched text"),
+                        );
+                    }
+                }
+                let shifted = highlight_json(&syn, &cur);
+                if let Some(job) = job {
+                    assert!(syn.finish_parse(job.run()));
+                }
+                let replayed = highlight_json(&syn, &cur);
+                parse_now(&mut syn, &cur);
+                steps.push(json!({
+                    "patches": recorded,
+                    "shifted": shifted,
+                    "replayed": replayed,
+                    "reparsed": highlight_json(&syn, &cur),
+                }));
+            }
+
+            cases.push(json!({
+                "lang": lang.name(),
+                "text": text,
+                "highlight": highlight,
+                "windows": windows,
+                "objects": objects,
+                "expands": expands,
+                "shrinks": shrinks,
+                "steps": steps,
+            }));
+        }
+    }
+    check_or_write("core/syntax.jsonl", cases);
 }

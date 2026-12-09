@@ -671,6 +671,7 @@ dependencies = [
  "editor_protocol",
  "proptest",
  "rand 0.9.5",
+ "regex",
  "rope",
  "rustc-hash",
  "serde_json",

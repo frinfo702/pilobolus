@@ -11,6 +11,7 @@
 /.direnv/
 /result
 
-# Zig
+# Zig (`zig-pkg/`: the dependencies build.zig.zon fetches, unpacked)
 /.zig-cache/
 /zig-out/
+/zig-pkg/

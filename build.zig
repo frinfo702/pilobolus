@@ -13,11 +13,13 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("zig/root.zig"),
         .target = target,
         .optimize = optimize,
-        // The terminal, sockets and later the C dependencies (SQLite, Lua, tree-sitter)
+        // The terminal, sockets and the C dependencies (tree-sitter, later SQLite and Lua)
         // go through libc.
         .link_libc = true,
     });
     mod.addOptions("build_options", buildOptions(b, true));
+    const tree_sitter = treeSitter(b, target, optimize);
+    tree_sitter.addTo(mod);
 
     // `pb-zig`, the client, until it replaces `pb` at the cutover.
     const exe_mod = b.createModule(.{
@@ -48,6 +50,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     full_size.addOptions("build_options", buildOptions(b, false));
+    tree_sitter.addTo(full_size);
     const full_size_tests = b.addTest(.{ .root_module = full_size, .filters = &.{"at full size"} });
     test_step.dependOn(&b.addRunArtifact(full_size_tests).step);
 }
@@ -58,4 +61,66 @@ fn buildOptions(b: *std.Build, small_sizes: bool) *std.Build.Step.Options {
     const options = b.addOptions();
     options.addOption(bool, "small_sizes", small_sizes);
     return options;
+}
+
+/// The grammars `editor_core` parses with: their `build.zig.zon` dependency, whether they
+/// have an external scanner, and the queries the port embeds.
+const grammars = [_]struct { name: []const u8, dep: []const u8, scanner: bool, tags: bool }{
+    .{ .name = "rust", .dep = "tree_sitter_rust", .scanner = true, .tags = true },
+    .{ .name = "lua", .dep = "tree_sitter_lua", .scanner = true, .tags = true },
+    .{ .name = "toml", .dep = "tree_sitter_toml_ng", .scanner = true, .tags = false },
+    .{ .name = "json", .dep = "tree_sitter_json", .scanner = false, .tags = false },
+    .{ .name = "python", .dep = "tree_sitter_python", .scanner = true, .tags = true },
+};
+
+const TreeSitter = struct {
+    lib: *std.Build.Step.Compile,
+    /// `tree_sitter_queries`: `<name>_highlights` and `<name>_tags`, the grammars' query
+    /// sources.
+    queries: *std.Build.Module,
+
+    fn addTo(ts: TreeSitter, m: *std.Build.Module) void {
+        m.linkLibrary(ts.lib);
+        m.addImport("tree_sitter_queries", ts.queries);
+    }
+};
+
+/// tree-sitter and its grammars, built from the crates.io sources the Rust build compiles
+/// (the same versions as Cargo.lock), with the flags their `build.rs` files pass.
+fn treeSitter(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) TreeSitter {
+    const lib = b.addLibrary(.{
+        .name = "tree-sitter",
+        .linkage = .static,
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+    });
+    const m = lib.root_module;
+    const core = b.dependency("tree_sitter", .{});
+    m.addIncludePath(core.path("src"));
+    m.addIncludePath(core.path("include"));
+    m.addCMacro("_POSIX_C_SOURCE", "200112L");
+    m.addCMacro("_DEFAULT_SOURCE", "");
+    m.addCMacro("_DARWIN_C_SOURCE", "");
+    m.addCSourceFile(.{
+        .file = core.path("src/lib.c"),
+        .flags = &.{ "-std=c11", "-fvisibility=hidden", "-Wno-unused-parameter", "-Wno-incompatible-pointer-types" },
+    });
+
+    const queries = b.addWriteFiles();
+    var source: std.ArrayList(u8) = .empty;
+    for (grammars) |g| {
+        const dep = b.dependency(g.dep, .{});
+        m.addCSourceFiles(.{
+            .root = dep.path("src"),
+            .files = if (g.scanner) &.{ "parser.c", "scanner.c" } else &.{"parser.c"},
+            .flags = &.{"-std=c11"},
+        });
+        for ([_][]const u8{ "highlights", "tags" }) |kind| {
+            if (std.mem.eql(u8, kind, "tags") and !g.tags) continue;
+            const file = b.fmt("{s}/{s}.scm", .{ g.name, kind });
+            _ = queries.addCopyFile(dep.path(b.fmt("queries/{s}.scm", .{kind})), file);
+            source.appendSlice(b.allocator, b.fmt("pub const {s}_{s} = @embedFile(\"{s}\");\n", .{ g.name, kind, file })) catch @panic("OOM");
+        }
+    }
+    const root = queries.add("queries.zig", source.items);
+    return .{ .lib = lib, .queries = b.createModule(.{ .root_source_file = root }) };
 }

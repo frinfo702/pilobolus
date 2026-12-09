@@ -7,6 +7,7 @@ pub const command = @import("command.zig");
 pub const grapheme = @import("grapheme.zig");
 pub const selection = @import("selection.zig");
 pub const dialect = @import("dialect/dialect.zig");
+pub const syntax = @import("syntax/syntax.zig");
 
 pub const Command = command.Command;
 pub const SelectionRange = selection.SelectionRange;
@@ -20,5 +21,11 @@ test {
     std.testing.refAllDecls(selection);
     std.testing.refAllDecls(dialect);
     _ = @import("dialect/dialect_fixture_test.zig");
+    std.testing.refAllDecls(syntax);
+    std.testing.refAllDecls(@import("syntax/query.zig"));
+    std.testing.refAllDecls(@import("syntax/regex.zig"));
+    _ = @import("syntax/syntax_test.zig");
+    _ = @import("syntax/syntax_fixture_test.zig");
+    _ = @import("syntax/regex_fixture_test.zig");
     _ = @import("grapheme_fixture_test.zig");
 }
