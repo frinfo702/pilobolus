@@ -20,6 +20,10 @@ const server_ = @import("server.zig");
 const Server = server_.Server;
 const Outcome = server_.Outcome;
 const SyntaxJob = server_.SyntaxJob;
+const watcher = @import("watcher.zig");
+
+/// Longest a burst of file events can hold back ingesting, however long it keeps going.
+const max_watch_batch_delay_ms = 250;
 
 const log = std.log.scoped(.server);
 
@@ -108,6 +112,10 @@ pub const SocketServer = struct {
     /// The connection that sent `Shutdown` (0: none): its writer still owes the client the
     /// `ShutdownAck`, so only its reads are cut.
     shutdown_requester: std.atomic.Value(u64) = .init(0),
+    /// Commands for the file watcher thread, when one runs.
+    watch_inbox: ?watcher.Inbox = null,
+    /// The server's `paths_generation` the watcher last heard about; under `server_mutex`.
+    paths_seen: u64 = 0,
 
     /// Binds a socket at `socket_path`, removing a stale socket nothing listens on, and takes
     /// over `server`. `error.AlreadyListening` when another server is listening there (for
@@ -165,6 +173,7 @@ pub const SocketServer = struct {
     pub fn run(s: *SocketServer) !void {
         log.info("listening on {s}", .{s.socket_path});
         const syntax_worker = try std.Thread.spawn(.{}, runSyntaxWorker, .{s});
+        const file_watcher = s.startWatcher();
         var threads: std.ArrayList(std.Thread) = .empty;
         defer threads.deinit(s.gpa);
         while (!s.shutting_down.load(.acquire)) {
@@ -203,6 +212,12 @@ pub const SocketServer = struct {
             s.syntax.cond.broadcast(s.io);
         }
         syntax_worker.join();
+        if (file_watcher) |w| {
+            s.watch_inbox.?.send(s.gpa, s.io, .stop);
+            w.join();
+            s.watch_inbox.?.deinit(s.gpa);
+            s.watch_inbox = null;
+        }
         log.info("shut down", .{});
     }
 
@@ -302,7 +317,7 @@ pub const SocketServer = struct {
             s.deliverLocked(&o);
         }
         s.queueSyntaxJobs();
-        s.dropWatchChanges();
+        s.forwardWatchChanges();
         return o.should_shutdown;
     }
 
@@ -353,11 +368,114 @@ pub const SocketServer = struct {
         if (s.syntax.jobs.items.len != before) s.syntax.cond.signal(s.io);
     }
 
-    /// Until the file watcher exists, the directories it would watch are dropped.
-    fn dropWatchChanges(s: *SocketServer) void {
+    /// Passes the directories to start or stop watching on to the watcher (dropping them
+    /// when none runs), and asks it to look at the open files again when they changed. Hold
+    /// `server_mutex`.
+    fn forwardWatchChanges(s: *SocketServer) void {
         const changes = s.server.takeWatchChanges();
-        for (changes) |c| s.gpa.free(c.path());
-        s.gpa.free(changes);
+        defer s.gpa.free(changes);
+        const inbox = if (s.watch_inbox) |*ib| ib else {
+            for (changes) |c| s.gpa.free(c.path());
+            return;
+        };
+        for (changes) |c| inbox.send(s.gpa, s.io, switch (c) {
+            .watch => |p| .{ .watch = p },
+            .unwatch => |p| .{ .unwatch = p },
+        });
+        if (s.server.paths_generation != s.paths_seen) {
+            s.paths_seen = s.server.paths_generation;
+            inbox.send(s.gpa, s.io, .rescan);
+        }
+    }
+
+    fn noWatcher(s: *SocketServer) ?std.Thread {
+        s.forwardWatchChanges();
+        return null;
+    }
+
+    /// Starts the file watcher if `watch` is on and the platform has one, and hands it the
+    /// directories of the documents already open.
+    fn startWatcher(s: *SocketServer) ?std.Thread {
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        if (!s.server.config.watch) return s.noWatcher();
+        var backend = watcher.Backend.init() catch |e| {
+            log.warn("file watcher unavailable, outside writes will not be merged: {t}", .{e});
+            return s.noWatcher();
+        };
+        s.watch_inbox = watcher.Inbox.init() catch |e| {
+            log.warn("file watcher unavailable, outside writes will not be merged: {t}", .{e});
+            backend.deinit(s.gpa);
+            return s.noWatcher();
+        };
+        const thread = std.Thread.spawn(.{}, runWatcher, .{ s, backend, s.server.config.debounce_ms }) catch |e| {
+            log.warn("file watcher unavailable, outside writes will not be merged: {t}", .{e});
+            backend.deinit(s.gpa);
+            s.watch_inbox.?.deinit(s.gpa);
+            s.watch_inbox = null;
+            return s.noWatcher();
+        };
+        s.forwardWatchChanges();
+        return thread;
+    }
+
+    /// Watches the directories of open files and merges what other programs write into them.
+    ///
+    /// File events are batched until `debounce_ms` passes without a new one (but no longer
+    /// than `max_watch_batch_delay_ms`), since an editor or an agent often writes a file in
+    /// several steps. Each changed file is read off the server lock, then merged under it
+    /// and its diffs delivered like any other edit.
+    fn runWatcher(s: *SocketServer, backend_in: watcher.Backend, debounce_ms: u16) void {
+        const gpa = s.gpa;
+        var w: Watching = .{ .s = s, .backend = backend_in };
+        defer w.deinit();
+        const inbox = &s.watch_inbox.?;
+        var changes: std.ArrayList(watcher.Change) = .empty;
+        defer changes.deinit(gpa);
+        while (true) {
+            var timeout: i32 = -1;
+            if (w.pending.count() > 0) {
+                const budget = max_watch_batch_delay_ms - w.batch_started.untilNow(s.io, .awake).toMilliseconds();
+                // A steady stream of events must not hold the batch forever.
+                if (budget <= 0) {
+                    w.flush();
+                    continue;
+                }
+                timeout = @intCast(@min(debounce_ms, budget));
+            }
+            var fds = [_]std.posix.pollfd{
+                .{ .fd = inbox.pipe[0], .events = std.posix.POLL.IN, .revents = 0 },
+                .{ .fd = w.backend.fd(), .events = std.posix.POLL.IN, .revents = 0 },
+            };
+            const ready = std.posix.poll(&fds, timeout) catch continue;
+            if (ready == 0) {
+                w.flush();
+                continue;
+            }
+            if (fds[0].revents != 0) {
+                const commands = inbox.take(gpa, s.io);
+                defer gpa.free(commands);
+                for (commands, 0..) |cmd, i| switch (cmd) {
+                    .stop => {
+                        for (commands[i + 1 ..]) |rest| watcher.freeCommand(gpa, rest);
+                        return;
+                    },
+                    .watch => |dir| w.watch(dir),
+                    .unwatch => |dir| w.unwatch(dir),
+                    .rescan => for (w.dirs.items) |dir| w.refresh(dir, false),
+                };
+            }
+            if (fds[1].revents != 0) {
+                w.backend.drain(gpa, &changes);
+                for (changes.items) |ch| {
+                    if (ch.whole_dir) {
+                        w.refresh(ch.path, true);
+                        gpa.free(ch.path);
+                    } else w.addPending(ch.path);
+                }
+                changes.clearRetainingCapacity();
+            }
+        }
     }
 
     fn runWriter(s: *SocketServer, conn: *Connection) void {
@@ -403,6 +521,109 @@ pub const SocketServer = struct {
                 // Edits that landed while parsing leave the tree stale again.
                 s.server.takeSyntaxJobs(&pending);
             }
+        }
+    }
+};
+
+/// The file watcher thread's state.
+const Watching = struct {
+    s: *SocketServer,
+    backend: watcher.Backend,
+    /// The directories followed (owned).
+    dirs: std.ArrayList([]u8) = .empty,
+    /// Paths that may have changed since the last flush (owned keys).
+    pending: std.StringArrayHashMapUnmanaged(void) = .empty,
+    batch_started: Io.Timestamp = undefined,
+
+    fn deinit(w: *Watching) void {
+        const gpa = w.s.gpa;
+        for (w.dirs.items) |d| gpa.free(d);
+        w.dirs.deinit(gpa);
+        for (w.pending.keys()) |p| gpa.free(p);
+        w.pending.deinit(gpa);
+        w.backend.deinit(gpa);
+    }
+
+    /// Takes `path` over.
+    fn addPending(w: *Watching, path: []u8) void {
+        const gpa = w.s.gpa;
+        if (w.pending.count() == 0) w.batch_started = .now(w.s.io, .awake);
+        const entry = w.pending.getOrPut(gpa, path) catch oom();
+        if (entry.found_existing) gpa.free(path);
+    }
+
+    /// Takes `dir` over.
+    fn watch(w: *Watching, dir: []u8) void {
+        const gpa = w.s.gpa;
+        log.debug("watch {s}", .{dir});
+        w.backend.addDir(gpa, dir) catch |e| {
+            log.warn("cannot watch {s}: {t}", .{ dir, e });
+            return gpa.free(dir);
+        };
+        w.dirs.append(gpa, dir) catch oom();
+        // A write between opening a file and this watch taking effect raised no event, so
+        // look at the directory's open files once more now.
+        w.refresh(dir, true);
+    }
+
+    fn unwatch(w: *Watching, dir: []u8) void {
+        const gpa = w.s.gpa;
+        defer gpa.free(dir);
+        w.backend.removeDir(gpa, dir);
+        for (w.dirs.items, 0..) |d, i| if (std.mem.eql(u8, d, dir)) {
+            gpa.free(w.dirs.orderedRemove(i));
+            break;
+        };
+    }
+
+    /// Follows the open files of `dir` as they are now, and with `changed`, queues them.
+    fn refresh(w: *Watching, dir: []const u8, changed: bool) void {
+        const s = w.s;
+        const gpa = s.gpa;
+        const files = blk: {
+            s.server_mutex.lockUncancelable(s.io);
+            defer s.server_mutex.unlock(s.io);
+            const borrowed = s.server.documentPathsIn(gpa, dir);
+            defer gpa.free(borrowed);
+            const owned = gpa.alloc([]u8, borrowed.len) catch oom();
+            for (borrowed, owned) |b, *o| o.* = gpa.dupe(u8, b) catch oom();
+            break :blk owned;
+        };
+        defer gpa.free(files);
+        w.backend.setFiles(gpa, dir, files);
+        for (files) |f| if (changed) w.addPending(f) else gpa.free(f);
+    }
+
+    /// Merges the current content of each pending path that belongs to an open document.
+    fn flush(w: *Watching) void {
+        const s = w.s;
+        const gpa = s.gpa;
+        defer {
+            for (w.pending.keys()) |p| gpa.free(p);
+            w.pending.clearRetainingCapacity();
+        }
+        for (w.pending.keys()) |path| {
+            // Canonicalizing and reading touch the filesystem, so they happen off the lock;
+            // they use only the server's allocator and I/O.
+            const key = s.server.canonicalizeOrNormalize(path);
+            defer gpa.free(key);
+            const target = blk: {
+                s.server_mutex.lockUncancelable(s.io);
+                defer s.server_mutex.unlock(s.io);
+                break :blk s.server.diskWatchTargetOfKey(key);
+            } orelse continue;
+            // Gone or unreadable: keep the buffer as it is.
+            const text = s.server.readDiskText(key) orelse continue;
+            defer gpa.free(text);
+            s.server_mutex.lockUncancelable(s.io);
+            defer s.server_mutex.unlock(s.io);
+            var o: Outcome = .init(gpa);
+            defer o.deinit();
+            s.server.ingestDiskChange(&o, target, text);
+            if (o.broadcasts.items.len == 0) continue;
+            log.debug("watch -> merged {s}", .{key});
+            s.deliver(&o);
+            s.queueSyntaxJobs();
         }
     }
 };

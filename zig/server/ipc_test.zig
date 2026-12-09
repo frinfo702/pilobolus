@@ -25,9 +25,6 @@ const Client = struct {
     fn connect(path: []const u8) !*Client {
         const addr: Io.net.UnixAddress = try .init(path);
         const stream = try addr.connect(t.io);
-        // A server that never answers fails the test instead of hanging it.
-        const timeout: posix.timeval = .{ .sec = 5, .usec = 0 };
-        try posix.setsockopt(stream.socket.handle, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
         const c = try t.allocator.create(Client);
         c.* = .{ .stream = stream, .enc = .init(t.allocator) };
         c.reader = stream.reader(t.io, &c.rbuf);
@@ -46,6 +43,11 @@ const Client = struct {
     }
 
     fn recv(c: *Client) !protocol.serde.Parsed(ServerMessage) {
+        // A server that never answers fails the test instead of hanging it.
+        if (c.reader.interface.bufferedLen() == 0) {
+            var fds = [_]posix.pollfd{.{ .fd = c.stream.socket.handle, .events = posix.POLL.IN, .revents = 0 }};
+            if (try posix.poll(&fds, 5000) == 0) return error.Timeout;
+        }
         return try codec.readMessage(ServerMessage, &c.reader.interface, t.allocator) orelse error.EndOfStream;
     }
 
@@ -207,4 +209,60 @@ test "binding refuses a socket a server listens on and replaces a stale one" {
     defer c.close();
     try c.send(.{ .hello = .{ .protocol_version = view.protocol_version, .client_name = "c" } });
     (try c.expect(.welcome)).deinit();
+}
+
+/// Reads updates until one shows `want` on its first line.
+fn expectFirstLine(c: *Client, want: []const u8) !void {
+    var tries: usize = 0;
+    while (tries < 20) : (tries += 1) {
+        const u = try c.expectUpdate();
+        defer u.deinit();
+        for (u.value.view_update.line_ops) |op| {
+            if (op.splice.index == 0 and op.splice.insert.len > 0 and std.mem.eql(u8, op.splice.insert[0].text, want)) return;
+        }
+    }
+    return error.NotUpdated;
+}
+
+test "outside writes to open files reach their views" {
+    var sc: Scratch = .{ .tmp = t.tmpDir(.{}) };
+    defer sc.tmp.cleanup();
+    try sc.tmp.dir.writeFile(t.io, .{ .sub_path = "a.txt", .data = "one\n" });
+    try sc.tmp.dir.writeFile(t.io, .{ .sub_path = "b.txt", .data = "bee\n" });
+    var a_buf: [96]u8 = undefined;
+    const a_path = try std.fmt.bufPrint(&a_buf, ".zig-cache/tmp/{s}/a.txt", .{&sc.tmp.sub_path});
+    var b_buf: [96]u8 = undefined;
+    const b_path = try std.fmt.bufPrint(&b_buf, ".zig-cache/tmp/{s}/b.txt", .{&sc.tmp.sub_path});
+    const path = sc.path("pb.sock");
+    const s, const thread = try startServer(path, null);
+    defer s.destroy();
+    defer thread.join();
+    defer s.requestShutdown();
+
+    const c = try Client.connect(path);
+    defer c.close();
+    try c.send(.{ .attach_view = .{ .document = a_path, .size = .{ .width = 20, .height = 5 } } });
+    (try c.expect(.view_attached)).deinit();
+    (try c.expectUpdate()).deinit();
+    // Let the watch take effect.
+    try t.io.sleep(.fromMilliseconds(100), .awake);
+
+    // Rewritten in place.
+    try sc.tmp.dir.writeFile(t.io, .{ .sub_path = "a.txt", .data = "two\n" });
+    try expectFirstLine(c, "two");
+
+    // Replaced by a rename.
+    try sc.tmp.dir.writeFile(t.io, .{ .sub_path = "a.tmp", .data = "three\n" });
+    try sc.tmp.dir.rename("a.tmp", sc.tmp.dir, "a.txt", t.io);
+    try expectFirstLine(c, "three");
+
+    // A file opened later in a directory already watched is followed too.
+    const d = try Client.connect(path);
+    defer d.close();
+    try d.send(.{ .attach_view = .{ .document = b_path, .size = .{ .width = 20, .height = 5 } } });
+    (try d.expect(.view_attached)).deinit();
+    (try d.expectUpdate()).deinit();
+    try t.io.sleep(.fromMilliseconds(100), .awake);
+    try sc.tmp.dir.writeFile(t.io, .{ .sub_path = "b.txt", .data = "buzz\n" });
+    try expectFirstLine(d, "buzz");
 }

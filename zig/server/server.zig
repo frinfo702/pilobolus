@@ -42,6 +42,10 @@ pub const Config = struct {
     relative_line_numbers: bool = false,
     statusline: bool = true,
     syntax_colors: bool = true,
+    /// Merge what other programs write into open files (`external.watch`).
+    watch: bool = true,
+    /// How long the watcher waits for a burst of file events to end (`external.debounce_ms`).
+    debounce_ms: u16 = 20,
 
     pub fn layoutOptions(c: Config) layout.LayoutOptions {
         return .{
@@ -222,6 +226,9 @@ pub const Server = struct {
     /// Open documents per watched directory (keys owned).
     watched_dirs: std.StringHashMapUnmanaged(usize) = .empty,
     watch_changes: std.ArrayList(WatchChange) = .empty,
+    /// Bumped whenever the set of open files changes, which the file watcher follows
+    /// beyond the directories `watch_changes` names.
+    paths_generation: u64 = 0,
 
     pub fn init(gpa: Allocator, io: Io) Server {
         return .{ .gpa = gpa, .io = io };
@@ -363,6 +370,7 @@ pub const Server = struct {
         m.doc.setLanguage(LanguageId.fromPath(canonical));
         s.watchDirOf(canonical);
         s.path_index.put(gpa, canonical, m.id) catch oom();
+        s.paths_generation += 1;
         return m.id;
     }
 
@@ -400,6 +408,7 @@ pub const Server = struct {
         if (m.path) |p| {
             _ = s.path_index.remove(p);
             s.unwatchDirOf(p);
+            s.paths_generation += 1;
         }
         freeDocument(s.gpa, m);
     }
@@ -585,6 +594,7 @@ pub const Server = struct {
         m.disk_synced = false;
         s.watchDirOf(canonical);
         s.path_index.put(gpa, canonical, doc_id) catch oom();
+        s.paths_generation += 1;
     }
 
     // ----------------------------------------------------------------------------------

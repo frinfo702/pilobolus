@@ -63,6 +63,13 @@ port follows `similar` step by step rather than any Myers. Its quirks come along
 delete's `new_index`, an insert's `old_index`), so callers place ops by the lengths of the
 ops before them.
 
+`zig/server/` is the headless server. Where the Rust server uses the `notify` crate to follow
+the directories of open files, `watcher.zig` uses kqueue (macOS) or inotify (Linux)
+directly. kqueue does not report writes to a file already in a directory, so the macOS
+backend also follows each open file, and opens them again whenever the directory changes (a
+file replaced by a rename is a new file). The watcher tests run on the host's backend only;
+CI's Linux job covers inotify.
+
 `zig/unicode/` splits text into grapheme clusters like the `unicode-segmentation` crate,
 from tables generated for the same Unicode version (17.0.0). Bump both together. Its
 character properties and case mappings (`chars.zig`) answer as Rust's `char` methods do, so
