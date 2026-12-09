@@ -638,6 +638,23 @@ fn test_disk_write_after_external_undo_applies_at_once() {
     assert_eq!(doc.disk_text(), "A\nB\n");
 }
 
+/// The line diff slides `a\n` deletions past an equal blank line, which leaves the
+/// insertion after it claiming a position inside them; the write must still merge in order.
+#[test]
+fn test_disk_write_merges_a_line_diff_that_slid_its_edits() {
+    for (first, second) in [
+        ("a\na\n\n", "\n\n\n"),
+        ("x\na\na\n\ny\n", "x\n\n\n\ny\n\na"),
+    ] {
+        let mut doc = Document::new("");
+        assert!(doc.apply_external_disk_write(first).is_some());
+        assert!(doc.apply_external_disk_write(second).is_some());
+        assert_eq!(doc.text(), second);
+        assert_eq!(doc.disk_text(), second);
+        assert!(!doc.has_deferred_ops());
+    }
+}
+
 #[test]
 fn test_outside_edits_do_not_shift_later_disk_writes() {
     // An outside edit reaches the buffer but not the disk branch; the disk writes after it

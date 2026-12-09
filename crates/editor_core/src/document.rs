@@ -2051,42 +2051,29 @@ fn compute_line_diff_hunks(
     let diff = TextDiff::from_lines(&old_text, &normalized_new);
 
     let mut hunks: Vec<(Range<usize>, Arc<str>)> = Vec::new();
+    // Where each op starts comes from the lengths of the ops before it: `similar`'s `Compact`
+    // pass slides deletions and insertions without updating the index of the other side (a
+    // `Delete`'s `new_index`, an `Insert`'s `old_index`).
+    let (mut old_line, mut new_line) = (0, 0);
     for op in diff.ops() {
-        let (old_lines, new_lines) = match *op {
-            DiffOp::Equal { .. } => continue,
-            DiffOp::Delete {
-                old_index, old_len, ..
-            } => (old_index..old_index + old_len, 0..0),
-            DiffOp::Insert {
-                new_index, new_len, ..
-            } => (0..0, new_index..new_index + new_len),
+        let (old_len, new_len) = match *op {
+            DiffOp::Equal { len, .. } => {
+                old_line += len;
+                new_line += len;
+                continue;
+            }
+            DiffOp::Delete { old_len, .. } => (old_len, 0),
+            DiffOp::Insert { new_len, .. } => (0, new_len),
             DiffOp::Replace {
-                old_index,
-                old_len,
-                new_index,
-                new_len,
-            } => (
-                old_index..old_index + old_len,
-                new_index..new_index + new_len,
-            ),
+                old_len, new_len, ..
+            } => (old_len, new_len),
         };
-
-        let old_start = match *op {
-            DiffOp::Insert { old_index, .. } => old_line_starts[old_index],
-            _ => old_line_starts[old_lines.start],
-        };
-        let old_end = match *op {
-            DiffOp::Insert { old_index, .. } => old_line_starts[old_index],
-            _ => old_line_starts[old_lines.end],
-        };
-        let new_start = match *op {
-            DiffOp::Delete { new_index, .. } => new_line_starts[new_index],
-            _ => new_line_starts[new_lines.start],
-        };
-        let new_end = match *op {
-            DiffOp::Delete { new_index, .. } => new_line_starts[new_index],
-            _ => new_line_starts[new_lines.end],
-        };
+        let old_start = old_line_starts[old_line];
+        let old_end = old_line_starts[old_line + old_len];
+        let new_start = new_line_starts[new_line];
+        let new_end = new_line_starts[new_line + new_len];
+        old_line += old_len;
+        new_line += new_len;
 
         let (trimmed_old, trimmed_new) = trim_common_affixes(
             &old_text[old_start..old_end],

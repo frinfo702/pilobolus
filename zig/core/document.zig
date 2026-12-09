@@ -1481,13 +1481,20 @@ fn computeLineDiffHunks(arena: Allocator, base: *const BufferSnapshot, new_text:
     const ops = diff.diffLines(arena, old_text, new);
 
     var hunks: std.ArrayList(EditSpec) = .empty;
+    // Where each op starts comes from the lengths of the ops before it: the diff's `Compact`
+    // pass slides deletions and insertions without updating the index of the other side (a
+    // delete's `new_index`, an insert's `old_index`).
+    var old_line: usize = 0;
+    var new_line: usize = 0;
     for (ops) |op| {
-        if (op.tag == .equal) continue;
         // A delete covers no new lines and an insert no old ones: their lengths are 0.
-        const old_start = old_starts[op.old_index];
-        const old_end = old_starts[op.old_index + op.old_len];
-        const new_start = new_starts[op.new_index];
-        const new_end = new_starts[op.new_index + op.new_len];
+        const old_start = old_starts[old_line];
+        const old_end = old_starts[old_line + op.old_len];
+        const new_start = new_starts[new_line];
+        const new_end = new_starts[new_line + op.new_len];
+        old_line += op.old_len;
+        new_line += op.new_len;
+        if (op.tag == .equal) continue;
 
         const trimmed = trimCommonAffixes(old_text[old_start..old_end], new[new_start..new_end]);
         const adj_old_start = old_start + trimmed.old.start;

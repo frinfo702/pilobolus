@@ -570,6 +570,23 @@ test "a disk write after an external undo applies at once" {
     try expectDiskText(&doc, "A\nB\n");
 }
 
+test "a disk write merges a line diff that slid its edits" {
+    // The line diff slides `a\n` deletions past an equal blank line, which leaves the
+    // insertion after it claiming a position inside them; the write must still merge in order.
+    for ([_][2][]const u8{
+        .{ "a\na\n\n", "\n\n\n" },
+        .{ "x\na\na\n\ny\n", "x\n\n\n\ny\n\na" },
+    }) |texts| {
+        var doc: Document = .init(t.allocator, "");
+        defer doc.deinit();
+        try t.expect(doc.applyExternalDiskWrite(texts[0]) != null);
+        try t.expect(doc.applyExternalDiskWrite(texts[1]) != null);
+        try expectText(&doc, texts[1]);
+        try expectDiskText(&doc, texts[1]);
+        try t.expect(!doc.hasDeferredOps());
+    }
+}
+
 test "outside edits do not shift later disk writes" {
     const gpa = t.allocator;
     {
