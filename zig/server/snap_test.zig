@@ -13,8 +13,11 @@ const codec = protocol.codec;
 const serde = protocol.serde;
 const view = protocol.view;
 const input = protocol.input;
-const TuiClient = @import("../tui/client.zig").TuiClient;
+const client_ = @import("../tui/client.zig");
+const TuiClient = client_.TuiClient;
+const ClientViewState = client_.ClientViewState;
 const VirtualTerminal = @import("../tui/vt.zig").VirtualTerminal;
+const AnsiRenderer = @import("../tui/renderer.zig").AnsiRenderer;
 const server_ = @import("server.zig");
 const Server = server_.Server;
 const Outcome = server_.Outcome;
@@ -241,6 +244,8 @@ const Harness = struct {
         }
     }
 
+    const expectFullRedrawEquivalence = expectFullRedrawEquivalenceImpl;
+
     fn apply(h: *Harness, action: Action) !void {
         switch (action) {
             .keys => |notation| {
@@ -273,11 +278,68 @@ const Harness = struct {
     }
 };
 
+/// `assert_full_redraw_equivalence`: what the incremental updates built, in the client's
+/// state and on the terminal, is what a client starting afresh from a full update would
+/// have, cell for cell, cursor included.
+fn expectFullRedrawEquivalenceImpl(h: *Harness) !void {
+    const gpa = h.gpa;
+    h.vt.grid.assertInvariants();
+    try t.expect(!h.vt.sync_output_active);
+    const live = &h.client.view_state.?;
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const full = h.server.fullViewDiff(arena.allocator(), live.view_id) orelse return error.UnknownView;
+    var fresh: ClientViewState = .initEmpty(gpa, full.view_id, full.document_id, full.viewport.size);
+    defer fresh.deinit();
+    fresh.layout = h.client.layout;
+    fresh.syntax_colors = h.client.syntax_colors;
+    try fresh.applyDiff(full);
+
+    try t.expectEqual(live.revision, fresh.revision);
+    try t.expectEqual(live.ack_seq, fresh.ack_seq);
+    try t.expectEqualDeep(live.viewport, fresh.viewport);
+    try t.expectEqual(live.mode, fresh.mode);
+    try t.expectEqual(live.dirty, fresh.dirty);
+    try t.expectEqualStrings(live.title, fresh.title);
+    try t.expectEqualDeep(live.visible_lines.items, fresh.visible_lines.items);
+    try t.expectEqualDeep(live.overlay, fresh.overlay);
+    try t.expectEqual(live.read_only, fresh.read_only);
+
+    var grid = try fresh.renderGrid(&h.client.theme);
+    defer grid.deinit();
+    var renderer: AnsiRenderer = .init(gpa);
+    defer renderer.deinit();
+    var frame: Writer.Allocating = .init(gpa);
+    defer frame.deinit();
+    try renderer.renderFrame(&grid, true, &frame.writer);
+    var fresh_vt: VirtualTerminal = try .init(gpa, full.viewport.size.width, full.viewport.size.height);
+    defer fresh_vt.deinit();
+    try fresh_vt.feed(frame.written());
+
+    if (!h.vt.grid.eql(&fresh_vt.grid)) {
+        var a: Writer.Allocating = .init(gpa);
+        defer a.deinit();
+        var b: Writer.Allocating = .init(gpa);
+        defer b.deinit();
+        try h.vt.grid.writeFramedSnapshot(&a.writer);
+        try fresh_vt.grid.writeFramedSnapshot(&b.writer);
+        std.debug.print("live\n{s}\nfresh\n{s}\n", .{ a.written(), b.written() });
+        return error.RedrawDiverged;
+    }
+    try t.expectEqual(h.vt.cursor, fresh_vt.cursor);
+    try t.expectEqual(h.vt.cursor_shape, fresh_vt.cursor_shape);
+}
+
 fn runCase(gpa: Allocator, case: Case) !void {
     var h: Harness = undefined;
     try h.init(gpa, case);
     defer h.deinit();
-    for (case.actions) |a| try h.apply(a);
+    try h.expectFullRedrawEquivalence();
+    for (case.actions) |a| {
+        try h.apply(a);
+        if (h.client.view_state.?.status_error == null) try h.expectFullRedrawEquivalence();
+    }
 
     const text = h.server.document(h.doc).?.text(gpa);
     defer gpa.free(text);

@@ -1056,6 +1056,19 @@ pub const Server = struct {
         }
     }
 
+    /// A full update for the view, allocated in `arena`, leaving what was sent and the
+    /// scroll position alone: what a client starting afresh would be sent (tests compare it
+    /// with what the incremental updates built). Null for an unknown view or document.
+    pub fn fullViewDiff(s: *const Server, arena: Allocator, view_id: ViewId) ?ViewDiff {
+        const v = s.views.get(view_id) orelse return null;
+        const m = s.documents.get(v.document_id) orelse return null;
+        var scroll = v.scroll;
+        const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, s.config.layoutOptions(), &scroll);
+        const ops = arena.alloc(view_.LinePatchOp, 1) catch oom();
+        ops[0] = .{ .splice = .{ .index = 0, .delete_count = 0, .insert = snap.visible_lines } };
+        return viewDiffOf(arena, v, m, scroll, snap, true, m.title, ops);
+    }
+
     /// The view's next update: what changed since it was last sent (everything, the first
     /// time or after a full sync). Null for an unknown view or document.
     fn buildViewDiff(s: *Server, o: *Outcome, view_id: ViewId) ?ViewDiff {
@@ -1085,6 +1098,19 @@ pub const Server = struct {
             .title = gpa.dupe(u8, m.title) catch oom(),
         };
 
+        return viewDiffOf(arena, v, m, v.scroll, snap, is_full, title, ops);
+    }
+
+    fn viewDiffOf(
+        arena: Allocator,
+        v: *const ViewSession,
+        m: *const ManagedDocument,
+        scroll: viewport.Scroll,
+        snap: viewport.Snapshot,
+        is_full: bool,
+        title: ?[]const u8,
+        ops: []const view_.LinePatchOp,
+    ) ViewDiff {
         return .{
             .view_id = v.id,
             .document_id = m.id,
@@ -1092,8 +1118,8 @@ pub const Server = struct {
             .ack_seq = v.ack_seq,
             .is_full = is_full,
             .viewport = .{
-                .top_line = v.scroll.top_line,
-                .sub_line_row_offset = v.scroll.sub_line_row_offset,
+                .top_line = scroll.top_line,
+                .sub_line_row_offset = scroll.sub_line_row_offset,
                 .total_lines = snap.total_lines,
                 .size = v.size,
             },
