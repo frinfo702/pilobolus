@@ -146,6 +146,7 @@ pub extern fn ts_parser_set_language(self: *Parser, language: *const Language) b
 pub extern fn ts_parser_parse_with_options(self: *Parser, old_tree: ?*const Tree, input: Input, options: ParseOptions) ?*Tree;
 
 pub extern fn ts_tree_copy(self: *const Tree) ?*Tree;
+pub extern fn ts_parser_parse_string(self: *Parser, old_tree: ?*const Tree, string: [*]const u8, length: u32) ?*Tree;
 pub extern fn ts_tree_delete(self: *Tree) void;
 pub extern fn ts_tree_root_node(self: *const Tree) Node;
 pub extern fn ts_tree_edit(self: *Tree, edit: *const InputEdit) void;
@@ -179,6 +180,7 @@ pub extern fn ts_query_cursor_delete(self: *QueryCursor) void;
 pub extern fn ts_query_cursor_exec(self: *QueryCursor, query: *const Query, node: Node) void;
 pub extern fn ts_query_cursor_set_byte_range(self: *QueryCursor, start_byte: u32, end_byte: u32) bool;
 pub extern fn ts_query_cursor_next_capture(self: *QueryCursor, match: *QueryMatch, capture_index: *u32) bool;
+pub extern fn ts_query_cursor_next_match(self: *QueryCursor, match: *QueryMatch) bool;
 pub extern fn ts_query_cursor_remove_match(self: *QueryCursor, match_id: u32) void;
 
 pub extern fn tree_sitter_rust() *const Language;

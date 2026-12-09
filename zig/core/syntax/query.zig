@@ -228,6 +228,26 @@ pub const QueryCursor = struct {
         ts.ts_query_cursor_exec(c.ptr, query.ptr, node);
         return .{ .cursor = c, .query = query, .source = source };
     }
+
+    /// Iterates the matches of `query` under `node`, skipping those whose text predicates
+    /// fail (`QueryCursor::matches` in the Rust binding).
+    pub fn matches(c: *QueryCursor, query: *const Query, node: ts.Node, source: TextSource) Matches {
+        ts.ts_query_cursor_exec(c.ptr, query.ptr, node);
+        return .{ .filter = .{ .cursor = c, .query = query, .source = source } };
+    }
+};
+
+pub const Matches = struct {
+    /// Holds the cursor, query and text the predicates read.
+    filter: Captures,
+
+    pub fn next(it: *Matches) ?ts.QueryMatch {
+        var m: ts.QueryMatch = undefined;
+        while (ts.ts_query_cursor_next_match(it.filter.cursor.ptr, &m)) {
+            if (it.filter.satisfiesTextPredicates(&m)) return m;
+        }
+        return null;
+    }
 };
 
 pub const Capture = struct {

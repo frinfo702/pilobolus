@@ -71,6 +71,9 @@ backend also follows each open file, and opens them again whenever the directory
 file replaced by a rename is a new file). The watcher tests run on the host's backend only;
 CI's Linux job covers inotify.
 
+`zig/index/` is the workspace index, ported bottom up: so far what is extracted from each
+file (`lang.zig`, `extract.zig`, and trigram extraction in `trigram.zig`).
+
 `zig/unicode/` splits text into grapheme clusters like the `unicode-segmentation` crate,
 from tables generated for the same Unicode version (17.0.0). Bump both together. Its
 character properties and case mappings (`chars.zig`) answer as Rust's `char` methods do, so
@@ -141,6 +144,11 @@ The Zig code is not compared with Rust through FFI. Generic, shared-ownership ty
     undo and redo; each message's replies, broadcasts and attach or detach, and the views
     the next parse refreshed. The generator drops steps that reach what the port has yet to
     do (pickers, popups, index and plugin work) and replays the session without them.
+  - `testdata/index/extract.jsonl`, `testdata/index/import_keys.jsonl`: what the index
+    extracts from files (a few of this repository's Rust and Python files, Lua and Python
+    snippets, random pieces of Rust, size tiers and binary content): tags with their kinds
+    and spans, imports with their keys and relative stems, and the trigrams (by count and
+    hash), plus import keys for each language.
 - **Process**: the client and server talk over a Unix socket with length-prefixed JSON
   frames (`crates/editor_protocol/src/codec.rs`). A Zig client can drive the Rust server,
   and later the Zig server must satisfy the same client. End-to-end scenarios are the

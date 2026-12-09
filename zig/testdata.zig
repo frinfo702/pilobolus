@@ -14,6 +14,8 @@
 //!   (`UPDATE_FIXTURES=1 cargo test -p editor_core --test crdt_fixtures`)
 //! - `core/*.jsonl`, `unicode/chars.jsonl`: `crates/editor_core/tests/zig_fixtures.rs`
 //!   (`UPDATE_FIXTURES=1 cargo test -p editor_core --test zig_fixtures`)
+//! - `index/*.jsonl`: `crates/editor_index/tests/zig_fixtures.rs`
+//!   (`UPDATE_FIXTURES=1 cargo test -p editor_index --test zig_fixtures`)
 //! - `unicode/GraphemeBreakTest.txt`: copied unchanged from the Unicode Character Database,
 //!   same version as `unicode/grapheme_tables.zig`
 
@@ -36,6 +38,8 @@ pub const core_syntax = @embedFile("testdata/core/syntax.jsonl");
 pub const core_diff = @embedFile("testdata/core/diff.jsonl");
 pub const core_document = @embedFile("testdata/core/document.jsonl");
 pub const server_sessions = @embedFile("testdata/server/server.jsonl");
+pub const index_extract = @embedFile("testdata/index/extract.jsonl");
+pub const index_import_keys = @embedFile("testdata/index/import_keys.jsonl");
 pub const grapheme_break_test = @embedFile("testdata/unicode/GraphemeBreakTest.txt");
 pub const unicode_chars = @embedFile("testdata/unicode/chars.jsonl");
 
