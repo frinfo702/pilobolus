@@ -10,6 +10,7 @@ pub const capture = @import("capture/root.zig");
 pub const clock = @import("clock/root.zig");
 pub const sum_tree = @import("sum_tree/root.zig");
 pub const rope = @import("rope/root.zig");
+pub const text = @import("text/root.zig");
 pub const app = @import("app/root.zig");
 
 test {

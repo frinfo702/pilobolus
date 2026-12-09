@@ -19,7 +19,7 @@ Zig 0.17.
 | `UPDATE_FIXTURES=1 cargo test -p editor_protocol` | Regenerates `testdata/protocol/`. |
 | `UPDATE_FIXTURES=1 cargo test -p pilobolus --test phase1_e2e client_transcript_fixtures` | Regenerates `testdata/tui/transcripts.jsonl`. |
 | `UPDATE_FIXTURES=1 cargo test -p editor_capture --test zig_fixtures` | Regenerates `testdata/capture/recorder.jsonl`. |
-| `UPDATE_FIXTURES=1 cargo test -p editor_core --test crdt_fixtures` | Regenerates `testdata/crdt/*.jsonl` (`clock`, `rope`). |
+| `UPDATE_FIXTURES=1 cargo test -p editor_core --test crdt_fixtures` | Regenerates `testdata/crdt/*.jsonl` (`clock`, `rope`, `text`). |
 | `python3 zig/tools/gen_grapheme_tables.py <ucd-dir> > zig/unicode/grapheme_tables.zig` | Regenerates the grapheme tables; the script says which UCD files and version. |
 
 ## Layout
@@ -72,6 +72,12 @@ The Zig code is not compared with Rust through FFI. Generic, shared-ownership ty
     each step of scripted sessions (the Rust unit tests' streams, plus edge cases such as
     broken UTF-8, C1 controls and odd exit codes) and of pseudo-random streams fed in
     random-sized chunks. The Zig recorder must emit the same events, split the same way.
+  - `testdata/crdt/{clock,rope,text}.jsonl`: what the vendored Zed crates return for seeded
+    pseudo-random inputs (`crates/editor_core/tests/crdt_fixtures.rs`). `text.jsonl` records
+    replicas of a buffer that edit, undo, redo and receive each other's operations out of
+    order and more than once: each step's operation and text, the anchors and versions taken
+    along the way, and what they resolve to once the replicas converge. The Zig `text` must
+    produce the same operations, byte for byte.
 - **Process**: the client and server talk over a Unix socket with length-prefixed JSON
   frames (`crates/editor_protocol/src/codec.rs`). A Zig client can drive the Rust server,
   and later the Zig server must satisfy the same client. End-to-end scenarios are the
@@ -92,8 +98,9 @@ The Zig code is not compared with Rust through FFI. Generic, shared-ownership ty
 | P6 | Lua config, new plugin ABI (core wasm), Zig plugin SDK | Plugin tests and the sample plugins pass |
 | P7 | `pb` binary, PTY shell, benchmarks; Rust removed | Benchmarks within reach of `bench/baseline.json` |
 
-The fixtures for CRDT traces (P2) and core key sequences (P3) are designed when those
-phases start, next to the Zig code that reads them.
+P2 is done: the Zig `clock`, `sum_tree`, `rope` and `text` pass upstream's tests and replay
+the CRDT fixtures. The fixtures for core key sequences (P3) are designed when that phase
+starts, next to the Zig code that reads them.
 
 ## Benchmark baseline
 

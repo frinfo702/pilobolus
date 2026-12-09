@@ -42,6 +42,7 @@ const Order = std.math.Order;
 pub const Cursor = @import("cursor.zig").Cursor;
 pub const FilterCursor = @import("cursor.zig").FilterCursor;
 pub const Iter = @import("cursor.zig").Iter;
+pub const cursorNextItem = @import("cursor.zig").cursorNextItem;
 
 /// Half a node's capacity. Small in tests, as upstream, so that they build deep trees; full
 /// size in the shipping build and the tests that compare with Rust (see `build.zig`).

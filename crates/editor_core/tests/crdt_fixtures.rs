@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 use sum_tree::Bias;
+use text::{Anchor, Buffer, BufferId, BufferSnapshot, Operation};
 
 /// xorshift64*, so the cases are the same on every run without a dependency.
 struct Rng(u64);
@@ -302,4 +304,163 @@ fn rope_fixtures_are_current() {
         })
     });
     check_or_write("rope.jsonl", cases);
+}
+
+fn version_json(g: &Global) -> Value {
+    Value::Array(g.iter().map(lamport_json).collect())
+}
+
+fn op_json(op: &Operation) -> Value {
+    match op {
+        Operation::Edit(e) => json!({"edit": {
+            "timestamp": lamport_json(e.timestamp),
+            "version": version_json(&e.version),
+            "ranges": e.ranges.iter().map(|r| json!([r.start.0, r.end.0])).collect::<Vec<_>>(),
+            "new_text": e.new_text.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
+        }}),
+        Operation::Undo(u) => {
+            let mut counts: Vec<(Lamport, u32)> =
+                u.counts.iter().map(|(id, c)| (*id, *c)).collect();
+            counts.sort();
+            json!({"undo": {
+                "timestamp": lamport_json(u.timestamp),
+                "version": version_json(&u.version),
+                "counts": counts.iter().map(|(id, c)| json!([lamport_json(*id), c])).collect::<Vec<_>>(),
+            }})
+        }
+    }
+}
+
+fn anchor_json(a: &Anchor) -> Value {
+    json!([lamport_json(a.timestamp()), a.offset, a.bias == Bias::Left])
+}
+
+/// Replicas of one buffer editing, undoing and redoing at random, with their operations
+/// delivered to each other out of order and more than once, then all delivered everywhere:
+/// each step's operation and text, the anchors and versions taken along the way, and what
+/// they resolve to once the replicas converge.
+#[test]
+fn text_fixtures_are_current() {
+    let mut rng = Rng(0x5851_f42d_4c95_7f2d);
+    let cases = (0..60).map(|_| {
+        let replica_count = 1 + below_usize(&mut rng, 3);
+        let base = random_text(&mut rng);
+        let buffer_id = BufferId::new(1).unwrap();
+        let mut buffers: Vec<Buffer> = (0..replica_count)
+            .map(|i| {
+                let mut b = Buffer::new(ReplicaId::new(i as u16), buffer_id, base.clone());
+                // Group by explicit transactions only, so the history does not depend on time.
+                b.set_group_interval(Duration::ZERO);
+                b
+            })
+            .collect();
+        let mut ops: Vec<Operation> = Vec::new();
+        let mut anchors: Vec<(usize, Anchor)> = Vec::new();
+        let mut versions: Vec<(usize, BufferSnapshot)> = Vec::new();
+        let mut steps = Vec::new();
+        for _ in 0..1 + rng.below(25) {
+            let r = below_usize(&mut rng, replica_count);
+            let b = &mut buffers[r];
+            let mut step = serde_json::Map::new();
+            step.insert("replica".into(), json!(r));
+            match rng.below(10) {
+                0..=4 => {
+                    let mut edits = Vec::new();
+                    let mut last_end: Option<usize> = None;
+                    for _ in 0..1 + rng.below(3) {
+                        if last_end.is_some_and(|e| e >= b.len()) {
+                            break;
+                        }
+                        let from = last_end.map_or(0, |e| e + 1);
+                        let end = b.clip_offset(from + below_usize(&mut rng, b.len() - from + 1), Bias::Right);
+                        let start = b.clip_offset(from + below_usize(&mut rng, end - from + 1), Bias::Right);
+                        last_end = Some(end);
+                        edits.push((start..end, random_text(&mut rng)));
+                    }
+                    let op = b.edit(edits.iter().cloned());
+                    step.insert(
+                        "edit".into(),
+                        Value::Array(edits.iter().map(|(r, t)| json!([r.start, r.end, t])).collect()),
+                    );
+                    step.insert("op".into(), op_json(&op));
+                    ops.push(op);
+                }
+                5 | 6 => {
+                    let undo = rng.below(2) == 0;
+                    let result = if undo { b.undo() } else { b.redo() };
+                    step.insert((if undo { "undo" } else { "redo" }).into(), json!(true));
+                    if let Some((_, op)) = result {
+                        step.insert("op".into(), op_json(&op));
+                        ops.push(op);
+                    }
+                }
+                7 => {
+                    let indices: Vec<usize> = (0..below_usize(&mut rng, ops.len() + 1))
+                        .map(|_| below_usize(&mut rng, ops.len()))
+                        .collect();
+                    b.apply_ops(indices.iter().map(|&i| ops[i].clone()));
+                    step.insert("deliver".into(), json!(indices));
+                    step.insert("deferred".into(), json!(b.deferred_ops_len()));
+                }
+                8 => {
+                    let offset = b.clip_offset(below_usize(&mut rng, b.len() + 1), Bias::Left);
+                    let left = rng.below(2) == 0;
+                    let anchor = b.anchor_at(offset, if left { Bias::Left } else { Bias::Right });
+                    step.insert("anchor".into(), json!([offset, left]));
+                    step.insert("result".into(), anchor_json(&anchor));
+                    anchors.push((r, anchor));
+                }
+                _ => {
+                    step.insert("version".into(), version_json(&b.version()));
+                    versions.push((r, b.snapshot().clone()));
+                }
+            }
+            step.insert("text".into(), json!(b.text()));
+            steps.push(Value::Object(step));
+        }
+
+        for b in &mut buffers {
+            b.apply_ops(ops.iter().cloned());
+        }
+        let text = buffers[0].text();
+        for b in &buffers {
+            assert_eq!(b.text(), text);
+            assert_eq!(b.deferred_ops_len(), 0);
+        }
+        let anchors: Vec<Value> = anchors
+            .iter()
+            .map(|(_, a)| {
+                let s = buffers[0].snapshot();
+                json!([s.offset_for_anchor(a), point_json(s.summary_for_anchor::<Point>(a))])
+            })
+            .collect();
+        let versions: Vec<Value> = versions
+            .iter()
+            .map(|(r, old)| {
+                let b = &buffers[*r];
+                let edits: Vec<Value> = b
+                    .edits_since::<usize>(old.version())
+                    .map(|e| json!([e.old.start, e.old.end, e.new.start, e.new.end]))
+                    .collect();
+                json!({
+                    "edits": edits,
+                    "points": b
+                        .edits_since::<Point>(old.version())
+                        .map(|e| json!([point_json(e.old.start), point_json(e.old.end), point_json(e.new.start), point_json(e.new.end)]))
+                        .collect::<Vec<_>>(),
+                    "has_edits": b.has_edits_since(old.version()),
+                    "old_text": b.rope_for_version(old.version()).to_string(),
+                })
+            })
+            .collect();
+        json!({
+            "replicas": replica_count,
+            "base": base,
+            "steps": steps,
+            "text": text,
+            "anchors": anchors,
+            "versions": versions,
+        })
+    });
+    check_or_write("text.jsonl", cases);
 }
