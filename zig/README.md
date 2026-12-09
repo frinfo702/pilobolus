@@ -52,6 +52,11 @@ Rust binding filters query matches by text predicates (`#eq?`, `#match?`, `#any-
 itself, with the `regex` crate; `zig/core/syntax/query.zig` and `regex.zig` do the same, the
 regex engine covering only the syntax the queries use.
 
+`zig/diff/` is the part of the `similar` crate (2.7) the editor uses: Myers' diff and the
+hooks `similar` runs after it, which decide among the equally short edit scripts. Line diffs
+of outside rewrites and the server's line patches depend on which script comes out, so the
+port follows `similar` step by step rather than any Myers.
+
 `zig/unicode/` splits text into grapheme clusters like the `unicode-segmentation` crate,
 from tables generated for the same Unicode version (17.0.0). Bump both together. Its
 character properties and case mappings (`chars.zig`) answer as Rust's `char` methods do, so
@@ -104,6 +109,8 @@ The Zig code is not compared with Rust through FFI. Generic, shared-ownership ty
     mode and whether input is pending.
   - `testdata/core/regex.jsonl`: what the `regex` crate answers for the query regexes and
     the syntax around them, and which scalars its `\d` matches.
+  - `testdata/core/diff.jsonl`: the ops `similar` gives for line diffs (`TextDiff::from_lines`,
+    on both sides of its 100-line switch) and slice diffs (`capture_diff_slices`).
   - `testdata/core/syntax.jsonl`: each grammar on samples and damaged copies of them:
     highlights of every line and of viewports, syntax text objects, expanding and shrinking
     selections, and highlights through incremental edits (the tree shifted, then reparsed,

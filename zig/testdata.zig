@@ -33,6 +33,7 @@ pub const core_grapheme = @embedFile("testdata/core/grapheme.jsonl");
 pub const core_dialects = @embedFile("testdata/core/dialects.jsonl");
 pub const core_regex = @embedFile("testdata/core/regex.jsonl");
 pub const core_syntax = @embedFile("testdata/core/syntax.jsonl");
+pub const core_diff = @embedFile("testdata/core/diff.jsonl");
 pub const grapheme_break_test = @embedFile("testdata/unicode/GraphemeBreakTest.txt");
 pub const unicode_chars = @embedFile("testdata/unicode/chars.jsonl");
 

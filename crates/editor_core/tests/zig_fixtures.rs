@@ -1101,3 +1101,109 @@ fn syntax_fixtures_are_current() {
     }
     check_or_write("core/syntax.jsonl", cases);
 }
+
+fn diff_ops_json(ops: &[similar::DiffOp]) -> Value {
+    ops.iter()
+        .map(|op| {
+            let (tag, old, new) = op.as_tag_tuple();
+            let tag = format!("{tag:?}").to_lowercase();
+            json!([tag, old.start, old.len(), new.start, new.len()])
+        })
+        .collect()
+}
+
+/// Lines from a small set, so that texts share many of them.
+const DIFF_LINES: &[&str] = &[
+    "a\n",
+    "b\n",
+    "c\n",
+    "fn x() {\n",
+    "}\n",
+    "\n",
+    "a\r\n",
+    "b\r",
+    "  ok\n",
+    "a",
+];
+
+fn random_lines(rng: &mut Rng, max: usize) -> Vec<&'static str> {
+    (0..rng.below(max + 1))
+        .map(|_| rng.pick(DIFF_LINES))
+        .collect()
+}
+
+/// `old` with lines dropped, added and changed here and there, or something unrelated.
+fn mutate_lines(rng: &mut Rng, old: &[&'static str], max: usize) -> Vec<&'static str> {
+    if rng.below(6) == 0 {
+        return random_lines(rng, max);
+    }
+    let mut new = old.to_vec();
+    for _ in 0..rng.below(6) {
+        let at = rng.below(new.len() + 1);
+        match rng.below(3) {
+            0 if at < new.len() => drop(new.drain(at..(at + 1 + rng.below(3)).min(new.len()))),
+            1 if at < new.len() => new[at] = rng.pick(DIFF_LINES),
+            _ => {
+                for _ in 0..=rng.below(3) {
+                    new.insert(at, rng.pick(DIFF_LINES));
+                }
+            }
+        }
+    }
+    new
+}
+
+/// What `similar` (Myers, through its `Compact` and `Replace` hooks) answers for line diffs
+/// (`TextDiff::from_lines`, past and below its 100-line switch to interned lines) and for
+/// slices (`capture_diff_slices`).
+#[test]
+fn diff_fixtures_are_current() {
+    let mut rng = Rng(0x6469_6666);
+    let mut cases = vec![json!({
+        "old": "ABCABBA",
+        "new": "CBABAC",
+        "slices": diff_ops_json(&similar::capture_diff_slices(
+            similar::Algorithm::Myers,
+            b"ABCABBA",
+            b"CBABAC"
+        )),
+    })];
+    for i in 0..400 {
+        if i % 2 == 0 {
+            let max = if i % 10 == 0 { 160 } else { 24 };
+            let old = random_lines(&mut rng, max);
+            let new = mutate_lines(&mut rng, &old, max);
+            let (old, new) = (old.concat(), new.concat());
+            let ops = similar::TextDiff::from_lines(&old, &new).ops().to_vec();
+            cases.push(json!({ "old": old, "new": new, "lines": diff_ops_json(&ops) }));
+        } else {
+            let letters = |rng: &mut Rng| -> String {
+                (0..rng.below(20))
+                    .map(|_| char::from(b'a' + u8::try_from(rng.below(4)).unwrap()))
+                    .collect()
+            };
+            let old = letters(&mut rng);
+            let new = if rng.bool() {
+                letters(&mut rng)
+            } else {
+                let mut s: Vec<u8> = old.clone().into_bytes();
+                for _ in 0..rng.below(4) {
+                    let at = rng.below(s.len() + 1);
+                    if rng.bool() && at < s.len() {
+                        s.remove(at);
+                    } else {
+                        s.insert(at, b'a' + u8::try_from(rng.below(4)).unwrap());
+                    }
+                }
+                String::from_utf8(s).unwrap()
+            };
+            let ops = similar::capture_diff_slices(
+                similar::Algorithm::Myers,
+                old.as_bytes(),
+                new.as_bytes(),
+            );
+            cases.push(json!({ "old": old, "new": new, "slices": diff_ops_json(&ops) }));
+        }
+    }
+    check_or_write("core/diff.jsonl", cases);
+}
