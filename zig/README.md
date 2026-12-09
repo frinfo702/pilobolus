@@ -21,6 +21,8 @@ Zig 0.17.
 | `UPDATE_FIXTURES=1 cargo test -p editor_capture --test zig_fixtures` | Regenerates `testdata/capture/recorder.jsonl`. |
 | `UPDATE_FIXTURES=1 cargo test -p editor_core --test crdt_fixtures` | Regenerates `testdata/crdt/*.jsonl` (`clock`, `rope`, `text`). |
 | `python3 zig/tools/gen_grapheme_tables.py <ucd-dir> > zig/unicode/grapheme_tables.zig` | Regenerates the grapheme tables; the script says which UCD files and version. |
+| `python3 zig/tools/gen_char_tables.py <ucd-dir> > zig/unicode/char_tables.zig` | Regenerates the character property and case tables; the script says which UCD files and version. |
+| `UPDATE_FIXTURES=1 cargo test -p editor_core --test zig_fixtures` | Regenerates the `editor_core` fixtures (`testdata/unicode/chars.jsonl`). |
 
 ## Layout
 
@@ -41,7 +43,10 @@ the tests named `… at full size`: those replay Rust fixtures whose answers dep
 sizes (where a rope chunk ends decides how `clipPoint` sees a grapheme cluster).
 
 `zig/unicode/` splits text into grapheme clusters like the `unicode-segmentation` crate,
-from tables generated for the same Unicode version (17.0.0). Bump both together.
+from tables generated for the same Unicode version (17.0.0). Bump both together. Its
+character properties and case mappings (`chars.zig`) answer as Rust's `char` methods do, so
+they follow `char::UNICODE_VERSION` of the pinned toolchain instead (18.0.0 for Rust 1.100);
+`testdata/unicode/chars.jsonl` checks every code point against Rust.
 
 ## Checking the port against Rust
 

@@ -1067,3 +1067,21 @@ fn endTransaction(b: *Buffer) void {
         since.deinit(gpa);
     }
 }
+
+// Not upstream's: case folding uses the full Unicode mappings, as Rust's
+// `flat_map(char::to_lowercase)`. The expected ranges are what Rust returns.
+test "common prefix at position beyond simple scripts" {
+    // Armenian.
+    var armenian = newBuffer(.local, "a Աբ");
+    defer armenian.deinit(gpa);
+    try testing.expectEqual(Range(usize).init(2, 6), armenian.snapshot.commonPrefixAt(6, "աԲգ"));
+    // Ὰ (U+1FBA) lowercases to ὰ (U+1F70).
+    var greek = newBuffer(.local, "Ὰ");
+    defer greek.deinit(gpa);
+    try testing.expectEqual(Range(usize).init(0, 3), greek.snapshot.commonPrefixAt(3, "ὰν"));
+    // Both sides are cut at the same byte length, so "İ" (2 bytes) never matches its
+    // lowercase "i̇" (3 bytes).
+    var dotted = newBuffer(.local, "x İs");
+    defer dotted.deinit(gpa);
+    try testing.expectEqual(Range(usize).init(5, 5), dotted.snapshot.commonPrefixAt(5, "i\u{307}st"));
+}

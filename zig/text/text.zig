@@ -16,14 +16,13 @@
 //!   Rust collects are slices the caller owns.
 //! - Time is nanoseconds from `std.Io.Clock.awake`, read through `Buffer.io`; without an
 //!   `io` every transaction starts at time 0.
-//! - `common_prefix_at` lowercases ASCII, Latin-1, Greek and Cyrillic letters only (Rust
-//!   uses the full Unicode case mapping).
 
 const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Order = std.math.Order;
 const st = @import("../sum_tree/sum_tree.zig");
+const chars_ = @import("../unicode/chars.zig");
 const tree_map = @import("../sum_tree/tree_map.zig");
 const clock = @import("../clock/clock.zig");
 const rope_ = @import("../rope/rope.zig");
@@ -1293,14 +1292,16 @@ pub const BufferSnapshot = struct {
         return .init(offset - common_prefix_len, offset);
     }
 
+    /// Whether `start..end` and `needle` are equal once both are lowercased in full
+    /// (Rust's `flat_map(char::to_lowercase)` on both sides).
     fn equalsIgnoringCase(s: *const BufferSnapshot, start: usize, end: usize, needle: []const u8) bool {
-        var left = s.charsForRange(start, end);
-        var right = std.unicode.Utf8View.initUnchecked(needle).iterator();
+        var left: Lowercased(RangeChars) = .{ .chars = s.charsForRange(start, end) };
+        var right: Lowercased(std.unicode.Utf8Iterator) = .{ .chars = std.unicode.Utf8View.initUnchecked(needle).iterator() };
         while (true) {
             const l = left.next();
-            const r = right.nextCodepoint();
+            const r = right.next();
             if (l == null or r == null) return l == null and r == null;
-            if (simpleLowercase(l.?) != simpleLowercase(r.?)) return false;
+            if (l.? != r.?) return false;
         }
     }
 
@@ -1952,23 +1953,26 @@ pub fn Edits(comptime D: type) type {
 
 /// The lowercase form of letters in ASCII, Latin-1, Greek and Cyrillic; other characters
 /// unchanged.
-fn simpleLowercase(c: u21) u21 {
-    return switch (c) {
-        'A'...'Z', 0xC0...0xD6, 0xD8...0xDE => c + 0x20,
-        0x391...0x3A1, 0x3A3...0x3AB => c + 0x20,
-        0x410...0x42F => c + 0x20,
-        0x400...0x40F => c + 0x50,
-        else => c,
+/// The code points of `chars` (with `next` or `nextCodepoint`), each lowercased in full.
+fn Lowercased(comptime Chars: type) type {
+    return struct {
+        chars: Chars,
+        pending: chars_.Mapped = .{ .buf = undefined, .len = 0 },
+        i: usize = 0,
+
+        fn next(l: *@This()) ?u21 {
+            if (l.i == l.pending.len) {
+                const c = (if (@hasDecl(Chars, "nextCodepoint")) l.chars.nextCodepoint() else l.chars.next()) orelse return null;
+                l.pending = chars_.toLowercase(c);
+                l.i = 0;
+            }
+            defer l.i += 1;
+            return l.pending.buf[l.i];
+        }
     };
 }
 
-/// As Rust's `char::is_whitespace` (Unicode `White_Space`).
-fn isWhitespace(c: u21) bool {
-    return switch (c) {
-        '\t'...'\r', ' ', 0x85, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000 => true,
-        else => false,
-    };
-}
+const isWhitespace = chars_.isWhitespace;
 
 // --------------------------------------------------------------------------------------
 // Buffers
