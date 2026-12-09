@@ -2,7 +2,14 @@
 //! the Rust code returns for the same inputs. Each test fails when its file is stale;
 //! regenerate with `UPDATE_FIXTURES=1 cargo test -p editor_core --test zig_fixtures`.
 
+use editor_core::grapheme::*;
+use editor_core::{
+    Direction, Mode, SelectionRange, SelectionSet, TextObjectScope, VimMotionOp, VimWordTarget,
+    WordKind,
+};
+use rope::Rope;
 use serde_json::{Value, json};
+use smallvec::SmallVec;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -66,4 +73,328 @@ fn char_fixtures_are_current() {
         "bump zig/unicode/char_tables.zig with zig/tools/gen_char_tables.py"
     );
     check_or_write("unicode/chars.jsonl", cases);
+}
+
+/// xorshift64*, so the cases are the same on every run without a dependency.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        usize::try_from(self.next() % u64::try_from(n).unwrap()).unwrap()
+    }
+
+    fn bool(&mut self) -> bool {
+        self.next() & 1 == 1
+    }
+
+    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[self.below(items.len())]
+    }
+}
+
+/// Pieces of text for every rule the core's boundaries and word classes depend on.
+const PIECES: &[&str] = &[
+    "a",
+    "b",
+    "xyz",
+    "fn",
+    "_x",
+    "42",
+    " ",
+    "  ",
+    "\t",
+    "\n",
+    "\n\n",
+    "\r\n",
+    "\r",
+    " \n",
+    "é",
+    "e\u{301}",
+    "e\u{301}\u{302}\u{303}\u{304}\u{305}\u{306}\u{307}\u{308}",
+    "日本",
+    "ｶ",
+    "🏀",
+    "👨\u{200D}👩\u{200D}👧",
+    "🇯🇵",
+    "🇯🇵🇺🇸🇫🇷",
+    "🇦",
+    "🏳\u{FE0F}\u{200D}🌈",
+    "👍\u{1F3FD}",
+    "\u{915}\u{94D}\u{937}",
+    "\u{915}\u{94D}\u{200D}\u{924}",
+    "ก\u{E31}",
+    "\u{1100}\u{1161}\u{11A8}",
+    "\u{200D}",
+    "\u{3000}",
+    "\u{85}",
+    "\u{2028}",
+    "\u{B}",
+    "(",
+    ")",
+    "[",
+    "]",
+    "{",
+    "}",
+    "<",
+    ">",
+    "\"",
+    "'",
+    "\"x\" \"y\"",
+    "'a'b'c'",
+    ".",
+    ",",
+    "-",
+    "::",
+    "→",
+    "½",
+    "Ω",
+];
+
+fn random_text(rng: &mut Rng) -> String {
+    let pieces = if rng.below(4) == 0 {
+        rng.below(80)
+    } else {
+        rng.below(20)
+    };
+    (0..pieces).map(|_| rng.pick(PIECES)).collect()
+}
+
+fn char_offsets(text: &str) -> Vec<usize> {
+    text.char_indices()
+        .map(|(i, _)| i)
+        .chain([text.len()])
+        .collect()
+}
+
+fn range_json(r: Option<(usize, usize)>) -> Value {
+    r.map_or(Value::Null, |(s, e)| json!([s, e]))
+}
+
+fn dir(forward: bool) -> Direction {
+    if forward {
+        Direction::Forward
+    } else {
+        Direction::Backward
+    }
+}
+
+fn kind(long: bool) -> WordKind {
+    if long {
+        WordKind::LongWord
+    } else {
+        WordKind::Word
+    }
+}
+
+fn scope(around: bool) -> TextObjectScope {
+    if around {
+        TextObjectScope::Around
+    } else {
+        TextObjectScope::Inside
+    }
+}
+
+const VIM_TARGETS: [VimWordTarget; 4] = [
+    VimWordTarget::NextStart,
+    VimWordTarget::NextEnd,
+    VimWordTarget::PrevStart,
+    VimWordTarget::PrevEnd,
+];
+const VIM_OPS: [Option<VimMotionOp>; 4] = [
+    None,
+    Some(VimMotionOp::Delete),
+    Some(VimMotionOp::Change),
+    Some(VimMotionOp::Yank),
+];
+const MODES: [Mode; 3] = [Mode::Normal, Mode::Select, Mode::Insert];
+
+fn sel_json(r: &SelectionRange) -> Value {
+    json!([r.anchor, r.head, r.goal_column])
+}
+
+/// Texts of every kind of cluster and word class, and what each `grapheme` function and
+/// `SelectionRange`/`SelectionSet` operation returns on them: boundaries at every byte offset,
+/// the rest at random positions. Enums are written as their index in the Rust declaration
+/// (`Direction`, `WordKind` and `TextObjectScope` as booleans: forward, long, around).
+#[test]
+fn grapheme_fixtures_are_current() {
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let cases = (0..150).map(|_| {
+        let text = random_text(&mut rng);
+        let rope = Rope::from(text.as_str());
+        let len = text.len();
+        let offs = char_offsets(&text);
+        let all: Vec<usize> = (0..=len).collect();
+        let pos = |rng: &mut Rng| offs[rng.below(offs.len())];
+
+        let columns: Vec<Value> = offs
+            .iter()
+            .map(|&o| {
+                json!([
+                    grapheme_column(&rope, o),
+                    display_column(&rope, o),
+                    display_column_with_tab(&rope, o, 8)
+                ])
+            })
+            .collect();
+        let max_row = rope.max_point().row;
+        let at_column: Vec<Value> = (0..20)
+            .map(|_| {
+                let row = u32::try_from(rng.below(max_row as usize + 2)).unwrap();
+                let col = u32::try_from(rng.below(14)).unwrap();
+                json!([
+                    row,
+                    col,
+                    offset_at_grapheme_column(&rope, row, col),
+                    offset_at_display_column_covering(&rope, row, col),
+                    offset_at_display_column_covering_with_tab(&rope, row, col, 2)
+                ])
+            })
+            .collect();
+        let word_moves: Vec<Value> = (0..20)
+            .map(|_| {
+                let (a, h) = (pos(&mut rng), pos(&mut rng));
+                let count = 1 + rng.below(3);
+                let m = rng.below(4);
+                let long = rng.bool();
+                let k = kind(long);
+                let motion = [
+                    WordMotion::NextStart(k),
+                    WordMotion::NextEnd(k),
+                    WordMotion::PrevStart(k),
+                    WordMotion::PrevEnd(k),
+                ][m];
+                let (a2, h2) = word_move_step(&rope, a, h, count, motion);
+                json!([a, h, count, m, long, a2, h2])
+            })
+            .collect();
+        let chars: Vec<char> = text.chars().collect();
+        let find_chars: Vec<Value> = (0..20)
+            .map(|_| {
+                let o = pos(&mut rng);
+                let target = if chars.is_empty() || rng.below(5) == 0 { 'q' } else { rng.pick(&chars) };
+                let (fwd, inclusive, count) = (rng.bool(), rng.bool(), rng.below(3));
+                json!([o, u32::from(target), fwd, inclusive, count,
+                    find_char_offset(&rope, o, target, dir(fwd), inclusive, count)])
+            })
+            .collect();
+        let brackets: Vec<Value> = offs
+            .iter()
+            .map(|&o| json!(find_matching_bracket(&rope, o)))
+            .collect();
+        let word_objects: Vec<Value> = (0..20)
+            .map(|_| {
+                let (o, long, around) = (pos(&mut rng), rng.bool(), rng.bool());
+                json!([o, long, around, range_json(word_text_object(&rope, o, kind(long), scope(around)))])
+            })
+            .collect();
+        let pairs: Vec<Value> = (0..20)
+            .map(|_| {
+                let (open, close) = rng.pick(&[('(', ')'), ('[', ']'), ('{', '}'), ('<', '>'), ('"', '"'), ('\'', '\'')]);
+                let (o, around) = (pos(&mut rng), rng.bool());
+                json!([o, u32::from(open), u32::from(close), around,
+                    range_json(surrounding_pair_text_object(&rope, o, open, close, scope(around)))])
+            })
+            .collect();
+        let paragraphs: Vec<Value> = (0..10)
+            .map(|_| {
+                let (o, around) = (pos(&mut rng), rng.bool());
+                json!([o, around, range_json(paragraph_text_object(&rope, o, scope(around)))])
+            })
+            .collect();
+        let vim_words: Vec<Value> = (0..40)
+            .map(|_| {
+                let o = pos(&mut rng);
+                let (m, long, count, op) = (rng.below(4), rng.bool(), rng.below(4), rng.below(4));
+                json!([o, m, long, count, op,
+                    vim_word_motion_offset(&rope, o, VIM_TARGETS[m], kind(long), count, VIM_OPS[op])])
+            })
+            .collect();
+        let move_paragraphs: Vec<Value> = (0..10)
+            .map(|_| {
+                let (o, fwd, count) = (rng.below(len + 3), rng.bool(), rng.below(3));
+                json!([o, fwd, count, move_paragraph_offset(&rope, o, dir(fwd), count)])
+            })
+            .collect();
+        let searches: Vec<Value> = (0..10)
+            .map(|_| {
+                let query = if offs.len() > 1 && rng.below(5) != 0 {
+                    let s = rng.below(offs.len() - 1);
+                    let e = s + 1 + rng.below((offs.len() - s - 1).min(3));
+                    text[offs[s]..offs[e]].to_owned()
+                } else {
+                    "qq".to_owned()
+                };
+                let (o, fwd, count) = (pos(&mut rng), rng.bool(), rng.below(3));
+                json!([o, query, fwd, count, range_json(search_literal_next(&rope, o, &query, dir(fwd), count))])
+            })
+            .collect();
+
+        let range = |rng: &mut Rng| SelectionRange {
+            anchor: pos(rng),
+            head: pos(rng),
+            goal_column: if rng.bool() { Some(u32::try_from(rng.below(9)).unwrap()) } else { None },
+        };
+        let ranges: Vec<Value> = (0..20)
+            .map(|_| {
+                let r = range(&mut rng);
+                let other = range(&mut rng);
+                let (to, extend) = (pos(&mut rng), rng.bool());
+                json!([
+                    sel_json(&r), sel_json(&other),
+                    r.cursor(&rope), to, extend, sel_json(&r.put_cursor(&rope, to, extend)),
+                    sel_json(&r.grapheme_aligned(&rope)), sel_json(&r.min_width_1(&rope)),
+                    r.overlaps(&other), sel_json(&r.merge(other))
+                ])
+            })
+            .collect();
+        let sets: Vec<Value> = (0..10)
+            .map(|_| {
+                let rs: SmallVec<[SelectionRange; 1]> = (0..1 + rng.below(5)).map(|_| range(&mut rng)).collect();
+                let primary = rng.below(rs.len() + 1);
+                let mode = rng.below(3);
+                let input: Vec<Value> = rs.iter().map(sel_json).collect();
+                let set = SelectionSet::new(rs, primary);
+                let ensured = set.clone().ensure_invariants(&rope, MODES[mode]);
+                json!([
+                    input, primary, mode,
+                    set.ranges().iter().map(sel_json).collect::<Vec<_>>(), set.primary_index(),
+                    ensured.ranges().iter().map(sel_json).collect::<Vec<_>>(), ensured.primary_index()
+                ])
+            })
+            .collect();
+
+        json!({
+            "text": text,
+            "next": all.iter().map(|&o| next_grapheme_boundary(&rope, o)).collect::<Vec<_>>(),
+            "prev": all.iter().map(|&o| prev_grapheme_boundary(&rope, o)).collect::<Vec<_>>(),
+            "ensure_prev": all.iter().map(|&o| ensure_grapheme_boundary_prev(&rope, o)).collect::<Vec<_>>(),
+            "ensure_next": all.iter().map(|&o| ensure_grapheme_boundary_next(&rope, o)).collect::<Vec<_>>(),
+            "nth": (0..5).map(|_| {
+                let (o, n) = (pos(&mut rng), rng.below(4));
+                json!([o, n, nth_next_grapheme_boundary(&rope, o, n), nth_prev_grapheme_boundary(&rope, o, n)])
+            }).collect::<Vec<_>>(),
+            "columns": columns,
+            "at_column": at_column,
+            "word_moves": word_moves,
+            "find_chars": find_chars,
+            "brackets": brackets,
+            "word_objects": word_objects,
+            "pairs": pairs,
+            "paragraphs": paragraphs,
+            "vim_words": vim_words,
+            "move_paragraphs": move_paragraphs,
+            "searches": searches,
+            "ranges": ranges,
+            "sets": sets,
+        })
+    });
+    check_or_write("core/grapheme.jsonl", cases);
 }

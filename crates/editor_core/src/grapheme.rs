@@ -151,15 +151,18 @@ fn two_bytes_at(rope: &Rope, offset: usize) -> Option<(u8, Option<u8>)> {
     Some((b0, b1))
 }
 
+/// The byte before `offset` and the one before it. Reads forward: `reversed_bytes_in_range`
+/// yields chunks last-first but each chunk's bytes in order, so flattening it would swap two
+/// bytes that share a chunk.
 fn prev_two_bytes_at(rope: &Rope, offset: usize) -> Option<(u8, Option<u8>)> {
     let start = offset.saturating_sub(2);
-    let mut bytes = rope
-        .reversed_bytes_in_range(start..offset)
-        .flatten()
-        .copied();
-    let prev = bytes.next()?;
-    let prev2 = bytes.next();
-    Some((prev, prev2))
+    let mut prev = None;
+    let mut prev2 = None;
+    for &b in rope.bytes_in_range(start..offset).flatten() {
+        prev2 = prev;
+        prev = Some(b);
+    }
+    Some((prev?, prev2))
 }
 
 pub fn nth_next_grapheme_boundary(rope: &Rope, mut offset: usize, count: usize) -> usize {
@@ -1126,5 +1129,20 @@ pub fn search_literal_next(
             }
             found
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prev_boundary_does_not_split_crlf() {
+        // `\r\n` in one chunk: the ASCII fast path must see `\n` as the nearer byte.
+        let rope = Rope::from("x\r\na");
+        assert_eq!(prev_grapheme_boundary(&rope, 4), 3);
+        assert_eq!(prev_grapheme_boundary(&rope, 3), 1);
+        assert_eq!(next_grapheme_boundary(&rope, 1), 3);
+        assert_eq!(prev_grapheme_boundary(&rope, 1), 0);
     }
 }

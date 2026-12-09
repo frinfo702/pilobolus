@@ -38,8 +38,9 @@ pub fn decode(bytes: []const u8) Decoded {
     return .{ .cp = cp, .len = len };
 }
 
-/// What the code points before a candidate boundary say about it.
-const State = struct {
+/// What the code points before a candidate boundary say about it. Build one with `init` from
+/// the first code point of a text, or with `before` from the code points before a position.
+pub const State = struct {
     prev: Props,
     /// Regional indicators in a row ending at `prev` (GB12, GB13).
     ri_run: usize = 0,
@@ -49,13 +50,69 @@ const State = struct {
     /// Linker in the bracketed part (`.linker`).
     conjunct: enum { none, consonant, linker } = .none,
 
-    fn init(first: Props) State {
+    pub fn init(first: Props) State {
         var s: State = .{ .prev = first };
         s.track(first);
         return s;
     }
 
-    fn track(s: *State, p: Props) void {
+    /// The state after the code points `prev` yields, nearest first (an iterator with
+    /// `next() ?u21` that walks backward), or null when there are none. It is the state that
+    /// walking forward from the start of the text would reach, so a text can be segmented from
+    /// any position, without the text before it in memory.
+    pub fn before(prev: anytype) ?State {
+        const first = props(prev.next() orelse return null);
+        var s: State = .{ .prev = first };
+        var ri_open = first.gcb == .regional_indicator;
+        if (ri_open) s.ri_run = 1;
+        // GB11: `ExtPict Extend*` or `ExtPict Extend* ZWJ` ending at `first`.
+        var emoji_open = false;
+        var emoji_after: @TypeOf(s.emoji) = .none;
+        if (first.ext_pict) {
+            s.emoji = .pict;
+        } else if (first.gcb == .extend or first.gcb == .zwj) {
+            emoji_open = true;
+            emoji_after = if (first.gcb == .zwj) .zwj else .pict;
+        }
+        // GB9c: `Consonant [Extend Linker]*` ending at `first`.
+        var conjunct_open = false;
+        var saw_linker = false;
+        switch (first.incb) {
+            .consonant => s.conjunct = .consonant,
+            .linker, .extend => {
+                conjunct_open = true;
+                saw_linker = first.incb == .linker;
+            },
+            .none => {},
+        }
+        while (ri_open or emoji_open or conjunct_open) {
+            const p = props(prev.next() orelse break);
+            if (ri_open) {
+                if (p.gcb == .regional_indicator) s.ri_run += 1 else ri_open = false;
+            }
+            if (emoji_open) {
+                if (p.ext_pict) {
+                    s.emoji = emoji_after;
+                    emoji_open = false;
+                } else if (p.gcb != .extend) {
+                    emoji_open = false;
+                }
+            }
+            if (conjunct_open) switch (p.incb) {
+                .consonant => {
+                    s.conjunct = if (saw_linker) .linker else .consonant;
+                    conjunct_open = false;
+                },
+                .linker => saw_linker = true,
+                .extend => {},
+                .none => conjunct_open = false,
+            };
+        }
+        return s;
+    }
+
+    /// Moves past a code point with properties `p`.
+    pub fn track(s: *State, p: Props) void {
         s.ri_run = if (p.gcb == .regional_indicator) s.ri_run + 1 else 0;
         s.emoji = if (p.ext_pict)
             .pict
@@ -75,7 +132,7 @@ const State = struct {
     }
 
     /// Whether there is a cluster boundary between `prev` and `next`.
-    fn breaksBefore(s: *const State, next: Props) bool {
+    pub fn breaksBefore(s: *const State, next: Props) bool {
         const a = s.prev.gcb;
         const b = next.gcb;
         if (a == .cr and b == .lf) return false; // GB3
@@ -185,10 +242,93 @@ test "GraphemeBreakTest.txt conformance" {
             std.debug.print("GraphemeBreakTest.txt line {d}: {s}\n", .{ line_no, raw });
             return err;
         };
+        // The same boundaries, each decided from the state `before` builds walking back.
+        var pos: usize = 0;
+        while (pos < text_len) {
+            const d = decode(text[pos..text_len]);
+            var back: Backward = .{ .bytes = text[0..pos] };
+            const breaks = if (State.before(&back)) |state| state.breaksBefore(props(d.cp)) else true;
+            const want = pos == 0 or std.mem.indexOfScalar(usize, expected[0..n_expected], pos) != null;
+            if (breaks != want) {
+                std.debug.print("GraphemeBreakTest.txt line {d}, byte {d}: {s}\n", .{ line_no, pos, raw });
+                return error.TestUnexpectedResult;
+            }
+            pos += d.len;
+        }
         cases += 1;
     }
     try std.testing.expect(cases > 700);
 }
+
+test "State.before agrees with segmenting from the start" {
+    // Code points for each rule: RI, ExtPict, Extend, ZWJ, InCB consonant/linker/extend,
+    // Hangul L/V/T/LV, Prepend, SpacingMark, CR, LF, control, plain letters.
+    const pool = [_]u21{
+        0x1F1E6, 0x1F1E7, 0x1F6D1, 0x1F476, 0x0301, 0x1F3FF, 0x200D, 0x0915, 0x0924, 0x094D,
+        0x093C,  0x1100,  0x1161,  0x11A8,  0xAC00, 0x0600,  0x0903, '\r',   '\n',   0x01,
+        'a',     'b',
+    };
+    var prng: std.Random.DefaultPrng = .init(0);
+    const rng = prng.random();
+    for (0..20_000) |_| {
+        var text: [64]u8 = undefined;
+        var len: usize = 0;
+        for (0..rng.intRangeAtMost(usize, 1, 12)) |_| {
+            len += std.unicode.utf8Encode(pool[rng.uintLessThan(usize, pool.len)], text[len..]) catch unreachable;
+        }
+        var it = iterate(text[0..len]);
+        var boundaries: [16]usize = undefined;
+        var n: usize = 0;
+        while (it.next()) |_| {
+            boundaries[n] = it.pos;
+            n += 1;
+        }
+        var pos: usize = 0;
+        while (pos < len) {
+            const d = decode(text[pos..len]);
+            var back: Backward = .{ .bytes = text[0..pos] };
+            const breaks = if (State.before(&back)) |state| state.breaksBefore(props(d.cp)) else true;
+            const want = pos == 0 or std.mem.indexOfScalar(usize, boundaries[0..n], pos) != null;
+            if (breaks != want) {
+                std.debug.print("{x} at byte {d}\n", .{ text[0..len], pos });
+                return error.TestUnexpectedResult;
+            }
+            pos += d.len;
+        }
+        // Walking forward from the state at a random position finds the same boundaries.
+        var start: usize = rng.uintLessThan(usize, len);
+        while (text[start] & 0xC0 == 0x80) start -= 1;
+        var back: Backward = .{ .bytes = text[0..start] };
+        var state = State.before(&back);
+        pos = start;
+        while (pos < len) {
+            const d = decode(text[pos..len]);
+            const p = props(d.cp);
+            if (state) |*st| {
+                const want = std.mem.indexOfScalar(usize, boundaries[0..n], pos) != null;
+                if (st.breaksBefore(p) != want) {
+                    std.debug.print("{x} from byte {d}, at byte {d}\n", .{ text[0..len], start, pos });
+                    return error.TestUnexpectedResult;
+                }
+                st.track(p);
+            } else state = .init(p);
+            pos += d.len;
+        }
+    }
+}
+
+/// The code points of valid UTF-8 `bytes`, last first.
+const Backward = struct {
+    bytes: []const u8,
+
+    fn next(b: *Backward) ?u21 {
+        if (b.bytes.len == 0) return null;
+        var i = b.bytes.len - 1;
+        while (b.bytes[i] & 0xC0 == 0x80) i -= 1;
+        defer b.bytes = b.bytes[0..i];
+        return decode(b.bytes[i..]).cp;
+    }
+};
 
 test "invalid UTF-8 advances one byte at a time" {
     var it = iterate("a\xff\xc3");

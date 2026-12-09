@@ -22,7 +22,7 @@ Zig 0.17.
 | `UPDATE_FIXTURES=1 cargo test -p editor_core --test crdt_fixtures` | Regenerates `testdata/crdt/*.jsonl` (`clock`, `rope`, `text`). |
 | `python3 zig/tools/gen_grapheme_tables.py <ucd-dir> > zig/unicode/grapheme_tables.zig` | Regenerates the grapheme tables; the script says which UCD files and version. |
 | `python3 zig/tools/gen_char_tables.py <ucd-dir> > zig/unicode/char_tables.zig` | Regenerates the character property and case tables; the script says which UCD files and version. |
-| `UPDATE_FIXTURES=1 cargo test -p editor_core --test zig_fixtures` | Regenerates the `editor_core` fixtures (`testdata/unicode/chars.jsonl`). |
+| `UPDATE_FIXTURES=1 cargo test -p editor_core --test zig_fixtures` | Regenerates the `editor_core` fixtures (`testdata/unicode/chars.jsonl`, `testdata/core/*.jsonl`). |
 
 ## Layout
 
@@ -83,6 +83,11 @@ The Zig code is not compared with Rust through FFI. Generic, shared-ownership ty
     order and more than once: each step's operation and text, the anchors and versions taken
     along the way, and what they resolve to once the replicas converge. The Zig `text` must
     produce the same operations, byte for byte.
+  - `testdata/core/grapheme.jsonl`: for random texts mixing ASCII, CRLF, CJK, emoji
+    sequences, combining marks and brackets, what each `editor_core` grapheme function
+    returns: cluster boundaries at every byte, columns, word moves and Vim word motions,
+    `f`/`t` finds, bracket matching, text objects, paragraphs, search, and selections
+    normalized, made grapheme-aligned and carried through edits by anchors.
 - **Process**: the client and server talk over a Unix socket with length-prefixed JSON
   frames (`crates/editor_protocol/src/codec.rs`). A Zig client can drive the Rust server,
   and later the Zig server must satisfy the same client. End-to-end scenarios are the

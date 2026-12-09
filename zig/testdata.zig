@@ -12,6 +12,8 @@
 //!   (`UPDATE_FIXTURES=1 cargo test -p editor_capture --test zig_fixtures`)
 //! - `crdt/*.jsonl`: `crates/editor_core/tests/crdt_fixtures.rs`
 //!   (`UPDATE_FIXTURES=1 cargo test -p editor_core --test crdt_fixtures`)
+//! - `core/*.jsonl`, `unicode/chars.jsonl`: `crates/editor_core/tests/zig_fixtures.rs`
+//!   (`UPDATE_FIXTURES=1 cargo test -p editor_core --test zig_fixtures`)
 //! - `unicode/GraphemeBreakTest.txt`: copied unchanged from the Unicode Character Database,
 //!   same version as `unicode/grapheme_tables.zig`
 
@@ -27,6 +29,7 @@ pub const capture_recorder = @embedFile("testdata/capture/recorder.jsonl");
 pub const crdt_clock = @embedFile("testdata/crdt/clock.jsonl");
 pub const crdt_rope = @embedFile("testdata/crdt/rope.jsonl");
 pub const crdt_text = @embedFile("testdata/crdt/text.jsonl");
+pub const core_grapheme = @embedFile("testdata/core/grapheme.jsonl");
 pub const grapheme_break_test = @embedFile("testdata/unicode/GraphemeBreakTest.txt");
 pub const unicode_chars = @embedFile("testdata/unicode/chars.jsonl");
 

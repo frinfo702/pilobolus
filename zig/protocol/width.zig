@@ -157,13 +157,49 @@ pub fn sanitize(cluster: []const u8, col: u32, tab_size: u32) Display {
         return .{ .text = replacement, .width = 1 };
     }
 
+    var it: CodePoints = .{ .bytes = cluster };
+    const width = scalarsWidth(&.{}, &it) orelse return .{ .text = replacement, .width = 1 };
+    return .{ .text = cluster, .width = width };
+}
+
+/// Cells `cluster` takes at 0-based `col` with `tab_size` tab stops.
+pub fn clusterWidth(cluster: []const u8, col: u32, tab_size: u32) u32 {
+    return sanitize(cluster, col, tab_size).width;
+}
+
+/// Cells the cluster of code points `cps` (an iterator with `next() ?u21`) takes at 0-based
+/// `col`: the same as `clusterWidth` on their UTF-8, for clusters that are not contiguous in
+/// memory, such as one that spans chunks of a rope.
+pub fn codePointsWidth(cps: anytype, col: u32, tab_size: u32) u32 {
+    const c0 = cps.next() orelse return 0;
+    const c1 = cps.next() orelse return switch (c0) {
+        '\t' => @min(tabWidthAt(col, tab_size), spaces.len),
+        '\n', '\r' => 0,
+        else => if (c0 < 0x80) 1 else scalarsWidth(&.{c0}, cps) orelse 1,
+    };
+    const c2 = cps.next();
+    if (c0 == '\r' and c1 == '\n' and c2 == null) return 0;
+    var first: [3]u21 = .{ c0, c1, undefined };
+    var n: usize = 2;
+    if (c2) |c| {
+        first[2] = c;
+        n = 3;
+    }
+    return scalarsWidth(first[0..n], cps) orelse 1;
+}
+
+/// The width of a cluster of several code points, or of one non-ASCII code point (`first`,
+/// then the rest of `cps`), or null when it is drawn as U+FFFD (one cell): a control
+/// character, or zero-width code points only.
+fn scalarsWidth(first: []const u21, cps: anytype) ?u8 {
     var base: ?u21 = null;
     var variation16 = false;
     var variation15 = false;
     var regional = false;
-    var it: CodePoints = .{ .bytes = cluster };
-    while (it.next()) |cp| {
-        if (isControl(cp)) return .{ .text = replacement, .width = 1 };
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        const cp = if (i < first.len) first[i] else cps.next() orelse break;
+        if (isControl(cp)) return null;
         if (base == null and !isZeroWidthScalar(cp)) base = cp;
         switch (cp) {
             0xFE0F => variation16 = true,
@@ -172,9 +208,8 @@ pub fn sanitize(cluster: []const u8, col: u32, tab_size: u32) Display {
             else => {},
         }
     }
-    const b = base orelse return .{ .text = replacement, .width = 1 };
-
-    const width: u8 = if (variation16 or regional)
+    const b = base orelse return null;
+    return if (variation16 or regional)
         2
     else if (variation15)
         (if (isEastAsianWide(b)) 2 else 1)
@@ -182,12 +217,6 @@ pub fn sanitize(cluster: []const u8, col: u32, tab_size: u32) Display {
         2
     else
         1;
-    return .{ .text = cluster, .width = width };
-}
-
-/// Cells `cluster` takes at 0-based `col` with `tab_size` tab stops.
-pub fn clusterWidth(cluster: []const u8, col: u32, tab_size: u32) u32 {
-    return sanitize(cluster, col, tab_size).width;
 }
 
 /// Cells `s` takes from column 0 with `tab_size` tab stops.
@@ -263,4 +292,52 @@ test "clusters of whole lines match the Rust rendering" {
         cases += 1;
     }
     try testing.expect(cases > 50);
+}
+
+test "codePointsWidth matches clusterWidth" {
+    const Cps = struct {
+        bytes: []const u8,
+        pos: usize = 0,
+        fn next(it: *@This()) ?u21 {
+            if (it.pos >= it.bytes.len) return null;
+            const d = grapheme.decode(it.bytes[it.pos..]);
+            it.pos += d.len;
+            return d.cp;
+        }
+    };
+    const check = struct {
+        fn f(cluster: []const u8, col: u32) !void {
+            var cps: Cps = .{ .bytes = cluster };
+            const got = codePointsWidth(&cps, col, 4);
+            if (got != clusterWidth(cluster, col, 4)) {
+                std.debug.print("{x} at {d}: {d}, want {d}\n", .{ cluster, col, got, clusterWidth(cluster, col, 4) });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }.f;
+    // Every scalar alone.
+    var buf: [4]u8 = undefined;
+    var cp: u21 = 0;
+    while (cp <= 0x10FFFF) : (cp += 1) {
+        if (cp >= 0xD800 and cp <= 0xDFFF) continue;
+        try check(buf[0 .. std.unicode.utf8Encode(cp, &buf) catch unreachable], 0);
+    }
+    for ([_][]const u8{ "", "\t", "\n", "\r", "\r\n", "\r\n\n", "\t\u{301}", "\n\u{301}", "e\u{301}", "\u{301}\u{302}", "🇯🇵", "❤\u{FE0F}", "☺\u{FE0E}", "日\u{FE0E}", "👨\u{200D}👩\u{200D}👧", "a\x01" }) |c| {
+        for (0..6) |col| try check(c, @intCast(col));
+    }
+    // Every cluster of the grapheme conformance test.
+    var lines = std.mem.tokenizeScalar(u8, testdata.grapheme_break_test, '\n');
+    while (lines.next()) |raw| {
+        const line = raw[0 .. std.mem.indexOfScalar(u8, raw, '#') orelse raw.len];
+        var text: [128]u8 = undefined;
+        var len: usize = 0;
+        var tokens = std.mem.tokenizeAny(u8, line, " \t");
+        while (tokens.next()) |tok| {
+            if (std.mem.eql(u8, tok, "÷") or std.mem.eql(u8, tok, "×")) continue;
+            const c = std.fmt.parseInt(u21, tok, 16) catch continue;
+            len += std.unicode.utf8Encode(c, text[len..]) catch continue;
+        }
+        var it = grapheme.iterate(text[0..len]);
+        while (it.next()) |g| try check(g, 3);
+    }
 }
