@@ -4,9 +4,9 @@
 
 use editor_core::grapheme::*;
 use editor_core::{
-    DialectKind, Direction, DocumentSyntax, KeyCode, KeyEvent, LanguageId, Mode, Modifiers,
-    SelectionRange, SelectionSet, SyntaxNodeKind, SyntaxOptions, TextObjectScope, VimMotionOp,
-    VimWordTarget, WordKind, create_dialect,
+    Actor, DialectKind, Direction, Document, DocumentSyntax, KeyCode, KeyEvent, LanguageId, Mode,
+    Modifiers, RegisterBank, SelectionRange, SelectionSet, SyntaxNodeKind, SyntaxOptions,
+    TextObjectScope, ViewContext, VimMotionOp, VimWordTarget, WordKind, create_dialect,
 };
 use rope::Rope;
 use serde_json::{Value, json};
@@ -480,6 +480,116 @@ fn sequence_keys(s: &str) -> Vec<KeyEvent> {
     keys
 }
 
+/// Multi-key commands spliced into random keys, so operators, text objects, prefixes and
+/// repeats are reached often.
+const DIALECT_SEQUENCES: &[&str] = &[
+    "diw",
+    "daW",
+    "ci(",
+    "ca\"",
+    "yi{",
+    "di'",
+    "da`",
+    "dib",
+    "ciB",
+    "dap",
+    "dif",
+    "cia",
+    "mi(",
+    "ma[",
+    "mip",
+    "mif",
+    "mm",
+    "viw",
+    "va(",
+    "vi\"",
+    "grr",
+    "gri",
+    "grt",
+    "gd",
+    "gy",
+    "gi",
+    "gr",
+    "gf",
+    "gO",
+    "gW",
+    "g/",
+    " s",
+    " S",
+    " /",
+    " k",
+    "[p",
+    "]p",
+    "dj",
+    "dk",
+    "cc",
+    "dd",
+    "yy",
+    ">>",
+    "<<",
+    "g~~",
+    "guu",
+    "gUU",
+    "g~w",
+    "gUiw",
+    "dgg",
+    "dG",
+    "cG",
+    "dge",
+    "cgE",
+    "\"ayy",
+    "\"bdw",
+    "\"_x",
+    "3dw",
+    "2d3w",
+    "d2w",
+    "c3e",
+    "3.",
+    "x.",
+    "dw..",
+    "fxdfx",
+    "tx;,",
+    "Vjd",
+    "Vkc",
+    "vjy",
+    "vj>",
+    "v2wd",
+    "V~",
+    "vgg",
+    "vge",
+    "vfx",
+    "vtx",
+    "\"ay",
+    "5G",
+    "12gg",
+    "3gg",
+    "ge",
+    "gE",
+    "3r_",
+    "rx",
+    "R",
+    // Special keys: an insert broken by a cursor key is not repeated by `.`.
+    "ifoo←⎋.",
+    "ab⎋.",
+    "Abar↓⎋j.",
+    "3ix⎋.",
+    "cwnew⎋w.",
+    "ox⏎y⎋.",
+    "ix→⎋ab⎋.",
+    // Linewise only without modifiers.
+    "d⇓",
+    "y⇓",
+    "2d⇓",
+    "d↓",
+    "c↓",
+    "d⌃d",
+    "d⌥w",
+    "v⇓d",
+    "V↓y",
+    "%d",
+    "x⇓",
+];
+
 /// Random key sequences through each dialect: after each key, the commands it emitted (as
 /// their `Debug` text), the mode, and whether input is pending; sometimes a `reset` instead.
 #[test]
@@ -492,119 +602,10 @@ fn dialect_fixtures_are_current() {
             DialectKind::Vim
         };
         let mut dialect = create_dialect(kind);
-        // Random keys, with multi-key commands spliced in so operators, text objects,
-        // prefixes and repeats are reached often.
-        const SEQUENCES: &[&str] = &[
-            "diw",
-            "daW",
-            "ci(",
-            "ca\"",
-            "yi{",
-            "di'",
-            "da`",
-            "dib",
-            "ciB",
-            "dap",
-            "dif",
-            "cia",
-            "mi(",
-            "ma[",
-            "mip",
-            "mif",
-            "mm",
-            "viw",
-            "va(",
-            "vi\"",
-            "grr",
-            "gri",
-            "grt",
-            "gd",
-            "gy",
-            "gi",
-            "gr",
-            "gf",
-            "gO",
-            "gW",
-            "g/",
-            " s",
-            " S",
-            " /",
-            " k",
-            "[p",
-            "]p",
-            "dj",
-            "dk",
-            "cc",
-            "dd",
-            "yy",
-            ">>",
-            "<<",
-            "g~~",
-            "guu",
-            "gUU",
-            "g~w",
-            "gUiw",
-            "dgg",
-            "dG",
-            "cG",
-            "dge",
-            "cgE",
-            "\"ayy",
-            "\"bdw",
-            "\"_x",
-            "3dw",
-            "2d3w",
-            "d2w",
-            "c3e",
-            "3.",
-            "x.",
-            "dw..",
-            "fxdfx",
-            "tx;,",
-            "Vjd",
-            "Vkc",
-            "vjy",
-            "vj>",
-            "v2wd",
-            "V~",
-            "vgg",
-            "vge",
-            "vfx",
-            "vtx",
-            "\"ay",
-            "5G",
-            "12gg",
-            "3gg",
-            "ge",
-            "gE",
-            "3r_",
-            "rx",
-            "R",
-            // Special keys: an insert broken by a cursor key is not repeated by `.`.
-            "ifoo←⎋.",
-            "ab⎋.",
-            "Abar↓⎋j.",
-            "3ix⎋.",
-            "cwnew⎋w.",
-            "ox⏎y⎋.",
-            "ix→⎋ab⎋.",
-            // Linewise only without modifiers.
-            "d⇓",
-            "y⇓",
-            "2d⇓",
-            "d↓",
-            "c↓",
-            "d⌃d",
-            "d⌥w",
-            "v⇓d",
-            "V↓y",
-            "%d",
-            "x⇓",
-        ];
         let mut keys: Vec<KeyEvent> = Vec::new();
         while keys.len() < 60 {
             if rng.below(3) == 0 {
-                keys.extend(sequence_keys(rng.pick(SEQUENCES)));
+                keys.extend(sequence_keys(rng.pick(DIALECT_SEQUENCES)));
             } else {
                 keys.push(random_key(&mut rng));
             }
@@ -1206,4 +1207,242 @@ fn diff_fixtures_are_current() {
         }
     }
     check_or_write("core/diff.jsonl", cases);
+}
+
+/// The document's state after a step; `text`, `disk` and `regs` only when they changed
+/// since `prev` (the last state with each).
+fn doc_state(
+    doc: &Document,
+    ctx: &ViewContext,
+    regs: &RegisterBank,
+    prev: &mut [Value; 3],
+) -> Value {
+    let sel = doc.selections_for(ctx);
+    let sels: Vec<Value> = sel
+        .ranges()
+        .iter()
+        .map(|r| json!([r.anchor, r.head, r.goal_column]))
+        .collect();
+    let registers: Vec<Value> = ['"', 'a', 'b', '0', '/']
+        .into_iter()
+        .map(|reg| {
+            regs.get(reg).map_or(
+                Value::Null,
+                |v| json!({ "values": v.values, "linewise": v.linewise }),
+            )
+        })
+        .collect();
+    let mut state = json!({
+        "sels": sels,
+        "primary": sel.primary_index(),
+        "mode": format!("{:?}", ctx.mode()),
+        "dirty": doc.is_dirty(),
+        "ext": [doc.external_undo_depth(), doc.external_redo_depth(), doc.last_external_tx_id()],
+        "deferred": doc.has_deferred_ops(),
+    });
+    let current = [
+        json!(doc.text()),
+        json!(doc.disk_text()),
+        Value::Array(registers),
+    ];
+    for ((name, now), last) in ["text", "disk", "regs"].into_iter().zip(current).zip(prev) {
+        if now != *last {
+            state[name] = now.clone();
+            *last = now;
+        }
+    }
+    state
+}
+
+/// `text` with whole lines dropped, replaced and added at random, or something unrelated.
+fn rewrite_lines(rng: &mut Rng, text: &str) -> String {
+    if rng.below(8) == 0 {
+        return random_text(rng);
+    }
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
+    for _ in 0..=rng.below(3) {
+        let at = rng.below(lines.len() + 1);
+        match rng.below(3) {
+            0 if at < lines.len() => {
+                lines.remove(at);
+            }
+            1 if at < lines.len() => {
+                let mut line = random_text(rng);
+                if lines[at].ends_with('\n') && !line.ends_with('\n') {
+                    line.push('\n');
+                }
+                lines[at] = line;
+            }
+            _ => lines.insert(at, format!("{}\n", random_text(rng))),
+        }
+    }
+    lines.concat()
+}
+
+/// The document driven as the server drives it (a view and a register bank of its own)
+/// through each dialect, with outside rewrites, disk writes, saves, raw outside edits and
+/// each actor's undo and redo mixed in; the whole state after every step. Some cases have a
+/// language, so syntax objects and the tree's edits come into play.
+#[test]
+fn document_fixtures_are_current() {
+    let mut rng = Rng(0x646f_6375_6d65_6e74);
+    let cases = (0..120).map(|i| {
+        let kind = if i % 2 == 0 {
+            DialectKind::Helix
+        } else {
+            DialectKind::Vim
+        };
+        let initial = if rng.below(3) == 0 {
+            rng.pick(SYNTAX_SAMPLES).1.to_owned()
+        } else {
+            random_text(&mut rng)
+        };
+        let mut doc = Document::new(initial.clone());
+        let language = match rng.below(4) {
+            0 => Some(LanguageId::Rust),
+            1 => Some(LanguageId::Lua),
+            _ => None,
+        };
+        doc.set_language(language);
+        doc.parse_syntax_now();
+        let tab = if rng.below(3) == 0 {
+            let width = rng.pick(&[0u8, 1, 2, 3, 8, 40]);
+            let spaces = rng.bool();
+            doc.set_tab_config(width, spaces);
+            json!([width, spaces])
+        } else {
+            Value::Null
+        };
+        let mut dialect = create_dialect(kind);
+        let mut ctx = doc.new_view_context();
+        let mut regs = RegisterBank::new();
+        let mut stale = doc.snapshot().clone();
+        let mut steps = Vec::new();
+        let mut prev = [json!(initial), json!(initial), Value::Null];
+        for _ in 0..40 {
+            let (step, result) = match rng.below(30) {
+                0..=19 => {
+                    let keys = if rng.below(3) == 0 {
+                        sequence_keys(rng.pick(DIALECT_SEQUENCES))
+                    } else {
+                        (0..=rng.below(3)).map(|_| random_key(&mut rng)).collect()
+                    };
+                    for &key in &keys {
+                        let cmds = dialect.on_key(key);
+                        doc.execute_all_for(&mut ctx, &mut regs, cmds);
+                    }
+                    (
+                        json!({ "keys": serde_json::to_value(&keys).unwrap() }),
+                        Value::Null,
+                    )
+                }
+                20 => {
+                    let new = rewrite_lines(&mut rng, &stale.text());
+                    let tx = doc.apply_external_text_diff(&stale, &new);
+                    (json!({ "diff": new }), json!(tx))
+                }
+                21 => {
+                    let new = rewrite_lines(&mut rng, &doc.disk_text());
+                    let tx = doc.apply_external_disk_write(&new);
+                    (json!({ "disk": new }), json!(tx))
+                }
+                22 => {
+                    doc.reset_disk_snapshot_to_buffer();
+                    (json!({ "save": true }), Value::Null)
+                }
+                23 | 24 => {
+                    let actor = if rng.bool() {
+                        Actor::Human
+                    } else {
+                        Actor::External
+                    };
+                    let undo = rng.below(3) != 0;
+                    let done = if undo {
+                        doc.undo_actor_for(&mut ctx, actor)
+                    } else {
+                        doc.redo_actor_for(&mut ctx, actor)
+                    };
+                    (
+                        json!({ "undo": undo, "actor": format!("{actor:?}") }),
+                        json!(done),
+                    )
+                }
+                25 => {
+                    stale = doc.snapshot().clone();
+                    (json!({ "stale": true }), Value::Null)
+                }
+                26 => {
+                    let len = stale.len();
+                    let edits: Vec<(std::ops::Range<usize>, String)> = (0..=rng.below(2))
+                        .map(|_| {
+                            let a = rng.below(len + 2);
+                            let b = if rng.below(4) == 0 {
+                                a
+                            } else {
+                                rng.below(len + 2)
+                            };
+                            let (a, b) = if rng.below(8) == 0 {
+                                (a, b)
+                            } else {
+                                (a.min(b), a.max(b))
+                            };
+                            let t = if rng.bool() {
+                                String::new()
+                            } else {
+                                rng.pick(PIECES).to_owned()
+                            };
+                            (a..b, t)
+                        })
+                        .collect();
+                    let result = match doc.apply_external_edits(&stale, edits.clone()) {
+                        Ok(tx) => json!(tx),
+                        Err(_) => json!("err"),
+                    };
+                    let edits: Vec<Value> = edits
+                        .iter()
+                        .map(|(r, t)| json!([r.start, r.end, t]))
+                        .collect();
+                    (json!({ "edits": edits }), result)
+                }
+                27 => {
+                    let pattern = rng.pick(&["a", "xyz", "日本", "\n", "é", "", "fn"]);
+                    regs.set_search_pattern(pattern);
+                    (json!({ "search": pattern }), Value::Null)
+                }
+                28 => {
+                    doc.close_view_context(&mut ctx);
+                    ctx = doc.new_view_context();
+                    (json!({ "reopen": true }), Value::Null)
+                }
+                _ => {
+                    let offset = rng.below(doc.len() + 3);
+                    doc.set_cursor_for(&mut ctx, offset);
+                    (json!({ "cursor": offset }), Value::Null)
+                }
+            };
+            doc.parse_syntax_now();
+            steps.push(
+                json!({ "step": step, "result": result, "state": doc_state(&doc, &ctx, &regs, &mut prev) }),
+            );
+        }
+        let lines = doc.rope().max_point().row + 1;
+        let highlight: Vec<Value> = doc
+            .highlight_lines(0, lines)
+            .iter()
+            .map(|line| {
+                line.iter()
+                    .map(|s| json!([s.start_byte, s.end_byte, kind_name(s.kind)]))
+                    .collect()
+            })
+            .collect();
+        json!({
+            "dialect": format!("{kind:?}"),
+            "text": initial,
+            "language": language.map(|l| format!("{l:?}")),
+            "tab": tab,
+            "steps": steps,
+            "highlight": highlight,
+        })
+    });
+    check_or_write("core/document.jsonl", cases);
 }

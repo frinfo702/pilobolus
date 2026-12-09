@@ -660,3 +660,20 @@ fn test_outside_edits_do_not_shift_later_disk_writes() {
     assert_eq!(doc.text(), "日本\n");
     assert!(!doc.has_deferred_ops());
 }
+
+#[test]
+fn test_linewise_paste_gives_each_cursor_its_own_value() {
+    let mut doc = Document::new("a\nb\nc\n");
+    let mut helix = HelixDialect::new();
+    run_keys(&mut doc, &mut helix, "C");
+    assert_eq!(doc.selections().len(), 2);
+    doc.execute_all(vec![
+        Command::Edit(EditCommand::YankLinewise { register: 'a' }),
+        Command::Edit(EditCommand::Paste {
+            direction: editor_core::Direction::Forward,
+            register: 'a',
+            count: 1,
+        }),
+    ]);
+    assert_eq!(doc.text(), "a\na\nb\nb\nc\n");
+}

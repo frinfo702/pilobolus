@@ -41,8 +41,9 @@ Tests build the module twice. The first build shrinks sizes as upstream's tests 
 rope chunks, 2-wide tree nodes) so that short texts exercise the multi-chunk paths; the
 second, the `build_options.small_sizes = false` build, keeps the shipping sizes and runs only
 the tests named `… at full size`: those replay Rust fixtures whose answers depend on the
-sizes (where a rope chunk ends decides how `clipPoint` sees a grapheme cluster), or build
-texts too large for the small chunks.
+sizes (where a rope chunk ends decides how `clipPoint` sees a grapheme cluster, and where an
+insertion was split decides whether a later edit lands before or after deleted text next to
+it), or build texts too large for the small chunks.
 
 C dependencies are compiled from source by `build.zig`, never taken prebuilt. tree-sitter and
 its grammars come from the very crates.io tarballs Cargo.lock pins (`build.zig.zon` fetches
@@ -115,6 +116,12 @@ The Zig code is not compared with Rust through FFI. Generic, shared-ownership ty
     highlights of every line and of viewports, syntax text objects, expanding and shrinking
     selections, and highlights through incremental edits (the tree shifted, then reparsed,
     and an edit made while a parse job ran).
+  - `testdata/core/document.jsonl`: documents driven through both dialects by random keys,
+    with outside rewrites of stale snapshots, disk writes, saves, raw outside edits (valid
+    or not), per-actor undo and redo, search patterns, reopened views and cursor jumps
+    between them: after each step the selections, mode, dirtiness, outside history,
+    registers and deferred ops (text, disk text and registers when they changed), and the
+    highlights at the end.
 - **Process**: the client and server talk over a Unix socket with length-prefixed JSON
   frames (`crates/editor_protocol/src/codec.rs`). A Zig client can drive the Rust server,
   and later the Zig server must satisfy the same client. End-to-end scenarios are the

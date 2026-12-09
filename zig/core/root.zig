@@ -8,12 +8,16 @@ pub const grapheme = @import("grapheme.zig");
 pub const selection = @import("selection.zig");
 pub const dialect = @import("dialect/dialect.zig");
 pub const syntax = @import("syntax/syntax.zig");
+pub const document = @import("document.zig");
 
 pub const Command = command.Command;
 pub const SelectionRange = selection.SelectionRange;
 pub const SelectionSet = selection.SelectionSet;
 pub const AnchoredSelection = selection.AnchoredSelection;
 pub const Dialect = dialect.Dialect;
+pub const Document = document.Document;
+pub const ViewContext = document.ViewContext;
+pub const RegisterBank = document.RegisterBank;
 
 test {
     std.testing.refAllDecls(command);
@@ -28,4 +32,7 @@ test {
     _ = @import("syntax/syntax_fixture_test.zig");
     _ = @import("syntax/regex_fixture_test.zig");
     _ = @import("grapheme_fixture_test.zig");
+    std.testing.refAllDecls(document);
+    _ = @import("document_test.zig");
+    _ = @import("document_fixture_test.zig");
 }
