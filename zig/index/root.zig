@@ -12,6 +12,8 @@ pub const sqlite = @import("sqlite.zig");
 pub const store = @import("store.zig");
 pub const paths = @import("paths.zig");
 pub const names = @import("names.zig");
+pub const idset = @import("idset.zig");
+pub const segment = @import("segment.zig");
 
 test {
     std.testing.refAllDecls(@This());
@@ -19,4 +21,5 @@ test {
     _ = @import("scan_fixture_test.zig");
     _ = @import("store_fixture_test.zig");
     _ = @import("names_fixture_test.zig");
+    _ = @import("segment_fixture_test.zig");
 }

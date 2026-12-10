@@ -80,7 +80,10 @@ gitignore rules and `globset`'s globs from their sources, down to matching a glo
 regex `globset` would build. The walk is sequential for now. `store.zig` keeps symbols,
 references, imports and LSP edges in SQLite with Rust's schema and statements (bound by hand
 in `sqlite.zig`), and `paths.zig` places the database in the private cache directory. `names.zig` is the
-in-memory name table for exact, prefix and fuzzy symbol search.
+in-memory name table for exact, prefix and fuzzy symbol search. `segment.zig` is the trigram
+store (segments, in-memory delta, tombstones, merges) with Rust's behavior on a file format
+of its own: sorted id sets (`idset.zig`) instead of roaring bitmaps and a sorted trigram
+table instead of an `fst` map, so its manifest is version 2 and it never reads Rust's.
 
 `zig/unicode/` splits text into grapheme clusters like the `unicode-segmentation` crate,
 from tables generated for the same Unicode version (17.0.0). Bump both together. Its
@@ -170,6 +173,9 @@ The Zig code is not compared with Rust through FFI. Generic, shared-ownership ty
   - `testdata/index/names.jsonl`: random name tables, grown through the delta with
     compactions, and the hits and scores of exact, prefix and fuzzy searches (case-sensitive
     or not, limits small enough to cut through ties).
+  - `testdata/index/segment.jsonl`: random inserts, removals, flushes, merges, clears and
+    reopenings of the trigram store, each followed by the candidates of literal and composite
+    (`and`/`or`/`all`) queries, the live files and the counts.
 - **Process**: the client and server talk over a Unix socket with length-prefixed JSON
   frames (`crates/editor_protocol/src/codec.rs`). A Zig client can drive the Rust server,
   and later the Zig server must satisfy the same client. End-to-end scenarios are the

@@ -44,6 +44,7 @@ pub const index_gitignore = @embedFile("testdata/index/gitignore.jsonl");
 pub const index_walk = @embedFile("testdata/index/walk.jsonl");
 pub const index_store = @embedFile("testdata/index/store.jsonl");
 pub const index_names = @embedFile("testdata/index/names.jsonl");
+pub const index_segment = @embedFile("testdata/index/segment.jsonl");
 pub const grapheme_break_test = @embedFile("testdata/unicode/GraphemeBreakTest.txt");
 pub const unicode_chars = @embedFile("testdata/unicode/chars.jsonl");
 

@@ -972,3 +972,127 @@ fn names_fixtures() {
     }
     check_or_write("index/names.jsonl", cases);
 }
+
+/// Random inserts, removals, flushes, merges, clears and reopenings of the trigram store,
+/// each followed by the candidates of a few literal searches, the live files and the counts.
+#[test]
+fn segment_fixtures() {
+    use editor_index::segment::{SegmentStore, TextIndex};
+    use editor_index::trigram::{TrigramQuery, TrigramScratch};
+    const WORDS: &[&str] = &[
+        "parse", "config", "Parse", "shared", "text", "fn", "let", "x", "load_all", "名前", "\n",
+        "  ", "tree", "sitter", "segment", "merge",
+    ];
+    const QUERIES: &[&str] = &[
+        "parse",
+        "PARSE",
+        "config",
+        "shared text",
+        "load_all",
+        "名前",
+        "tree\nsitter",
+        "merge",
+        "nothing here",
+        "fn",
+        "parse config",
+    ];
+    // Queries as regex searches build them: alternatives, nesting, and `All` parts.
+    let lit = |s: &str| TrigramQuery::literal(s);
+    let composite = [
+        TrigramQuery::Or(vec![lit("parse"), lit("merge")]),
+        TrigramQuery::And(vec![
+            lit("shared"),
+            TrigramQuery::Or(vec![lit("text"), lit("config")]),
+        ]),
+        TrigramQuery::And(vec![TrigramQuery::All, lit("tree")]),
+        TrigramQuery::Or(vec![lit("sitter"), TrigramQuery::All]),
+        TrigramQuery::And(vec![]),
+        TrigramQuery::Or(vec![]),
+    ];
+    let mut rng = Rng(0x7365_676d);
+    let mut cases = Vec::new();
+    for _ in 0..30 {
+        let dir = tempfile::tempdir().unwrap();
+        let flush_files = 1 + rng.below(6) as u64;
+        let open = |dir: &Path| {
+            let mut s = SegmentStore::open(dir).unwrap();
+            s.set_flush_files(flush_files);
+            s
+        };
+        let mut store = open(dir.path());
+        let mut scratch = TrigramScratch::default();
+        let mut next_id = 0u32;
+        let mut steps = Vec::new();
+        for _ in 0..90 {
+            let op = match rng.below(40) {
+                0..=17 => {
+                    let text: String = (0..1 + rng.below(8))
+                        .map(|_| WORDS[rng.below(WORDS.len())])
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    next_id += 1 + rng.below(2) as u32;
+                    store.insert(next_id, scratch.extract(text.as_bytes()), text.len() as u64);
+                    json!({ "insert": [next_id, text] })
+                }
+                18..=23 => {
+                    let id = rng.below(next_id as usize + 2) as u32;
+                    store.remove(id);
+                    json!({ "remove": id })
+                }
+                24..=30 => {
+                    let should = store.should_flush();
+                    store.flush().unwrap();
+                    json!({ "flush": should })
+                }
+                31..=35 => json!({ "merge": store.merge_step().unwrap() }),
+                36 => {
+                    store.clear().unwrap();
+                    json!("clear")
+                }
+                _ => {
+                    drop(store);
+                    store = open(dir.path());
+                    json!("reopen")
+                }
+            };
+            let candidates: Vec<Value> = QUERIES
+                .iter()
+                .map(|q| TrigramQuery::literal(q))
+                .chain(composite.iter().cloned())
+                .map(|q| {
+                    let ids: Vec<u32> = store.candidates(&q).unwrap().iter().collect();
+                    json!(ids)
+                })
+                .collect();
+            let stats = store.stats();
+            steps.push(json!({
+                "op": op,
+                "candidates": candidates,
+                "live": store.live_files().iter().collect::<Vec<_>>(),
+                "stats": [stats.segments, stats.delta_files, stats.tombstones],
+            }));
+        }
+        store.verify().unwrap();
+        cases.push(json!({
+            "flush_files": flush_files,
+            "queries": QUERIES,
+            "composite": composite.iter().map(query_json).collect::<Vec<_>>(),
+            "steps": steps,
+        }));
+    }
+    check_or_write("index/segment.jsonl", cases);
+}
+
+fn query_json(q: &editor_index::trigram::TrigramQuery) -> Value {
+    use editor_index::trigram::TrigramQuery;
+    match q {
+        TrigramQuery::All => json!("all"),
+        TrigramQuery::Tri(t) => json!({ "tri": t }),
+        TrigramQuery::And(parts) => {
+            json!({ "and": parts.iter().map(query_json).collect::<Vec<_>>() })
+        }
+        TrigramQuery::Or(parts) => {
+            json!({ "or": parts.iter().map(query_json).collect::<Vec<_>>() })
+        }
+    }
+}
