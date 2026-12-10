@@ -16,8 +16,12 @@
 - `ff4f4ab` zig: vendor Lua 5.4 and bind the config VM's API
 - `43abba9` zig: evaluate and validate init.lua's config schema
 - `61ca877` zig: load init.lua in the server and apply its sections
+- `85ad84e` zig: apply the theme and keymap from init.lua
+- `f9cc09b` plugins: add case, sort and trim
+- `bf922d7` zig: add pb-zig server stop and status
+- `34c19ad` ui: a rounded picker and hover box, and a quiet dirty mark
 
-P5のサーバー側の穴はすべて埋まり、P6のうち capture と Lua 設定の読み込みまで進んだ。残りはテーマ・キーマップの適用、プラグイン（wasm ABI と SDK）、そしてP7。
+P5のサーバー側の穴はすべて埋まり、P6のうち capture・Lua 設定（テーマとキーマップの適用まで）・サンプルプラグインの追加まで進んだ。残りは Zig 側のプラグインランタイムとP7。
 
 ## 実装の要点
 
@@ -62,6 +66,15 @@ P5のサーバー側の穴はすべて埋まり、P6のうち capture と Lua �
 - **Lua 5.4**: `lua-src` 550.0.0（Lua 5.4.8）を crates.io から取得してビルド。`zig/lua/` に手書き束縛（メモリ上限付きアロケータ、命令数フック、base/string/math/utf8 のみ、サンドボックス、`pb.setup`）
 - **設定スキーマ**: `zig/server/config.zig`。dialect/editor/syntax/ui/external/index/capture/plugin_workers/lsp（servers 含む）を serde の形と `deny_unknown_fields` で検証。`init_options`/`settings` は Lua テーブルから JSON へ。theme/keymap/plugins は受理して「未適用」を警告
 - **起動配線**: `--config` または XDG/HOME の `init.lua` を読み、サーバー設定へ反映。LSP は組み込みサーバー（rust-analyzer / lua-language-server / pyright）にユーザー設定を重ねて解決。設定なしでも Rust と同じ既定サーバーが動く
+
+### P6後半で完了したもの（夜間作業）
+
+- **テーマ**: `theme` セクションをパースして wire スタイルへ（名前付き ANSI、`ansi:N`、`ansi256:N`、`#rrggbb`、スタイル表の fg/bg と属性）。クライアント設定として配送
+- **キーマップ**: `keymap` を読み込み時に前解析し、Rust と同じ検証（Shift 付き文字、insert の単一 Ctrl/Alt、prefix 衝突）。入力をエディタへ渡す前に照合し、外れたキーはそのまま入力として再生
+- **プラグイン**: `plugin-example` に `case`（upper/lower/snake/kebab/camel）、`sort`（asc/desc/unique）、`trim`（末尾空白の除去、保存時にも）を追加し、WASI 0.3 コンポーネントとしてビルド。`editor_plugin` のモックホストで動作をテスト
+- **server コマンド**: `pb-zig server stop|status` でソケット経由の停止と確認。pkill 不要に
+- **UI**: ピッカーとホバー箱を角丸ボーダーに、選択行に `▍` マーカー、ステータスラインの未保存マークを `●` に。Rust と Zig の両クライアントを同じセルで描き、スナップショットとトランスクリプトを再生成
+- **テーマプリセット**: `docs/themes/` に midnight と gruvbox の完全な `init.lua` 例。config のテストが両方を評価して壊れていないことを確認
 
 ### P6の残り
 

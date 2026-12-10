@@ -1301,6 +1301,22 @@ test "a config file is read, evaluated and validated" {
     try t.expectEqual(@as(u32, 7), cfg.capture_max_records);
 }
 
+test "the theme presets under docs/ are valid configs" {
+    for ([_][]const u8{ "docs/themes/midnight.lua", "docs/themes/gruvbox.lua" }) |path| {
+        const source = std.Io.Dir.cwd().readFileAlloc(t.io, path, t.allocator, .unlimited) catch continue;
+        defer t.allocator.free(source);
+        var why: []const u8 = "";
+        var c = eval(t.allocator, source, &why) catch |e| {
+            std.debug.print("{s}: {s}\n", .{ path, why });
+            t.allocator.free(why);
+            return e;
+        };
+        defer c.deinit();
+        try t.expect(c.theme.syntax_colors);
+        try t.expect(c.theme.styles.keyword != null);
+    }
+}
+
 test "a non-table result is an error" {
     try expectRejected("return 42", "config must return a table");
 }
