@@ -41,6 +41,7 @@ const rope_mod = @import("../rope/rope.zig");
 const nav = @import("nav.zig");
 const fuzzyScore = @import("../index/names.zig").fuzzyScore;
 const lsp_sync = @import("lsp_sync.zig");
+const server_config = @import("config.zig");
 const capture = @import("capture.zig");
 const sup = @import("../lsp/supervisor.zig");
 
@@ -77,6 +78,10 @@ pub const Config = struct {
     lsp_timeout_ms: u32 = 2000,
     /// Restarts before a server is given up (`lsp.max_restarts`).
     lsp_max_restarts: u32 = 5,
+    /// Runs `:command`-style bindings before the editor sees a key (`keymap`).
+    keymap: server_config.Keymap = .{},
+    /// Cell style overrides for the client (`theme`).
+    theme: view_.ThemeWireSpec = .{},
 
     pub fn layoutOptions(c: Config) layout.LayoutOptions {
         return .{
@@ -88,7 +93,7 @@ pub const Config = struct {
     }
 
     pub fn clientSpec(c: Config) view_.ClientConfigSpec {
-        return .{ .layout = c.layoutOptions(), .syntax_colors = c.syntax_colors, .theme = .{} };
+        return .{ .layout = c.layoutOptions(), .syntax_colors = c.syntax_colors, .theme = c.theme };
     }
 };
 
@@ -168,6 +173,8 @@ const ViewSession = struct {
     sent: ?Sent = null,
     prompt: ?Prompt = null,
     nav: nav.NavState,
+    /// Keys typed that may start a `keymap` binding.
+    keys_pending: std.ArrayList(input.KeyEvent) = .empty,
     /// Owned.
     status_message: ?[]u8 = null,
 };
@@ -374,6 +381,7 @@ pub const Server = struct {
         s.freeIndicators();
         s.lsp.deinit();
         s.capture.deinit(gpa);
+        s.config.keymap.deinit(gpa);
         if (s.workspace_root) |r| gpa.free(r);
         s.* = undefined;
     }
@@ -427,6 +435,7 @@ pub const Server = struct {
         if (v.sent) |sent| freeSent(gpa, sent);
         if (v.prompt) |*p| p.input.deinit(gpa);
         v.nav.deinit();
+        v.keys_pending.deinit(gpa);
         if (v.status_message) |m| gpa.free(m);
         gpa.destroy(v);
     }
@@ -975,11 +984,19 @@ pub const Server = struct {
     }
 
     fn handleInput(s: *Server, o: *Outcome, view_id: ViewId, seq: u64, event: input.InputEvent) void {
+        s.handleInputWith(o, view_id, seq, event, true);
+    }
+
+    /// Handles `event`, matching keys against `keymap` first when `keymap` is set.
+    fn handleInputWith(s: *Server, o: *Outcome, view_id: ViewId, seq: u64, event: input.InputEvent, keymap: bool) void {
         const gpa = s.gpa;
         const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
         v.ack_seq = seq;
         if (v.status_message) |m| gpa.free(m);
         v.status_message = null;
+        // A binding is typed in one go: a popup, picker, prompt or paste in between ends it.
+        if (v.nav.popup != null or v.nav.picker != null or v.prompt != null or event != .key)
+            v.keys_pending.clearRetainingCapacity();
         // A hover popup closes on the next key, Escape at once.
         if (v.nav.popup) |pop| {
             nav.NavState.freePopup(gpa, pop);
@@ -988,6 +1005,32 @@ pub const Server = struct {
         }
         if (v.nav.picker != null) return s.handlePickerInput(o, v, event);
         if (v.prompt != null) return s.handlePromptInput(o, v, event);
+        if (keymap and event == .key and !v.dialect.hasPendingInput()) {
+            const mode: server_config.Keymap.Mode = switch (v.dialect.mode()) {
+                .normal => .normal,
+                .select => .select,
+                .insert => .insert,
+            };
+            const dialect: server_config.Dialect = if (v.dialect_kind == .vim) .vim else .helix;
+            v.keys_pending.append(gpa, event.key) catch oom();
+            switch (s.config.keymap.lookup(dialect, mode, v.keys_pending.items)) {
+                .command => |line| {
+                    v.keys_pending.clearRetainingCapacity();
+                    return s.executeCommandPrompt(o, view_id, line);
+                },
+                .prefix => return s.replyViewDiff(o, view_id),
+                .none => {
+                    _ = v.keys_pending.pop();
+                    if (v.keys_pending.items.len > 0) {
+                        // Keys that started a binding but did not finish one go to the
+                        // editor as typed; the last may start another binding.
+                        for (v.keys_pending.items) |k| s.handleInputWith(o, view_id, seq, .{ .key = k }, false);
+                        v.keys_pending.clearRetainingCapacity();
+                        return s.handleInputWith(o, view_id, seq, event, true);
+                    }
+                },
+            }
+        }
         if (v.dialect.mode() == .normal and !v.dialect.hasPendingInput() and event == .key) {
             const key = event.key;
             if (!key.modifiers.ctrl and !key.modifiers.alt and key.code == .char) {

@@ -217,6 +217,8 @@ fn runServer(gpa: Allocator, io: Io, socket: []const u8, root: []const u8, confi
         .line_numbers = c.line_numbers,
         .relative_line_numbers = c.relative_line_numbers,
         .statusline = c.statusline,
+        .syntax_colors = c.theme.syntax_colors,
+        .theme = c.theme.styles.wire(),
         .watch = c.watch,
         .debounce_ms = c.debounce_ms,
         .index_enabled = c.index_enabled,
@@ -228,7 +230,10 @@ fn runServer(gpa: Allocator, io: Io, socket: []const u8, root: []const u8, confi
         .capture_enabled = c.capture_enabled,
         .capture_max_records = c.capture_max_records,
         .capture_max_bytes = c.capture_max_bytes,
+        .keymap = c.keymap,
     };
+    // The server owns the keymap from here.
+    c.keymap = .{};
     const s = pb.server.ipc.SocketServer.bind(gpa, io, socket, server, &services) catch |e| {
         server.deinit();
         switch (e) {

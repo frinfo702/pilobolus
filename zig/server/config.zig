@@ -11,6 +11,10 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const lua = @import("../lua/lua.zig");
 const sup = @import("../lsp/supervisor.zig");
+const view = @import("../protocol/view.zig");
+const input = @import("../protocol/input.zig");
+const WireColor = view.WireColor;
+const WireCellStyle = view.WireCellStyle;
 const Value = std.json.Value;
 const oom = @import("../sum_tree/sum_tree.zig").oom;
 
@@ -42,6 +46,222 @@ pub const Server = struct {
             gpa.free(m);
         }
     }
+};
+
+/// `keymap`: key sequences to command lines, pre-parsed at load so a key press only
+/// compares. Port of `KeymapConfig` and its lookup.
+pub const Keymap = struct {
+    helix: Modes = .{},
+    vim: Modes = .{},
+
+    pub const Mode = enum { normal, select, insert };
+
+    pub const Binding = struct {
+        keys: []input.KeyEvent,
+        /// Owned.
+        command: []u8,
+    };
+
+    pub const Modes = struct {
+        normal: std.ArrayList(Binding) = .empty,
+        select: std.ArrayList(Binding) = .empty,
+        insert: std.ArrayList(Binding) = .empty,
+
+        fn bindings(m: *Modes, mode: Mode) *std.ArrayList(Binding) {
+            return switch (mode) {
+                .normal => &m.normal,
+                .select => &m.select,
+                .insert => &m.insert,
+            };
+        }
+
+        fn deinit(m: *Modes, gpa: Allocator) void {
+            for ([_]*std.ArrayList(Binding){ &m.normal, &m.select, &m.insert }) |list| {
+                for (list.items) |b| {
+                    gpa.free(b.keys);
+                    gpa.free(b.command);
+                }
+                list.deinit(gpa);
+            }
+        }
+    };
+
+    /// How the keys typed so far relate to a mode's bindings.
+    pub const Match = union(enum) {
+        /// They are a binding: run this command line.
+        command: []const u8,
+        /// They start one or more bindings: wait for the next key.
+        prefix,
+        none,
+    };
+
+    pub fn deinit(k: *Keymap, gpa: Allocator) void {
+        k.helix.deinit(gpa);
+        k.vim.deinit(gpa);
+    }
+
+    pub fn modes(k: *Keymap, dialect: Dialect) *Modes {
+        return switch (dialect) {
+            .helix => &k.helix,
+            .vim => &k.vim,
+        };
+    }
+
+    /// Looks `keys` up in `dialect`'s bindings for `mode`.
+    pub fn lookup(k: *const Keymap, dialect: Dialect, mode: Mode, keys: []const input.KeyEvent) Match {
+        const m: *const Modes = switch (dialect) {
+            .helix => &k.helix,
+            .vim => &k.vim,
+        };
+        const list: *const std.ArrayList(Binding) = switch (mode) {
+            .normal => &m.normal,
+            .select => &m.select,
+            .insert => &m.insert,
+        };
+        var prefix = false;
+        for (list.items) |b| {
+            if (b.keys.len == keys.len and keysEql(b.keys, keys)) return .{ .command = b.command };
+            if (b.keys.len > keys.len and keysEql(b.keys[0..keys.len], keys)) prefix = true;
+        }
+        return if (prefix) .prefix else .none;
+    }
+};
+
+/// Reads one dialect's `keymap` table (the modes) into `modes`.
+fn readKeymap(p: *Parser, modes: *Keymap.Modes, idx: c_int, dialect: []const u8) error{Config}!void {
+    try p.checkKeys(idx, &.{ "normal", "select", "insert" });
+    inline for ([_][]const u8{ "normal", "select", "insert" }) |mode_name| {
+        if (try p.table(idx, mode_name)) {
+            defer p.vm.pop(1);
+            const mode: Keymap.Mode = switch (mode_name[0]) {
+                'n' => .normal,
+                's' => .select,
+                else => .insert,
+            };
+            const list = modes.bindings(mode);
+            const table = lua.lua_absindex(p.vm.L, -1);
+            lua.lua_pushnil(p.vm.L);
+            while (lua.lua_next(p.vm.L, table) != 0) {
+                defer p.vm.pop(1);
+                var len: usize = 0;
+                const notation = p.vm.string(-2, &len) orelse
+                    return p.fail("keymap.{s}.{s}: the keys must be strings", .{ dialect, mode_name });
+                const notation_copy = p.gpa().dupe(u8, notation) catch oom();
+                defer p.gpa().free(notation_copy);
+                const where = std.fmt.allocPrint(p.gpa(), "keymap.{s}.{s}[{f}]", .{ dialect, mode_name, debugStr(notation_copy) }) catch oom();
+                defer p.gpa().free(where);
+                if (lua.lua_type(p.vm.L, -1) != lua.tstring)
+                    return p.fail("{s}: the command must be a string, got {s}", .{ where, p.typeNameAt(-1) });
+                var clen: usize = 0;
+                const command = p.vm.string(-1, &clen).?;
+                const keys = input.parseKeyBinding(p.gpa(), notation) catch {
+                    return p.fail("{s}: not a key sequence", .{where});
+                };
+                errdefer p.gpa().free(keys);
+                if (keys.len == 0) return p.fail("{s}: not a key sequence", .{where});
+                if (std.mem.trim(u8, command, " \t\r\n").len == 0)
+                    return p.fail("{s}: the command must not be empty", .{where});
+                for (keys) |k| {
+                    if (k.code == .char and k.modifiers.shift)
+                        return p.fail("{s}: write the shifted character (`X`, not `<S-x>`)", .{where});
+                }
+                if (mode == .insert) {
+                    const one = keys.len == 1 and (keys[0].modifiers.ctrl or keys[0].modifiers.alt);
+                    if (!one) return p.fail("{s}: an insert-mode binding must be one key with Ctrl or Alt", .{where});
+                }
+                list.append(p.gpa(), .{
+                    .keys = keys,
+                    .command = p.gpa().dupe(u8, command) catch oom(),
+                }) catch oom();
+            }
+        }
+    }
+    // One binding cannot be the start of another: the shorter could never wait.
+    inline for ([_][]const u8{ "normal", "select", "insert" }) |mode_name| {
+        const list = modes.bindings(switch (mode_name[0]) {
+            'n' => .normal,
+            's' => .select,
+            else => .insert,
+        });
+        for (list.items, 0..) |a, i| {
+            for (list.items, 0..) |b, j| {
+                if (i == j or a.keys.len > b.keys.len) continue;
+                if (!keysEql(b.keys[0..a.keys.len], a.keys)) continue;
+                if (a.keys.len == b.keys.len)
+                    return p.fail("keymap.{s}.{s}: {f} and {f} are the same keys", .{ dialect, mode_name, debugStr(a.command), debugStr(b.command) });
+                return p.fail("keymap.{s}.{s}: {f} is the start of {f}, so it could never wait for the rest", .{ dialect, mode_name, debugStr(a.command), debugStr(b.command) });
+            }
+        }
+    }
+}
+
+/// Whether two key sequences are the same keys.
+fn keysEql(a: []const input.KeyEvent, b: []const input.KeyEvent) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (!std.meta.eql(x, y)) return false;
+    return true;
+}
+
+/// `theme`: cell style overrides for the client, already as the wire takes them.
+pub const Theme = struct {
+    syntax_colors: bool = true,
+    styles: Styles = .{},
+
+    pub const Styles = struct {
+        text: ?WireCellStyle = null,
+        gutter: ?WireCellStyle = null,
+        gutter_active: ?WireCellStyle = null,
+        eof_tilde: ?WireCellStyle = null,
+        selection_primary: ?WireCellStyle = null,
+        selection_secondary: ?WireCellStyle = null,
+        cursor_secondary: ?WireCellStyle = null,
+        statusline: ?WireCellStyle = null,
+        statusline_normal: ?WireCellStyle = null,
+        statusline_select: ?WireCellStyle = null,
+        statusline_insert: ?WireCellStyle = null,
+        statusline_error: ?WireCellStyle = null,
+        keyword: ?WireCellStyle = null,
+        function: ?WireCellStyle = null,
+        type_name: ?WireCellStyle = null,
+        string: ?WireCellStyle = null,
+        number: ?WireCellStyle = null,
+        comment: ?WireCellStyle = null,
+        constant: ?WireCellStyle = null,
+        operator: ?WireCellStyle = null,
+        variable: ?WireCellStyle = null,
+        property: ?WireCellStyle = null,
+        attribute: ?WireCellStyle = null,
+        punctuation: ?WireCellStyle = null,
+
+        pub fn wire(s: Styles) view.ThemeWireSpec {
+            return .{
+                .text = s.text,
+                .gutter = s.gutter,
+                .gutter_active = s.gutter_active,
+                .eof_tilde = s.eof_tilde,
+                .selection_primary = s.selection_primary,
+                .selection_secondary = s.selection_secondary,
+                .cursor_secondary = s.cursor_secondary,
+                .statusline = s.statusline,
+                .statusline_normal = s.statusline_normal,
+                .statusline_select = s.statusline_select,
+                .statusline_insert = s.statusline_insert,
+                .statusline_error = s.statusline_error,
+                .keyword = s.keyword,
+                .function = s.function,
+                .type_name = s.type_name,
+                .string = s.string,
+                .number = s.number,
+                .comment = s.comment,
+                .constant = s.constant,
+                .operator = s.operator,
+                .variable = s.variable,
+                .property = s.property,
+                .attribute = s.attribute,
+                .punctuation = s.punctuation,
+            };
+        }
+    };
 };
 
 pub const Plugin = struct {
@@ -81,6 +301,8 @@ pub const Config = struct {
     capture_max_bytes: u64 = 64 << 20,
     plugins: std.StringArrayHashMapUnmanaged(Plugin) = .empty,
     plugin_workers: u32 = 2,
+    theme: Theme = .{},
+    keymap: Keymap = .{},
     /// JSON values (`init_options`, `settings`) live here.
     json: std.heap.ArenaAllocator,
     /// Sections accepted but not applied yet, reported once each.
@@ -109,6 +331,7 @@ pub const Config = struct {
         c.plugins.deinit(c.gpa);
         for (c.warnings.items) |w| c.gpa.free(w);
         c.warnings.deinit(c.gpa);
+        c.keymap.deinit(c.gpa);
         c.json.deinit();
         c.* = undefined;
     }
@@ -220,6 +443,16 @@ const Parser = struct {
         out.* = p.vm.boolean(-1);
     }
 
+    /// Reads a boolean field into an optional; absent leaves null.
+    fn optBoolean(p: *Parser, idx: c_int, name: []const u8, out: *?bool) error{Config}!void {
+        p.vm.getfield(idx, name);
+        defer p.vm.pop(1);
+        if (p.vm.isNil(-1)) return;
+        if (lua.lua_type(p.vm.L, -1) != lua.tboolean)
+            return p.fail("`{s}` must be a boolean, got {s}", .{ name, p.typeNameAt(-1) });
+        out.* = p.vm.boolean(-1);
+    }
+
     /// Reads the integer field `name`, checked against `min..=max`; absent leaves `out`.
     fn int(p: *Parser, idx: c_int, name: []const u8, min: i64, max: i64, out: anytype) error{Config}!void {
         p.vm.getfield(idx, name);
@@ -272,6 +505,95 @@ const Parser = struct {
         return out;
     }
 };
+
+/// `parse_color`: `"default"`, a named ANSI color, `"ansi:N"`, `"ansi256:N"` or `"#rrggbb"`.
+fn parseColor(p: *Parser, raw: []const u8, field: []const u8, sub: ?[]const u8) error{Config}!WireColor {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    const at = if (sub) |x| std.fmt.allocPrint(p.gpa(), "theme.{s}.{s}", .{ field, x }) catch oom() else std.fmt.allocPrint(p.gpa(), "theme.{s}", .{field}) catch oom();
+    defer p.gpa().free(at);
+    if (std.ascii.eqlIgnoreCase(s, "default")) return .default;
+    var buf: [24]u8 = undefined;
+    const lower = if (s.len <= buf.len) blk: {
+        for (s, 0..) |ch, i| buf[i] = std.ascii.toLower(ch);
+        break :blk buf[0..s.len];
+    } else s;
+    _ = lower;
+    if (std.mem.startsWith(u8, s, "#")) {
+        const hex = s[1..];
+        if (hex.len != 6) return p.fail("invalid {s} color: hex color \"{s}\" must have 6 hex digits (#rrggbb)", .{ at, s });
+        const rgb: [3]u8 = .{
+            std.fmt.parseInt(u8, hex[0..2], 16) catch return p.fail("invalid {s} color: \"{s}\"", .{ at, s }),
+            std.fmt.parseInt(u8, hex[2..4], 16) catch return p.fail("invalid {s} color: \"{s}\"", .{ at, s }),
+            std.fmt.parseInt(u8, hex[4..6], 16) catch return p.fail("invalid {s} color: \"{s}\"", .{ at, s }),
+        };
+        return .{ .rgb = rgb };
+    }
+    if (std.mem.startsWith(u8, s, "ansi:")) {
+        const idx = std.fmt.parseInt(u8, s[5..], 10) catch
+            return p.fail("invalid {s} color: invalid ansi color index \"{s}\"", .{ at, s });
+        if (idx > 15) return p.fail("invalid {s} color: ansi color index must be 0..=15, got {d}", .{ at, idx });
+        return .{ .ansi = idx };
+    }
+    if (std.mem.startsWith(u8, s, "ansi256:")) {
+        const idx = std.fmt.parseInt(u8, s[8..], 10) catch
+            return p.fail("invalid {s} color: invalid ansi256 color index \"{s}\"", .{ at, s });
+        return .{ .ansi256 = idx };
+    }
+    const named = [_]struct { name: []const u8, index: u8 }{
+        .{ .name = "black", .index = 0 },         .{ .name = "red", .index = 1 },
+        .{ .name = "green", .index = 2 },         .{ .name = "yellow", .index = 3 },
+        .{ .name = "blue", .index = 4 },          .{ .name = "magenta", .index = 5 },
+        .{ .name = "cyan", .index = 6 },          .{ .name = "white", .index = 7 },
+        .{ .name = "bright_black", .index = 8 },  .{ .name = "gray", .index = 8 },
+        .{ .name = "grey", .index = 8 },          .{ .name = "bright_red", .index = 9 },
+        .{ .name = "bright_green", .index = 10 }, .{ .name = "bright_yellow", .index = 11 },
+        .{ .name = "bright_blue", .index = 12 },  .{ .name = "bright_magenta", .index = 13 },
+        .{ .name = "bright_cyan", .index = 14 },  .{ .name = "bright_white", .index = 15 },
+    };
+    for (named) |n| {
+        if (std.ascii.eqlIgnoreCase(s, n.name)) return .{ .ansi = n.index };
+    }
+    return p.fail("invalid {s} color: unknown color \"{s}\"", .{ at, s });
+}
+
+/// The color field `name` of the style table at `idx`.
+fn colorField(p: *Parser, idx: c_int, name: []const u8, field: []const u8) error{Config}!?WireColor {
+    p.vm.getfield(idx, name);
+    defer p.vm.pop(1);
+    if (p.vm.isNil(-1)) return null;
+    if (lua.lua_type(p.vm.L, -1) != lua.tstring)
+        return p.fail("`theme.{s}.{s}` must be a color string, got {s}", .{ field, name, p.typeNameAt(-1) });
+    var len: usize = 0;
+    const s = p.vm.string(-1, &len).?;
+    return try parseColor(p, s, field, name);
+}
+
+/// The `theme.<name>` field: a color, or a style table.
+fn style(p: *Parser, idx: c_int, name: []const u8) error{Config}!?WireCellStyle {
+    p.vm.getfield(idx, name);
+    defer p.vm.pop(1);
+    switch (lua.lua_type(p.vm.L, -1)) {
+        lua.tnil => return null,
+        lua.tstring => {
+            var len: usize = 0;
+            const s = p.vm.string(-1, &len).?;
+            return .{ .fg = try parseColor(p, s, name, null) };
+        },
+        lua.ttable => {},
+        else => return p.fail("`theme.{s}` must be a color or a style table, got {s}", .{ name, p.typeNameAt(-1) }),
+    }
+    const abs = lua.lua_absindex(p.vm.L, -1);
+    try p.checkKeys(abs, &.{ "fg", "bg", "bold", "dim", "italic", "underline", "reverse" });
+    var st: WireCellStyle = .{};
+    st.fg = try colorField(p, abs, "fg", name);
+    st.bg = try colorField(p, abs, "bg", name);
+    try p.optBoolean(abs, "bold", &st.bold);
+    try p.optBoolean(abs, "dim", &st.dim);
+    try p.optBoolean(abs, "italic", &st.italic);
+    try p.optBoolean(abs, "underline", &st.underline);
+    try p.optBoolean(abs, "reverse", &st.reverse);
+    return st;
+}
 
 fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
     var p: Parser = .{ .c = c, .vm = vm, .why = why };
@@ -396,6 +718,44 @@ fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
             c.capture_max_bytes = @intCast(n);
         }
     }
+    if (try p.table(root, "theme")) {
+        defer vm.pop(1);
+        try p.checkKeys(-1, &.{
+            "syntax_colors",    "text",              "gutter",              "gutter_active",
+            "eof_tilde",        "selection_primary", "selection_secondary", "cursor_secondary",
+            "statusline",       "statusline_normal", "statusline_select",   "statusline_insert",
+            "statusline_error", "keyword",           "function",            "type_name",
+            "string",           "number",            "comment",             "constant",
+            "operator",         "variable",          "property",            "attribute",
+            "punctuation",
+        });
+        try p.boolean(-1, "syntax_colors", &c.theme.syntax_colors);
+        const styles = &c.theme.styles;
+        styles.text = try style(&p, -1, "text");
+        styles.gutter = try style(&p, -1, "gutter");
+        styles.gutter_active = try style(&p, -1, "gutter_active");
+        styles.eof_tilde = try style(&p, -1, "eof_tilde");
+        styles.selection_primary = try style(&p, -1, "selection_primary");
+        styles.selection_secondary = try style(&p, -1, "selection_secondary");
+        styles.cursor_secondary = try style(&p, -1, "cursor_secondary");
+        styles.statusline = try style(&p, -1, "statusline");
+        styles.statusline_normal = try style(&p, -1, "statusline_normal");
+        styles.statusline_select = try style(&p, -1, "statusline_select");
+        styles.statusline_insert = try style(&p, -1, "statusline_insert");
+        styles.statusline_error = try style(&p, -1, "statusline_error");
+        styles.keyword = try style(&p, -1, "keyword");
+        styles.function = try style(&p, -1, "function");
+        styles.type_name = try style(&p, -1, "type_name");
+        styles.string = try style(&p, -1, "string");
+        styles.number = try style(&p, -1, "number");
+        styles.comment = try style(&p, -1, "comment");
+        styles.constant = try style(&p, -1, "constant");
+        styles.operator = try style(&p, -1, "operator");
+        styles.variable = try style(&p, -1, "variable");
+        styles.property = try style(&p, -1, "property");
+        styles.attribute = try style(&p, -1, "attribute");
+        styles.punctuation = try style(&p, -1, "punctuation");
+    }
     if (try p.table(root, "plugins")) {
         defer vm.pop(1);
         const plugins = lua.lua_absindex(vm.L, -1);
@@ -439,11 +799,17 @@ fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
     }
     try p.int(root, "plugin_workers", 1, 16, &c.plugin_workers);
 
-    // Accepted, not applied yet: say so once each.
-    for ([_][]const u8{ "theme", "keymap" }) |section| {
-        vm.getfield(root, section);
+    if (try p.table(root, "keymap")) {
         defer vm.pop(1);
-        if (!vm.isNil(-1)) c.warnings.append(p.gpa(), std.fmt.allocPrint(p.gpa(), "the Zig server does not apply `{s}` yet", .{section}) catch oom()) catch oom();
+        try p.checkKeys(-1, &.{ "helix", "vim" });
+        if (try p.table(-1, "helix")) {
+            defer vm.pop(1);
+            try readKeymap(&p, &c.keymap.helix, -1, "helix");
+        }
+        if (try p.table(-1, "vim")) {
+            defer vm.pop(1);
+            try readKeymap(&p, &c.keymap.vim, -1, "vim");
+        }
     }
     if (c.plugins.count() > 0) c.warnings.append(p.gpa(), p.gpa().dupe(u8, "the Zig server does not run plugins yet") catch oom()) catch oom();
 }
@@ -505,6 +871,19 @@ fn toJson(p: *Parser, arena: Allocator, idx: c_int) error{Config}!Value {
         obj.put(arena, arena.dupe(u8, key) catch oom(), try toJson(p, arena, -1)) catch oom();
     }
     return .{ .object = obj };
+}
+
+const Debug = struct {
+    s: []const u8,
+    pub fn format(d: Debug, w: *Io.Writer) Io.Writer.Error!void {
+        try w.writeByte('"');
+        try w.writeAll(d.s);
+        try w.writeByte('"');
+    }
+};
+
+fn debugStr(s: []const u8) Debug {
+    return .{ .s = s };
 }
 
 fn validPluginName(name: []const u8) bool {
@@ -772,10 +1151,78 @@ test "the sandbox has no file, OS, package or print access" {
     try expectRejected("local t = {} for i = 1, 1000000 do t[i] = ('x'):rep(64) end", "not enough memory");
 }
 
-test "theme and keymap are accepted and reported" {
-    var c = try evalOk("return { theme = { keyword = 'red' }, keymap = { helix = { normal = {} } } }");
+test "the theme section becomes wire styles" {
+    var c = try evalOk(
+        \\return { theme = {
+        \\    syntax_colors = false,
+        \\    text = "#ff8800",
+        \\    keyword = { fg = "red", bg = "ansi256:120", bold = true },
+        \\    statusline = { fg = "ansi:4", reverse = true },
+        \\} }
+    );
     defer c.deinit();
-    try t.expectEqual(@as(usize, 2), c.warnings.items.len);
+    try t.expect(!c.theme.syntax_colors);
+    try t.expectEqual(WireColor{ .rgb = .{ 0xff, 0x88, 0x00 } }, c.theme.styles.text.?.fg.?);
+    const kw = c.theme.styles.keyword.?;
+    try t.expectEqual(WireColor{ .ansi = 1 }, kw.fg.?);
+    try t.expectEqual(WireColor{ .ansi256 = 120 }, kw.bg.?);
+    try t.expectEqual(@as(?bool, true), kw.bold);
+    try t.expectEqual(null, kw.italic);
+    const st = c.theme.styles.statusline.?;
+    try t.expectEqual(WireColor{ .ansi = 4 }, st.fg.?);
+    try t.expectEqual(@as(?bool, true), st.reverse);
+    try t.expectEqual(null, c.theme.styles.keyword.?.underline);
+    // The wire form carries the same styles.
+    const wire = c.theme.styles.wire();
+    try t.expectEqual(c.theme.styles.keyword.?, wire.keyword.?);
+}
+
+test "theme colors follow parse_color and its errors" {
+    try expectRejected("return { theme = { keyword = 'not_a_color' } }", "invalid theme.keyword color");
+    try expectRejected("return { theme = { external_edit = 'red' } }", "unknown field");
+    try expectRejected("return { theme = { text = '#12345' } }", "6 hex digits");
+    try expectRejected("return { theme = { text = '#zzzzzz' } }", "invalid theme.text color");
+    try expectRejected("return { theme = { text = 'ansi:16' } }", "0..=15");
+    try expectRejected("return { theme = { text = 'ansi:x' } }", "invalid ansi color index");
+    try expectRejected("return { theme = { text = { fg = 'nope' } } }", "invalid theme.text.fg color");
+    try expectRejected("return { theme = { text = { blink = true } } }", "unknown field");
+
+    var c = try evalOk("return { theme = { text = { fg = 'Grey' }, gutter = 'Default' } }");
+    defer c.deinit();
+    try t.expectEqual(WireColor{ .ansi = 8 }, c.theme.styles.text.?.fg.?);
+    try t.expectEqual(WireColor.default, c.theme.styles.gutter.?.fg.?);
+}
+
+test "keymap bindings parse, validate and look up" {
+    var c = try evalOk(
+        \\return { keymap = { helix = {
+        \\    normal = { ["<space>w"] = "w", ["<C-s>"] = "w" },
+        \\    insert = { ["<C-n>"] = "next" },
+        \\} } }
+    );
+    defer c.deinit();
+    try t.expectEqual(@as(usize, 2), c.keymap.helix.normal.items.len);
+    try t.expectEqual(@as(usize, 1), c.keymap.helix.insert.items.len);
+    const binding = c.keymap.helix.normal.items[0];
+    try t.expectEqualStrings("w", binding.command);
+    const keys = try input.parseKeyNotation(t.allocator, "<space>");
+    defer t.allocator.free(keys);
+    try t.expect(c.keymap.lookup(.helix, .normal, keys) == .prefix);
+    const full = try input.parseKeyNotation(t.allocator, "<space>w");
+    defer t.allocator.free(full);
+    const got = c.keymap.lookup(.helix, .normal, full);
+    try t.expectEqualStrings("w", got.command);
+    // A dialect with no bindings matches nothing.
+    try t.expect(c.keymap.lookup(.vim, .normal, keys) == .none);
+}
+
+test "keymap bindings reject what Rust rejects" {
+    try expectRejected("return { keymap = { helix = { normal = { ['g'] = 'x', ['gg'] = 'y' } } } }", "start of");
+    try expectRejected("return { keymap = { helix = { normal = { ['<S-a>'] = 'x' } } } }", "shifted character");
+    try expectRejected("return { keymap = { helix = { insert = { ['a'] = 'x' } } } }", "Ctrl or Alt");
+    try expectRejected("return { keymap = { helix = { normal = { ['<bogus>'] = 'x' } } } }", "not a key sequence");
+    try expectRejected("return { keymap = { helix = { normal = { ['x'] = '  ' } } } }", "must not be empty");
+    try expectRejected("return { keymap = { helix = { visual = {} } } }", "unknown field");
 }
 
 test "the built-in servers, the user's choices and lsp.enabled" {

@@ -403,6 +403,34 @@ test "diagnostics are anchored in the text and drawn in the view" {
     try t.expectEqual(@as(u32, 4), lines[1].marks[0].start_byte);
 }
 
+test "keymap bindings run command lines and keep other keys typing" {
+    const config = @import("config.zig");
+    var why: []const u8 = "";
+    var cfg = try config.eval(t.allocator, "return { keymap = { helix = { normal = { ['<space>d'] = 'dialect vim' } } } }", &why);
+    defer cfg.deinit();
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.keymap = cfg.keymap;
+    cfg.keymap = .{};
+    const v = try attachScratch(&s, "hello");
+    try t.expectEqual(.helix, s.views.get(v).?.dialect_kind);
+
+    // `<space>` starts a binding: it waits for the next key.
+    var pending = s.handle(.{ .input = .{ .view_id = v, .seq = 1, .event = .{ .key = .{ .code = .{ .char = .of(' ') }, .modifiers = .{} } } } });
+    pending.deinit();
+    try t.expectEqual(@as(usize, 1), s.views.get(v).?.keys_pending.items.len);
+    try t.expectEqual(.helix, s.views.get(v).?.dialect_kind);
+
+    // `d` finishes it: the command line runs as if typed after `:`.
+    try sendKeys(&s, v, "d");
+    try t.expectEqual(.vim, s.views.get(v).?.dialect_kind);
+    try t.expectEqualStrings("dialect: vim", s.views.get(v).?.status_message.?);
+
+    // A key that starts nothing is handled by the editor as usual.
+    try sendKeys(&s, v, "ihey<esc>");
+    try expectText(&s, v, "heyhello");
+}
+
 test "the statusline indicators reach every view when they change" {
     var s: Server = .init(t.allocator, t.io);
     defer s.deinit();
