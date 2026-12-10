@@ -111,6 +111,11 @@ throw the other's trigram store away and rebuild). `index_test.zig`, `incrementa
 and `sigkill_test.zig` port the Rust integration tests; the last forks the test process as
 the child it kills.
 
+`zig/lsp/` is the language server client, ported from `crates/editor_lsp`. `wire.zig` frames
+JSON-RPC messages, maps paths to `file://` URIs and back (decoding escapes as Rust's
+`from_str_radix` does), and converts positions between byte columns and the server's UTF-8 or
+UTF-16 columns.
+
 `zig/unicode/` splits text into grapheme clusters like the `unicode-segmentation` crate,
 from tables generated for the same Unicode version (17.0.0). Bump both together. Its
 character properties and case mappings (`chars.zig`) answer as Rust's `char` methods do, so
