@@ -12,8 +12,12 @@
 - `c998479` zig: answer navigation from the language servers when they can
 - `724b4be` zig: store language-server diagnostics and draw their marks
 - `1f5bc95` docs: say what the Zig server runs
+- `dba7e6e` zig: stream captured commands into a read-only buffer
+- `8a2f462` zig: vendor Lua 5.4 and bind the config VM's API
+- `f1c9a21` zig: evaluate and validate init.lua's config schema
+- `61ca877` zig: load init.lua in the server and apply its sections
 
-P5のサーバー側の穴はすべて埋まった。残りはP6（Lua設定・capture・プラグイン）とP7。
+P5のサーバー側の穴はすべて埋まり、P6のうち capture と Lua 設定の読み込みまで進んだ。残りはテーマ・キーマップの適用、プラグイン（wasm ABI と SDK）、そしてP7。
 
 ## 実装の要点
 
@@ -52,7 +56,14 @@ P5のサーバー側の穴はすべて埋まった。残りはP6（Lua設定・c
 
 ## 残り
 
-### P6: Lua設定・capture・プラグイン
+### P6で完了したもの（このセッションの後半）
+
+- **capture**: `zig/server/capture.zig` とサーバー統合。`:output` の読み取り専用バッファ、`[p`/`]p`、`gf` の cwd、終了コードの記録、`capture.max_records`/`max_bytes` による追い出し、購読者への完成レコード配信。`phase4_capture.rs` の3シナリオを移植
+- **Lua 5.4**: `lua-src` 550.0.0（Lua 5.4.8）を crates.io から取得してビルド。`zig/lua/` に手書き束縛（メモリ上限付きアロケータ、命令数フック、base/string/math/utf8 のみ、サンドボックス、`pb.setup`）
+- **設定スキーマ**: `zig/server/config.zig`。dialect/editor/syntax/ui/external/index/capture/plugin_workers/lsp（servers 含む）を serde の形と `deny_unknown_fields` で検証。`init_options`/`settings` は Lua テーブルから JSON へ。theme/keymap/plugins は受理して「未適用」を警告
+- **起動配線**: `--config` または XDG/HOME の `init.lua` を読み、サーバー設定へ反映。LSP は組み込みサーバー（rust-analyzer / lua-language-server / pyright）にユーザー設定を重ねて解決。設定なしでも Rust と同じ既定サーバーが動く
+
+### P6の残り
 
 - `init.lua` の読み込み（キーマップ、テーマ、dialect、index/lsp/external の設定、プラグインの有効化）
 - サーバー側 capture（`CaptureStore`、`:output`、`gf` の cwd、`prev_prompt`/`next_prompt`）

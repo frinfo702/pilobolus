@@ -26,8 +26,8 @@ const usage =
     \\--server-exe names the server to start (default: `pb` on PATH, or $PB_SERVER_EXE;
     \\`pb-zig` itself works too).
     \\
-    \\--server runs the Zig server, which has no Lua configuration or plugins yet; its
-    \\built-in language servers run with the defaults. It logs to stderr.
+    \\--server runs the Zig server. It reads init.lua (--config, or the file under
+    \\XDG_CONFIG_HOME); its theme, keymap and plugins are not applied yet. It logs to stderr.
     \\
     \\KEYBINDINGS:
     \\    Ctrl+S   Save current file
