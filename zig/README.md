@@ -106,10 +106,11 @@ build's mlua vendors, so both ports evaluate `init.lua` in the same interpreter)
 io/os/package/debug, no `print`, 16 MiB of Lua memory, 1M instructions), `pb.setup` works,
 and the sections are validated with serde's shapes and `deny_unknown_fields`. The server
 applies dialect, editor, syntax, ui, external, index, capture, plugin_workers and the lsp
-servers (built-in choices merged with the user's, `.git` among the root markers); `theme`,
-`keymap` and `plugins` are parsed but not applied yet, and the server says so. Rust's JSON
-config cache and generated LuaCATS are not ported: the file is evaluated on each start. What
-remains is applying the theme and keymap, and the plugins themselves.
+servers (built-in choices merged with the user's, `.git` among the root markers), the theme
+(as the client's cell styles; `docs/themes/` has two complete presets) and the keymap
+(bindings run as if typed after `:`, validated as Rust validates them). `plugins` are parsed
+but not run yet, and the server says so. Rust's JSON config cache and generated LuaCATS are
+not ported: the file is evaluated on each start. What remains is the plugin runtime.
 
 `pb-zig query` (`app/query_cli.zig`) is `pb query`: it asks the workspace's server, Rust or
 Zig, over the shared socket, or with none running reads the Zig index read-only. Its output
