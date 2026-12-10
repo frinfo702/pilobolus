@@ -60,7 +60,7 @@ pub fn rowMarks(arena: Allocator, snapshot: *const text_mod.BufferSnapshot, diag
                 .end_byte = @max(@min(end, len), @min(start, len)),
                 .kind = kind,
             }) catch oom();
-            if (out[row - first].gutter == null or @intFromEnum(d.severity) < @intFromEnum(out[row - first].gutter.?))
+            if (out[row - first].gutter == null or @backingInt(d.severity) < @backingInt(out[row - first].gutter.?))
                 out[row - first].gutter = d.severity;
         }
     }

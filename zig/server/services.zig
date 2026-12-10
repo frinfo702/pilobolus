@@ -1,6 +1,6 @@
 //! Background services the server uses without holding its lock: the workspace index, the
-//! query engine on top of it, and the message history. Port of
-//! `crates/editor_server/src/services.rs`, so far without live language-server answers.
+//! language servers, the query engine on top of them, and the message history. Port of
+//! `crates/editor_server/src/services.rs`.
 //!
 //! The server (under its lock) only snapshots what a query needs — the open documents and
 //! their versions — into a `QueryContext`; `Services.runQuery` then runs on another thread,

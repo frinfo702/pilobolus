@@ -1,13 +1,13 @@
 //! The Unix socket listener hosting a `Server`. Port of `crates/editor_server/src/ipc.rs`,
-//! without language servers and plugins.
+//! without Lua configuration and plugins.
 //!
 //! One thread accepts connections. Each connection has a thread reading its frames and one
 //! writing its outbox, so a slow client stalls only itself. The server sits behind one lock;
 //! replies and broadcasts are encoded and queued while it is held, so each view gets its
 //! diffs in the order they were built (every diff is incremental on the one before). A
 //! syntax worker parses stale documents off the lock and pushes the refreshed highlights.
-//! Queries run on threads of their own against `Services`, so a slow one holds up neither
-//! input nor other queries.
+//! Queries and language-server requests run on threads of their own against `Services`, so
+//! a slow one holds up neither input nor other queries.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

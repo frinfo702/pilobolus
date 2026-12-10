@@ -1,8 +1,9 @@
 //! The headless workspace server: documents, the views attached to them, prompts (`:`, `/`),
 //! outside writes, and the incremental `ViewDiff`s each view is sent. Port of the core of
-//! `crates/editor_server/src/server.rs`, unconfigured: no Lua config, language servers,
-//! capture or plugins yet (navigation that needs them says so in the status line). Queries
-//! leave the server as `QueryJob`s, which `services.zig` answers off its lock.
+//! `crates/editor_server/src/server.rs`, unconfigured: no Lua config, capture or plugins yet
+//! (navigation that needs them says so in the status line). The built-in language servers of
+//! `config.rs` run with their defaults. Queries leave the server as `QueryJob`s, which
+//! `services.zig` answers off its lock.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -1193,7 +1194,7 @@ pub const Server = struct {
         // Least severe first: the client draws later marks over earlier ones.
         std.mem.sort(lsp_sync.StoredDiagnostic, m.diagnostics.items, {}, struct {
             fn lessThan(_: void, x: lsp_sync.StoredDiagnostic, y: lsp_sync.StoredDiagnostic) bool {
-                return @intFromEnum(x.severity) > @intFromEnum(y.severity);
+                return @backingInt(x.severity) > @backingInt(y.severity);
             }
         }.lessThan);
         for (s.views.values()) |v| {
