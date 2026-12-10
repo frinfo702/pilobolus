@@ -31,6 +31,17 @@ const events = protocol.events;
 /// Longest a burst of file events can hold back ingesting, however long it keeps going.
 const max_watch_batch_delay_ms = 250;
 
+/// Most workspace directories the watcher follows for the index; the OS caps the watches
+/// long before this, and `notify` (Rust) fails the same way.
+const max_workspace_dirs = 8192;
+
+/// Whether `path` is a directory (touching the filesystem; the caller is off the server
+/// lock).
+fn isDir(io: Io, path: []const u8) bool {
+    const st = Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return st.kind == .directory;
+}
+
 const log = std.log.scoped(.server);
 
 /// Frames waiting to be written to one connection.
@@ -537,6 +548,7 @@ pub const SocketServer = struct {
             if (!same) {
                 for (last_texts.items) |str| s.gpa.free(str);
                 last_texts.clearRetainingCapacity();
+                if (last.len > 0) s.gpa.free(@constCast(last));
                 const owned = s.gpa.alloc(protocol.view.StatusIndicator, list.len) catch oom();
                 for (owned, list) |*dst, src| {
                     dst.* = .{ .text = s.gpa.dupe(u8, src.text) catch oom(), .level = src.level };
@@ -626,12 +638,13 @@ pub const SocketServer = struct {
         return null;
     }
 
-    /// Starts the file watcher if `watch` is on and the platform has one, and hands it the
-    /// directories of the documents already open.
+    /// Starts the file watcher if `external.watch` is on or the index follows the workspace,
+    /// and hands it the directories of the documents already open.
     fn startWatcher(s: *SocketServer) ?std.Thread {
         s.server_mutex.lockUncancelable(s.io);
         defer s.server_mutex.unlock(s.io);
-        if (!s.server.config.watch) return s.noWatcher();
+        const for_index = s.server.config.index_enabled and s.services != null and s.services.?.root != null;
+        if (!s.server.config.watch and !for_index) return s.noWatcher();
         var backend = watcher.Backend.init() catch |e| {
             log.warn("file watcher unavailable, outside writes will not be merged: {t}", .{e});
             return s.noWatcher();
@@ -641,7 +654,7 @@ pub const SocketServer = struct {
             backend.deinit(s.gpa);
             return s.noWatcher();
         };
-        const thread = std.Thread.spawn(.{}, runWatcher, .{ s, backend, s.server.config.debounce_ms }) catch |e| {
+        const thread = std.Thread.spawn(.{}, runWatcher, .{ s, backend, s.server.config.debounce_ms, s.server.config.watch }) catch |e| {
             log.warn("file watcher unavailable, outside writes will not be merged: {t}", .{e});
             backend.deinit(s.gpa);
             s.watch_inbox.?.deinit(s.gpa);
@@ -658,10 +671,19 @@ pub const SocketServer = struct {
     /// than `max_watch_batch_delay_ms`), since an editor or an agent often writes a file in
     /// several steps. Each changed file is read off the server lock, then merged under it
     /// and its diffs delivered like any other edit.
-    fn runWatcher(s: *SocketServer, backend_in: watcher.Backend, debounce_ms: u16) void {
+    fn runWatcher(s: *SocketServer, backend_in: watcher.Backend, debounce_ms: u16, merge_open_files: bool) void {
         const gpa = s.gpa;
-        var w: Watching = .{ .s = s, .backend = backend_in };
+        var w: Watching = .{
+            .s = s,
+            .backend = backend_in,
+            .merge_open_files = merge_open_files,
+        };
         defer w.deinit();
+        // The index follows the workspace only when it was enabled (and has a root).
+        if (s.services) |sv| {
+            if (sv.index_enabled) w.workspace = sv.root;
+        }
+        if (w.workspace) |root| w.followDirTree(root);
         const inbox = &s.watch_inbox.?;
         var changes: std.ArrayList(watcher.Change) = .empty;
         defer changes.deinit(gpa);
@@ -703,8 +725,14 @@ pub const SocketServer = struct {
                 for (changes.items) |ch| {
                     if (ch.whole_dir) {
                         w.refresh(ch.path, true);
+                        // kqueue reports a new entry as "this directory changed", not by
+                        // name: look for subdirectories the workspace does not follow yet.
+                        w.followNewSubdirs(ch.path);
                         gpa.free(ch.path);
-                    } else w.addPending(ch.path);
+                    } else {
+                        w.followWorkspaceDir(ch.path);
+                        w.addPending(ch.path);
+                    }
                 }
                 changes.clearRetainingCapacity();
             }
@@ -766,6 +794,14 @@ const Watching = struct {
     dirs: std.ArrayList([]u8) = .empty,
     /// Paths that may have changed since the last flush (owned keys).
     pending: std.StringArrayHashMapUnmanaged(void) = .empty,
+    /// The workspace root the index is told about (`Services.root`), when the index follows
+    /// it.
+    workspace: ?[]const u8 = null,
+    /// The workspace directories already watched (owned keys).
+    watched_ws: std.StringHashMapUnmanaged(void) = .empty,
+    /// Merge outside writes into open documents (`external.watch`); the workspace watch
+    /// alone still tells the index.
+    merge_open_files: bool = true,
     batch_started: Io.Timestamp = undefined,
 
     fn deinit(w: *Watching) void {
@@ -774,7 +810,102 @@ const Watching = struct {
         w.dirs.deinit(gpa);
         for (w.pending.keys()) |p| gpa.free(p);
         w.pending.deinit(gpa);
+        var ws = w.watched_ws.keyIterator();
+        while (ws.next()) |k| gpa.free(k.*);
+        w.watched_ws.deinit(gpa);
         w.backend.deinit(gpa);
+    }
+
+    /// The index follows every directory under the root from now on; `.git` is skipped,
+    /// since the index is never told of the paths under it.
+    fn followDirTree(w: *Watching, dir: []const u8) void {
+        if (hasGitComponent(dir)) return;
+        if (w.watched_ws.count() >= max_workspace_dirs) return;
+        if (!isDir(w.s.io, dir)) return;
+        w.watchWorkspaceDir(dir);
+        var d = Io.Dir.openDirAbsolute(w.s.io, dir, .{ .iterate = true }) catch return;
+        defer d.close(w.s.io);
+        var it = d.walk(w.s.gpa) catch return;
+        defer it.deinit();
+        while (it.next(w.s.io) catch null) |entry| {
+            if (entry.kind != .directory) continue;
+            const full = std.fs.path.join(w.s.gpa, &.{ dir, entry.path }) catch oom();
+            defer w.s.gpa.free(full);
+            if (hasGitComponent(full)) continue;
+            if (w.watched_ws.count() >= max_workspace_dirs) return;
+            if (w.watched_ws.contains(full)) continue;
+            if (!isDir(w.s.io, full)) continue;
+            w.watchWorkspaceDir(full);
+        }
+    }
+
+    fn hasGitComponent(path: []const u8) bool {
+        var it = std.mem.splitScalar(u8, path, '/');
+        while (it.next()) |c| if (std.mem.eql(u8, c, ".git")) return true;
+        return false;
+    }
+
+    /// Watches one more directory of the workspace (the backend ignores repeats).
+    fn watchWorkspaceDir(w: *Watching, dir: []const u8) void {
+        const gpa = w.s.gpa;
+        const entry = w.watched_ws.getOrPut(gpa, dir) catch oom();
+        if (entry.found_existing) return;
+        const owned = gpa.dupe(u8, dir) catch oom();
+        entry.key_ptr.* = owned;
+        w.backend.addDir(gpa, dir) catch |e| {
+            log.warn("cannot watch {s} for the index: {t}", .{ dir, e });
+            _ = w.watched_ws.remove(owned);
+            gpa.free(owned);
+            return;
+        };
+        log.debug("watch {s} for the index", .{dir});
+    }
+
+    /// When `path` is a directory under the workspace that is not followed yet (a new
+    /// subdirectory), starts following it, and queues the files already in it.
+    fn followWorkspaceDir(w: *Watching, path: []const u8) void {
+        const root = w.workspace orelse return;
+        if (w.watched_ws.contains(path)) return;
+        if (!std.mem.startsWith(u8, path, root)) return;
+        if (path.len > root.len and path[root.len] != '/') return;
+        if (!isDir(w.s.io, path)) return;
+        w.followDirTree(path);
+        w.queueTreeFiles(path);
+    }
+
+    /// Follows any subdirectory of `dir` that the workspace does not know yet, and queues
+    /// the files in it: they changed while nothing had opened a watch on them yet.
+    fn followNewSubdirs(w: *Watching, dir: []const u8) void {
+        if (w.workspace == null) return;
+        if (!w.watched_ws.contains(dir)) return;
+        const gpa = w.s.gpa;
+        var d = Io.Dir.openDirAbsolute(w.s.io, dir, .{ .iterate = true }) catch return;
+        defer d.close(w.s.io);
+        var it = d.iterate();
+        while (it.next(w.s.io) catch null) |entry| {
+            if (entry.kind != .directory) continue;
+            const full = std.fs.path.join(gpa, &.{ dir, entry.name }) catch oom();
+            defer gpa.free(full);
+            if (w.watched_ws.contains(full)) continue;
+            if (hasGitComponent(full)) continue;
+            w.followDirTree(full);
+            // The files are there already; the watch on the directory is too late for them.
+            w.queueTreeFiles(full);
+        }
+    }
+
+    /// Queues every file under `dir` (owned paths, as `addPending` takes).
+    fn queueTreeFiles(w: *Watching, dir: []const u8) void {
+        const gpa = w.s.gpa;
+        var d = Io.Dir.openDirAbsolute(w.s.io, dir, .{ .iterate = true }) catch return;
+        defer d.close(w.s.io);
+        var it = d.walk(gpa) catch return;
+        defer it.deinit();
+        while (it.next(w.s.io) catch null) |entry| {
+            if (entry.kind != .file) continue;
+            const full = std.fs.path.join(gpa, &.{ dir, entry.path }) catch oom();
+            w.addPending(full);
+        }
     }
 
     /// Takes `path` over.
@@ -802,7 +933,8 @@ const Watching = struct {
     fn unwatch(w: *Watching, dir: []u8) void {
         const gpa = w.s.gpa;
         defer gpa.free(dir);
-        w.backend.removeDir(gpa, dir);
+        // The index may follow the same directory; only the open files stop being followed.
+        if (w.watched_ws.contains(dir)) w.backend.removeFiles(gpa, dir) else w.backend.removeDir(gpa, dir);
         for (w.dirs.items, 0..) |d, i| if (std.mem.eql(u8, d, dir)) {
             gpa.free(w.dirs.orderedRemove(i));
             break;
@@ -827,14 +959,28 @@ const Watching = struct {
         for (files) |f| if (changed) w.addPending(f) else gpa.free(f);
     }
 
-    /// Merges the current content of each pending path that belongs to an open document.
+    /// Merges the current content of each pending path that belongs to an open document, and
+    /// tells the index of every changed path under the workspace (`.git` excepted).
     fn flush(w: *Watching) void {
         const s = w.s;
         const gpa = s.gpa;
+        if (w.workspace != null) {
+            var changed: std.ArrayList([]const u8) = .empty;
+            defer changed.deinit(gpa);
+            for (w.pending.keys()) |path| {
+                if (hasGitComponent(path)) continue;
+                changed.append(gpa, path) catch oom();
+            }
+            if (changed.items.len > 0) {
+                if (s.services) |sv| sv.notifyPaths(changed.items);
+                log.debug("watch -> the index hears of {d} path(s)", .{changed.items.len});
+            }
+        }
         defer {
             for (w.pending.keys()) |p| gpa.free(p);
             w.pending.clearRetainingCapacity();
         }
+        if (!w.merge_open_files) return;
         for (w.pending.keys()) |path| {
             // Canonicalizing and reading touch the filesystem, so they happen off the lock;
             // they use only the server's allocator and I/O.

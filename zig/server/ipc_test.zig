@@ -13,6 +13,8 @@ const ClientMessage = view.ClientMessage;
 const Server = @import("server.zig").Server;
 const ipc = @import("ipc.zig");
 const SocketServer = ipc.SocketServer;
+const services = @import("services.zig");
+const lang = @import("../index/lang.zig");
 
 const Client = struct {
     stream: Io.net.Stream,
@@ -265,4 +267,151 @@ test "outside writes to open files reach their views" {
     try t.io.sleep(.fromMilliseconds(100), .awake);
     try sc.tmp.dir.writeFile(t.io, .{ .sub_path = "b.txt", .data = "buzz\n" });
     try expectFirstLine(d, "buzz");
+}
+
+/// A server with services over a workspace, so the index runs and the watcher follows the
+/// whole tree for it.
+const IndexedServer = struct {
+    tmp: t.TmpDir,
+    root_buf: [96]u8,
+    cache_buf: [128]u8,
+    socket_buf: [96]u8,
+    registry: lang.LanguageRegistry,
+    svcs: services.Services,
+    server: Server,
+    socket: ?*SocketServer = null,
+    thread: ?std.Thread = null,
+
+    fn start() !*IndexedServer {
+        const is = try t.allocator.create(IndexedServer);
+        is.* = .{
+            .tmp = t.tmpDir(.{}),
+            .root_buf = undefined,
+            .cache_buf = undefined,
+            .socket_buf = undefined,
+            .registry = .builtin(t.allocator),
+            .svcs = .init(t.allocator, t.io, null, &is.registry),
+            .server = .init(t.allocator, t.io),
+        };
+        errdefer is.destroy();
+        const base = try is.tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+        defer t.allocator.free(base);
+
+        const ws_root = try std.fmt.allocPrintSentinel(t.allocator, "{s}/ws", .{base}, 0);
+        defer t.allocator.free(ws_root);
+        @memcpy(is.root_buf[0..ws_root.len], ws_root);
+        is.root_buf[ws_root.len] = 0;
+        try Io.Dir.cwd().createDirPath(t.io, is.root());
+        try is.tmp.dir.writeFile(t.io, .{ .sub_path = "ws/seed.rs", .data = "pub fn seeded() {}\n" });
+
+        // The services borrow the cache base, so it lives in the struct.
+        const cache = try std.fmt.allocPrintSentinel(t.allocator, "{s}/cache", .{base}, 0);
+        defer t.allocator.free(cache);
+        @memcpy(is.cache_buf[0..cache.len], cache);
+        is.cache_buf[cache.len] = 0;
+        try Io.Dir.cwd().createDirPath(t.io, is.cache_buf[0..cache.len]);
+
+        is.svcs.root = is.root();
+        is.svcs.cache_base = is.cache_buf[0..cache.len];
+        is.server.setWorkspaceRoot(is.root());
+
+        const sock = try std.fmt.allocPrintSentinel(t.allocator, ".zig-cache/tmp/{s}/pb.sock", .{&is.tmp.sub_path}, 0);
+        defer t.allocator.free(sock);
+        @memcpy(is.socket_buf[0..sock.len], sock);
+        is.socket_buf[sock.len] = 0;
+        is.socket = try SocketServer.bind(t.allocator, t.io, is.socketPath(), is.server, &is.svcs);
+        is.thread = try std.Thread.spawn(.{}, SocketServer.run, .{is.socket.?});
+        return is;
+    }
+
+    fn root(is: *IndexedServer) []const u8 {
+        return is.root_buf[0 .. std.mem.indexOfScalar(u8, &is.root_buf, 0) orelse is.root_buf.len];
+    }
+
+    fn socketPath(is: *IndexedServer) []const u8 {
+        return is.socket_buf[0 .. std.mem.indexOfScalar(u8, &is.socket_buf, 0) orelse is.socket_buf.len];
+    }
+
+    /// Shuts the server down and frees everything, whether or not it fully started.
+    fn destroy(is: *IndexedServer) void {
+        if (is.socket) |sock| {
+            sock.requestShutdown();
+            if (is.thread) |th| th.join();
+            // `destroy` frees the server it took over.
+            sock.destroy();
+        } else {
+            is.server.deinit();
+        }
+        is.svcs.deinit();
+        is.registry.deinit();
+        is.tmp.cleanup();
+        t.allocator.destroy(is);
+    }
+};
+
+test "the index hears of files the workspace gains" {
+    const is = try IndexedServer.start();
+    defer is.destroy();
+    const c = try Client.connect(is.socketPath());
+    defer c.close();
+
+    // Wait until the index has finished its own scan, so what it answers below can only
+    // come from the file watcher.
+    var tries: usize = 0;
+    while (true) {
+        if (tries == 100) return error.IndexNeverIdle;
+        tries += 1;
+        try c.send(.{ .query = .{ .id = 1, .query = .status } });
+        var idle = false;
+        while (true) {
+            const msg = try c.recv();
+            defer msg.deinit();
+            switch (msg.value) {
+                .query_result => |r| {
+                    switch (r.reply) {
+                        .status => |st| if (st.index) |idx| {
+                            if (std.mem.eql(u8, idx.state, "idle")) idle = true;
+                        },
+                        else => {},
+                    }
+                    break;
+                },
+                else => continue,
+            }
+        }
+        if (idle) break;
+        try t.io.sleep(.fromMilliseconds(50), .awake);
+    }
+
+    // A file in a directory created after the scan: the watcher follows the new directory
+    // and the index indexes it.
+    try is.tmp.dir.createDir(t.io, "ws/new", .default_dir);
+    try is.tmp.dir.writeFile(t.io, .{ .sub_path = "ws/new/later.rs", .data = "pub fn later_work() { later_work(); }\n" });
+    try t.io.sleep(.fromMilliseconds(50), .awake);
+
+    // The answer comes once the index has caught up.
+    tries = 0;
+    while (tries < 50) : (tries += 1) {
+        try c.send(.{ .query = .{ .id = 9, .query = .{ .grep = .{ .pattern = "later_work", .limit = 10 } } } });
+        var got: bool = false;
+        while (true) {
+            const msg = try c.recv();
+            defer msg.deinit();
+            switch (msg.value) {
+                .query_result => |r| {
+                    got = r.reply.hits.len > 0;
+                    break;
+                },
+                .query_error => |e| {
+                    std.debug.print("query error: {s}\n", .{e.message});
+                    got = false;
+                    break;
+                },
+                else => continue,
+            }
+        }
+        if (got) return;
+        try t.io.sleep(.fromMilliseconds(100), .awake);
+    }
+    return error.IndexMissedTheFile;
 }

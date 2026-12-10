@@ -39,6 +39,7 @@ const Unsupported = struct {
     }
     pub fn addDir(_: *Unsupported, _: Allocator, _: []const u8) !void {}
     pub fn removeDir(_: *Unsupported, _: Allocator, _: []const u8) void {}
+    pub fn removeFiles(_: *Unsupported, _: Allocator, _: []const u8) void {}
     pub fn setFiles(_: *Unsupported, _: Allocator, _: []const u8, _: []const []const u8) void {}
     pub fn drain(_: *Unsupported, _: Allocator, _: *std.ArrayList(Change)) void {}
 };
@@ -137,6 +138,12 @@ const Kqueue = struct {
         k.unfollow(gpa, dir, .all);
     }
 
+    /// Stops following `dir`'s files but keeps watching the directory itself (the index
+    /// follows it).
+    pub fn removeFiles(k: *Kqueue, gpa: Allocator, dir: []const u8) void {
+        k.unfollow(gpa, dir, .files);
+    }
+
     /// Follows exactly `files` in `dir` (a watched directory) from now on.
     pub fn setFiles(k: *Kqueue, gpa: Allocator, dir: []const u8, files: []const []const u8) void {
         k.unfollow(gpa, dir, .files);
@@ -211,6 +218,9 @@ const Inotify = struct {
             return;
         }
     }
+
+    /// Inotify watches directories only, and one watch serves both kinds of follower.
+    pub fn removeFiles(_: *Inotify, _: Allocator, _: []const u8) void {}
 
     pub fn setFiles(_: *Inotify, _: Allocator, _: []const u8, _: []const []const u8) void {}
 
@@ -358,4 +368,15 @@ test "the backend reports writes in place, new files and renames into place" {
     try io.sleep(.fromMilliseconds(50), .awake);
     b.drain(gpa, &changes);
     try std.testing.expectEqual(0, changes.items.len);
+
+    // Following the files again, then only the files: the directory stays watched for the
+    // index, so new entries are still reported.
+    try b.addDir(gpa, dir);
+    b.setFiles(gpa, dir, &.{a});
+    b.removeFiles(gpa, dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "bee\n" });
+    const b_path = try std.fs.path.join(gpa, &.{ dir, "b.txt" });
+    defer gpa.free(b_path);
+    try Expect.seen(&b, &changes, b_path, dir);
+    Expect.clear(&changes);
 }
