@@ -81,6 +81,11 @@ backend also follows each open file, and opens them again whenever the directory
 file replaced by a rename is a new file). The watcher tests run on the host's backend only;
 CI's Linux job covers inotify.
 
+`services.zig` answers queries from the index off the server's lock, with unsaved buffers as an
+overlay, and keeps the message history. Rust's index handles keep the index alive while a
+query runs; here queries hold a lock that `shutdown` takes before closing it. Live
+language-server answers come next.
+
 `zig/index/` is the workspace index, ported bottom up: so far what is extracted from each
 file (`lang.zig`, `extract.zig`, and trigram extraction in `trigram.zig`) and finding the
 files (`scan.zig`). The Rust walk is the `ignore` crate's, so `ignore.zig` ports its

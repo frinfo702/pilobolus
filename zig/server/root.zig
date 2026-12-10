@@ -8,6 +8,7 @@ pub const viewport = @import("viewport.zig");
 pub const server = @import("server.zig");
 pub const ipc = @import("ipc.zig");
 pub const watcher = @import("watcher.zig");
+pub const services = @import("services.zig");
 pub const Server = server.Server;
 pub const Outcome = server.Outcome;
 
@@ -19,4 +20,5 @@ test {
     _ = @import("ipc_test.zig");
     _ = @import("watcher.zig");
     _ = @import("snap_test.zig");
+    _ = @import("services_test.zig");
 }

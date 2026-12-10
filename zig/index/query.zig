@@ -86,24 +86,33 @@ pub fn merge(arena: Allocator, groups: []const []const Hit) []Hit {
 }
 
 /// An unsaved buffer's content, shown to queries in place of the file on disk. Its
-/// extraction is cached: keep it across queries.
+/// extraction is cached: keep it across queries. Reference-counted, as Rust shares it in an
+/// `Arc`: concurrent queries hold it while the server's cache moves on.
 pub const OverlayFile = struct {
     gpa: Allocator,
     bytes: []u8,
     hash: u64,
+    refs: std.atomic.Value(u32) = .init(1),
     mutex: Io.Mutex = .init,
     data: ?extract.FileData = null,
     /// The path the data was extracted for (its module name points into it).
     data_rel: ?[]u8 = null,
 
-    /// A copy of `bytes`.
+    /// A copy of `bytes`, with one reference.
     pub fn create(gpa: Allocator, bytes: []const u8) *OverlayFile {
         const o = gpa.create(OverlayFile) catch oom();
         o.* = .{ .gpa = gpa, .bytes = gpa.dupe(u8, bytes) catch oom(), .hash = extract.contentHash(bytes) };
         return o;
     }
 
-    pub fn destroy(o: *OverlayFile) void {
+    pub fn retain(o: *OverlayFile) *OverlayFile {
+        _ = o.refs.fetchAdd(1, .monotonic);
+        return o;
+    }
+
+    /// Drops a reference, freeing the file with the last one.
+    pub fn release(o: *OverlayFile) void {
+        if (o.refs.fetchSub(1, .acq_rel) != 1) return;
         if (o.data) |*d| d.deinit();
         if (o.data_rel) |r| o.gpa.free(r);
         o.gpa.free(o.bytes);

@@ -1,0 +1,755 @@
+//! Background services the server uses without holding its lock: the workspace index, the
+//! query engine on top of it, and the message history. Port of
+//! `crates/editor_server/src/services.rs`, so far without live language-server answers.
+//!
+//! The server (under its lock) only snapshots what a query needs — the open documents and
+//! their versions — into a `QueryContext`; `Services.runQuery` then runs on another thread,
+//! so a slow query never delays input.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const oom = @import("../sum_tree/sum_tree.zig").oom;
+const clock = @import("../clock/clock.zig");
+const rope_mod = @import("../rope/rope.zig");
+const chars = @import("../unicode/chars.zig");
+const protocol = @import("../protocol/root.zig");
+const index_mod = @import("../index/index.zig");
+const iq = @import("../index/query.zig");
+const lang = @import("../index/lang.zig");
+const store = @import("../index/store.zig");
+const scan = @import("../index/scan.zig");
+const names = @import("../index/names.zig");
+
+const Rope = rope_mod.Rope;
+const Q = protocol.query;
+const DocumentId = protocol.view.DocumentId;
+const MessageLevel = Q.MessageLevel;
+const EditorMessage = Q.EditorMessage;
+const Hit = iq.Hit;
+const Overlay = iq.Overlay;
+const SymbolKind = lang.SymbolKind;
+const IndexHandle = index_mod.Handle;
+
+const log = std.log.scoped(.server);
+
+/// Where new messages and other events go besides the history (subscribed clients).
+pub const EventSink = struct {
+    ctx: *anyopaque,
+    /// The event is borrowed for the call.
+    func: *const fn (ctx: *anyopaque, event: protocol.events.Event) void,
+};
+
+/// The server's message history (API-08), with an optional sink for subscribers.
+pub const MessageLog = struct {
+    gpa: Allocator,
+    io: Io,
+    mutex: Io.Mutex = .init,
+    next_seq: u64 = 1,
+    /// The newest messages, oldest first from `head`, wrapping around.
+    ring: []EditorMessage,
+    head: usize = 0,
+    len: usize = 0,
+    sink_lock: Io.RwLock = .init,
+    sink: ?EventSink = null,
+
+    /// A log keeping the `cap` newest messages.
+    pub fn init(gpa: Allocator, io: Io, cap: usize) MessageLog {
+        return .{ .gpa = gpa, .io = io, .ring = gpa.alloc(EditorMessage, @max(cap, 1)) catch oom() };
+    }
+
+    pub fn deinit(l: *MessageLog) void {
+        for (0..l.len) |i| l.freeEntry(&l.ring[(l.head + i) % l.ring.len]);
+        l.gpa.free(l.ring);
+    }
+
+    fn freeEntry(l: *MessageLog, m: *EditorMessage) void {
+        l.gpa.free(m.source);
+        l.gpa.free(m.text);
+    }
+
+    pub fn setSink(l: *MessageLog, sink: EventSink) void {
+        l.sink_lock.lockUncancelable(l.io);
+        defer l.sink_lock.unlock(l.io);
+        l.sink = sink;
+    }
+
+    /// Passes an event other than a message (a capture record) to the sink.
+    pub fn emit(l: *MessageLog, event: protocol.events.Event) void {
+        l.sink_lock.lockSharedUncancelable(l.io);
+        defer l.sink_lock.unlockShared(l.io);
+        if (l.sink) |s| s.func(s.ctx, event);
+    }
+
+    /// Records a message, logs it, and passes it to the sink. Returns its sequence number.
+    pub fn post(l: *MessageLog, level: MessageLevel, source: []const u8, text: []const u8, show: bool) u64 {
+        switch (level) {
+            .@"error" => log.err("[{s}] {s}", .{ source, text }),
+            .warning => log.warn("[{s}] {s}", .{ source, text }),
+            .info => log.info("[{s}] {s}", .{ source, text }),
+            .log => log.debug("[{s}] {s}", .{ source, text }),
+        }
+        var msg: EditorMessage = .{
+            .seq = 0,
+            .level = level,
+            .source = l.gpa.dupe(u8, source) catch oom(),
+            .text = l.gpa.dupe(u8, text) catch oom(),
+            .timestamp_ms = nowMs(l.io),
+            .show = show,
+        };
+        {
+            l.mutex.lockUncancelable(l.io);
+            defer l.mutex.unlock(l.io);
+            msg.seq = l.next_seq;
+            l.next_seq += 1;
+            if (l.len == l.ring.len) {
+                l.freeEntry(&l.ring[l.head]);
+                l.ring[l.head] = msg;
+                l.head = (l.head + 1) % l.ring.len;
+            } else {
+                l.ring[(l.head + l.len) % l.ring.len] = msg;
+                l.len += 1;
+            }
+        }
+        // The caller's strings, not the log's: another post may evict the entry meanwhile.
+        var shown = msg;
+        shown.source = source;
+        shown.text = text;
+        l.emit(.{ .message = shown });
+        return msg.seq;
+    }
+
+    /// Messages after `after_seq`, at `min_level` or more severe, oldest first, at most the
+    /// `limit` newest; copied into `arena`.
+    pub fn query(l: *MessageLog, arena: Allocator, after_seq: ?u64, min_level: ?MessageLevel, limit: usize) []EditorMessage {
+        l.mutex.lockUncancelable(l.io);
+        defer l.mutex.unlock(l.io);
+        var out: std.ArrayList(EditorMessage) = .empty;
+        for (0..l.len) |i| {
+            const m = l.ring[(l.head + i) % l.ring.len];
+            if (after_seq) |a| if (m.seq <= a) continue;
+            if (min_level) |lv| if (@backingInt(m.level) > @backingInt(lv)) continue;
+            var copy = m;
+            copy.source = arena.dupe(u8, m.source) catch oom();
+            copy.text = arena.dupe(u8, m.text) catch oom();
+            out.append(arena, copy) catch oom();
+        }
+        const items = out.items;
+        return if (items.len > limit) items[items.len - limit ..] else items;
+    }
+};
+
+pub fn nowMs(io: Io) u64 {
+    return @intCast(@max(0, Io.Timestamp.now(io, .real).toMilliseconds()));
+}
+
+/// An open document as a query sees it. Owned by whoever built the context.
+pub const OpenDoc = struct {
+    id: DocumentId,
+    path: []const u8,
+    version: clock.Global,
+    rope: Rope,
+    dirty: bool,
+};
+
+/// What a query needs from the server's state, taken under its lock.
+pub const QueryContext = struct {
+    /// Open documents that have a path.
+    docs: []const OpenDoc = &.{},
+    capture: ?Q.CaptureStatusReport = null,
+
+    fn docAt(ctx: *const QueryContext, path: []const u8) ?*const OpenDoc {
+        for (ctx.docs) |*d| if (std.mem.eql(u8, d.path, path)) return d;
+        return null;
+    }
+};
+
+/// Configuration of the index service.
+pub const IndexSettings = struct {
+    exclude: []const []const u8 = &.{},
+    /// 0 for the default.
+    threads: usize = 0,
+    /// Where index directories live (see `index/paths.zig`).
+    cache_base: []const u8,
+    /// The user's global gitignore, if any.
+    global_gitignore: ?[]const u8 = null,
+};
+
+/// A query's answer, or why there is none; allocated in the caller's arena.
+pub const Answer = union(enum) { reply: Q.QueryReply, err: []const u8 };
+
+/// A position-based question a language server can answer.
+pub const NavKind = enum { definition, type_definition, implementation, references };
+
+/// The index and the message log, shared by every thread of the server.
+pub const Services = struct {
+    gpa: Allocator,
+    io: Io,
+    root: ?[]const u8,
+    registry: *const lang.LanguageRegistry,
+    messages: MessageLog,
+    /// Queries wait for an index that is still opening rather than report it off.
+    index_enabled: bool = false,
+    /// Held shared by every query and exclusively by `shutdown`: the index lives while a
+    /// query uses it (Rust's handles keep it alive instead).
+    life: Io.RwLock = .init,
+    /// Guards the fields below it; `settled` is signaled on `settled_cond`.
+    state_lock: Io.Mutex = .init,
+    settled_cond: Io.Condition = .init,
+    index: ?IndexHandle = null,
+    /// The index `startIndex` opened, closed by `shutdown`.
+    owner: ?*index_mod.Index = null,
+    index_error: ?[]u8 = null,
+    /// Set once `startIndex` has finished, opened or failed.
+    settled: bool = false,
+    overlay_lock: Io.Mutex = .init,
+    /// Unsaved documents converted for queries, by version.
+    overlay_cache: std.AutoHashMapUnmanaged(DocumentId, Cached) = .empty,
+
+    const Cached = struct { version: clock.Global, file: *iq.OverlayFile };
+
+    /// Services with nothing running. `root` and `registry` are borrowed.
+    pub fn init(gpa: Allocator, io: Io, root: ?[]const u8, registry: *const lang.LanguageRegistry) Services {
+        return .{ .gpa = gpa, .io = io, .root = root, .registry = registry, .messages = .init(gpa, io, 2000) };
+    }
+
+    pub fn deinit(s: *Services) void {
+        s.shutdown();
+        var it = s.overlay_cache.valueIterator();
+        while (it.next()) |c| {
+            c.version.deinit(s.gpa);
+            c.file.release();
+        }
+        s.overlay_cache.deinit(s.gpa);
+        if (s.index_error) |e| s.gpa.free(e);
+        s.messages.deinit();
+    }
+
+    /// Opens the index for the root (call off the input thread: it reads the previous run's
+    /// state and starts the background scan). Failures are recorded, not returned, so the
+    /// editor keeps working without an index.
+    pub fn startIndex(s: *Services, settings: IndexSettings) void {
+        defer {
+            s.state_lock.lockUncancelable(s.io);
+            s.settled = true;
+            s.settled_cond.broadcast(s.io);
+            s.state_lock.unlock(s.io);
+        }
+        const root = s.root orelse return;
+        const paths = @import("../index/paths.zig");
+        const dir = paths.indexDir(s.gpa, s.io, settings.cache_base, root) catch oom();
+        defer s.gpa.free(dir);
+        const opened = index_mod.Index.open(s.gpa, s.io, .{
+            .root = root,
+            .dir = dir,
+            .exclude = settings.exclude,
+            .global_gitignore = settings.global_gitignore,
+            .threads = settings.threads,
+            .registry = s.registry,
+        });
+        const index = opened catch |e| {
+            const text = std.fmt.allocPrint(s.gpa, "index unavailable: {t}", .{e}) catch oom();
+            {
+                s.state_lock.lockUncancelable(s.io);
+                defer s.state_lock.unlock(s.io);
+                if (s.index_error) |old| s.gpa.free(old);
+                s.index_error = text;
+            }
+            // Not under `state_lock`: the sink may take the server's lock, under which the
+            // server reads the index.
+            _ = s.messages.post(.warning, "editor", text, false);
+            return;
+        };
+        s.state_lock.lockUncancelable(s.io);
+        defer s.state_lock.unlock(s.io);
+        s.owner = index;
+        s.index = index.handle();
+    }
+
+    /// Uses an already open index (read-only for `pb query`, harnesses, tests); the caller
+    /// closes it after `shutdown`.
+    pub fn setIndex(s: *Services, handle: IndexHandle) void {
+        s.state_lock.lockUncancelable(s.io);
+        defer s.state_lock.unlock(s.io);
+        s.index = handle;
+    }
+
+    pub fn currentIndex(s: *Services) ?IndexHandle {
+        s.state_lock.lockUncancelable(s.io);
+        defer s.state_lock.unlock(s.io);
+        return s.index;
+    }
+
+    /// Stops the index (flushing it), once the queries using it are done.
+    pub fn shutdown(s: *Services) void {
+        s.life.lockUncancelable(s.io);
+        defer s.life.unlock(s.io);
+        const owner = blk: {
+            s.state_lock.lockUncancelable(s.io);
+            defer s.state_lock.unlock(s.io);
+            s.index = null;
+            const o = s.owner;
+            s.owner = null;
+            break :blk o;
+        };
+        if (owner) |o| o.close();
+    }
+
+    /// Paths changed on disk (from the file watcher).
+    pub fn notifyPaths(s: *Services, paths: []const []const u8) void {
+        s.life.lockSharedUncancelable(s.io);
+        defer s.life.unlockShared(s.io);
+        if (s.currentIndex()) |i| i.notifyPaths(paths);
+    }
+
+    /// Runs `q` (off the server lock).
+    pub fn runQuery(s: *Services, arena: Allocator, q: Q.Query, ctx: *const QueryContext) Answer {
+        s.life.lockSharedUncancelable(s.io);
+        defer s.life.unlockShared(s.io);
+        var c: Call = .{ .s = s, .a = arena, .ctx = ctx, .index = s.currentIndex() };
+        defer c.deinit();
+        const reply = c.run(q) catch return .{ .err = c.why };
+        return .{ .reply = reply };
+    }
+
+    pub fn status(s: *Services, arena: Allocator, ctx: *const QueryContext) Q.StatusReport {
+        s.life.lockSharedUncancelable(s.io);
+        defer s.life.unlockShared(s.io);
+        return s.statusLocked(arena, ctx);
+    }
+
+    fn statusLocked(s: *Services, arena: Allocator, ctx: *const QueryContext) Q.StatusReport {
+        var report: ?Q.IndexStatusReport = null;
+        if (s.currentIndex()) |i| {
+            const st = i.status(arena);
+            report = .{
+                .state = @tagName(st.state),
+                .done = st.done,
+                .total = st.total,
+                .files = st.files,
+                .definitions = st.definitions,
+                .edges = st.edges,
+                .generation = st.generation,
+                .disk_bytes = st.db_bytes,
+                .last_error = st.last_error,
+            };
+        } else {
+            s.state_lock.lockUncancelable(s.io);
+            defer s.state_lock.unlock(s.io);
+            if (s.index_error) |e| {
+                report = emptyIndexStatus("failed");
+                report.?.last_error = arena.dupe(u8, e) catch oom();
+            } else if (s.index_enabled) {
+                report = emptyIndexStatus("starting");
+            }
+        }
+        return .{
+            .root = s.root,
+            .index = report,
+            .lsp = &.{},
+            .capture = ctx.capture,
+        };
+    }
+
+    /// Statusline indicators: index progress while it works or after it failed (language
+    /// servers come with live answers).
+    pub fn indicators(s: *Services, arena: Allocator) []protocol.view.StatusIndicator {
+        var out: std.ArrayList(protocol.view.StatusIndicator) = .empty;
+        const st = s.status(arena, &QueryContext{});
+        if (st.index) |idx| {
+            if (std.mem.eql(u8, idx.state, "failed")) {
+                out.append(arena, .{ .text = "index", .level = .@"error" }) catch oom();
+            } else if (!std.mem.eql(u8, idx.state, "idle")) {
+                const text = if (idx.total > 0)
+                    std.fmt.allocPrint(arena, "index {d}%", .{idx.done * 100 / @max(idx.total, 1)}) catch oom()
+                else
+                    std.fmt.allocPrint(arena, "index {s}", .{idx.state}) catch oom();
+                out.append(arena, .{ .text = text, .level = .busy }) catch oom();
+            }
+        }
+        return out.items;
+    }
+
+    /// Unsaved documents inside the root, keyed by relative path; converted once per version.
+    fn overlayFor(s: *Services, arena: Allocator, ctx: *const QueryContext) Overlay {
+        s.overlay_lock.lockUncancelable(s.io);
+        defer s.overlay_lock.unlock(s.io);
+        // Forget documents no longer open and dirty.
+        var stale: std.ArrayList(DocumentId) = .empty;
+        var keys = s.overlay_cache.keyIterator();
+        while (keys.next()) |id| {
+            const live = for (ctx.docs) |d| {
+                if (d.dirty and d.id == id.*) break true;
+            } else false;
+            if (!live) stale.append(arena, id.*) catch oom();
+        }
+        for (stale.items) |id| {
+            var kv = s.overlay_cache.fetchRemove(id).?;
+            kv.value.version.deinit(s.gpa);
+            kv.value.file.release();
+        }
+        var overlay: Overlay = .empty;
+        for (ctx.docs) |*d| {
+            if (!d.dirty) continue;
+            const rel = s.relOf(arena, d.path) orelse continue;
+            const e = s.overlay_cache.getOrPut(s.gpa, d.id) catch oom();
+            if (!e.found_existing or !e.value_ptr.version.eql(&d.version)) {
+                if (e.found_existing) {
+                    e.value_ptr.version.deinit(s.gpa);
+                    e.value_ptr.file.release();
+                }
+                const bytes = d.rope.toOwnedSlice(s.gpa);
+                defer s.gpa.free(bytes);
+                e.value_ptr.* = .{ .version = d.version.clone(s.gpa) catch oom(), .file = .create(s.gpa, bytes) };
+            }
+            overlay.put(arena, rel, e.value_ptr.file.retain()) catch oom();
+        }
+        return overlay;
+    }
+
+    fn relOf(s: *const Services, arena: Allocator, path: []const u8) ?[]const u8 {
+        return scan.relPath(arena, s.root orelse return null, path);
+    }
+
+    /// `rel` (relative to the root, or already absolute) as an absolute path.
+    fn absOf(s: *const Services, arena: Allocator, rel_path: []const u8) []const u8 {
+        const root = s.root orelse return rel_path;
+        if (std.fs.path.isAbsolute(rel_path)) return rel_path;
+        return std.fs.path.join(arena, &.{ root, rel_path }) catch oom();
+    }
+
+    /// A path from a query, made absolute against the root and canonical when it exists.
+    fn absolute(s: *const Services, arena: Allocator, path: []const u8) []const u8 {
+        const joined = if (std.fs.path.isAbsolute(path) or s.root == null) path else std.fs.path.join(arena, &.{ s.root.?, path }) catch oom();
+        return Io.Dir.cwd().realPathFileAlloc(s.io, joined, arena) catch joined;
+    }
+};
+
+fn emptyIndexStatus(state: []const u8) Q.IndexStatusReport {
+    return .{ .state = state, .done = 0, .total = 0, .files = 0, .definitions = 0, .edges = 0, .generation = 0, .disk_bytes = 0, .last_error = null };
+}
+
+/// One query's state: the arena its answer lives in, the overlay it reads, and why it failed.
+const Call = struct {
+    s: *Services,
+    a: Allocator,
+    ctx: *const QueryContext,
+    /// The index when the query started (it may open later; see `needIndex`).
+    index: ?IndexHandle,
+    overlay: ?Overlay = null,
+    why: []const u8 = "",
+
+    const Error = error{Failed};
+
+    fn fail(c: *Call, comptime fmt: []const u8, args: anytype) Error {
+        c.why = std.fmt.allocPrint(c.a, fmt, args) catch oom();
+        return error.Failed;
+    }
+
+    fn deinit(c: *Call) void {
+        if (c.overlay) |o| for (o.values()) |f| f.release();
+    }
+
+    fn overlayNow(c: *Call) *const Overlay {
+        if (c.overlay == null) c.overlay = c.s.overlayFor(c.a, c.ctx);
+        return &c.overlay.?;
+    }
+
+    /// The index, waiting a little for one that is still opening.
+    fn needIndex(c: *Call) Error!IndexHandle {
+        if (c.index) |i| return i;
+        const s = c.s;
+        s.state_lock.lockUncancelable(s.io);
+        defer s.state_lock.unlock(s.io);
+        if (s.index_enabled) {
+            // Opening reads only the previous run's state, so this wait is short; it runs on
+            // a query thread, never the input path.
+            const deadline = Io.Clock.Timestamp.now(s.io, .awake).addDuration(.{ .raw = .fromMilliseconds(5000), .clock = .awake });
+            while (!s.settled) s.settled_cond.waitTimeout(s.io, &s.state_lock, .{ .deadline = deadline }) catch break;
+        }
+        if (s.index) |i| {
+            c.index = i;
+            return i;
+        }
+        if (s.index_error) |e| return c.fail("{s}", .{e});
+        if (s.index_enabled) return c.fail("the index is still opening", .{});
+        return c.fail("the index is disabled (index.enabled = false)", .{});
+    }
+
+    /// An index error as the answer's failure.
+    fn indexFailed(c: *Call, e: anyerror) Error {
+        return c.fail("{t}", .{e});
+    }
+
+    fn run(c: *Call, q: Q.Query) Error!Q.QueryReply {
+        const s = c.s;
+        switch (q) {
+            .status => return .{ .status = s.statusLocked(c.a, c.ctx) },
+            .messages => |m| return .{ .messages = s.messages.query(c.a, m.after_seq, m.min_level, @max(m.limit, 1)) },
+            .symbol => |m| {
+                const index = try c.needIndex();
+                const kinds = try c.parseKinds(m.kinds);
+                const hits = iq.symbols(index, c.a, m.query, matchMode(m.mode), kinds, @max(m.limit, 1), c.overlayNow()) catch |e| return c.indexFailed(e);
+                return .{ .hits = c.finishHits(hits) };
+            },
+            .grep => |m| {
+                const index = try c.needIndex();
+                const hits = iq.grep(index, c.a, .{
+                    .pattern = m.pattern,
+                    .regex = m.regex,
+                    .case_insensitive = m.case_insensitive,
+                    .limit = @max(m.limit, 1),
+                }, c.overlayNow()) catch |e| return c.indexFailed(e);
+                return .{ .hits = c.finishHits(hits) };
+            },
+            .deps => |m| {
+                const index = try c.needIndex();
+                const rel = s.relOf(c.a, s.absolute(c.a, m.path)) orelse return c.fail("{s} is outside the workspace", .{m.path});
+                const direction: iq.DepDirection = switch (m.direction) {
+                    .imports => .imports,
+                    .importers => .importers,
+                };
+                const deps = iq.deps(index, c.a, rel, direction, c.overlayNow()) catch |e| return c.indexFailed(e);
+                const out = c.a.alloc(Q.DepRecord, deps.len) catch oom();
+                for (out, deps) |*o, d| {
+                    const targets = c.a.alloc([]const u8, d.to.len) catch oom();
+                    for (targets, d.to) |*x, to| x.* = s.absOf(c.a, to);
+                    o.* = .{ .path = s.absOf(c.a, d.from), .line = d.line, .module = d.module, .targets = targets, .generation = d.generation };
+                }
+                return .{ .deps = out };
+            },
+            .document_symbols => |m| {
+                const index = try c.needIndex();
+                const rel = s.relOf(c.a, s.absolute(c.a, m.path)) orelse return c.fail("{s} is outside the workspace", .{m.path});
+                const hits = iq.fileSymbols(index, c.a, rel, c.overlayNow()) catch |e| return c.indexFailed(e);
+                return .{ .hits = c.finishHits(hits) };
+            },
+            .definition => |m| return c.navigate(.definition, m.target, try c.parseKinds(m.kinds), 1000),
+            .type_definition => |m| return c.navigate(.type_definition, m.target, &.{}, 1000),
+            .implementation => |m| return c.navigate(.implementation, m.target, &.{}, 1000),
+            .references => |m| return c.navigate(.references, m.target, &.{}, @max(m.limit, 1)),
+        }
+    }
+
+    fn parseKinds(c: *Call, kinds: []const []const u8) Error![]const SymbolKind {
+        const out = c.a.alloc(SymbolKind, kinds.len) catch oom();
+        for (out, kinds) |*o, k| o.* = SymbolKind.fromName(k) orelse return c.fail("unknown symbol kind \"{s}\"", .{k});
+        return out;
+    }
+
+    /// Definitions, references and the like from stored edges and tags, merged by trust
+    /// (LSP-10).
+    fn navigate(c: *Call, kind: NavKind, target: Q.QueryTarget, kinds: []const SymbolKind, limit: usize) Error!Q.QueryReply {
+        const s = c.s;
+        const a = c.a;
+        const index = c.index;
+        const overlay = c.overlayNow();
+        var groups: std.ArrayList([]const Hit) = .empty;
+        const name = switch (target) {
+            .name => |n| n,
+            .position => |p| blk: {
+                const abs_path = s.absolute(a, p.path);
+                if (index) |i| if (s.relOf(a, abs_path)) |rel| {
+                    groups.append(a, try c.edgesAt(i, kind, rel, p.line, p.col, abs_path)) catch oom();
+                };
+                break :blk c.wordAt(abs_path, p.line, p.col) orelse
+                    return .{ .hits = c.finishHits(iq.merge(a, groups.items)) };
+            },
+        };
+        // With nothing else to go on, wait for an index that is still opening and answer from
+        // it: the read at the start may predate its opening.
+        const answering = index orelse if (groups.items.len == 0) try c.needIndex() else null;
+        if (answering) |i| {
+            const from_tags: []const Hit = switch (kind) {
+                .definition => iq.definitions(i, a, name, kinds, overlay) catch |e| return c.indexFailed(e),
+                .references => iq.tagReferences(i, a, name, limit, overlay) catch |e| return c.indexFailed(e),
+                .implementation => impls: {
+                    var keep: std.ArrayList(Hit) = .empty;
+                    const all = iq.tagReferences(i, a, name, limit, overlay) catch |e| return c.indexFailed(e);
+                    for (all) |h| if (h.kind == .implementation) keep.append(a, h) catch oom();
+                    break :impls keep.items;
+                },
+                .type_definition => &.{},
+            };
+            groups.append(a, from_tags) catch oom();
+        }
+        const hits = iq.merge(a, groups.items);
+        return .{ .hits = c.finishHits(hits[0..@min(hits.len, limit)]) };
+    }
+
+    /// Stored edges at a position: for definitions, those from the site; for references and
+    /// implementations, those hanging off the definition (found first) or off the cursor
+    /// when it is on the definition itself.
+    fn edgesAt(c: *Call, i: IndexHandle, kind: NavKind, rel: []const u8, line: u32, col: u32, abs_path: []const u8) Error![]const Hit {
+        const a = c.a;
+        const overlay = c.overlayNow();
+        switch (kind) {
+            .definition, .type_definition => return iq.edgesFromSite(i, a, rel, line, col, edgeKind(kind), overlay) catch |e| return c.indexFailed(e),
+            .references, .implementation => {
+                const Site = struct { path: []const u8, line: u32, col: u32 };
+                var sites: std.ArrayList(Site) = .empty;
+                const defs = iq.edgesFromSite(i, a, rel, line, col, .definition, overlay) catch |e| return c.indexFailed(e);
+                for (defs) |d| sites.append(a, .{ .path = d.path, .line = d.span.line, .col = d.span.col }) catch oom();
+                sites.append(a, .{ .path = rel, .line = line, .col = col }) catch oom();
+                if (c.wordAt(abs_path, line, col)) |word| {
+                    const named = iq.definitions(i, a, word, &.{}, overlay) catch |e| return c.indexFailed(e);
+                    for (named) |d| {
+                        if (std.mem.eql(u8, d.path, rel) and d.span.line == line and d.span.col <= col and col <= d.span.end_col)
+                            sites.append(a, .{ .path = d.path, .line = d.span.line, .col = d.span.col }) catch oom();
+                    }
+                }
+                var out: std.ArrayList(Hit) = .empty;
+                for (sites.items, 0..) |site, n| {
+                    // As Rust's `Vec::dedup`: repeats next to each other only.
+                    if (n > 0) {
+                        const prev = sites.items[n - 1];
+                        if (std.mem.eql(u8, prev.path, site.path) and prev.line == site.line and prev.col == site.col) continue;
+                    }
+                    const hits = iq.edgesFromDef(i, a, site.path, site.line, site.col, edgeKind(kind), overlay) catch |e| return c.indexFailed(e);
+                    out.appendSlice(a, hits) catch oom();
+                }
+                return out.items;
+            },
+        }
+    }
+
+    /// The identifier at a position, from the open buffer or the file on disk.
+    fn wordAt(c: *Call, path: []const u8, line: u32, col: u32) ?[]const u8 {
+        const text = if (c.ctx.docAt(path)) |d|
+            lineOfRope(c.a, &d.rope, line)
+        else blk: {
+            const bytes = Io.Dir.cwd().readFileAlloc(c.s.io, path, c.a, .unlimited) catch return null;
+            break :blk iq.lineText(c.a, bytes, line);
+        };
+        return wordAtCol(text, col);
+    }
+
+    /// Fills hit texts (open documents from their buffers) and makes the paths absolute.
+    fn finishHits(c: *Call, hits: []Hit) []Q.QueryHit {
+        const s = c.s;
+        for (hits) |*h| {
+            if (h.text.len != 0) continue;
+            if (c.ctx.docAt(s.absOf(c.a, h.path))) |d| h.text = lineOfRope(c.a, &d.rope, h.span.line);
+        }
+        if (c.index orelse s.currentIndex()) |i| {
+            iq.fillText(i, c.a, hits, c.overlayNow());
+        } else for (hits) |*h| {
+            if (h.text.len != 0) continue;
+            const bytes = Io.Dir.cwd().readFileAlloc(s.io, s.absOf(c.a, h.path), c.a, .unlimited) catch continue;
+            h.text = iq.lineText(c.a, bytes, h.span.line);
+        }
+        const out = c.a.alloc(Q.QueryHit, hits.len) catch oom();
+        for (out, hits) |*o, h| o.* = .{
+            .path = s.absOf(c.a, h.path),
+            .line = h.span.line,
+            .col = h.span.col,
+            .end_line = h.span.end_line,
+            .end_col = h.span.end_col,
+            .text = h.text,
+            .name = h.name,
+            .symbol_kind = if (h.kind) |k| k.name() else null,
+            .source = switch (h.source) {
+                .lsp => .lsp,
+                .edge => .edge,
+                .tags => .tags,
+                .trigram => .trigram,
+            },
+            .stale = h.stale,
+            .generation = h.generation,
+        };
+        return out;
+    }
+};
+
+fn edgeKind(kind: NavKind) store.EdgeKind {
+    return switch (kind) {
+        .definition => .definition,
+        .type_definition => .type_definition,
+        .implementation => .implementation,
+        .references => .reference,
+    };
+}
+
+fn matchMode(m: Q.NameMatch) names.MatchMode {
+    return switch (m) {
+        .exact => .exact,
+        .prefix => .prefix,
+        .fuzzy => .fuzzy,
+    };
+}
+
+/// Line `n` of `rope` without its line ending.
+pub fn lineOfRope(arena: Allocator, rope: *const Rope, n: u32) []const u8 {
+    if (n > rope.maxPoint().row) return "";
+    const start = rope.pointToOffset(.init(n, 0));
+    const end = rope.pointToOffset(.init(n, rope.lineLen(n)));
+    var out: std.ArrayList(u8) = .empty;
+    var it = rope.chunksInRange(start, end);
+    while (it.next()) |chunk| out.appendSlice(arena, chunk) catch oom();
+    return out.items;
+}
+
+fn isWord(c: u21) bool {
+    return chars.isAlphanumeric(c) or c == '_';
+}
+
+/// The identifier (letters, digits and `_`, in any script) touching byte column `col` of
+/// `line`; null between words or inside a character.
+pub fn wordAtCol(line: []const u8, col_in: usize) ?[]const u8 {
+    const col = @min(col_in, line.len);
+    if (col < line.len and line[col] & 0xC0 == 0x80) return null;
+    var start = col;
+    while (start > 0) {
+        var prev = start - 1;
+        while (prev > 0 and line[prev] & 0xC0 == 0x80) prev -= 1;
+        const cp = std.unicode.utf8Decode(line[prev..start]) catch break;
+        if (!isWord(cp)) break;
+        start = prev;
+    }
+    var end = col;
+    while (end < line.len) {
+        const n = std.unicode.utf8ByteSequenceLength(line[end]) catch break;
+        if (end + n > line.len) break;
+        const cp = std.unicode.utf8Decode(line[end .. end + n]) catch break;
+        if (!isWord(cp)) break;
+        end += n;
+    }
+    return if (start < end) line[start..end] else null;
+}
+
+const t = std.testing;
+
+test "words at columns" {
+    try t.expectEqualStrings("foo_bar", wordAtCol("let foo_bar = baz;", 5).?);
+    try t.expectEqualStrings("foo_bar", wordAtCol("let foo_bar = baz;", 4).?);
+    try t.expectEqualStrings("foo_bar", wordAtCol("let foo_bar = baz;", 11).?);
+    try t.expectEqual(null, wordAtCol("let foo_bar = baz;", 12));
+    try t.expectEqualStrings("x", wordAtCol("x", 1).?);
+    try t.expectEqual(null, wordAtCol("", 0));
+    // Words in any script; never from inside a character.
+    try t.expectEqualStrings("éa日", wordAtCol("(éa日)", 3).?);
+    try t.expectEqual(null, wordAtCol("(éa)", 2));
+}
+
+test "the message log keeps the newest and filters" {
+    var l: MessageLog = .init(t.allocator, t.io, 3);
+    defer l.deinit();
+    for (0..5) |i| {
+        var buf: [4]u8 = undefined;
+        // Warnings, not errors: the test runner fails a test that logs an error.
+        _ = l.post(if (i % 2 == 0) .warning else .log, "editor", try std.fmt.bufPrint(&buf, "m{d}", .{i}), false);
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const all = l.query(a, null, null, 10);
+    try t.expectEqual(3, all.len);
+    for (all, [_][]const u8{ "m2", "m3", "m4" }) |m, want| try t.expectEqualStrings(want, m.text);
+    const warnings = l.query(a, null, .warning, 10);
+    try t.expectEqual(2, warnings.len);
+    try t.expectEqual(3, warnings[0].seq);
+    try t.expectEqual(5, warnings[1].seq);
+    try t.expectEqual(0, l.query(a, null, .@"error", 10).len);
+    try t.expectEqual(1, l.query(a, 4, null, 10).len);
+    try t.expectEqualStrings("m4", l.query(a, null, null, 1)[0].text);
+}

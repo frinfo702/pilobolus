@@ -342,7 +342,7 @@ test "unsaved buffers overlay the disk" {
     var overlay: Overlay = .empty;
     defer overlay.deinit(t.allocator);
     const file = query.OverlayFile.create(t.allocator, "pub struct Circle;\npub fn unsaved_fn() { area_of(); }\n");
-    defer file.destroy();
+    defer file.release();
     try overlay.put(t.allocator, "src/geo.rs", file);
 
     try expectLocs(&.{"src/geo.rs:2:8"}, a, try query.definitions(h, a, "unsaved_fn", &.{}, &overlay));
@@ -384,7 +384,7 @@ test "edges go stale when either end changes" {
     var ov: Overlay = .empty;
     defer ov.deinit(t.allocator);
     const changed = query.OverlayFile.create(t.allocator, "changed");
-    defer changed.destroy();
+    defer changed.release();
     try ov.put(t.allocator, "src/lib.rs", changed);
     try t.expect((try query.edgesFromDef(h, a, "src/geo.rs", 3, 11, .reference, &ov))[0].stale);
 
