@@ -20,6 +20,8 @@ const lang = @import("../index/lang.zig");
 const store = @import("../index/store.zig");
 const scan = @import("../index/scan.zig");
 const names = @import("../index/names.zig");
+const sup = @import("../lsp/supervisor.zig");
+const lsp_manager = @import("../lsp/manager.zig");
 
 const Rope = rope_mod.Rope;
 const Q = protocol.query;
@@ -186,6 +188,9 @@ pub const IndexSettings = struct {
 /// A query's answer, or why there is none; allocated in the caller's arena.
 pub const Answer = union(enum) { reply: Q.QueryReply, err: []const u8 };
 
+/// A raw request's answer: the language server's JSON, or why there is none.
+pub const RawAnswer = union(enum) { value: std.json.Value, err: []const u8 };
+
 /// A position-based question a language server can answer.
 pub const NavKind = enum { definition, type_definition, implementation, references };
 
@@ -230,6 +235,8 @@ pub const Services = struct {
     /// The index `startIndex` opened, closed by `shutdown`.
     owner: ?*index_mod.Index = null,
     index_error: ?[]u8 = null,
+    /// The language servers; `shutdown` stops and frees them.
+    lsp: ?*lsp_manager.Manager = null,
     /// Set once `startIndex` has finished, opened or failed.
     settled: bool = false,
     overlay_lock: Io.Mutex = .init,
@@ -314,25 +321,43 @@ pub const Services = struct {
         s.index = handle;
     }
 
+    /// Hands the services the language servers; `shutdown` stops them.
+    pub fn setLsp(s: *Services, manager: *lsp_manager.Manager) void {
+        s.state_lock.lockUncancelable(s.io);
+        defer s.state_lock.unlock(s.io);
+        s.lsp = manager;
+    }
+
+    /// The manager, when language servers run.
+    pub fn lspManager(s: *Services) ?*lsp_manager.Manager {
+        s.state_lock.lockUncancelable(s.io);
+        defer s.state_lock.unlock(s.io);
+        return s.lsp;
+    }
+
     pub fn currentIndex(s: *Services) ?IndexHandle {
         s.state_lock.lockUncancelable(s.io);
         defer s.state_lock.unlock(s.io);
         return s.index;
     }
 
-    /// Stops the index (flushing it), once the queries using it are done.
+    /// Stops the index (flushing it) and the language servers, once the queries using them
+    /// are done.
     pub fn shutdown(s: *Services) void {
         s.life.lockUncancelable(s.io);
         defer s.life.unlock(s.io);
-        const owner = blk: {
+        const owners = blk: {
             s.state_lock.lockUncancelable(s.io);
             defer s.state_lock.unlock(s.io);
             s.index = null;
             const o = s.owner;
             s.owner = null;
-            break :blk o;
+            const l = s.lsp;
+            s.lsp = null;
+            break :blk .{ o, l };
         };
-        if (owner) |o| o.close();
+        if (owners.@"0") |o| o.close();
+        if (owners.@"1") |m| m.destroy();
     }
 
     /// Paths changed on disk (from the file watcher).
@@ -340,6 +365,20 @@ pub const Services = struct {
         s.life.lockSharedUncancelable(s.io);
         defer s.life.unlockShared(s.io);
         if (s.currentIndex()) |i| i.notifyPaths(paths);
+    }
+
+    /// A request passed through to the language server covering `path`, its answer copied
+    /// into `arena`. The plugin-facing raw request of `lsp_raw`.
+    pub fn lspRaw(s: *Services, arena: Allocator, path: []const u8, method: []const u8, params: std.json.Value) RawAnswer {
+        s.life.lockSharedUncancelable(s.io);
+        defer s.life.unlockShared(s.io);
+        const manager = s.lspManager() orelse return .{ .err = "no language servers are enabled" };
+        const r = manager.rawRequest(arena, path, method, params) orelse
+            return .{ .err = std.fmt.allocPrint(arena, "no language server covers {s}", .{path}) catch oom() };
+        return switch (r) {
+            .ok => |v| .{ .value = v },
+            .err => |e| .{ .err = e },
+        };
     }
 
     /// Runs `q` (off the server lock).
@@ -404,13 +443,13 @@ pub const Services = struct {
         return .{
             .root = s.root,
             .index = report,
-            .lsp = &.{},
+            .lsp = if (s.lspManager()) |m| m.status(arena) else &.{},
             .capture = ctx.capture,
         };
     }
 
-    /// Statusline indicators: index progress while it works or after it failed (language
-    /// servers come with live answers).
+    /// Statusline indicators: index progress while it works or after it failed, and each
+    /// language server that is starting or has failed (running ones stay quiet).
     pub fn indicators(s: *Services, arena: Allocator) []protocol.view.StatusIndicator {
         var out: std.ArrayList(protocol.view.StatusIndicator) = .empty;
         const st = s.status(arena, &QueryContext{});
@@ -424,6 +463,16 @@ pub const Services = struct {
                     std.fmt.allocPrint(arena, "index {s}", .{idx.state}) catch oom();
                 out.append(arena, .{ .text = text, .level = .busy }) catch oom();
             }
+        }
+        for (st.lsp) |lsp| {
+            const level: protocol.view.IndicatorLevel = if (std.mem.eql(u8, lsp.state, "running") or std.mem.eql(u8, lsp.state, "stopped"))
+                continue
+            else if (std.mem.eql(u8, lsp.state, "failed"))
+                .@"error"
+            else
+                .busy;
+            const name = if (std.mem.lastIndexOfScalar(u8, lsp.command, '/')) |i| lsp.command[i + 1 ..] else lsp.command;
+            out.append(arena, .{ .text = name, .level = level }) catch oom();
         }
         return out.items;
     }

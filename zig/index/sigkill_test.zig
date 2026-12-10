@@ -47,9 +47,13 @@ fn snapshot(a: Allocator, idx: *index.Index) ![]const []const u8 {
 
 /// The child: opens the index, says so ('O'), syncs ('S'), and waits to be killed.
 fn child(fd: c.fd_t, root: []const u8, cache: []const u8, registry: *const lang.LanguageRegistry) noreturn {
-    // The parent reads the pipe, not the child's warnings.
+    // The parent reads the pipe, not the child's warnings; the build driver reads the
+    // parent's stdout, which the child must not write into either.
     const null_fd = c.open("/dev/null", .{ .ACCMODE = .WRONLY });
-    if (null_fd >= 0) _ = c.dup2(null_fd, 2);
+    if (null_fd >= 0) {
+        _ = c.dup2(null_fd, 2);
+        _ = c.dup2(null_fd, 1);
+    }
     const idx = index.Index.open(std.heap.c_allocator, t.io, opts(root, cache, registry)) catch c._exit(1);
     _ = c.write(fd, "O", 1);
     idx.handle().sync();

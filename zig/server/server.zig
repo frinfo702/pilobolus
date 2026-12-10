@@ -37,6 +37,8 @@ const line_ops = @import("line_ops.zig");
 const rope_types = @import("../rope/types.zig");
 const nav = @import("nav.zig");
 const fuzzyScore = @import("../index/names.zig").fuzzyScore;
+const lsp_sync = @import("lsp_sync.zig");
+const sup = @import("../lsp/supervisor.zig");
 
 /// The settings the server runs with: Rust's `EditorConfig::default()` for what this port
 /// covers.
@@ -312,9 +314,11 @@ pub const Server = struct {
     /// slice and each text).
     indicators: []const view_.StatusIndicator = &.{},
     indicator_strings: std.ArrayList([]const u8) = .empty,
+    /// What the language servers were last told of each document.
+    lsp: lsp_sync.Tracking,
 
     pub fn init(gpa: Allocator, io: Io) Server {
-        return .{ .gpa = gpa, .io = io };
+        return .{ .gpa = gpa, .io = io, .lsp = .init(gpa) };
     }
 
     pub fn deinit(s: *Server) void {
@@ -331,6 +335,7 @@ pub const Server = struct {
         for (s.watch_changes.items) |c| gpa.free(c.path());
         s.watch_changes.deinit(gpa);
         s.freeIndicators();
+        s.lsp.deinit();
         if (s.workspace_root) |r| gpa.free(r);
         s.* = undefined;
     }
@@ -427,6 +432,66 @@ pub const Server = struct {
     pub fn viewDocument(s: *const Server, view_id: ViewId) ?DocumentId {
         const v = s.views.get(view_id) orelse return null;
         return v.document_id;
+    }
+
+    /// Starts (or stops) reporting document changes for language servers.
+    pub fn setLspTracking(s: *Server, on: bool) void {
+        s.lsp.setEnabled(on);
+    }
+
+    /// Opens, changes, saves and closes since the last call, taking what it reports. The
+    /// caller hands each to the manager, which frees what it does not forward.
+    pub fn takeLspSync(s: *Server) []sup.DocSync {
+        if (!s.lsp.enabled) return &.{};
+        const gpa = s.gpa;
+        var out: std.ArrayList(sup.DocSync) = .empty;
+        // Closed: what was synced but the document is gone or bound to another file.
+        var closed: std.ArrayList(u64) = .empty;
+        defer closed.deinit(gpa);
+        var it = s.lsp.synced.iterator();
+        while (it.next()) |e| {
+            const id = e.key_ptr.*;
+            const m = s.documents.get(@fromBackingInt(id)) orelse {
+                closed.append(gpa, id) catch oom();
+                continue;
+            };
+            const path = m.path orelse {
+                closed.append(gpa, id) catch oom();
+                continue;
+            };
+            if (!std.mem.eql(u8, path, e.value_ptr.path)) closed.append(gpa, id) catch oom();
+        }
+        for (closed.items) |id| {
+            var kv = s.lsp.synced.fetchRemove(id).?;
+            gpa.free(kv.value.path);
+            kv.value.version.deinit(gpa);
+            out.append(gpa, .{ .close = id }) catch oom();
+        }
+        for (s.documents.values()) |m| {
+            const path = m.path orelse continue;
+            const lang = m.doc.language() orelse continue;
+            if (m.read_only) continue;
+            const id = @backingInt(m.id);
+            const snapshot = m.doc.snapshot();
+            if (s.lsp.synced.getPtr(id)) |sent| {
+                if (!sent.version.eql(&snapshot.version)) {
+                    sent.version.deinit(gpa);
+                    sent.version = snapshot.version.clone(gpa) catch oom();
+                    out.append(gpa, .{ .change = .{ .doc = id, .snapshot = snapshot.clone(gpa) } }) catch oom();
+                }
+            } else {
+                s.lsp.synced.put(gpa, id, .{
+                    .path = gpa.dupe(u8, path) catch oom(),
+                    .version = snapshot.version.clone(gpa) catch oom(),
+                }) catch oom();
+                out.append(gpa, sup.DocSync.opened(gpa, id, path, lang.name(), snapshot)) catch oom();
+            }
+        }
+        for (s.lsp.saved.items) |id| {
+            if (s.lsp.synced.contains(id)) out.append(gpa, .{ .save = id }) catch oom();
+        }
+        s.lsp.saved.clearRetainingCapacity();
+        return out.toOwnedSlice(gpa) catch oom();
     }
 
     /// Hands out a reparse for every document whose syntax tree is stale, appended to
@@ -676,6 +741,7 @@ pub const Server = struct {
         m.doc.resetDiskSnapshotToBuffer();
         m.disk_generation += 1;
         m.disk_synced = true;
+        s.lsp.noteSaved(@backingInt(doc_id));
         // The watcher could not watch the directory while it was missing, and the count says
         // it is watched, so nothing else would ask again.
         if (created_dir) |dir| {

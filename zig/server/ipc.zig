@@ -27,6 +27,44 @@ const services_ = @import("services.zig");
 const Services = services_.Services;
 const QueryJob = server_.QueryJob;
 const events = protocol.events;
+const sup = @import("../lsp/supervisor.zig");
+const lsp_manager = @import("../lsp/manager.zig");
+const syntax = @import("../core/syntax/syntax.zig");
+
+/// Built-in language servers, as `config.rs` has them (with `.git` among the root markers).
+const builtin_servers = [_]sup.ServerSpec{
+    .{ .language = "rust", .command = "rust-analyzer", .root_markers = &.{ "Cargo.toml", "rust-project.json", ".git" } },
+    .{ .language = "lua", .command = "lua-language-server", .root_markers = &.{ ".luarc.json", ".luarc.jsonc", ".stylua.toml", ".git" } },
+    .{ .language = "python", .command = "pyright-langserver", .args = &.{"--stdio"}, .root_markers = &.{ "pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "pyrightconfig.json", ".git" } },
+};
+
+/// The language of the server covering `path`.
+fn languageOf(_: ?*anyopaque, path: []const u8) ?[]const u8 {
+    const lang = syntax.LanguageId.fromPath(path) orelse return null;
+    return lang.name();
+}
+
+/// What the language servers report outside answers: messages for the log, diagnostics for
+/// the views (the latter with the diagnostics port).
+const LspBridge = struct {
+    s: *SocketServer,
+
+    fn events(bridge: *LspBridge) sup.Events {
+        return .{ .ctx = bridge, .diagnostics = diagnostics, .message = message };
+    }
+
+    fn diagnostics(ctx: *anyopaque, language: []const u8, d: sup.FileDiagnostics) void {
+        _ = ctx;
+        _ = language;
+        _ = d;
+    }
+
+    fn message(ctx: *anyopaque, level: sup.MessageLevel, source: []const u8, text: []const u8, show: bool) void {
+        const bridge: *LspBridge = @ptrCast(@alignCast(ctx));
+        const services = bridge.s.services orelse return;
+        _ = services.messages.post(level, source, text, show);
+    }
+};
 
 /// Longest a burst of file events can hold back ingesting, however long it keeps going.
 const max_watch_batch_delay_ms = 250;
@@ -137,6 +175,8 @@ pub const SocketServer = struct {
     paths_seen: u64 = 0,
     /// Answers queries (borrowed); without it they fail.
     services: ?*Services,
+    /// The language-server event bridge, when servers run.
+    lsp_bridge: ?*LspBridge = null,
     /// Query threads still running; `run` waits for them before returning.
     jobs_mutex: Io.Mutex = .init,
     jobs_done: Io.Condition = .init,
@@ -194,6 +234,7 @@ pub const SocketServer = struct {
         for (s.syntax.jobs.items) |j| s.server.cancelSyntaxJob(j.document_id, j.job);
         s.syntax.jobs.deinit(gpa);
         s.server.deinit();
+        if (s.lsp_bridge) |b| gpa.destroy(b);
         s.connections.deinit(gpa);
         s.by_view.deinit(gpa);
         gpa.destroy(s);
@@ -206,6 +247,7 @@ pub const SocketServer = struct {
         if (s.services) |sv| sv.messages.setSink(.{ .ctx = s, .func = deliverEvent });
         defer if (s.services) |sv| sv.messages.clearSink();
         s.startIndex();
+        s.startLsp();
         // After the connections: a query thread replies to its connection, if still there.
         defer s.waitForJobs();
         const syntax_worker = try std.Thread.spawn(.{}, runSyntaxWorker, .{s});
@@ -256,6 +298,9 @@ pub const SocketServer = struct {
             s.watch_inbox.?.deinit(s.gpa);
             s.watch_inbox = null;
         }
+        // Stops the language servers and the index while the server still stands: their
+        // threads post messages through it as they wind down.
+        if (s.services) |sv| sv.shutdown();
         log.info("shut down", .{});
     }
 
@@ -360,6 +405,7 @@ pub const SocketServer = struct {
         for (o.jobs.items) |job| s.spawnJob(conn, job);
         o.jobs.clearRetainingCapacity();
         s.queueSyntaxJobs();
+        s.syncLspLocked();
         s.forwardWatchChanges();
         return o.should_shutdown;
     }
@@ -498,6 +544,38 @@ pub const SocketServer = struct {
     fn openIndex(s: *SocketServer, services: *Services, settings: services_.IndexSettings) void {
         defer s.jobDone();
         services.startIndex(settings);
+    }
+
+    /// Starts the built-in language servers (none of them runs before a document of its
+    /// language opens) and turns on change tracking for them.
+    fn startLsp(s: *SocketServer) void {
+        const services = s.services orelse return;
+        const root = services.root orelse return;
+        const bridge = s.gpa.create(LspBridge) catch oom();
+        bridge.* = .{ .s = s };
+        s.lsp_bridge = bridge;
+        const manager = lsp_manager.Manager.create(s.gpa, s.io, .{
+            .root = root,
+            .timeout_ms = 2000,
+            .max_restarts = 5,
+            .servers = &builtin_servers,
+            .language_of = .{ .func = languageOf },
+        }, bridge.events());
+        services.setLsp(manager);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        s.server.setLspTracking(true);
+        s.syncLspLocked();
+    }
+
+    /// Hands the documents' changes to the language servers. Hold `server_mutex`: the events
+    /// are taken from under it, and only queued by the manager.
+    fn syncLspLocked(s: *SocketServer) void {
+        const services = s.services orelse return;
+        const manager = services.lspManager() orelse return;
+        const syncs = s.server.takeLspSync();
+        defer s.server.gpa.free(syncs);
+        manager.sync(syncs);
     }
 
     /// Keeps the statusline indicators (index progress, language servers) current: every
@@ -1003,6 +1081,7 @@ const Watching = struct {
             log.debug("watch -> merged {s}", .{key});
             s.deliver(&o);
             s.queueSyntaxJobs();
+            s.syncLspLocked();
         }
     }
 };
