@@ -79,7 +79,8 @@ files (`scan.zig`). The Rust walk is the `ignore` crate's, so `ignore.zig` ports
 gitignore rules and `globset`'s globs from their sources, down to matching a glob as the byte
 regex `globset` would build. The walk is sequential for now. `store.zig` keeps symbols,
 references, imports and LSP edges in SQLite with Rust's schema and statements (bound by hand
-in `sqlite.zig`), and `paths.zig` places the database in the private cache directory.
+in `sqlite.zig`), and `paths.zig` places the database in the private cache directory. `names.zig` is the
+in-memory name table for exact, prefix and fuzzy symbol search.
 
 `zig/unicode/` splits text into grapheme clusters like the `unicode-segmentation` crate,
 from tables generated for the same Unicode version (17.0.0). Bump both together. Its
@@ -166,6 +167,9 @@ The Zig code is not compared with Rust through FFI. Generic, shared-ownership ty
     store, each followed by its outcome and the answer to every read the index makes (on
     paths, names, ids and positions biased toward what was written), plus the SCIP symbol
     of each edge.
+  - `testdata/index/names.jsonl`: random name tables, grown through the delta with
+    compactions, and the hits and scores of exact, prefix and fuzzy searches (case-sensitive
+    or not, limits small enough to cut through ties).
 - **Process**: the client and server talk over a Unix socket with length-prefixed JSON
   frames (`crates/editor_protocol/src/codec.rs`). A Zig client can drive the Rust server,
   and later the Zig server must satisfy the same client. End-to-end scenarios are the

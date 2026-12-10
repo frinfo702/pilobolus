@@ -415,7 +415,13 @@ impl NameTable {
                 } else {
                     (0..base.entries.len()).filter_map(score_entry).collect()
                 };
-                keep_top(&mut scored, limit, |s| s.1);
+                // The final order (best score, then name) decides ties at the limit too.
+                keep_top(&mut scored, limit, |a, b| {
+                    b.1.cmp(&a.1).then_with(|| {
+                        base.name(base.entries[a.0])
+                            .cmp(base.name(base.entries[b.0]))
+                    })
+                });
                 for (idx, score) in scored {
                     let e = base.entries[idx];
                     hits.push(NameHit {
@@ -452,10 +458,10 @@ fn is_case_subsequence(name: &[u8], q: &[u8]) -> bool {
     q.iter().all(|c| it.any(|n| n == c))
 }
 
-/// Keeps the `limit` highest-scoring items (unordered).
-fn keep_top<T>(items: &mut Vec<T>, limit: usize, key: impl Fn(&T) -> i64) {
+/// Keeps the first `limit` items in `order` (unordered).
+fn keep_top<T>(items: &mut Vec<T>, limit: usize, order: impl Fn(&T, &T) -> Ordering) {
     if items.len() > limit {
-        items.select_nth_unstable_by(limit - 1, |a, b| key(b).cmp(&key(a)));
+        items.select_nth_unstable_by(limit - 1, order);
         items.truncate(limit);
     }
 }
@@ -569,6 +575,20 @@ mod tests {
             100
         );
         assert_eq!(t.max_id(), 1000);
+    }
+
+    #[test]
+    fn fuzzy_ties_at_the_limit_keep_the_first_names() {
+        // Equal scores past the limit: the kept names must not depend on the selection
+        // algorithm.
+        let mut ids: Vec<u32> = (0..500).collect();
+        ids.reverse();
+        let t = NameTable::from_pairs(ids.iter().map(|&i| (i + 1, format!("q{i:03}"))));
+        for limit in [1, 5, 37, 100] {
+            let hits = t.search("q", MatchMode::Fuzzy, false, limit);
+            let want: Vec<String> = (0..limit).map(|i| format!("q{i:03}")).collect();
+            assert_eq!(names(&hits), want, "limit {limit}");
+        }
     }
 
     #[test]

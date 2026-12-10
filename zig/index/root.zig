@@ -11,10 +11,12 @@ pub const extract = @import("extract.zig");
 pub const sqlite = @import("sqlite.zig");
 pub const store = @import("store.zig");
 pub const paths = @import("paths.zig");
+pub const names = @import("names.zig");
 
 test {
     std.testing.refAllDecls(@This());
     _ = @import("extract_fixture_test.zig");
     _ = @import("scan_fixture_test.zig");
     _ = @import("store_fixture_test.zig");
+    _ = @import("names_fixture_test.zig");
 }

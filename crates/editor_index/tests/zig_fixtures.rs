@@ -861,3 +861,114 @@ fn store_fixtures() {
     }
     check_or_write("index/store.jsonl", cases);
 }
+
+/// Random name tables (built in bulk, then grown through the delta with compactions along
+/// the way) and the hits of exact, prefix and fuzzy searches on them.
+#[test]
+fn names_fixtures() {
+    use editor_index::MatchMode;
+    use editor_index::names::{NameTable, NameTableBuilder};
+    const PIECES: &[&str] = &[
+        "parse",
+        "Parse",
+        "PARSE",
+        "config",
+        "Config",
+        "_",
+        "-",
+        ".",
+        ":",
+        "/",
+        "get",
+        "Get",
+        "user",
+        "name",
+        "x",
+        "X",
+        "9",
+        "é",
+        "名",
+        "a",
+        "A",
+        "b",
+        "load",
+        "Load",
+        "ab",
+        "abcdefghijklmnop",
+        "Wordy",
+    ];
+    const MODES: [MatchMode; 3] = [MatchMode::Exact, MatchMode::Prefix, MatchMode::Fuzzy];
+    let mut rng = Rng(0x6e_616d_6573);
+    let mut cases = Vec::new();
+    let random_name = |rng: &mut Rng| -> String {
+        (0..1 + rng.below(4))
+            .map(|_| PIECES[rng.below(PIECES.len())])
+            .collect()
+    };
+    for _ in 0..60 {
+        let mut next_id = 1u32;
+        let mut builder = NameTableBuilder::default();
+        let mut base = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..rng.below(80) {
+            let n = random_name(&mut rng);
+            if seen.insert(n.clone()) {
+                builder.push(next_id, &n);
+                base.push(json!([next_id, n]));
+                next_id += 1;
+            }
+        }
+        let mut table: NameTable = builder.finish();
+        let mut steps = Vec::new();
+        for _ in 0..12 {
+            let op = match rng.below(4) {
+                0 => {
+                    table.compact();
+                    json!("compact")
+                }
+                1 => {
+                    let n = random_name(&mut rng);
+                    let id = next_id + rng.below(3) as u32;
+                    next_id = id + 1;
+                    json!({ "insert": [n, id], "got": table.insert(&n, id) })
+                }
+                _ => {
+                    let query = if rng.below(3) == 0 {
+                        PIECES[rng.below(PIECES.len())].to_owned()
+                    } else if rng.below(2) == 0 {
+                        // Scattered characters of some name: long gaps for the fuzzy score.
+                        let n = random_name(&mut rng);
+                        n.chars().filter(|_| rng.below(4) == 0).take(4).collect()
+                    } else {
+                        let n = random_name(&mut rng);
+                        let cut = rng.below(n.len() + 1);
+                        if n.is_char_boundary(cut) {
+                            n[..cut].to_owned()
+                        } else {
+                            n
+                        }
+                    };
+                    let mode = MODES[rng.below(3)];
+                    let case_sensitive = rng.below(3) == 0;
+                    let limit = [0, 1, 3, 10, 100][rng.below(5)];
+                    let hits = table.search(&query, mode, case_sensitive, limit);
+                    let mode_name = match mode {
+                        MatchMode::Exact => "exact",
+                        MatchMode::Prefix => "prefix",
+                        MatchMode::Fuzzy => "fuzzy",
+                    };
+                    json!({
+                        "search": [query, mode_name, case_sensitive, limit],
+                        "hits": hits.iter().map(|h| json!([h.id, h.name, h.score])).collect::<Vec<_>>(),
+                        "get": [query.clone(), table.get(&query)],
+                    })
+                }
+            };
+            steps.push(op);
+        }
+        cases.push(
+            json!({ "base": base, "steps": steps, "len": table.len(), "max_id": table.max_id() }),
+        );
+    }
+    check_or_write("index/names.jsonl", cases);
+}
