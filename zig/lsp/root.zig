@@ -4,6 +4,7 @@
 const std = @import("std");
 
 pub const wire = @import("wire.zig");
+pub const protocol = @import("protocol.zig");
 
 test {
     std.testing.refAllDecls(@This());

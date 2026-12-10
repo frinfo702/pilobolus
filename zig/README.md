@@ -114,7 +114,9 @@ the child it kills.
 `zig/lsp/` is the language server client, ported from `crates/editor_lsp`. `wire.zig` frames
 JSON-RPC messages, maps paths to `file://` URIs and back (decoding escapes as Rust's
 `from_str_radix` does), and converts positions between byte columns and the server's UTF-8 or
-UTF-16 columns.
+UTF-16 columns. `protocol.zig` builds and reads the payloads: `didChange` content changes
+(edits last first, or the whole text when the snapshots diverged or there are over 256 edits),
+the capabilities exchanged at `initialize`, hover text and symbol kinds.
 
 `zig/unicode/` splits text into grapheme clusters like the `unicode-segmentation` crate,
 from tables generated for the same Unicode version (17.0.0). Bump both together. Its

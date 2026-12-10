@@ -156,11 +156,16 @@ pub const Encoding = enum {
         if (pos != .object) return null;
         const line = std.math.cast(u32, asU64(pos.object.get("line") orelse return null) orelse return null) orelse return null;
         const character = std.math.cast(u32, asU64(pos.object.get("character") orelse return null) orelse return null) orelse std.math.maxInt(u32);
+        return e.pointOf(rope, .{ .line = line, .character = character });
+    }
+
+    /// The byte point of `pos` in `rope`, clamped to the text.
+    pub fn pointOf(e: Encoding, rope: *const Rope, pos: Position) Point {
         const max = rope.maxPoint();
-        if (line > max.row) return max;
+        if (pos.line > max.row) return max;
         return switch (e) {
-            .utf8 => clampPoint(rope, .init(line, character)),
-            .utf16 => rope.unclippedPointUtf16ToPoint(.init(line, character)),
+            .utf8 => clampPoint(rope, .init(pos.line, pos.character)),
+            .utf16 => rope.unclippedPointUtf16ToPoint(.init(pos.line, pos.character)),
         };
     }
 };
