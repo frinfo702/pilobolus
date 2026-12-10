@@ -674,6 +674,7 @@ impl Writer {
             if let Some(k) = known
                 && k.mtime_ns == f.mtime_ns
                 && k.size == f.size
+                && self.shared.limits.tier(k.size) == Some(k.tier)
             {
                 continue;
             }
@@ -741,6 +742,7 @@ impl Writer {
                     if let Some(k) = &known
                         && k.mtime_ns == crate::scan::mtime_ns(&meta)
                         && k.size == meta.len()
+                        && self.shared.limits.tier(k.size) == Some(k.tier)
                     {
                         continue;
                     }

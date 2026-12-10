@@ -497,6 +497,41 @@ fn size_tiers_and_permissions() {
 }
 
 #[test]
+fn a_restart_with_other_limits_reindexes_the_files_whose_tier_changed() {
+    let ws = Ws::new();
+    ws.write(
+        "big.rs",
+        &format!("fn huge() {{}}\n// {}\n", "x".repeat(200)),
+    );
+    let mut opts = ws.opts();
+    opts.limits = Limits {
+        max_full_bytes: 100,
+        max_trigram_bytes: 1000,
+    };
+    let none = Overlay::default();
+    {
+        let index = Index::open(opts).unwrap();
+        index.handle().sync();
+        assert!(
+            index
+                .handle()
+                .definitions("huge", &[], &none)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let index = ws.open();
+    assert_eq!(
+        index
+            .handle()
+            .definitions("huge", &[], &none)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn a_second_open_of_the_same_index_is_refused() {
     let ws = Ws::new();
     sample(&ws);
