@@ -16,7 +16,7 @@ const lang = @import("../index/lang.zig");
 const fake_path = @import("build_options").fake_lsp;
 
 fn languageOf(_: ?*anyopaque, path: []const u8) ?[]const u8 {
-    if (std.mem.endsWith(u8, path, ".rs")) return "fake";
+    if (std.mem.endsWith(u8, path, ".rs")) return "rust";
     return null;
 }
 
@@ -69,7 +69,7 @@ const Fixture = struct {
         fx.root = try fx.tmp.dir.realPathFileAlloc(t.io, ".", a);
         try fx.tmp.dir.writeFile(t.io, .{ .sub_path = "a.rs", .data = "pub fn one() {}\n" });
         // Absolute: the fake server runs in the root.
-        fx.spec = .{.{ .language = "fake", .command = try Io.Dir.cwd().realPathFileAlloc(t.io, fake_path, a) }};
+        fx.spec = .{.{ .language = "rust", .command = try Io.Dir.cwd().realPathFileAlloc(t.io, fake_path, a) }};
         fx.manager = .create(gpa, t.io, .{
             .root = fx.root,
             .timeout_ms = 5000,
@@ -173,6 +173,49 @@ test "opens, changes, saves and closes reach the language servers" {
     }
 }
 
+test "definitions, hover and document symbols come from the language server" {
+    const fx = try Fixture.create();
+    defer fx.destroy();
+    const path = fx.path("a.rs");
+    try fx.tmp.dir.writeFile(t.io, .{ .sub_path = "a.rs", .data = "fn alpha() {}\nfn beta() { alpha(); }\n" });
+
+    // Open the document in the fake server: the answers below read its texts.
+    var o = fx.server.handle(.{ .attach_view = .{ .document = path, .size = .{ .width = 30, .height = 8 } } });
+    o.deinit();
+    {
+        const syncs = fx.server.takeLspSync();
+        fx.manager.sync(syncs);
+        gpa.free(syncs);
+    }
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const ctx: services.QueryContext = .{};
+
+    // The call of `alpha` on line 1 defines at line 0.
+    var req: services.ViewRequest = .{ .query = .{ .definition = .{ .target = .{ .position = .{ .path = path, .line = 1, .col = 12 } } } } };
+    const def = fx.services.runViewRequest(a, &req, &ctx);
+    const hits = def.reply.reply.hits;
+    try t.expectEqual(@as(usize, 1), hits.len);
+    try t.expectEqual(@as(u32, 0), hits[0].line);
+    try t.expectEqual(@as(u32, 3), hits[0].col);
+    try t.expectEqual(protocol.query.ResultSource.lsp, hits[0].source);
+
+    // Hover says what the fake says about it.
+    req = .{ .hover = .{ .path = path, .line = 1, .col = 12 } };
+    const hover = fx.services.runViewRequest(a, &req, &ctx);
+    try t.expect(hover.hover.lines.len > 0);
+
+    // Document symbols are the file's `fn`s, named.
+    req = .{ .query = .{ .document_symbols = .{ .path = path } } };
+    const symbols = fx.services.runViewRequest(a, &req, &ctx);
+    const sym_hits = symbols.reply.reply.hits;
+    try t.expectEqual(@as(usize, 2), sym_hits.len);
+    try t.expectEqualStrings("alpha", sym_hits[0].name.?);
+    try t.expectEqualStrings("function", sym_hits[0].symbol_kind.?);
+}
+
 test "a language-server request becomes a job that owns its parameters" {
     var s: Server = .init(gpa, t.io);
     defer s.deinit();
@@ -201,7 +244,7 @@ test "the status reports the configured servers and raw requests need one" {
 
     const report = fx.services.status(a, &services.QueryContext{});
     try t.expectEqual(@as(usize, 1), report.lsp.len);
-    try t.expectEqualStrings("fake", report.lsp[0].language);
+    try t.expectEqualStrings("rust", report.lsp[0].language);
     try t.expectEqualStrings("stopped", report.lsp[0].state);
 
     // A raw request for a file no server covers says which file.

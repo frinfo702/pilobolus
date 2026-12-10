@@ -631,6 +631,34 @@ const Call = struct {
                 return .{ .deps = out };
             },
             .document_symbols => |m| {
+                const abs = s.absolute(c.a, m.path);
+                if (s.lspManager()) |manager| {
+                    if (manager.documentSymbols(c.a, abs)) |result| switch (result) {
+                        .ok => |syms| {
+                            const generation = if (c.index) |i| i.generation() else 0;
+                            const hits = c.a.alloc(Hit, syms.len) catch oom();
+                            for (hits, syms) |*h, sym| {
+                                h.* = .{
+                                    .path = s.relOf(c.a, sym.location.path) orelse sym.location.path,
+                                    .span = .{
+                                        .line = sym.location.start.row,
+                                        .col = sym.location.start.column,
+                                        .end_line = sym.location.end.row,
+                                        .end_col = sym.location.end.column,
+                                    },
+                                    .name = c.a.dupe(u8, sym.name) catch oom(),
+                                    .kind = SymbolKind.fromName(sym.kind),
+                                    .source = .lsp,
+                                    .generation = generation,
+                                };
+                            }
+                            return .{ .hits = c.finishHits(hits) };
+                        },
+                        // An answer the server failed to give falls through to the index,
+                        // as Rust's does.
+                        .err => {},
+                    };
+                }
                 const index = try c.needIndex();
                 const rel = s.relOf(c.a, s.absolute(c.a, m.path)) orelse return c.fail("{s} is outside the workspace", .{m.path});
                 const hits = iq.fileSymbols(index, c.a, rel, c.overlayNow()) catch |e| return c.indexFailed(e);
@@ -656,21 +684,42 @@ const Call = struct {
         const a = c.a;
         const index = c.index;
         const overlay = c.overlayNow();
+        const generation = if (index) |i| i.generation() else 0;
         var groups: std.ArrayList([]const Hit) = .empty;
+        var live_error: ?[]const u8 = null;
         const name = switch (target) {
             .name => |n| n,
             .position => |p| blk: {
                 const abs_path = s.absolute(a, p.path);
+                if (s.lspManager()) |manager| {
+                    if (manager.locations(a, navMethod(kind), abs_path, .{ .row = p.line, .column = p.col })) |result| {
+                        switch (result) {
+                            .ok => |locs| {
+                                const hits = c.liveHits(locs, generation);
+                                if (index) |i| if (s.relOf(a, abs_path)) |rel| {
+                                    c.recordEdges(i, kind, rel, p.line, p.col, hits, overlay, abs_path);
+                                };
+                                groups.append(a, hits) catch oom();
+                            },
+                            .err => |e| live_error = e,
+                        }
+                    }
+                }
                 if (index) |i| if (s.relOf(a, abs_path)) |rel| {
                     groups.append(a, try c.edgesAt(i, kind, rel, p.line, p.col, abs_path)) catch oom();
                 };
                 break :blk c.wordAt(abs_path, p.line, p.col) orelse
-                    return .{ .hits = c.finishHits(iq.merge(a, groups.items)) };
+                    return c.navHits(iq.merge(a, groups.items), live_error, null);
             },
         };
         // With nothing else to go on, wait for an index that is still opening and answer from
-        // it: the read at the start may predate its opening.
-        const answering = index orelse if (groups.items.len == 0) try c.needIndex() else null;
+        // it: the read at the start may predate its opening. A language server's error is the
+        // answer when the index is not there to fall back on.
+        var answering: ?IndexHandle = index;
+        if (answering == null and groups.items.len == 0) {
+            if (live_error) |e| return c.fail("{s}", .{e});
+            answering = try c.needIndex();
+        }
         if (answering) |i| {
             const from_tags: []const Hit = switch (kind) {
                 .definition => iq.definitions(i, a, name, kinds, overlay) catch |e| return c.indexFailed(e),
@@ -685,8 +734,78 @@ const Call = struct {
             };
             groups.append(a, from_tags) catch oom();
         }
-        const hits = iq.merge(a, groups.items);
-        return .{ .hits = c.finishHits(hits[0..@min(hits.len, limit)]) };
+        return c.navHits(iq.merge(a, groups.items), live_error, limit);
+    }
+
+    /// A navigation answer from `hits`: an error the language servers gave when the index
+    /// found nothing either, and at most `limit` results (all of them when null).
+    fn navHits(c: *Call, hits: []Hit, live_error: ?[]const u8, limit: ?usize) Error!Q.QueryReply {
+        const kept = if (limit) |n| hits[0..@min(hits.len, n)] else hits;
+        if (kept.len == 0) if (live_error) |e| return c.fail("{s}", .{e});
+        return .{ .hits = c.finishHits(kept) };
+    }
+
+    /// Locations a language server answered, as hits relative to the root.
+    fn liveHits(c: *Call, locs: []const lsp_manager.Location, generation: u64) []Hit {
+        const out = c.a.alloc(Hit, locs.len) catch oom();
+        for (out, locs) |*h, l| {
+            h.* = .{
+                .path = c.s.relOf(c.a, l.path) orelse l.path,
+                .span = .{ .line = l.start.row, .col = l.start.column, .end_line = l.end.row, .end_col = l.end.column },
+                .source = .lsp,
+                .generation = generation,
+            };
+        }
+        return out;
+    }
+
+    /// Stores a live answer as edges stamped with both files' content hashes (LSP-07).
+    fn recordEdges(c: *Call, i: IndexHandle, kind: NavKind, rel: []const u8, line: u32, col: u32, hits: []const Hit, overlay: *const Overlay, abs_path: []const u8) void {
+        const a = c.a;
+        const name = c.wordAt(abs_path, line, col) orelse return;
+        const site_hash = iq.hashOf(i, a, rel, overlay) orelse return;
+        const query_site: store.Site = .{
+            .path = rel,
+            .span = .{ .line = line, .col = col, .end_line = line, .end_col = col + @as(u32, @intCast(name.len)) },
+            .hash = site_hash,
+        };
+        const ek = edgeKind(kind);
+        var edges: std.ArrayList(store.Edge) = .empty;
+        var replace: std.ArrayList(store.Replace) = .empty;
+        switch (kind) {
+            .definition, .type_definition => {
+                replace.append(a, .{ .kind = ek, .site = query_site }) catch oom();
+                for (hits) |h| {
+                    const hash = iq.hashOf(i, a, h.path, overlay) orelse continue;
+                    edges.append(a, .{
+                        .kind = ek,
+                        .name = name,
+                        .def = .{ .path = h.path, .span = h.span, .hash = hash },
+                        .site = query_site,
+                    }) catch oom();
+                }
+            },
+            .references, .implementation => {
+                // The symbol is identified by its definition; without one, store nothing.
+                const defs = iq.edgesFromSite(i, a, rel, line, col, .definition, overlay) catch return;
+                const def = for (defs) |d| {
+                    if (!d.stale) break d;
+                } else return;
+                const def_hash = iq.hashOf(i, a, def.path, overlay) orelse return;
+                const def_site: store.Site = .{ .path = def.path, .span = def.span, .hash = def_hash };
+                replace.append(a, .{ .kind = ek, .site = def_site }) catch oom();
+                for (hits) |h| {
+                    const hash = iq.hashOf(i, a, h.path, overlay) orelse continue;
+                    edges.append(a, .{
+                        .kind = ek,
+                        .name = name,
+                        .def = def_site,
+                        .site = .{ .path = h.path, .span = h.span, .hash = hash },
+                    }) catch oom();
+                }
+            },
+        }
+        i.recordEdges(edges.items, replace.items);
     }
 
     /// Stored edges at a position: for definitions, those from the site; for references and
@@ -736,17 +855,27 @@ const Call = struct {
         return wordAtCol(text, col);
     }
 
-    /// Hover text for the word at a position: the definitions the index knows. Language
-    /// servers answer first when they are wired in (`Services.setLsp`).
+    /// Hover text for the word at a position: what the language server says, else the
+    /// definitions the index knows.
     fn hover(c: *Call, path: []const u8, line: u32, col: u32) Error![]const []const u8 {
         const abs = c.s.absolute(c.a, path);
-        const word = c.wordAt(abs, line, col) orelse return c.fail("nothing under the cursor", .{});
-        const index = c.index orelse return c.fail("no information for {s}", .{word});
+        var live_error: ?[]const u8 = null;
+        if (c.s.lspManager()) |manager| {
+            if (manager.hover(c.a, abs, .{ .row = line, .column = col })) |result| switch (result) {
+                .ok => |lines| if (lines.len > 0) return lines,
+                .err => |e| live_error = e,
+            };
+        }
+        const word = c.wordAt(abs, line, col) orelse
+            return c.fail("{s}", .{live_error orelse "nothing under the cursor"});
+        const index = c.index orelse return c.fail("{s}", .{live_error orelse
+            std.fmt.allocPrint(c.a, "no information for {s}", .{word}) catch oom()});
         const overlay = c.overlayNow();
         const defs = iq.definitions(index, c.a, word, &.{}, overlay) catch |e| return c.indexFailed(e);
         const few = defs[0..@min(defs.len, 5)];
         iq.fillText(index, c.a, few, overlay);
-        if (few.len == 0) return c.fail("no definition of {s} in the index", .{word});
+        if (few.len == 0) return c.fail("{s}", .{live_error orelse
+            std.fmt.allocPrint(c.a, "no definition of {s} in the index", .{word}) catch oom()});
         var lines: std.ArrayList([]const u8) = .empty;
         for (few) |d| {
             lines.append(c.a, std.fmt.allocPrint(c.a, "{s} {s} — {s}:{d}", .{
@@ -827,6 +956,16 @@ fn edgeKind(kind: NavKind) store.EdgeKind {
         .type_definition => .type_definition,
         .implementation => .implementation,
         .references => .reference,
+    };
+}
+
+/// The LSP method a navigation kind asks.
+fn navMethod(kind: NavKind) []const u8 {
+    return switch (kind) {
+        .definition => "textDocument/definition",
+        .type_definition => "textDocument/typeDefinition",
+        .implementation => "textDocument/implementation",
+        .references => "textDocument/references",
     };
 }
 
