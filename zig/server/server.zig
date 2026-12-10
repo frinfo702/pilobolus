@@ -1,9 +1,9 @@
 //! The headless workspace server: documents, the views attached to them, prompts (`:`, `/`),
 //! outside writes, and the incremental `ViewDiff`s each view is sent. Port of the core of
-//! `crates/editor_server/src/server.rs`, unconfigured: no Lua config, capture or plugins yet
-//! (navigation that needs them says so in the status line). The built-in language servers of
-//! `config.rs` run with their defaults. Queries leave the server as `QueryJob`s, which
-//! `services.zig` answers off its lock.
+//! `crates/editor_server/src/server.rs`, unconfigured: no Lua config or plugins yet. The
+//! built-in language servers of `config.rs` run with their defaults, and captured shell
+//! commands stream into their read-only buffer. Queries leave the server as `QueryJob`s,
+//! which `services.zig` answers off its lock.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -22,7 +22,8 @@ const command = @import("../core/command.zig");
 const Command = command.Command;
 const DialectKind = command.DialectKind;
 const Dialect = @import("../core/dialect/dialect.zig").Dialect;
-const document = @import("../core/document.zig");
+const document_ = @import("../core/document.zig");
+const document = document_;
 const Document = document.Document;
 const ViewContext = document.ViewContext;
 const RegisterBank = document.RegisterBank;
@@ -40,6 +41,7 @@ const rope_mod = @import("../rope/rope.zig");
 const nav = @import("nav.zig");
 const fuzzyScore = @import("../index/names.zig").fuzzyScore;
 const lsp_sync = @import("lsp_sync.zig");
+const capture = @import("capture.zig");
 const sup = @import("../lsp/supervisor.zig");
 
 /// The settings the server runs with: Rust's `EditorConfig::default()` for what this port
@@ -57,6 +59,12 @@ pub const Config = struct {
     watch: bool = true,
     /// How long the watcher waits for a burst of file events to end (`external.debounce_ms`).
     debounce_ms: u16 = 20,
+    /// Accept command captures (`capture.enabled`).
+    capture_enabled: bool = true,
+    /// Records kept (`capture.max_records`).
+    capture_max_records: u32 = 1000,
+    /// Bytes kept across all records (`capture.max_bytes`).
+    capture_max_bytes: u64 = 64 << 20,
     /// Index the workspace (`index.enabled`); read once, when the server starts.
     index_enabled: bool = true,
     /// Globs the index skips (`index.exclude`).
@@ -337,6 +345,8 @@ pub const Server = struct {
     indicator_strings: std.ArrayList([]const u8) = .empty,
     /// What the language servers were last told of each document.
     lsp: lsp_sync.Tracking,
+    /// The captured commands' buffer and records.
+    capture: capture.Store = .{},
 
     pub fn init(gpa: Allocator, io: Io) Server {
         return .{ .gpa = gpa, .io = io, .lsp = .init(gpa) };
@@ -357,6 +367,7 @@ pub const Server = struct {
         s.watch_changes.deinit(gpa);
         s.freeIndicators();
         s.lsp.deinit();
+        s.capture.deinit(gpa);
         if (s.workspace_root) |r| gpa.free(r);
         s.* = undefined;
     }
@@ -886,7 +897,7 @@ pub const Server = struct {
                 const show = @backingInt(m.level) <= @backingInt(query_.MessageLevel.warning);
                 _ = log.post(m.level, source, m.text, show);
             },
-            .capture => {},
+            .capture => |ev| s.handleCapture(&o, ev),
         }
         return o;
     }
@@ -909,6 +920,7 @@ pub const Server = struct {
             }) catch oom();
         }
         job.ctx.docs = docs.items;
+        job.ctx.capture = s.captureStatus();
         return job;
     }
 
@@ -1069,9 +1081,7 @@ pub const Server = struct {
                 if (target) |j| s.jumpInView(o, v, j.doc, j.point, false) else s.setStatus(v, "no later jump", .{});
             },
             .file_at_cursor => s.openLocationAtCursor(o, v, m, point),
-            // Without captured output (`:output` is not in this server yet) there is nothing
-            // to move between.
-            .prev_prompt, .next_prompt => s.setStatus(v, "no commands in this buffer (see :output)", .{}),
+            .prev_prompt, .next_prompt => s.moveToPrompt(o, v, m, point, cmd == .next_prompt),
             .workspace_symbols => v.nav.picker = nav.Picker.init(gpa, "workspace symbols", .symbols, &.{}),
             .grep => v.nav.picker = nav.Picker.init(gpa, "grep", .grep, &.{}),
             .document_symbols => {
@@ -1143,7 +1153,7 @@ pub const Server = struct {
                 .dirty = m.doc.isDirty(),
             }) catch oom();
         }
-        return .{ .docs = docs.items };
+        return .{ .docs = docs.items, .capture = s.captureStatus() };
     }
 
     /// Replaces the diagnostics of the document at `d.path` (if open) and adds the update of
@@ -1504,7 +1514,12 @@ pub const Server = struct {
         const line = services.lineOfRope(gpa, rope, point.row);
         defer gpa.free(line);
         const loc = parseLocationAt(line, point.column) orelse return s.setStatus(v, "no path under the cursor", .{});
-        const bases = [_]?[]const u8{ if (m.path) |own| std.fs.path.dirname(own) else null, s.workspace_root };
+        // The command's directory (captured output), then the document's, then the root.
+        const bases = [_]?[]const u8{
+            s.outputCwdAt(o.arena(), m.id, point.row),
+            if (m.path) |own| std.fs.path.dirname(own) else null,
+            s.workspace_root,
+        };
         const resolved: ?[]u8 = if (std.fs.path.isAbsolute(loc.path)) blk: {
             break :blk if (s.isFile(loc.path)) gpa.dupe(u8, loc.path) catch oom() else null;
         } else for (bases) |base| {
@@ -1517,14 +1532,276 @@ pub const Server = struct {
         defer gpa.free(resolved_full);
         s.jumpToLocation(o, v, .{
             .path = resolved_full,
-            .line = loc.line orelse 0,
-            .col = loc.col orelse 0,
+            // `path:line:col` is 1-based; the jump wants byte points.
+            .line = if (loc.line) |l| l -| 1 else 0,
+            .col = if (loc.col) |c| c -| 1 else 0,
         });
     }
 
     fn isFile(s: *const Server, path: []const u8) bool {
         const st = Io.Dir.cwd().statFile(s.io, path, .{}) catch return false;
         return st.kind == .file;
+    }
+
+    // ----------------------------------------------------------------------------------
+    // Captured commands
+
+    /// The capture buffer's status for `Query::Status`, when capture is on.
+    pub fn captureStatus(s: *const Server) ?query_.CaptureStatusReport {
+        if (!s.config.capture_enabled) return null;
+        const bytes: u64 = if (s.capture.doc) |d| blk: {
+            const m = s.documents.get(@fromBackingInt(d)) orelse break :blk 0;
+            break :blk m.doc.len();
+        } else 0;
+        return .{ .records = s.capture.records.items.len, .bytes = bytes };
+    }
+
+    /// The capture buffer, created on first use.
+    fn captureDocument(s: *Server) DocumentId {
+        if (s.capture.doc) |id| {
+            const doc: DocumentId = @fromBackingInt(id);
+            if (s.documents.contains(doc)) return doc;
+        }
+        const id = s.openScratchDocument("");
+        const m = s.documents.get(id).?;
+        s.gpa.free(m.title);
+        m.title = s.gpa.dupe(u8, "*capture*") catch oom();
+        m.read_only = true;
+        s.capture.doc = @backingInt(id);
+        return id;
+    }
+
+    fn isCaptureDoc(s: *const Server, doc: DocumentId) bool {
+        return s.capture.doc == @backingInt(doc);
+    }
+
+    fn captureLen(s: *const Server, doc: DocumentId) usize {
+        const m = s.documents.get(doc) orelse return 0;
+        return m.doc.len();
+    }
+
+    /// Appends `text` to the document's buffer as an outside edit (no undo history).
+    fn appendCapture(s: *Server, doc: DocumentId, text: []const u8) document_.ExternalEditError!void {
+        if (text.len == 0) return;
+        const m = s.documents.get(doc) orelse return;
+        const len = m.doc.len();
+        _ = try m.doc.applyExternalEdits(m.doc.snapshot(), &.{.{ .start = len, .end = len, .text = text }});
+        m.doc.resetDiskSnapshotToBuffer();
+    }
+
+    /// Takes a part of a capture from a producer (`pb shell`, `pb run`, a host terminal).
+    pub fn handleCapture(s: *Server, o: *Outcome, ev: events.CaptureEvent) void {
+        if (!s.config.capture_enabled) return o.fail(null, "capture is off (capture.enabled = false)", .{});
+        const gpa = s.gpa;
+        const a = o.arena();
+        const doc = s.captureDocument();
+        switch (ev) {
+            .start => |st| {
+                const start = s.captureLen(doc) + s.capture.evicted;
+                const header = std.fmt.allocPrint(a, "$ {s}\n", .{singleLine(a, st.command)}) catch oom();
+                s.appendCapture(doc, header) catch |e| return o.fail(null, "capture: {t}", .{e});
+                s.capture.appendRecord(gpa, .{
+                    .id = st.id,
+                    .command = gpa.dupe(u8, st.command) catch oom(),
+                    .cwd = if (st.cwd) |c| gpa.dupe(u8, c) catch oom() else null,
+                    .start = start,
+                    .out_start = start + header.len,
+                    .exit_code = null,
+                    .finished = false,
+                    .started_ms = services.nowMs(s.io),
+                });
+            },
+            .output => |ou| if (s.capture.unfinished(ou.id) != null) {
+                s.appendCapture(doc, ou.text) catch |e| return o.fail(null, "capture: {t}", .{e});
+            },
+            .end => |en| s.endCapture(o, doc, en.id, en.exit_code) catch |e| return o.fail(null, "capture: {t}", .{e}),
+        }
+        s.evictCapture(doc);
+        for (s.views.values()) |v| {
+            if (v.document_id != doc) continue;
+            if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
+        }
+    }
+
+    /// `text` with its newlines as spaces (a command's header on one line).
+    fn singleLine(a: Allocator, text: []const u8) []const u8 {
+        const out = a.dupe(u8, text) catch oom();
+        for (out) |*c| if (c.* == '\r' or c.* == '\n') {
+            c.* = ' ';
+        };
+        return out;
+    }
+
+    fn endCapture(s: *Server, o: *Outcome, doc: DocumentId, id: u64, exit_code: ?i32) document_.ExternalEditError!void {
+        const idx = s.capture.unfinished(id) orelse return;
+        const a = o.arena();
+        const out_start = s.capture.records.items[idx].out_start -| s.capture.evicted;
+        var output: []const u8 = "";
+        if (s.documents.get(doc)) |m| {
+            const rope = m.doc.rope();
+            const end = rope.len();
+            var buf: std.ArrayList(u8) = .empty;
+            var it = rope.chunksInRange(@min(out_start, end), end);
+            while (it.next()) |chunk| buf.appendSlice(a, chunk) catch oom();
+            output = buf.items;
+        }
+        if (exit_code != 0) {
+            const trailer = if (exit_code) |c|
+                std.fmt.allocPrint(a, "[exit {d}]\n", .{c}) catch oom()
+            else
+                "[exit status unknown]\n";
+            try s.appendCapture(doc, trailer);
+        }
+        const r = &s.capture.records.items[idx];
+        r.finished = true;
+        r.exit_code = exit_code;
+        const record: events.CaptureRecord = .{
+            .id = id,
+            .command = a.dupe(u8, r.command) catch oom(),
+            .output = output,
+            .exit_code = exit_code,
+            .cwd = if (r.cwd) |c| a.dupe(u8, c) catch oom() else null,
+            .started_ms = r.started_ms,
+            .finished_ms = services.nowMs(s.io),
+        };
+        // Subscribers hear of each finished record whole.
+        if (s.messages) |log| log.emit(.{ .capture = record });
+    }
+
+    /// Drops the oldest records past the limits, down to 90% of the record cap and 75% of
+    /// the byte cap so this happens rarely. The buffer is rebuilt from the text that stays:
+    /// deleting would keep the removed text in the buffer's history.
+    fn evictCapture(s: *Server, doc: DocumentId) void {
+        const max_records: usize = s.config.capture_max_records;
+        const max_bytes: usize = @intCast(@min(s.config.capture_max_bytes, std.math.maxInt(usize)));
+        const len = s.captureLen(doc);
+        if (s.capture.records.items.len <= max_records and len <= max_bytes) return;
+        const keep_records = max_records - max_records / 10;
+        const keep_bytes = max_bytes / 4 * 3;
+        const evicted = s.capture.evicted;
+        var cut: usize = 0;
+        while (s.capture.records.items.len > 0) {
+            const over_count = s.capture.records.items.len > keep_records;
+            const over_bytes = len - cut > keep_bytes;
+            if (!over_count and !over_bytes) break;
+            if (s.capture.records.items.len == 1) break;
+            s.capture.popFront(s.gpa);
+            cut = if (s.capture.front()) |r| r.start - evicted else len;
+        }
+        const m = s.documents.get(doc) orelse return;
+        const rope = m.doc.rope();
+        if (len - cut > keep_bytes) {
+            // One record bigger than the budget: drop the head of its output, at a line start.
+            const target = len - keep_bytes;
+            const row = rope.offsetToPoint(target).row + 1;
+            cut = rope.pointToOffset(.{ .row = @min(row, rope.maxPoint().row), .column = 0 });
+            if (s.capture.front()) |r| {
+                r.start = @max(r.start, cut + evicted);
+                r.out_start = @max(r.out_start, cut + evicted);
+            }
+        }
+        if (cut == 0) return;
+        var rest: std.ArrayList(u8) = .empty;
+        var it = rope.chunksInRange(cut, len);
+        while (it.next()) |chunk| rest.appendSlice(s.gpa, chunk) catch oom();
+        defer rest.deinit(s.gpa);
+        s.capture.evicted += cut;
+        s.replaceDocument(doc, rest.items, cut);
+    }
+
+    /// Replaces a document's buffer with `text` (whose offset 0 was `shift` before), keeping
+    /// each view's cursor on the same text.
+    fn replaceDocument(s: *Server, doc_id: DocumentId, text: []const u8, shift: usize) void {
+        const gpa = s.gpa;
+        const m = s.documents.get(doc_id) orelse return;
+        var old = m.doc;
+        defer old.deinit();
+        // Where each view's cursor is in the old text.
+        const Place = struct { v: *ViewSession, at: usize };
+        var places: std.ArrayList(Place) = .empty;
+        defer places.deinit(gpa);
+        for (s.views.values()) |v| {
+            if (v.document_id != doc_id) continue;
+            var sel = old.selectionsFor(&v.ctx);
+            defer sel.deinit(gpa);
+            places.append(gpa, .{ .v = v, .at = sel.primary().cursor(old.rope()) -| shift }) catch oom();
+        }
+        m.doc = .init(gpa, text);
+        m.doc.setTabConfig(s.config.tab_width, s.config.insert_spaces);
+        const limit = m.doc.len();
+        for (places.items) |place| {
+            place.v.ctx.deinit(gpa);
+            place.v.ctx = m.doc.newViewContext();
+            m.doc.setCursorFor(&place.v.ctx, @min(place.at, limit));
+            place.v.scroll = .{};
+            if (place.v.sent) |sent| freeSent(gpa, sent);
+            place.v.sent = null;
+        }
+    }
+
+    /// The header rows of the records in the capture buffer, oldest first.
+    fn promptRows(s: *const Server, arena: Allocator, doc: DocumentId) []u32 {
+        const m = s.documents.get(doc) orelse return &.{};
+        const rope = m.doc.rope();
+        var out: std.ArrayList(u32) = .empty;
+        for (s.capture.records.items) |r| {
+            if (r.start < s.capture.evicted) continue;
+            const at = r.start - s.capture.evicted;
+            if (at > rope.len()) continue;
+            out.append(arena, rope.offsetToPoint(at).row) catch oom();
+        }
+        return out.items;
+    }
+
+    /// The working directory of the command whose output holds `row` of `doc_id`.
+    fn outputCwdAt(s: *const Server, arena: Allocator, doc: DocumentId, row: u32) ?[]const u8 {
+        if (!s.isCaptureDoc(doc)) return null;
+        const rows = s.promptRows(arena, doc);
+        var idx: ?usize = null;
+        for (rows, 0..) |r, i| {
+            if (r <= row) idx = i;
+        }
+        const rec = s.capture.records.items[idx orelse return null];
+        return rec.cwd;
+    }
+
+    /// `[p` / `]p`: to the previous / next command in the capture buffer.
+    fn moveToPrompt(s: *Server, o: *Outcome, v: *ViewSession, m: *ManagedDocument, point: rope_types.Point, forward: bool) void {
+        if (!s.isCaptureDoc(m.id)) return s.setStatus(v, "no commands in this buffer (see :output)", .{});
+        const rows = s.promptRows(o.arena(), m.id);
+        var target: ?u32 = null;
+        if (forward) {
+            for (rows) |r| if (r > point.row) {
+                target = r;
+                break;
+            };
+        } else {
+            var i = rows.len;
+            while (i > 0) {
+                i -= 1;
+                if (rows[i] < point.row) {
+                    target = rows[i];
+                    break;
+                }
+            }
+        }
+        if (target) |row|
+            s.jumpInView(o, v, m.id, .{ .row = row, .column = 0 }, false)
+        else if (forward)
+            s.setStatus(v, "no later command", .{})
+        else
+            s.setStatus(v, "no earlier command", .{});
+    }
+
+    /// `:output`: shows the capture buffer in the view.
+    fn showCapture(s: *Server, o: *Outcome, view_id: ViewId) void {
+        if (!s.config.capture_enabled) return o.fail(view_id, "capture is off (capture.enabled = false)", .{});
+        const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+        const doc = s.captureDocument();
+        const end = s.captureLen(doc);
+        const row = if (s.documents.get(doc)) |m| m.doc.rope().offsetToPoint(end).row else 0;
+        s.jumpInView(o, v, doc, .{ .row = row, .column = 0 }, true);
+        s.replyViewDiff(o, view_id);
     }
 
     fn handlePromptInput(s: *Server, o: *Outcome, v: *ViewSession, event: input.InputEvent) void {
@@ -1665,7 +1942,7 @@ pub const Server = struct {
             return s.replyViewDiff(o, view_id);
         }
         if (std.mem.eql(u8, cmd, "reload")) return o.fail(view_id, "no config path configured", .{});
-        if (eqlAny(cmd, &.{ "output", "capture" })) return o.fail(view_id, "capture is not in this server yet", .{});
+        if (eqlAny(cmd, &.{ "output", "capture" })) return s.showCapture(o, view_id);
         if (std.mem.eql(u8, cmd, "ext")) return s.handleExternalHistory(o, view_id, arg);
         o.fail(view_id, "unknown command: {s}", .{cmd});
     }

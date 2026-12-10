@@ -18,6 +18,7 @@ test {
     _ = @import("server_test.zig");
     _ = @import("nav_test.zig");
     _ = @import("lsp_test.zig");
+    _ = @import("capture_test.zig");
     _ = @import("fixture_test.zig");
     _ = @import("ipc_test.zig");
     _ = @import("watcher.zig");

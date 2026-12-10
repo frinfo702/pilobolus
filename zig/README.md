@@ -15,7 +15,7 @@ Zig 0.17.
 | `zig build test -Dtest-filter=<text>` | Runs only the tests whose names contain `<text>`; the full-size build runs only when the filter names its tests (`… at full size`). |
 | `zig build` | Builds `zig-out/bin/pb-zig`, the Zig client. |
 | `zig build run -- [file]` | Runs `pb-zig`: it attaches to the workspace's server, or starts the Rust `pb --server` (`--server-exe`, `$PB_SERVER_EXE`, else `pb` on `PATH`). |
-| `zig build run -- --server [--socket <path>]` | Runs the Zig server (no Lua configuration, capture or plugins yet; the built-in language servers run unconfigured). |
+| `zig build run -- --server [--socket <path>]` | Runs the Zig server (no Lua configuration or plugins yet; the built-in language servers run unconfigured). |
 | `python3 zig/tools/pty_smoke.py zig-out/bin/pb-zig target/debug/pb` | Edits, saves, resizes and quits in a real terminal against the Rust server; pass `zig-out/bin/pb-zig` as the second argument to run it against the Zig server. |
 | `zig fmt build.zig build.zig.zon zig` | Formats the Zig code. CI runs it with `--check`. |
 | `UPDATE_FIXTURES=1 cargo test -p editor_protocol` | Regenerates `testdata/protocol/`. |
@@ -94,8 +94,11 @@ and closes to the manager. The built-in servers of `config.rs` (rust-analyzer,
 lua-language-server, pyright) run without configuration; a slot starts with the first
 document of its language. Navigation asks a server first and keeps its answers as edges,
 diagnostics are stored anchored in the documents they describe and drawn as marks, and the
-statusline shows index progress and the servers that are starting or failed. What remains is
-configuration: the Lua file (its servers, command lines and keymaps), capture and plugins.
+statusline shows index progress and the servers that are starting or failed. Captured
+commands (`:output`) stream into one read-only buffer, `[p`/`]p` move between them, `gf`
+resolves paths against a command's directory, and the oldest records go past
+`capture.max_records`/`capture.max_bytes`. What remains is the Lua configuration file (its
+servers, command lines and keymaps) and plugins.
 
 `pb-zig query` (`app/query_cli.zig`) is `pb query`: it asks the workspace's server, Rust or
 Zig, over the shared socket, or with none running reads the Zig index read-only. Its output
