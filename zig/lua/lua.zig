@@ -37,6 +37,8 @@ pub extern fn lua_close(L: ?*State) void;
 pub extern fn lua_settop(L: ?*State, idx: c_int) void;
 pub extern fn lua_gettop(L: ?*State) c_int;
 pub extern fn lua_type(L: ?*State, idx: c_int) c_int;
+pub extern fn lua_typename(L: ?*State, tp: c_int) [*:0]const u8;
+pub extern fn lua_absindex(L: ?*State, idx: c_int) c_int;
 pub extern fn lua_tolstring(L: ?*State, idx: c_int, len: ?*usize) ?[*]const u8;
 pub extern fn lua_tonumberx(L: ?*State, idx: c_int, isnum: ?*c_int) Number;
 pub extern fn lua_toboolean(L: ?*State, idx: c_int) c_int;
@@ -55,6 +57,9 @@ pub extern fn lua_pushnumber(L: ?*State, n: Number) void;
 pub extern fn lua_pushboolean(L: ?*State, b: c_int) void;
 pub extern fn lua_pushlstring(L: ?*State, s: [*]const u8, len: usize) ?[*]const u8;
 pub extern fn lua_pushcclosure(L: ?*State, f: CFn, n: c_int) void;
+pub extern fn lua_pushvalue(L: ?*State, idx: c_int) void;
+pub extern fn lua_tointegerx(L: ?*State, idx: c_int, isnum: ?*c_int) Integer;
+pub extern fn lua_isinteger(L: ?*State, idx: c_int) c_int;
 pub extern fn lua_sethook(L: ?*State, f: ?HookFn, mask: c_int, count: c_int) c_int;
 /// `lua_getextraspace`: the `LUA_EXTRASPACE` bytes right before the state.
 pub fn getextraspace(L: ?*State) ?*anyopaque {
@@ -210,6 +215,47 @@ pub const Vm = struct {
 
     pub fn pop(v: *Vm, n: usize) void {
         lua_settop(v.L, lua_gettop(v.L) - @as(c_int, @intCast(n)));
+    }
+
+    /// Removes what the config language must not reach: the file loaders, `require` (C
+    /// modules), and `print` (the process's stdout may be the editor's terminal).
+    pub fn sandbox(v: *Vm) void {
+        for ([_][*:0]const u8{ "dofile", "loadfile", "load", "require", "print" }) |name| {
+            lua_pushnil(v.L);
+            lua_setglobal(v.L, name);
+        }
+    }
+
+    /// Registers `pb = { config = {}, setup = function(opts) pb.config = opts end }`.
+    pub fn installPb(v: *Vm) void {
+        lua_createtable(v.L, 0, 2);
+        lua_createtable(v.L, 0, 0);
+        lua_setfield(v.L, -2, "config");
+        lua_pushcclosure(v.L, setup, 0);
+        lua_setfield(v.L, -2, "setup");
+        lua_setglobal(v.L, "pb");
+    }
+
+    fn setup(L: ?*State) callconv(.c) c_int {
+        _ = lua_getglobal(L, "pb");
+        lua_pushvalue(L, 1);
+        lua_setfield(L, -2, "config");
+        lua_settop(L, 0);
+        return 0;
+    }
+
+    /// `pb.config`, the table `pb.setup` installs (it stays on the stack).
+    pub fn pushPbConfig(v: *Vm) void {
+        _ = lua_getglobal(v.L, "pb");
+        _ = lua_getfield(v.L, -1, "config");
+    }
+
+    /// Reads the integer at `idx`, when it is one.
+    pub fn integer(v: *Vm, idx: c_int) ?Integer {
+        var is_num: c_int = 0;
+        if (lua_isinteger(v.L, idx) == 0) return null;
+        const n = lua_tointegerx(v.L, idx, &is_num);
+        return if (is_num != 0) n else null;
     }
 
     /// The error message on top of the stack, copied into `arena`.

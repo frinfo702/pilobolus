@@ -9,6 +9,7 @@ pub const server = @import("server.zig");
 pub const ipc = @import("ipc.zig");
 pub const watcher = @import("watcher.zig");
 pub const services = @import("services.zig");
+pub const config = @import("config.zig");
 pub const Server = server.Server;
 pub const Outcome = server.Outcome;
 
