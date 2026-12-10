@@ -6,6 +6,22 @@ Sample Pilobolus plugins: WASI 0.3 components written in Rust with the SDK in
 own Cargo workspace, outside the editor's: one crate per plugin, each directory holding the
 source, the `plugin.toml` and the built `<name>.wasm`.
 
+To use one, copy its directory to `~/.config/pilobolus/plugins/<name>/` and
+enable it in `init.lua`:
+
+```lua
+pb.setup({
+    plugins = {
+        case = { allow = { "buffer.read", "buffer.edit" } },
+        sort = { allow = { "buffer.read", "buffer.edit" } },
+        trim = { allow = { "buffer.read", "buffer.edit" } },
+    },
+})
+```
+
+Then `:case.upper`, `:sort.asc`, `:trim.trailing` and the other commands are
+there; save a buffer with `trim` enabled and its trailing whitespace goes too.
+
 ## example
 
 Needs `buffer.read` and `buffer.edit`.
