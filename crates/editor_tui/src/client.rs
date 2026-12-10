@@ -299,7 +299,7 @@ impl ClientViewState {
         grid
     }
 
-    /// Draws a hover box below (or above) the anchor line.
+    /// Draws a hover box below (or above) the anchor line, in a rounded border.
     fn render_popup(
         &self,
         grid: &mut ScreenGrid,
@@ -309,11 +309,11 @@ impl ClientViewState {
         theme: &Theme,
     ) {
         let w = grid.width();
-        if popup.lines.is_empty() || w < 4 || ed_rows < 3 {
+        if popup.lines.is_empty() || w < 6 || ed_rows < 4 {
             return;
         }
         let rows = (popup.lines.len() as u16)
-            .min(ed_rows.saturating_sub(1))
+            .min(ed_rows.saturating_sub(3))
             .min(12);
         let width = popup
             .lines
@@ -321,28 +321,37 @@ impl ClientViewState {
             .map(|l| editor_protocol::str_display_width(l) as u16)
             .max()
             .unwrap_or(0)
-            .saturating_add(2)
-            .min(w.saturating_sub(gutter_w).max(4))
-            .min(80);
+            .saturating_add(4)
+            .min(w.saturating_sub(gutter_w).max(6))
+            .min(84);
         let anchor_row = popup.anchor.line.saturating_sub(self.viewport.top_line) as u16;
-        let top = if anchor_row + 1 + rows <= ed_rows {
+        let top = if anchor_row + 1 + rows + 2 <= ed_rows {
             anchor_row + 1
         } else {
-            anchor_row.saturating_sub(rows)
+            anchor_row.saturating_sub(rows + 1)
         };
         let left = gutter_w.min(w.saturating_sub(width));
+        let style = theme.popup;
+        let corner = |grid: &mut ScreenGrid, row, col, glyph| {
+            grid.put_grapheme(row, col, glyph, 1, style);
+        };
+
+        // Top edge.
+        grid.fill_rect(top, left, width, 1, style);
+        corner(grid, top, left, "╭");
+        corner(grid, top, left + width - 1, "╮");
         for (i, line) in popup.lines.iter().take(usize::from(rows)).enumerate() {
-            let row = top + i as u16;
-            grid.fill_rect(row, left, width, 1, theme.popup);
-            write_truncated_text(
-                grid,
-                row,
-                left + 1,
-                width.saturating_sub(2),
-                line,
-                theme.popup,
-            );
+            let row = top + 1 + i as u16;
+            grid.fill_rect(row, left + 1, width.saturating_sub(2), 1, style);
+            corner(grid, row, left, "│");
+            corner(grid, row, left + width - 1, "│");
+            write_truncated_text(grid, row, left + 2, width.saturating_sub(4), line, style);
         }
+        // Bottom edge.
+        let brow = top + 1 + rows;
+        grid.fill_rect(brow, left, width, 1, style);
+        corner(grid, brow, left, "╰");
+        corner(grid, brow, left + width - 1, "╯");
     }
 
     fn selection_spans_multiple_cells(&self, sel: &ViewSelection) -> bool {
@@ -486,7 +495,7 @@ impl ClientViewState {
             right.push_str(" [RO]");
         }
         if self.dirty {
-            right.push_str(" [+]");
+            right.push_str(" ●");
         }
         if self.selections.len() > 1 {
             right.push_str(&format!(" ({} sel)", self.selections.len()));
@@ -521,50 +530,58 @@ impl ClientViewState {
     }
 }
 
-/// Draws the floating picker: a title bar, the query line, and the rows around the selection.
+/// Draws the floating picker: a rounded box with the title and count on its top edge, the
+/// query line, and the rows around the selection.
 fn render_picker(grid: &mut ScreenGrid, picker: &PickerView, ed_rows: u16, theme: &Theme) {
     let w = grid.width();
-    if w < 10 || ed_rows < 4 {
+    if w < 12 || ed_rows < 5 {
         return;
     }
-    let width = w.saturating_sub(4).clamp(10, 110);
+    let width = w.saturating_sub(4).clamp(12, 110);
     let left = (w - width) / 2;
     let item_rows = (picker.items.len() as u16)
         .max(1)
         .min(ed_rows.saturating_sub(3));
-    let height = item_rows + 2;
+    let height = item_rows + 3;
     let top = ed_rows.saturating_sub(height) / 3;
+    let inner = width.saturating_sub(2);
+    let border = theme.picker_border;
+    let corner = |grid: &mut ScreenGrid, row, col, glyph| {
+        grid.put_grapheme(row, col, glyph, 1, border);
+    };
 
-    // Title bar.
-    grid.fill_rect(top, left, width, 1, theme.picker_border);
+    // Top edge: `╭ title      3/120 ╮`.
+    grid.fill_rect(top, left, width, 1, border);
+    corner(grid, top, left, "╭");
+    corner(grid, top, left + width - 1, "╮");
     let count = if picker.loading {
-        format!(" {} … {} ", picker.title, picker.total)
+        format!("… {}", picker.total)
     } else {
         format!(
-            " {} {}/{} ",
-            picker.title,
+            "{}/{}",
             (picker.selected + 1).min(picker.total),
             picker.total
         )
     };
-    write_truncated_text(
-        grid,
-        top,
-        left + 1,
-        width.saturating_sub(2),
-        &count,
-        theme.picker_border,
-    );
+    let count_w = editor_protocol::str_display_width(&count) as u16;
+    let count_col = (left + width - 1).saturating_sub(count_w + 1);
+    write_truncated_text(grid, top, count_col, count_w, &count, border);
+    let title_w = count_col.saturating_sub(left + 2);
+    if title_w > 0 {
+        write_truncated_text(grid, top, left + 2, title_w, &picker.title, border);
+    }
 
     // Query line.
     let qrow = top + 1;
-    grid.fill_rect(qrow, left, width, 1, theme.picker);
+    grid.fill_rect(qrow, left + 1, inner, 1, theme.picker);
+    corner(grid, qrow, left, "│");
+    corner(grid, qrow, left + width - 1, "│");
     let prompt = format!("> {}", picker.query);
     write_clipped_text(
         grid,
         qrow,
-        left + 1,
-        width.saturating_sub(2),
+        left + 2,
+        inner.saturating_sub(1),
         &prompt,
         theme.picker,
     );
@@ -572,15 +589,17 @@ fn render_picker(grid: &mut ScreenGrid, picker: &PickerView, ed_rows: u16, theme
         .query
         .floor_char_boundary((picker.cursor_byte as usize).min(picker.query.len()));
     let cursor_col =
-        left + 3 + editor_protocol::str_display_width(&picker.query[..byte_end]) as u16;
-    grid.cursor_pos = Some((qrow, cursor_col.min(left + width - 1)));
+        left + 4 + editor_protocol::str_display_width(&picker.query[..byte_end]) as u16;
+    grid.cursor_pos = Some((qrow, cursor_col.min(left + width - 2)));
     grid.cursor_shape = CursorShape::Bar;
 
-    // Items.
+    // Items, with a marker on the selected one.
     for i in 0..item_rows {
         let row = qrow + 1 + i;
         let Some(item) = picker.items.get(usize::from(i)) else {
-            grid.fill_rect(row, left, width, 1, theme.picker);
+            grid.fill_rect(row, left + 1, inner, 1, theme.picker);
+            corner(grid, row, left, "│");
+            corner(grid, row, left + width - 1, "│");
             continue;
         };
         let selected = picker.offset + u32::from(i) == picker.selected;
@@ -589,22 +608,34 @@ fn render_picker(grid: &mut ScreenGrid, picker: &PickerView, ed_rows: u16, theme
         } else {
             (theme.picker, theme.picker_detail)
         };
-        grid.fill_rect(row, left, width, 1, style);
-        let inner = width.saturating_sub(2);
-        let detail_w = (editor_protocol::str_display_width(&item.detail) as u16).min(inner / 2);
-        let label_w = inner.saturating_sub(detail_w).saturating_sub(1);
-        write_truncated_text(grid, row, left + 1, label_w, &item.label, style);
+        grid.fill_rect(row, left + 1, inner, 1, style);
+        corner(grid, row, left, "│");
+        corner(grid, row, left + width - 1, "│");
+        if selected {
+            grid.put_grapheme(row, left + 1, "▍", 1, style);
+        }
+        let text_left = left + 3;
+        let text_w = inner.saturating_sub(2);
+        let detail_w = (editor_protocol::str_display_width(&item.detail) as u16).min(text_w / 2);
+        let label_w = text_w.saturating_sub(detail_w).saturating_sub(1);
+        write_truncated_text(grid, row, text_left, label_w, &item.label, style);
         if detail_w > 0 {
             write_truncated_text(
                 grid,
                 row,
-                left + 1 + inner - detail_w,
+                left + width - 1 - detail_w - 1,
                 detail_w,
                 &item.detail,
                 detail_style,
             );
         }
     }
+
+    // Bottom edge.
+    let brow = qrow + 1 + item_rows;
+    grid.fill_rect(brow, left, width, 1, border);
+    corner(grid, brow, left, "╰");
+    corner(grid, brow, left + width - 1, "╯");
 }
 
 fn write_truncated_text(

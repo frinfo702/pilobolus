@@ -266,22 +266,36 @@ pub const ClientViewState = struct {
         return grid;
     }
 
-    /// A hover box below the anchor line, or above it when there is no room below.
+    /// A hover box below the anchor line, or above it when there is no room below, in a
+    /// rounded border.
     fn renderPopup(s: *const ClientViewState, grid: *ScreenGrid, popup: view.PopupView, ed_rows: u16, gutter_w: u16, theme: *const Theme) Allocator.Error!void {
         const w = grid.width;
-        if (popup.lines.len == 0 or w < 4 or ed_rows < 3) return;
-        const rows: u16 = @min(@as(u16, @truncate(popup.lines.len)), ed_rows - 1, 12);
+        if (popup.lines.len == 0 or w < 6 or ed_rows < 4) return;
+        const rows: u16 = @min(@as(u16, @truncate(popup.lines.len)), ed_rows -| 3, 12);
         var widest: u16 = 0;
         for (popup.lines) |l| widest = @max(widest, @as(u16, @truncate(width.strWidth(l, width.tab_width))));
-        const box_w = @min(widest +| 2, @max(w -| gutter_w, 4), 80);
+        const box_w = @min(widest +| 4, @max(w -| gutter_w, 6), 84);
         const anchor_row: u16 = @truncate(popup.anchor.line -| s.viewport.top_line);
-        const top = if (@as(u32, anchor_row) + 1 + rows <= ed_rows) anchor_row + 1 else anchor_row -| rows;
+        const top = if (@as(u32, anchor_row) + 1 + rows + 2 <= ed_rows) anchor_row + 1 else anchor_row -| (rows + 1);
         const left = @min(gutter_w, w -| box_w);
+        const st = theme.popup;
+
+        // Top edge.
+        grid.fillRect(top, left, box_w, 1, st);
+        try grid.putGrapheme(top, left, "╭", 1, st);
+        try grid.putGrapheme(top, left + box_w - 1, "╮", 1, st);
         for (popup.lines[0..rows], 0..) |line, i| {
-            const row = top + @as(u16, @intCast(i));
-            grid.fillRect(row, left, box_w, 1, theme.popup);
-            _ = try writeTruncatedText(grid, row, left + 1, box_w -| 2, line, theme.popup);
+            const row = top + 1 + @as(u16, @intCast(i));
+            grid.fillRect(row, left + 1, box_w -| 2, 1, st);
+            try grid.putGrapheme(row, left, "│", 1, st);
+            try grid.putGrapheme(row, left + box_w - 1, "│", 1, st);
+            _ = try writeTruncatedText(grid, row, left + 2, box_w -| 4, line, st);
         }
+        // Bottom edge.
+        const brow = top + 1 + rows;
+        grid.fillRect(brow, left, box_w, 1, st);
+        try grid.putGrapheme(brow, left, "╰", 1, st);
+        try grid.putGrapheme(brow, left + box_w - 1, "╯", 1, st);
     }
 
     /// Whether `sel` covers more than one cluster of its line (a one-cluster selection is
@@ -388,7 +402,7 @@ pub const ClientViewState = struct {
             if (ind.level == .@"error") try tw.writeByte('!');
         }
         if (s.read_only) try tw.writeAll(" [RO]");
-        if (s.dirty) try tw.writeAll(" [+]");
+        if (s.dirty) try tw.writeAll(" ●");
         if (s.overlay.selections.len > 1) try tw.print(" ({d} sel)", .{s.overlay.selections.len});
         if (primary) |sel| {
             const disp_col: u32 = col: {
@@ -406,57 +420,82 @@ pub const ClientViewState = struct {
     }
 };
 
-/// The floating picker: a title bar, the query line, and the rows around the selection.
+/// The floating picker: a rounded box with the title and count on its top edge, the query
+/// line, and the rows around the selection.
 fn renderPicker(grid: *ScreenGrid, picker: view.PickerView, ed_rows: u16, theme: *const Theme) Allocator.Error!void {
     const w = grid.width;
-    if (w < 10 or ed_rows < 4) return;
-    const box_w = std.math.clamp(w -| 4, 10, 110);
+    if (w < 12 or ed_rows < 5) return;
+    const box_w = std.math.clamp(w -| 4, 12, 110);
     const left = (w - box_w) / 2;
     const item_rows = @min(@max(@as(u16, @truncate(picker.items.len)), 1), ed_rows -| 3);
-    const height = item_rows + 2;
+    const height = item_rows + 3;
     const top = (ed_rows -| height) / 3;
+    const inner = box_w -| 2;
+    const border = theme.picker_border;
 
     var buf: Writer.Allocating = .init(grid.gpa);
     defer buf.deinit();
 
-    // Title bar.
-    grid.fillRect(top, left, box_w, 1, theme.picker_border);
-    (if (picker.loading)
-        buf.writer.print(" {s} … {d} ", .{ picker.title, picker.total })
-    else
-        buf.writer.print(" {s} {d}/{d} ", .{ picker.title, @min(picker.selected +% 1, picker.total), picker.total })) catch return error.OutOfMemory;
-    _ = try writeTruncatedText(grid, top, left + 1, box_w -| 2, buf.written(), theme.picker_border);
+    // Top edge: `╭ title      3/120 ╮`.
+    grid.fillRect(top, left, box_w, 1, border);
+    try grid.putGrapheme(top, left, "╭", 1, border);
+    try grid.putGrapheme(top, left + box_w - 1, "╮", 1, border);
+    if (picker.loading) {
+        buf.writer.print("… {d}", .{picker.total}) catch return error.OutOfMemory;
+    } else {
+        buf.writer.print("{d}/{d}", .{ @min(picker.selected +% 1, picker.total), picker.total }) catch return error.OutOfMemory;
+    }
+    const count = buf.written();
+    const count_w: u16 = @truncate(width.strWidth(count, width.tab_width));
+    const count_col = (left + box_w - 1) -| (count_w + 1);
+    _ = try writeTruncatedText(grid, top, count_col, count_w, count, border);
+    const title_w = count_col -| (left + 2);
+    if (title_w > 0) _ = try writeTruncatedText(grid, top, left + 2, title_w, picker.title, border);
 
     // Query line.
     const qrow = top + 1;
-    grid.fillRect(qrow, left, box_w, 1, theme.picker);
+    grid.fillRect(qrow, left + 1, inner, 1, theme.picker);
+    try grid.putGrapheme(qrow, left, "│", 1, border);
+    try grid.putGrapheme(qrow, left + box_w - 1, "│", 1, border);
     buf.clearRetainingCapacity();
     buf.writer.print("> {s}", .{picker.query}) catch return error.OutOfMemory;
-    _ = try writeClippedText(grid, qrow, left + 1, box_w -| 2, buf.written(), theme.picker);
+    _ = try writeClippedText(grid, qrow, left + 2, inner -| 1, buf.written(), theme.picker);
     const end = floorCharBoundary(picker.query, picker.cursor_byte);
-    const cursor_col = (left + 3) +| @as(u16, @truncate(width.strWidth(picker.query[0..end], width.tab_width)));
-    grid.cursor_pos = .{ .row = qrow, .col = @min(cursor_col, left + box_w - 1) };
+    const cursor_col = (left + 4) +| @as(u16, @truncate(width.strWidth(picker.query[0..end], width.tab_width)));
+    grid.cursor_pos = .{ .row = qrow, .col = @min(cursor_col, left + box_w - 2) };
     grid.cursor_shape = .bar;
 
-    // Items.
+    // Items, with a marker on the selected one.
     var i: u16 = 0;
     while (i < item_rows) : (i += 1) {
         const row = qrow + 1 + i;
         if (i >= picker.items.len) {
-            grid.fillRect(row, left, box_w, 1, theme.picker);
+            grid.fillRect(row, left + 1, inner, 1, theme.picker);
+            try grid.putGrapheme(row, left, "│", 1, border);
+            try grid.putGrapheme(row, left + box_w - 1, "│", 1, border);
             continue;
         }
         const item = picker.items[i];
         const selected = picker.offset +% i == picker.selected;
         const st = if (selected) theme.picker_selected else theme.picker;
         const detail_st = if (selected) theme.picker_selected else theme.picker_detail;
-        grid.fillRect(row, left, box_w, 1, st);
-        const inner = box_w -| 2;
-        const detail_w = @min(@as(u16, @truncate(width.strWidth(item.detail, width.tab_width))), inner / 2);
-        const label_w = (inner -| detail_w) -| 1;
-        _ = try writeTruncatedText(grid, row, left + 1, label_w, item.label, st);
-        if (detail_w > 0) _ = try writeTruncatedText(grid, row, left + 1 + inner - detail_w, detail_w, item.detail, detail_st);
+        grid.fillRect(row, left + 1, inner, 1, st);
+        try grid.putGrapheme(row, left, "│", 1, border);
+        try grid.putGrapheme(row, left + box_w - 1, "│", 1, border);
+        if (selected) try grid.putGrapheme(row, left + 1, "▍", 1, st);
+        const text_left = left + 3;
+        const text_w = inner -| 2;
+        const detail_w = @min(@as(u16, @truncate(width.strWidth(item.detail, width.tab_width))), text_w / 2);
+        const label_w = (text_w -| detail_w) -| 1;
+        _ = try writeTruncatedText(grid, row, text_left, label_w, item.label, st);
+        if (detail_w > 0) _ = try writeTruncatedText(grid, row, left + box_w - 1 - detail_w - 1, detail_w, item.detail, detail_st);
     }
+
+    // Bottom edge.
+    const brow = qrow + 1 + item_rows;
+    grid.fillRect(brow, left, box_w, 1, border);
+    try grid.putGrapheme(brow, left, "╰", 1, border);
+    try grid.putGrapheme(brow, left + box_w - 1, "╯", 1, border);
 }
 
 /// `writeClippedText`, ending in `…` when `text` does not fit in `max_w`.

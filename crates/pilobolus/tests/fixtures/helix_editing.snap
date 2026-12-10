@@ -53,7 +53,7 @@ size=24x6 cursor=Some((0, 11)) shape=Block
 |~                       |
 |~                       |
 |~                       |
-| NOR  [scratc… [+] 1:10 |
+| NOR  [scratch]  ● 1:10 |
 +------------------------+
 === end ===
 
@@ -73,7 +73,7 @@ size=24x6 cursor=Some((0, 9)) shape=Block
 |~                       |
 |~                       |
 |~                       |
-| NOR  [scratch] [+] 1:8 |
+| NOR  [scratch]   ● 1:8 |
 +------------------------+
 === end ===
 
@@ -93,7 +93,7 @@ size=24x6 cursor=Some((0, 11)) shape=Block
 |~                       |
 |~                       |
 |~                       |
-| NOR  [scratc… [+] 1:10 |
+| NOR  [scratch]  ● 1:10 |
 +------------------------+
 === end ===
 
@@ -112,7 +112,7 @@ size=20x5 cursor=Some((0, 5)) shape=Block
 |~                   |
 |~                   |
 |~                   |
-| NOR  [scr… [+] 1:4 |
+| NOR  [scrat… ● 1:4 |
 +--------------------+
 === end ===
 
@@ -131,7 +131,7 @@ size=24x5 cursor=Some((0, 8)) shape=Block
 |2 world                 |
 |~                       |
 |~                       |
-| NOR  [scratch] [+] 1:7 |
+| NOR  [scratch]   ● 1:7 |
 +------------------------+
 === end ===
 
@@ -150,7 +150,7 @@ size=24x5 cursor=Some((0, 5)) shape=Block
 |~                       |
 |~                       |
 |~                       |
-| NOR  [scratch] [+] 1:4 |
+| NOR  [scratch]   ● 1:4 |
 +------------------------+
 === end ===
 
@@ -170,7 +170,7 @@ size=22x6 cursor=Some((1, 5)) shape=Block
 |3 three               |
 |~                     |
 |~                     |
-| NOR  [scrat… [+] 2:4 |
+| NOR  [scratch] ● 2:4 |
 +----------------------+
 === end ===
 
@@ -190,7 +190,7 @@ size=22x6 cursor=Some((0, 5)) shape=Block
 |3 three               |
 |~                     |
 |~                     |
-| NOR  [scrat… [+] 1:4 |
+| NOR  [scratch] ● 1:4 |
 +----------------------+
 === end ===
 
@@ -210,7 +210,7 @@ size=22x6 cursor=Some((1, 2)) shape=Block
 |3                     |
 |~                     |
 |~                     |
-| NOR  [scrat… [+] 2:1 |
+| NOR  [scratch] ● 2:1 |
 +----------------------+
 === end ===
 
@@ -248,7 +248,7 @@ size=26x5 cursor=Some((0, 6)) shape=Block
 |~                         |
 |~                         |
 |~                         |
-| NOR  [scratch]   [+] 1:5 |
+| NOR  [scratch]     ● 1:5 |
 +--------------------------+
 === end ===
 
@@ -267,7 +267,7 @@ size=24x5 cursor=Some((0, 8)) shape=Block
 |~                       |
 |~                       |
 |~                       |
-| NOR  [scratch] [+] 1:7 |
+| NOR  [scratch]   ● 1:7 |
 +------------------------+
 === end ===
 
@@ -286,7 +286,7 @@ size=24x5 cursor=Some((0, 3)) shape=Block
 |~                       |
 |~                       |
 |~                       |
-| NOR  [scratch] [+] 1:2 |
+| NOR  [scratch]   ● 1:2 |
 +------------------------+
 === end ===
 
@@ -324,7 +324,7 @@ size=24x5 cursor=Some((0, 9)) shape=Block
 |~                       |
 |~                       |
 |~                       |
-| NOR  [scratch] [+] 1:8 |
+| NOR  [scratch]   ● 1:8 |
 +------------------------+
 === end ===
 
@@ -343,6 +343,6 @@ size=20x5 cursor=Some((0, 8)) shape=Block
 |~                   |
 |~                   |
 |~                   |
-| NOR  [scr… [+] 1:7 |
+| NOR  [scrat… ● 1:7 |
 +--------------------+
 === end ===
