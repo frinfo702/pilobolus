@@ -344,17 +344,20 @@ pub const SocketServer = struct {
             }
             s.deliverLocked(&o);
         }
-        for (o.jobs.items) |job| s.spawnQuery(conn, job);
+        for (o.jobs.items) |job| s.spawnJob(conn, job);
         o.jobs.clearRetainingCapacity();
         s.queueSyntaxJobs();
         s.forwardWatchChanges();
         return o.should_shutdown;
     }
 
-    /// Answers `job` on a thread of its own, taking it over.
-    fn spawnQuery(s: *SocketServer, conn: *Connection, job: *QueryJob) void {
+    /// Runs `job` on a thread of its own, taking it over.
+    fn spawnJob(s: *SocketServer, conn: *Connection, job: server_.Job) void {
         const services = s.services orelse {
-            s.sendTo(conn.id, .{ .query_error = .{ .id = job.id, .message = "no services" } });
+            switch (job) {
+                .query => |q| s.sendTo(conn.id, .{ .query_error = .{ .id = q.id, .message = "no services" } }),
+                .view => {},
+            }
             return job.destroy(s.gpa);
         };
         {
@@ -362,27 +365,51 @@ pub const SocketServer = struct {
             defer s.jobs_mutex.unlock(s.io);
             s.jobs_running += 1;
         }
-        const thread = std.Thread.spawn(.{}, runQuery, .{ s, services, conn.id, job }) catch |e| {
+        const thread = std.Thread.spawn(.{}, runJob, .{ s, services, conn.id, job }) catch |e| {
             log.err("conn={d} cannot start a query thread: {t}", .{ conn.id, e });
-            s.sendTo(conn.id, .{ .query_error = .{ .id = job.id, .message = "the server cannot start a thread for the query" } });
+            switch (job) {
+                .query => |q| s.sendTo(conn.id, .{ .query_error = .{ .id = q.id, .message = "the server cannot start a thread for the query" } }),
+                .view => {},
+            }
             job.destroy(s.gpa);
             return s.jobDone();
         };
         thread.detach();
     }
 
-    fn runQuery(s: *SocketServer, services: *Services, conn_id: u64, job: *QueryJob) void {
+    fn runJob(s: *SocketServer, services: *Services, conn_id: u64, job: server_.Job) void {
         defer s.jobDone();
-        defer job.destroy(s.gpa);
-        var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
-        defer arena_state.deinit();
-        const started = Io.Clock.Timestamp.now(s.io, .awake);
-        const msg: ServerMessage = switch (services.runQuery(arena_state.allocator(), job.query, &job.ctx)) {
-            .reply => |r| .{ .query_result = .{ .id = job.id, .reply = r } },
-            .err => |e| .{ .query_error = .{ .id = job.id, .message = e } },
-        };
-        log.debug("conn={d} -> {t} #{d} ({d} ms)", .{ conn_id, msg, job.id, started.untilNow(s.io).raw.toMilliseconds() });
-        s.sendTo(conn_id, msg);
+        switch (job) {
+            .query => |q| {
+                defer q.destroy(s.gpa);
+                var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+                defer arena_state.deinit();
+                const started = Io.Clock.Timestamp.now(s.io, .awake);
+                const msg: ServerMessage = switch (services.runQuery(arena_state.allocator(), q.query, &q.ctx)) {
+                    .reply => |r| .{ .query_result = .{ .id = q.id, .reply = r } },
+                    .err => |e| .{ .query_error = .{ .id = q.id, .message = e } },
+                };
+                log.debug("conn={d} -> {t} #{d} ({d} ms)", .{ conn_id, msg, q.id, started.untilNow(s.io).raw.toMilliseconds() });
+                s.sendTo(conn_id, msg);
+            },
+            .view => |j| {
+                defer j.destroy(s.gpa);
+                var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+                defer arena_state.deinit();
+                const started = Io.Clock.Timestamp.now(s.io, .awake);
+                const answer = services.runViewRequest(arena_state.allocator(), &j.request, &j.ctx);
+                log.debug("view {d} query #{d} done ({d} ms)", .{ @backingInt(j.view), j.token, started.untilNow(s.io).raw.toMilliseconds() });
+                // The answer reaches the view like any other edit: built under the server
+                // lock, encoded and queued on the way out.
+                s.server_mutex.lockUncancelable(s.io);
+                defer s.server_mutex.unlock(s.io);
+                var o: Outcome = .init(s.gpa);
+                defer o.deinit();
+                s.server.finishViewQuery(&o, j.view, j.token, answer);
+                s.deliver(&o);
+                s.queueSyntaxJobs();
+            },
+        }
     }
 
     fn jobDone(s: *SocketServer) void {

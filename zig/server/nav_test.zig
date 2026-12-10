@@ -1,0 +1,282 @@
+//! Navigation through a real index: goto definition, document and workspace symbols, grep,
+//! hover and the jump list, as `crates/editor_server/src/nav.rs`'s callers drive them.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const protocol = @import("../protocol/root.zig");
+const input = protocol.input;
+const text_mod = @import("../text/root.zig");
+const index_mod = @import("../index/index.zig");
+const lang = @import("../index/lang.zig");
+const paths = @import("../index/paths.zig");
+const server_ = @import("server.zig");
+const Server = server_.Server;
+const services = @import("services.zig");
+
+const t = std.testing;
+const gpa = t.allocator;
+
+/// A workspace like `services_test.zig`'s, with the server attached to its index.
+const Ws = struct {
+    tmp: t.TmpDir,
+    arena_state: std.heap.ArenaAllocator,
+    root: []const u8,
+    server: Server,
+    svcs: services.Services,
+    registry: lang.LanguageRegistry,
+    index: *index_mod.Index,
+
+    fn create() !*Ws {
+        const ws = try gpa.create(Ws);
+        ws.* = .{
+            .tmp = t.tmpDir(.{}),
+            .arena_state = .init(gpa),
+            .root = undefined,
+            .server = .init(gpa, t.io),
+            .svcs = undefined,
+            .registry = .builtin(gpa),
+            .index = undefined,
+        };
+        errdefer {
+            ws.svcs.deinit();
+            ws.server.deinit();
+            ws.registry.deinit();
+            ws.arena_state.deinit();
+            ws.tmp.cleanup();
+            gpa.destroy(ws);
+        }
+        const a = ws.arena_state.allocator();
+        const base = try ws.tmp.dir.realPathFileAlloc(t.io, ".", a);
+        ws.root = try std.fs.path.join(a, &.{ base, "ws" });
+        ws.write(".git/HEAD", "");
+        ws.write("src/lib.rs", "mod geo;\nuse crate::geo::Circle;\n\npub fn area_of(c: &Circle) -> f64 {\n    c.area()\n}\n");
+        ws.write("src/geo.rs", "pub struct Circle { r: f64 }\n\nimpl Circle {\n    pub fn area(&self) -> f64 { 3.14 * self.r * self.r }\n}\n");
+        const cache = try std.fs.path.join(a, &.{ base, "cache" });
+        const dir = try paths.indexDir(a, t.io, cache, ws.root);
+        const index = try index_mod.Index.open(gpa, t.io, .{ .root = ws.root, .dir = dir, .threads = 1, .registry = &ws.registry });
+        index.handle().sync();
+        ws.index = index;
+        ws.svcs = .init(gpa, t.io, ws.root, &ws.registry);
+        ws.svcs.setIndex(index.handle());
+        ws.server.setWorkspaceRoot(ws.root);
+        return ws;
+    }
+
+    fn destroy(ws: *Ws) void {
+        ws.svcs.deinit();
+        ws.index.close();
+        ws.server.deinit();
+        ws.registry.deinit();
+        ws.arena_state.deinit();
+        ws.tmp.cleanup();
+        gpa.destroy(ws);
+    }
+
+    fn write(ws: *Ws, rel: []const u8, text: []const u8) void {
+        const p = ws.path(rel);
+        Io.Dir.cwd().createDirPath(t.io, std.fs.path.dirname(p).?) catch unreachable;
+        Io.Dir.cwd().writeFile(t.io, .{ .sub_path = p, .data = text }) catch unreachable;
+    }
+
+    fn path(ws: *Ws, rel: []const u8) []const u8 {
+        return std.fs.path.join(ws.arena_state.allocator(), &.{ ws.root, rel }) catch unreachable;
+    }
+};
+
+fn attach(ws: *Ws, rel: []const u8) !protocol.view.ViewId {
+    var o = ws.server.handle(.{ .attach_view = .{ .document = ws.path(rel), .size = .{ .width = 40, .height = 10 } } });
+    defer o.deinit();
+    return o.attached_view orelse error.NotAttached;
+}
+
+fn sendKeys(ws: *Ws, view_id: protocol.view.ViewId, keys: []const u8) !server_.Outcome {
+    const events = try input.parseKeyNotation(gpa, keys);
+    defer gpa.free(events);
+    var o: server_.Outcome = .init(gpa);
+    for (events, 1..) |ev, seq| {
+        o.deinit();
+        o = ws.server.handle(.{ .input = .{ .view_id = view_id, .seq = seq, .event = .{ .key = ev } } });
+    }
+    return o;
+}
+
+/// Runs a view job through the services and the server, as the socket server does off the
+/// lock, and returns the outcome it produced.
+fn answer(ws: *Ws, job: server_.Job) !server_.Outcome {
+    const j = job.view;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const res = ws.svcs.runViewRequest(arena_state.allocator(), &j.request, &j.ctx);
+    var o: server_.Outcome = .init(gpa);
+    ws.server.finishViewQuery(&o, j.view, j.token, res);
+    return o;
+}
+
+/// The cursor's line and column of a view, 0-based.
+fn cursorOf(ws: *Ws, view_id: protocol.view.ViewId) protocol.view.TextPoint {
+    const v = ws.server.views.get(view_id).?;
+    const m = ws.server.documents.get(v.document_id).?;
+    var sel = m.doc.selectionsFor(&v.ctx);
+    defer sel.deinit(gpa);
+    const rope = m.doc.rope();
+    const point = rope.offsetToPoint(sel.primary().cursor(rope));
+    return .{ .line = point.row, .column_byte = point.column };
+}
+
+fn viewOf(o: *const server_.Outcome) protocol.view.ViewDiff {
+    for (o.broadcasts.items) |b| if (b.msg == .view_update) return b.msg.view_update;
+    for (o.direct_replies.items) |r| if (r == .view_update) return r.view_update;
+    unreachable;
+}
+
+test "gd jumps to the definition" {
+    const ws = try Ws.create();
+    defer ws.destroy();
+    const v = try attach(ws, "src/lib.rs");
+    // Onto `Circle` in `use crate::geo::Circle;` (line 1, column 17).
+    var pre = try sendKeys(ws, v, "j17l");
+    defer pre.deinit();
+    try t.expectEqual(@as(u32, 1), cursorOf(ws, v).line);
+    try t.expectEqual(@as(u32, 17), cursorOf(ws, v).column_byte);
+
+    var o = try sendKeys(ws, v, "gd");
+    defer o.deinit();
+    try t.expectEqual(@as(usize, 1), o.jobs.items.len);
+    const job = o.jobs.items[0].view;
+
+    var done = try answer(ws, .{ .view = job });
+    defer done.deinit();
+    // One hit: the view jumps to it, into src/geo.rs on the struct's line.
+    const diff = viewOf(&done);
+    try t.expectEqualStrings("geo.rs", std.fs.path.basename(diff.title.?));
+    const rope = ws.server.documents.get(diff.document_id).?.doc.rope();
+    var sel = ws.server.documents.get(diff.document_id).?.doc.selectionsFor(&ws.server.views.get(v).?.ctx);
+    defer sel.deinit(gpa);
+    const point = rope.offsetToPoint(sel.primary().cursor(rope));
+    try t.expectEqual(@as(u32, 0), point.row);
+    // The place it left is in the jump list, so Ctrl+O comes back.
+    var back = try sendKeys(ws, v, "<C-o>");
+    defer back.deinit();
+    try t.expectEqual(@as(usize, 0), back.jobs.items.len);
+    const lib = ws.server.diskWatchTarget(ws.path("src/lib.rs")).?.document_id;
+    try t.expectEqual(lib, ws.server.viewDocument(v).?);
+    const lib_rope = ws.server.documents.get(lib).?.doc.rope();
+    var sel2 = ws.server.documents.get(lib).?.doc.selectionsFor(&ws.server.views.get(v).?.ctx);
+    defer sel2.deinit(gpa);
+    const back_at = lib_rope.offsetToPoint(sel2.primary().cursor(lib_rope));
+    try t.expectEqual(@as(u32, 1), back_at.row);
+    try t.expectEqual(@as(u32, 17), back_at.column);
+}
+
+test "the workspace symbols picker queries as it is typed" {
+    const ws = try Ws.create();
+    defer ws.destroy();
+    const v = try attach(ws, "src/lib.rs");
+
+    var o = try sendKeys(ws, v, "<space>S");
+    defer o.deinit();
+    try t.expectEqual(@as(usize, 0), o.jobs.items.len);
+    // The picker is open and empty; typing queries the index.
+    const diff = viewOf(&o);
+    try t.expect(diff.picker != null);
+    try t.expectEqualStrings("workspace symbols", diff.picker.?.title);
+
+    var typed = try sendKeys(ws, v, "ar");
+    defer typed.deinit();
+    try t.expectEqual(@as(usize, 1), typed.jobs.items.len);
+    const job = typed.jobs.items[0].view;
+    try t.expectEqualStrings("ar", job.request.query.symbol.query);
+
+    var done = try answer(ws, .{ .view = job });
+    defer done.deinit();
+    const updated = viewOf(&done);
+    try t.expect(updated.picker != null);
+    try t.expect(updated.picker.?.items.len > 0);
+    try t.expect(!updated.picker.?.loading);
+
+    // Enter accepts the selected entry and jumps to it.
+    var enter = try sendKeys(ws, v, "<ret>");
+    defer enter.deinit();
+    try t.expect(enter.jobs.items.len == 0 or enter.jobs.items[0] != .view);
+}
+
+test "hover shows the definitions the index knows" {
+    const ws = try Ws.create();
+    defer ws.destroy();
+    const v = try attach(ws, "src/lib.rs");
+    // Onto `Circle` in `use crate::geo::Circle;`.
+    var pre = try sendKeys(ws, v, "j17l");
+    defer pre.deinit();
+
+    var o = try sendKeys(ws, v, "<space>k");
+    defer o.deinit();
+    try t.expectEqual(@as(usize, 1), o.jobs.items.len);
+    const job = o.jobs.items[0].view;
+
+    var done = try answer(ws, .{ .view = job });
+    defer done.deinit();
+    const diff = viewOf(&done);
+    try t.expect(diff.popup != null);
+    try t.expect(diff.popup.?.lines.len >= 2);
+}
+
+test "the document symbols picker lists the file's symbols" {
+    const ws = try Ws.create();
+    defer ws.destroy();
+    const v = try attach(ws, "src/geo.rs");
+
+    var o = try sendKeys(ws, v, "<space>s");
+    defer o.deinit();
+    try t.expectEqual(@as(usize, 1), o.jobs.items.len);
+    const job = o.jobs.items[0].view;
+
+    var done = try answer(ws, .{ .view = job });
+    defer done.deinit();
+    const diff = viewOf(&done);
+    try t.expect(diff.picker != null);
+    try t.expect(diff.picker.?.items.len > 0);
+    try t.expectEqualStrings("document symbols", diff.picker.?.title);
+}
+
+test "grep searches the workspace from a picker" {
+    const ws = try Ws.create();
+    defer ws.destroy();
+    const v = try attach(ws, "src/lib.rs");
+
+    var o = try sendKeys(ws, v, "<space>/");
+    defer o.deinit();
+    const opened = viewOf(&o);
+    try t.expect(opened.picker != null);
+    try t.expectEqualStrings("grep", opened.picker.?.title);
+
+    var typed = try sendKeys(ws, v, "3.14");
+    defer typed.deinit();
+    try t.expectEqual(@as(usize, 1), typed.jobs.items.len);
+    const job = typed.jobs.items[0].view;
+    try t.expectEqualStrings("3.14", job.request.query.grep.pattern);
+
+    var done = try answer(ws, .{ .view = job });
+    defer done.deinit();
+    const updated = viewOf(&done);
+    try t.expect(updated.picker != null);
+    try t.expect(updated.picker.?.items.len > 0);
+}
+
+test "an answer the view moved on from is dropped" {
+    const ws = try Ws.create();
+    defer ws.destroy();
+    const v = try attach(ws, "src/lib.rs");
+
+    var o = try sendKeys(ws, v, "gd");
+    defer o.deinit();
+    const job = o.jobs.items[0].view;
+    // Another navigation replaces the pending one; the stale answer changes nothing.
+    var o2 = try sendKeys(ws, v, "<space>s");
+    defer o2.deinit();
+    var done = try answer(ws, .{ .view = job });
+    done.deinit();
+    const v_session = ws.server.views.get(v).?;
+    try t.expect(v_session.nav.pending != null);
+    try t.expect(v_session.nav.picker == null);
+}

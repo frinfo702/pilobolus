@@ -34,6 +34,9 @@ const services = @import("services.zig");
 const chars = @import("../unicode/chars.zig");
 const viewport = @import("viewport.zig");
 const line_ops = @import("line_ops.zig");
+const rope_types = @import("../rope/types.zig");
+const nav = @import("nav.zig");
+const fuzzyScore = @import("../index/names.zig").fuzzyScore;
 
 /// The settings the server runs with: Rust's `EditorConfig::default()` for what this port
 /// covers.
@@ -144,6 +147,7 @@ const ViewSession = struct {
     ack_seq: u64 = 0,
     sent: ?Sent = null,
     prompt: ?Prompt = null,
+    nav: nav.NavState,
     /// Owned.
     status_message: ?[]u8 = null,
 };
@@ -168,6 +172,41 @@ pub const QueryJob = struct {
     }
 };
 
+/// What a view asked for (Rust's `ViewRequest`), from `services`.
+pub const ViewRequest = services.ViewRequest;
+
+/// A view's navigation request (Rust's `Job::View`): the answer goes to
+/// `Server.finishViewQuery`. Owns everything it holds.
+pub const ViewJob = struct {
+    arena_state: std.heap.ArenaAllocator,
+    view: ViewId,
+    token: u64,
+    request: ViewRequest,
+    ctx: services.QueryContext,
+
+    pub fn destroy(j: *ViewJob, gpa: Allocator) void {
+        for (j.ctx.docs) |d| {
+            var rope = d.rope;
+            rope.deinit(gpa);
+        }
+        j.arena_state.deinit();
+        gpa.destroy(j);
+    }
+};
+
+/// Work a message hands out to run without the server lock.
+pub const Job = union(enum) {
+    query: *QueryJob,
+    view: *ViewJob,
+
+    pub fn destroy(j: Job, gpa: Allocator) void {
+        switch (j) {
+            .query => |q| q.destroy(gpa),
+            .view => |v| v.destroy(gpa),
+        }
+    }
+};
+
 /// A reparse handed out by `Server.takeSyntaxJobs`.
 pub const SyntaxJob = struct { document_id: DocumentId, job: syntax.ParseJob };
 
@@ -182,8 +221,8 @@ pub const Outcome = struct {
     attached_view: ?ViewId = null,
     detached_view: ?ViewId = null,
     should_shutdown: bool = false,
-    /// Queries to answer off the lock. Owned by the outcome until taken (set to empty).
-    jobs: std.ArrayList(*QueryJob) = .empty,
+    /// Work to run off the lock. Owned by the outcome until taken (set to empty).
+    jobs: std.ArrayList(Job) = .empty,
     /// The event topics the connection now wants (replacing what it wanted before).
     subscribe: ?[]const events.Topic = null,
 
@@ -267,6 +306,10 @@ pub const Server = struct {
     workspace_root: ?[]u8 = null,
     /// The message history clients post to (`Services.messages`), when there is one.
     messages: ?*services.MessageLog = null,
+    /// Tokens for view navigation queries, increasing.
+    next_query_token: u64 = 0,
+    /// The statusline indicators, cloned into every view diff (`setIndicators`).
+    indicators: []const view_.StatusIndicator = &.{},
 
     pub fn init(gpa: Allocator, io: Io) Server {
         return .{ .gpa = gpa, .io = io };
@@ -302,6 +345,7 @@ pub const Server = struct {
         v.dialect.deinit(gpa);
         if (v.sent) |sent| freeSent(gpa, sent);
         if (v.prompt) |*p| p.input.deinit(gpa);
+        v.nav.deinit();
         if (v.status_message) |m| gpa.free(m);
         gpa.destroy(v);
     }
@@ -692,7 +736,7 @@ pub const Server = struct {
                 o.reply(.shutdown_ack);
                 o.should_shutdown = true;
             },
-            .query => |q| o.jobs.append(o.arena(), s.queryJob(q.id, q.query)) catch oom(),
+            .query => |q| o.jobs.append(o.arena(), .{ .query = s.queryJob(q.id, q.query) }) catch oom(),
             .lsp_request => |l| o.reply(.{ .lsp_response = .{ .id = l.id, .@"error" = "this server does not run language servers yet" } }),
             .apply_edits => |a| o.reply(.{ .edits_applied = .{ .id = a.id, .@"error" = "this server does not apply plugin edits yet" } }),
             .subscribe => |sub| o.subscribe = clone.clone([]const events.Topic, o.arena(), sub.topics) catch oom(),
@@ -758,6 +802,7 @@ pub const Server = struct {
             .dialect_kind = s.config.dialect,
             .dialect = .init(s.config.dialect),
             .size = clampSize(size),
+            .nav = nav.NavState.init(gpa),
         };
         s.views.put(gpa, id, v) catch oom();
         const diff = s.buildViewDiff(o, id) orelse return o.fail(id, "unknown view {f}", .{vfmt(id)});
@@ -777,6 +822,13 @@ pub const Server = struct {
         v.ack_seq = seq;
         if (v.status_message) |m| gpa.free(m);
         v.status_message = null;
+        // A hover popup closes on the next key, Escape at once.
+        if (v.nav.popup) |pop| {
+            nav.NavState.freePopup(gpa, pop);
+            v.nav.popup = null;
+            if (event == .key and event.key.code == .escape) return s.replyViewDiff(o, view_id);
+        }
+        if (v.nav.picker != null) return s.handlePickerInput(o, v, event);
         if (v.prompt != null) return s.handlePromptInput(o, v, event);
         if (v.dialect.mode() == .normal and !v.dialect.hasPendingInput() and event == .key) {
             const key = event.key;
@@ -852,55 +904,424 @@ pub const Server = struct {
             },
         }
         const doc_changed = !m.doc.snapshot().version.eql(&before_version) or m.doc.isDirty() != before_dirty;
-        for (navs.items) |n| s.runNav(v, m, n);
+        for (navs.items) |n| s.runNav(o, v, m, n);
 
         const diff = s.buildViewDiff(o, view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
         o.reply(.{ .view_update = diff });
         if (doc_changed) s.broadcastsForOtherViews(o, doc_id, view_id);
     }
 
-    /// Navigation this server can do; the rest needs the index or language servers (P5).
-    fn runNav(s: *Server, v: *ViewSession, m: *ManagedDocument, nav: command.NavCommand) void {
-        switch (nav) {
-            // Only navigation records jumps, and this server has none yet.
-            .jump_back => s.setStatus(v, "no earlier jump", .{}),
-            .jump_forward => s.setStatus(v, "no later jump", .{}),
-            .prev_prompt, .next_prompt => s.setStatus(v, "no commands in this buffer (see :output)", .{}),
-            .definition, .type_definition, .implementation, .references, .hover, .document_symbols => if (m.path == null) {
-                s.setStatus(v, "the buffer has no file", .{});
-            } else {
-                s.setStatus(v, "{t} needs the workspace index, which this server does not have yet", .{nav});
+    /// Carries out a navigation command, queuing what needs the index to run off the lock.
+    fn runNav(s: *Server, o: *Outcome, v: *ViewSession, m: *ManagedDocument, cmd: command.NavCommand) void {
+        const gpa = s.gpa;
+        // The view's document path and primary cursor, as `cursor_of` has them.
+        var sel = m.doc.selectionsFor(&v.ctx);
+        defer sel.deinit(gpa);
+        const rope = m.doc.rope();
+        const point = rope.offsetToPoint(sel.primary().cursor(rope));
+        switch (cmd) {
+            .jump_back => {
+                const target = v.nav.jumps.back(.{ .doc = m.id, .point = point });
+                if (target) |j| s.jumpInView(o, v, j.doc, j.point, false) else s.setStatus(v, "no earlier jump", .{});
             },
-            .file_at_cursor => s.fileAtCursor(v, m),
-            .workspace_symbols, .grep => s.setStatus(v, "{t} needs the workspace index, which this server does not have yet", .{nav}),
+            .jump_forward => {
+                const target = v.nav.jumps.forward();
+                if (target) |j| s.jumpInView(o, v, j.doc, j.point, false) else s.setStatus(v, "no later jump", .{});
+            },
+            .file_at_cursor => s.openLocationAtCursor(o, v, m, point),
+            // Without captured output (`:output` is not in this server yet) there is nothing
+            // to move between.
+            .prev_prompt, .next_prompt => s.setStatus(v, "no commands in this buffer (see :output)", .{}),
+            .workspace_symbols => v.nav.picker = nav.Picker.init(gpa, "workspace symbols", .symbols, &.{}),
+            .grep => v.nav.picker = nav.Picker.init(gpa, "grep", .grep, &.{}),
+            .document_symbols => {
+                const path = m.path orelse return s.setStatus(v, "the buffer has no file", .{});
+                const token = s.nextToken(o, v, .document_symbols);
+                const job = s.viewJob(token, v.id, .{ .query = .{ .document_symbols = .{ .path = path } } });
+                o.jobs.append(o.arena(), .{ .view = job }) catch oom();
+            },
+            .hover => {
+                const path = m.path orelse return s.setStatus(v, "the buffer has no file", .{});
+                const token = s.nextToken(o, v, .{ .hover = .{ .line = point.row, .column_byte = point.column } });
+                const job = s.viewJob(token, v.id, .{ .hover = .{ .path = path, .line = point.row, .col = point.column } });
+                o.jobs.append(o.arena(), .{ .view = job }) catch oom();
+            },
+            .definition, .type_definition, .implementation, .references => {
+                const path = m.path orelse return s.setStatus(v, "the buffer has no file", .{});
+                const target: query_.QueryTarget = .{ .position = .{ .path = path, .line = point.row, .col = point.column } };
+                const q: query_.Query = switch (cmd) {
+                    .definition => .{ .definition = .{ .target = target, .kinds = &.{} } },
+                    .type_definition => .{ .type_definition = .{ .target = target } },
+                    .implementation => .{ .implementation = .{ .target = target } },
+                    else => .{ .references = .{ .target = target, .limit = 2000 } },
+                };
+                const token = s.nextToken(o, v, .{ .goto = cmd });
+                const job = s.viewJob(token, v.id, .{ .query = q });
+                o.jobs.append(o.arena(), .{ .view = job }) catch oom();
+            },
         }
     }
 
-    /// Looks for the `path:line:col` under the cursor. Jumping there needs the jump list
-    /// navigation brings (P5); until then a file that exists is only reported.
-    fn fileAtCursor(s: *Server, v: *ViewSession, m: *ManagedDocument) void {
+    fn nextToken(s: *Server, o: *Outcome, v: *ViewSession, kind: nav.PendingNav) u64 {
+        s.next_query_token += 1;
+        const token = s.next_query_token;
+        _ = o;
+        v.nav.pending = .{ .token = token, .kind = kind };
+        return token;
+    }
+
+    /// A view navigation job, holding cheap copies of the open documents' ropes. The strings
+    /// in `request` and `ctx` are cloned into the job's own arena.
+    fn viewJob(s: *Server, token: u64, view_id: ViewId, request: ViewRequest) *ViewJob {
+        const gpa = s.gpa;
+        const job = gpa.create(ViewJob) catch oom();
+        job.* = .{ .arena_state = .init(gpa), .view = view_id, .token = token, .request = undefined, .ctx = .{} };
+        const a = job.arena_state.allocator();
+        switch (request) {
+            .query => |q| job.request = .{ .query = clone.clone(query_.Query, a, q) catch oom() },
+            .hover => |h| job.request = .{ .hover = .{
+                .path = a.dupe(u8, h.path) catch oom(),
+                .line = h.line,
+                .col = h.col,
+            } },
+        }
+        job.ctx = s.snapshotDocs(a);
+        return job;
+    }
+
+    /// Snapshots the open documents into a context; everything is allocated in `arena`, the
+    /// ropes with the server's allocator (freed by the job's `destroy`).
+    fn snapshotDocs(s: *Server, arena: Allocator) services.QueryContext {
+        var docs: std.ArrayList(services.OpenDoc) = .empty;
+        for (s.documents.values()) |m| {
+            const path = m.path orelse continue;
+            docs.append(arena, .{
+                .id = m.id,
+                .path = arena.dupe(u8, path) catch oom(),
+                .version = m.doc.snapshot().version.clone(arena) catch oom(),
+                .rope = m.doc.rope().clone(s.gpa),
+                .dirty = m.doc.isDirty(),
+            }) catch oom();
+        }
+        return .{ .docs = docs.items };
+    }
+
+    /// Opens `loc` (a file path; opening it if needed) and jumps there.
+    fn jumpToLocation(s: *Server, o: *Outcome, v: *ViewSession, loc: nav.Location) void {
+        var why: []const u8 = "";
+        const doc = s.openFile(o, loc.path, &why) catch {
+            return s.setStatus(v, "cannot open {s}: {s}", .{ loc.path, why });
+        };
+        s.jumpInView(o, v, doc, .{ .row = loc.line, .column = loc.col }, true);
+    }
+
+    /// Moves the view to `point` in `doc` (switching documents if needed), recording the
+    /// place it leaves in the jump list when `record` is set.
+    fn jumpInView(s: *Server, o: *Outcome, v: *ViewSession, doc: DocumentId, point: rope_types.Point, record: bool) void {
+        const gpa = s.gpa;
+        const cur = s.documents.get(v.document_id) orelse return;
+        var sel = cur.doc.selectionsFor(&v.ctx);
+        defer sel.deinit(gpa);
+        const cur_point = cur.doc.rope().offsetToPoint(sel.primary().cursor(cur.doc.rope()));
+        if (record) v.nav.jumps.push(.{ .doc = cur.id, .point = cur_point });
+        if (doc != v.document_id) {
+            const new_m = s.documents.get(doc) orelse return s.setStatus(v, "that buffer is closed", .{});
+            if (s.documents.get(v.document_id)) |old| old.doc.closeViewContext(&v.ctx);
+            v.ctx.deinit(gpa);
+            v.ctx = new_m.doc.newViewContext();
+            v.document_id = doc;
+            v.dialect.reset();
+            v.scroll = .{};
+            if (v.sent) |sent| freeSent(s.gpa, sent);
+            v.sent = null;
+        }
+        const m = s.documents.get(v.document_id).?;
+        const rope = m.doc.rope();
+        const row = @min(point.row, rope.maxPoint().row);
+        const col = @min(point.column, rope.lineLen(row));
+        const offset = rope.pointToOffset(.{ .row = row, .column = col });
+        m.doc.setCursorFor(&v.ctx, offset);
+        // Show the target a few lines from the top rather than on the last row.
+        v.scroll.top_line = row -| (v.size.height / 3);
+        v.scroll.sub_line_row_offset = 0;
+        _ = o;
+    }
+
+    /// Takes the answer to a view's request. Answers to requests the view has moved on from
+    /// are dropped.
+    pub fn finishViewQuery(s: *Server, o: *Outcome, view_id: ViewId, token: u64, answer: services.ViewAnswer) void {
+        const v = s.views.get(view_id) orelse return;
+        const gpa = s.gpa;
+        const arena = o.arena();
+        if (v.nav.picker != null and v.nav.picker.?.token == token and v.nav.picker.?.live != null) {
+            const symbols = v.nav.picker.?.live == .symbols;
+            const p = &v.nav.picker.?;
+            p.loading = false;
+            switch (answer) {
+                .reply => |r| switch (r) {
+                    .reply => |qr| {
+                        for (p.entries.items) |e| {
+                            gpa.free(e.label);
+                            gpa.free(e.detail);
+                            gpa.free(e.loc.path);
+                        }
+                        p.entries.clearRetainingCapacity();
+                        for (qr.hits) |h| p.entries.append(gpa, ownEntry(gpa, s.entryFor(arena, h, symbols))) catch oom();
+                        p.refilter();
+                    },
+                    .err => |e| {
+                        for (p.entries.items) |e2| {
+                            gpa.free(e2.label);
+                            gpa.free(e2.detail);
+                            gpa.free(e2.loc.path);
+                        }
+                        p.entries.clearRetainingCapacity();
+                        p.refilter();
+                        s.setStatus(v, "{s}", .{e});
+                    },
+                },
+                else => {},
+            }
+        } else if (v.nav.pending) |pending| if (pending.token == token) {
+            v.nav.pending = null;
+            switch (pending.kind) {
+                .hover => |at| switch (answer) {
+                    .hover => |h| switch (h) {
+                        .lines => |lines| {
+                            // The answer lives in the job's arena; the view keeps its copy.
+                            const owned = gpa.alloc([]const u8, lines.len) catch oom();
+                            for (owned, lines) |*o2, l| o2.* = gpa.dupe(u8, l) catch oom();
+                            v.nav.popup = .{ .anchor = at, .lines = owned };
+                        },
+                        .err => |e| s.setStatus(v, "{s}", .{e}),
+                    },
+                    else => {},
+                },
+                .document_symbols => switch (answer) {
+                    .reply => |r| switch (r) {
+                        .reply => |qr| {
+                            const entries = arena.alloc(nav.PickerEntry, qr.hits.len) catch oom();
+                            for (entries, qr.hits) |*e, h| e.* = s.entryFor(arena, h, true);
+                            if (entries.len == 0) {
+                                s.setStatus(v, "no symbols", .{});
+                            } else {
+                                if (v.nav.picker) |*p| p.deinit();
+                                v.nav.picker = nav.Picker.init(gpa, "document symbols", null, entries);
+                            }
+                        },
+                        .err => |e| s.setStatus(v, "{s}", .{e}),
+                    },
+                    else => {},
+                },
+                .goto => |cmd| switch (answer) {
+                    .reply => |r| switch (r) {
+                        .reply => |qr| switch (qr.hits.len) {
+                            0 => s.setStatus(v, "no {s} found", .{nav.titleFor(cmd)}),
+                            1 => {
+                                const e = s.entryFor(arena, qr.hits[0], false);
+                                s.jumpToLocation(o, v, e.loc);
+                            },
+                            else => |n| {
+                                const entries = arena.alloc(nav.PickerEntry, qr.hits.len) catch oom();
+                                for (entries, qr.hits) |*e, h| e.* = s.entryFor(arena, h, false);
+                                const title = std.fmt.allocPrint(arena, "{s} ({d})", .{ nav.titleFor(cmd), n }) catch oom();
+                                if (v.nav.picker) |*p| p.deinit();
+                                v.nav.picker = nav.Picker.init(gpa, title, null, entries);
+                            },
+                        },
+                        .err => |e| s.setStatus(v, "{s}", .{e}),
+                    },
+                    else => {},
+                },
+            }
+        };
+        // The answer changed the view: send it its diff.
+        if (s.buildViewDiff(o, view_id)) |diff| o.broadcast(view_id, .{ .view_update = diff });
+    }
+
+    /// A picker entry for `hit`, with the strings taken from `arena`.
+    fn entryFor(s: *Server, arena: Allocator, hit: query_.QueryHit, symbols: bool) nav.PickerEntry {
+        const detail = std.fmt.allocPrint(arena, "{s}:{d}:{d}{s}", .{
+            s.displayPath(arena, hit.path),
+            hit.line + 1,
+            hit.col + 1,
+            if (hit.stale) " (stale)" else "",
+        }) catch oom();
+        const label: []const u8 = if (!symbols)
+            chars.trimWhitespace(hit.text)
+        else if (hit.name) |n| blk: {
+            if (hit.symbol_kind) |k| break :blk std.fmt.allocPrint(arena, "{s}  {s}", .{ n, k }) catch oom();
+            break :blk n;
+        } else chars.trimWhitespace(hit.text);
+        return .{ .label = label, .detail = detail, .loc = .{ .path = hit.path, .line = hit.line, .col = hit.col } };
+    }
+
+    /// A copy of `e` the picker owns (a live picker keeps entries beyond one answer's arena).
+    fn ownEntry(gpa: Allocator, e: nav.PickerEntry) nav.PickerEntry {
+        return .{
+            .label = gpa.dupe(u8, e.label) catch oom(),
+            .detail = gpa.dupe(u8, e.detail) catch oom(),
+            .loc = .{ .path = gpa.dupe(u8, e.loc.path) catch oom(), .line = e.loc.line, .col = e.loc.col },
+        };
+    }
+
+    /// Path relative to the workspace root, for display.
+    fn displayPath(s: *const Server, arena: Allocator, path: []const u8) []const u8 {
+        const root = s.workspace_root orelse return path;
+        if (std.mem.startsWith(u8, path, root)) {
+            if (path.len == root.len) return "";
+            if (path[root.len] == '/') return path[root.len + 1 ..];
+        }
+        _ = arena;
+        return path;
+    }
+
+    /// Keys while the picker is open.
+    fn handlePickerInput(s: *Server, o: *Outcome, v: *ViewSession, event: input.InputEvent) void {
+        const gpa = s.gpa;
+        if (v.nav.picker == null) return s.replyViewDiff(o, v.id);
+        var p = &v.nav.picker.?;
+        var action: nav.PickerAction = .redraw;
+        switch (event) {
+            .paste => |text| {
+                const line = gpa.dupe(u8, text) catch oom();
+                defer gpa.free(line);
+                for (line) |*c| if (c.* == '\r' or c.* == '\n') {
+                    c.* = ' ';
+                };
+                p.query.insertSlice(gpa, p.cursor, line) catch oom();
+                p.cursor += line.len;
+                action = .edited;
+            },
+            .key => |key| switch (key.code) {
+                .escape => action = .close,
+                .char => |c| {
+                    const ctrl = key.modifiers.ctrl;
+                    if (ctrl and c.cp == 'c') {
+                        action = .close;
+                    } else if (ctrl and c.cp == 'p') {
+                        p.moveSelection(-1);
+                    } else if (ctrl and c.cp == 'n') {
+                        p.moveSelection(1);
+                    } else if (ctrl and c.cp == 'u') {
+                        p.query.replaceRange(gpa, 0, p.cursor, &.{}) catch oom();
+                        p.cursor = 0;
+                        action = .edited;
+                    } else if (!ctrl and !key.modifiers.alt) {
+                        var buf: [4]u8 = undefined;
+                        const n = std.unicode.utf8Encode(c.cp, &buf) catch unreachable;
+                        p.query.insertSlice(gpa, p.cursor, buf[0..n]) catch oom();
+                        p.cursor += n;
+                        action = .edited;
+                    }
+                },
+                .enter => if (p.current()) |e| {
+                    action = .{ .accept = .{ .path = gpa.dupe(u8, e.loc.path) catch oom(), .line = e.loc.line, .col = e.loc.col } };
+                },
+                .up => p.moveSelection(-1),
+                .down, .tab => p.moveSelection(1),
+                .page_up => p.moveSelection(-@as(isize, @intCast(nav.PICKER_ROWS))),
+                .page_down => p.moveSelection(@intCast(nav.PICKER_ROWS)),
+                .backspace => {
+                    if (p.cursor > 0) {
+                        const prev = prevCharStart(p.query.items, p.cursor);
+                        p.query.replaceRangeAssumeCapacity(prev, p.cursor - prev, &.{});
+                        p.cursor = prev;
+                        action = .edited;
+                    }
+                },
+                .left => if (p.cursor > 0) {
+                    p.cursor = prevCharStart(p.query.items, p.cursor);
+                },
+                .right => if (p.cursor < p.query.items.len) {
+                    p.cursor += charLenAt(p.query.items, p.cursor);
+                },
+                else => {},
+            },
+        }
+        if (action == .edited) {
+            if (p.live != null) {
+                action = .requery;
+            } else {
+                p.refilter();
+                action = .redraw;
+            }
+        }
+        if (action == .close) {
+            var picker = v.nav.picker.?;
+            v.nav.picker = null;
+            picker.deinit();
+        }
+        if (action == .accept) {
+            const loc = action.accept;
+            var picker = v.nav.picker.?;
+            v.nav.picker = null;
+            picker.deinit();
+            s.jumpToLocation(o, v, loc);
+            gpa.free(loc.path);
+        }
+        if (action == .requery) {
+            if (s.requeryPicker(o, v)) |job| o.jobs.append(o.arena(), .{ .view = job }) catch oom();
+        }
+        s.replyViewDiff(o, v.id);
+    }
+
+    /// Asks the index again for a live picker's query, as a job. `o` takes the job; the
+    /// answer comes back through `finishViewQuery`.
+    fn requeryPicker(s: *Server, o: *Outcome, v: *ViewSession) ?*ViewJob {
+        const p = &(v.nav.picker orelse return null);
+        const live = p.live orelse return null;
+        const query = p.query.items;
+        if (query.len == 0) {
+            p.entries.clearRetainingCapacity();
+            p.loading = false;
+            p.refilter();
+            p.token = 0;
+            return null;
+        }
+        const q: query_.Query = switch (live) {
+            .symbols => .{ .symbol = .{ .query = o.arena().dupe(u8, query) catch oom(), .mode = .fuzzy, .kinds = &.{}, .limit = 200 } },
+            .grep => blk: {
+                var upper = false;
+                for (query) |c| if (std.ascii.isUpper(c)) {
+                    upper = true;
+                    break;
+                };
+                break :blk .{ .grep = .{ .pattern = o.arena().dupe(u8, query) catch oom(), .regex = false, .case_insensitive = !upper, .limit = 500 } };
+            },
+        };
+        const token = s.next_query_token + 1;
+        s.next_query_token = token;
+        p.token = token;
+        p.loading = true;
+        const job = s.viewJob(token, v.id, .{ .query = q });
+        return job;
+    }
+
+    /// `gf`: opens the `path[:line[:col]]` under the cursor, relative to the document's
+    /// directory or the workspace root.
+    fn openLocationAtCursor(s: *Server, o: *Outcome, v: *ViewSession, m: *ManagedDocument, point: rope_types.Point) void {
         const gpa = s.gpa;
         const rope = m.doc.rope();
-        var sel = m.doc.selectionsFor(&v.ctx);
-        defer sel.deinit(gpa);
-        const point = rope.offsetToPoint(sel.primary().cursor(rope));
-        const start = rope.pointToOffset(.{ .row = point.row, .column = 0 });
-        var line_buf: std.ArrayList(u8) = .empty;
-        defer line_buf.deinit(gpa);
-        var it = rope.chunksInRange(start, start + rope.lineLen(point.row));
-        while (it.next()) |chunk| line_buf.appendSlice(gpa, chunk) catch oom();
-        const line = line_buf.items;
+        const line = services.lineOfRope(gpa, rope, point.row);
+        defer gpa.free(line);
         const loc = parseLocationAt(line, point.column) orelse return s.setStatus(v, "no path under the cursor", .{});
-        // Relative to the document's directory, else the workspace root.
         const bases = [_]?[]const u8{ if (m.path) |own| std.fs.path.dirname(own) else null, s.workspace_root };
-        const found = if (std.fs.path.isAbsolute(loc.path)) s.isFile(loc.path) else for (bases) |base| {
+        const resolved: ?[]u8 = if (std.fs.path.isAbsolute(loc.path)) blk: {
+            break :blk if (s.isFile(loc.path)) gpa.dupe(u8, loc.path) catch oom() else null;
+        } else for (bases) |base| {
             const b = base orelse continue;
             const joined = std.fs.path.join(gpa, &.{ b, loc.path }) catch oom();
-            defer gpa.free(joined);
-            if (s.isFile(joined)) break true;
-        } else false;
-        if (!found) return s.setStatus(v, "no file {s}", .{loc.path});
-        s.setStatus(v, "opening files under the cursor needs the jump list, which this server does not have yet", .{});
+            if (s.isFile(joined)) break joined;
+            gpa.free(joined);
+        } else null;
+        const resolved_full = resolved orelse return s.setStatus(v, "no file {s}", .{loc.path});
+        defer gpa.free(resolved_full);
+        s.jumpToLocation(o, v, .{
+            .path = resolved_full,
+            .line = loc.line orelse 0,
+            .col = loc.col orelse 0,
+        });
     }
 
     fn isFile(s: *const Server, path: []const u8) bool {
@@ -1130,7 +1551,7 @@ pub const Server = struct {
         const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, s.config.layoutOptions(), &scroll);
         const ops = arena.alloc(view_.LinePatchOp, 1) catch oom();
         ops[0] = .{ .splice = .{ .index = 0, .delete_count = 0, .insert = snap.visible_lines } };
-        return viewDiffOf(arena, v, m, scroll, snap, true, m.title, ops);
+        return s.viewDiffOf(arena, v, m, scroll, snap, true, m.title, ops);
     }
 
     /// The view's next update: what changed since it was last sent (everything, the first
@@ -1162,10 +1583,11 @@ pub const Server = struct {
             .title = gpa.dupe(u8, m.title) catch oom(),
         };
 
-        return viewDiffOf(arena, v, m, v.scroll, snap, is_full, title, ops);
+        return s.viewDiffOf(arena, v, m, v.scroll, snap, is_full, title, ops);
     }
 
     fn viewDiffOf(
+        s: *const Server,
         arena: Allocator,
         v: *const ViewSession,
         m: *const ManagedDocument,
@@ -1198,6 +1620,12 @@ pub const Server = struct {
                 .cursor_byte = @intCast(p.cursor_byte),
             } else null,
             .status_message = if (v.status_message) |msg| arena.dupe(u8, msg) catch oom() else null,
+            .picker = if (v.nav.picker) |*p| p.toView(arena) else null,
+            .popup = if (v.nav.popup) |pop| .{
+                .anchor = pop.anchor,
+                .lines = clone.clone([]const []const u8, arena, pop.lines) catch oom(),
+            } else null,
+            .indicators = s.indicators,
             .read_only = m.read_only,
         };
     }

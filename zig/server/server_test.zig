@@ -404,7 +404,9 @@ test "gf looks in the workspace root after the document's directory" {
     try expectStatus(&s, v, "no file top.txt");
     s.setWorkspaceRoot(d.root);
     try sendKeys(&s, v, "gf");
-    try expectStatus(&s, v, "opening files under the cursor needs the jump list, which this server does not have yet");
+    // Now that the root is set, the file opens and the view jumps to it.
+    const top_doc = s.diskWatchTarget(top) orelse return error.NotOpened;
+    try t.expectEqual(top_doc.document_id, s.viewDocument(v).?);
 }
 
 test "a query leaves the server as a job with the open files' contents" {
@@ -427,7 +429,7 @@ test "a query leaves the server as a job with the open files' contents" {
     defer o.deinit();
     try t.expectEqual(0, o.direct_replies.items.len);
     try t.expectEqual(1, o.jobs.items.len);
-    const job = o.jobs.items[0];
+    const job = o.jobs.items[0].query;
     try t.expectEqual(7, job.id);
     try t.expectEqualStrings("x", job.query.grep.pattern);
     // Documents without a path are left out; each keeps its text as of the query.

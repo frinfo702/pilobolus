@@ -189,6 +189,24 @@ pub const Answer = union(enum) { reply: Q.QueryReply, err: []const u8 };
 /// A position-based question a language server can answer.
 pub const NavKind = enum { definition, type_definition, implementation, references };
 
+/// What a view asked for (Rust's `ViewRequest`): a query, or hover text at a position.
+pub const ViewRequest = union(enum) {
+    query: Q.Query,
+    hover: struct { path: []const u8, line: u32, col: u32 },
+};
+
+/// The answer to a `ViewRequest`. A query's reply or a hover's lines, or why there is none;
+/// all of it lives in the caller's arena.
+pub const HoverAnswer = union(enum) {
+    lines: []const []const u8,
+    err: []const u8,
+};
+
+pub const ViewAnswer = union(enum) {
+    reply: Answer,
+    hover: HoverAnswer,
+};
+
 /// The index and the message log, shared by every thread of the server.
 pub const Services = struct {
     gpa: Allocator,
@@ -332,6 +350,24 @@ pub const Services = struct {
         defer c.deinit();
         const reply = c.run(q) catch return .{ .err = c.why };
         return .{ .reply = reply };
+    }
+
+    /// Runs a view's request (off the server lock).
+    pub fn runViewRequest(s: *Services, arena: Allocator, request: *const ViewRequest, ctx: *const QueryContext) ViewAnswer {
+        s.life.lockSharedUncancelable(s.io);
+        defer s.life.unlockShared(s.io);
+        var c: Call = .{ .s = s, .a = arena, .ctx = ctx, .index = s.currentIndex() };
+        defer c.deinit();
+        switch (request.*) {
+            .query => |q| {
+                const reply = c.run(q) catch return .{ .reply = .{ .err = c.why } };
+                return .{ .reply = .{ .reply = reply } };
+            },
+            .hover => |h| {
+                const lines = c.hover(h.path, h.line, h.col) catch return .{ .hover = .{ .err = c.why } };
+                return .{ .hover = .{ .lines = lines } };
+            },
+        }
     }
 
     pub fn status(s: *Services, arena: Allocator, ctx: *const QueryContext) Q.StatusReport {
@@ -651,6 +687,30 @@ const Call = struct {
         return wordAtCol(text, col);
     }
 
+    /// Hover text for the word at a position: the definitions the index knows. Language
+    /// servers answer first when they are wired in (`Services.setLsp`).
+    fn hover(c: *Call, path: []const u8, line: u32, col: u32) Error![]const []const u8 {
+        const abs = c.s.absolute(c.a, path);
+        const word = c.wordAt(abs, line, col) orelse return c.fail("nothing under the cursor", .{});
+        const index = c.index orelse return c.fail("no information for {s}", .{word});
+        const overlay = c.overlayNow();
+        const defs = iq.definitions(index, c.a, word, &.{}, overlay) catch |e| return c.indexFailed(e);
+        const few = defs[0..@min(defs.len, 5)];
+        iq.fillText(index, c.a, few, overlay);
+        if (few.len == 0) return c.fail("no definition of {s} in the index", .{word});
+        var lines: std.ArrayList([]const u8) = .empty;
+        for (few) |d| {
+            lines.append(c.a, std.fmt.allocPrint(c.a, "{s} {s} — {s}:{d}", .{
+                if (d.kind) |k| k.name() else "symbol",
+                word,
+                d.path,
+                d.span.line + 1,
+            }) catch oom()) catch oom();
+            lines.append(c.a, std.fmt.allocPrint(c.a, "    {s}", .{chars.trimWhitespace(d.text)}) catch oom()) catch oom();
+        }
+        return lines.items;
+    }
+
     /// Fills hit texts (open documents from their buffers) and makes the paths absolute.
     fn finishHits(c: *Call, hits: []Hit) []Q.QueryHit {
         const s = c.s;
@@ -729,15 +789,15 @@ fn matchMode(m: Q.NameMatch) names.MatchMode {
     };
 }
 
-/// Line `n` of `rope` without its line ending.
-pub fn lineOfRope(arena: Allocator, rope: *const Rope, n: u32) []const u8 {
+/// Line `n` of `rope` without its line ending; an exact-size slice the caller owns.
+pub fn lineOfRope(gpa: Allocator, rope: *const Rope, n: u32) []const u8 {
     if (n > rope.maxPoint().row) return "";
     const start = rope.pointToOffset(.init(n, 0));
     const end = rope.pointToOffset(.init(n, rope.lineLen(n)));
     var out: std.ArrayList(u8) = .empty;
     var it = rope.chunksInRange(start, end);
-    while (it.next()) |chunk| out.appendSlice(arena, chunk) catch oom();
-    return out.items;
+    while (it.next()) |chunk| out.appendSlice(gpa, chunk) catch oom();
+    return out.toOwnedSlice(gpa) catch oom();
 }
 
 fn isWord(c: u21) bool {
