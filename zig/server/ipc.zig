@@ -364,7 +364,14 @@ pub const SocketServer = struct {
         var reader = conn.stream.reader(s.io, &buf);
         while (try codec.readFrame(&reader.interface, s.gpa)) |payload| {
             defer s.gpa.free(payload);
-            const msg = try serde.parse(ClientMessage, s.gpa, payload);
+            const msg = serde.parse(ClientMessage, s.gpa, payload) catch |e| {
+                // The frame's length was whole, so the stream is still at a frame boundary:
+                // a message this server cannot read (a newer protocol's variant, say) is
+                // dropped and the connection keeps serving. Closing it here left clients
+                // watching a socket that read end-of-stream without having asked for one.
+                log.warn("conn={d}: dropping a message it cannot read: {t}", .{ conn.id, e });
+                continue;
+            };
             defer msg.deinit();
             if (s.process(conn, msg.value)) {
                 s.shutdown_requester.store(conn.id, .release);

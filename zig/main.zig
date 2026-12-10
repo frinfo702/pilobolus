@@ -239,9 +239,12 @@ fn serverMain(init: std.process.Init, args: []const [:0]const u8) !u8 {
             return 1;
         }
         const msg = protocol.codec.readMessage(protocol.ServerMessage, &reader.interface, gpa) catch {
-            std.log.err("the server at {s} closed the connection", .{socket});
+            std.log.err("the server at {s} closed the connection without an acknowledgement", .{socket});
             return 1;
-        } orelse return 1;
+        } orelse {
+            std.log.err("the server at {s} closed the connection without an acknowledgement", .{socket});
+            return 1;
+        };
         defer msg.deinit();
         if (msg.value == .shutdown_ack) break;
     }

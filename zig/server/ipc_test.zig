@@ -44,6 +44,13 @@ const Client = struct {
         try c.enc.writeFrame(&c.writer.interface, msg);
     }
 
+    /// One frame of raw JSON, as a newer client's message would arrive.
+    fn sendRaw(c: *Client, payload: []const u8) !void {
+        try c.writer.interface.writeInt(u32, @intCast(payload.len), .little);
+        try c.writer.interface.writeAll(payload);
+        try c.writer.interface.flush();
+    }
+
     fn recv(c: *Client) !protocol.serde.Parsed(ServerMessage) {
         // A server that never answers fails the test instead of hanging it.
         if (c.reader.interface.bufferedLen() == 0) {
@@ -160,6 +167,29 @@ test "clients attach, edit one document together, and shut the server down" {
     try a.send(.shutdown);
     (try a.expect(.shutdown_ack)).deinit();
     thread.join();
+}
+
+test "a message the server cannot read leaves the connection serving" {
+    var sc: Scratch = .{ .tmp = t.tmpDir(.{}) };
+    defer sc.tmp.cleanup();
+    const path = sc.path("pb.sock");
+    const s, const thread = try startServer(path, "hello\n");
+    defer s.destroy();
+    defer thread.join();
+    defer s.requestShutdown();
+
+    const c = try Client.connect(path);
+    defer c.close();
+    // An unknown variant (as a newer client could send) is dropped, not fatal.
+    try c.sendRaw("{\"kind\":\"no_such_message\"}");
+    try c.send(.{ .hello = .{ .protocol_version = view.protocol_version, .client_name = "c" } });
+    (try c.expect(.welcome)).deinit();
+    (try c.expect(.client_config)).deinit();
+    try c.send(.{ .attach_view = .{ .document = null, .size = .{ .width = 20, .height = 5 } } });
+    (try c.expect(.view_attached)).deinit();
+    (try c.expectUpdate()).deinit();
+    try c.send(.shutdown);
+    (try c.expect(.shutdown_ack)).deinit();
 }
 
 test "the syntax worker pushes highlights once a file is parsed" {
