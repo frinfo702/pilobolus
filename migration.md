@@ -12,9 +12,9 @@
 - `c998479` zig: answer navigation from the language servers when they can
 - `724b4be` zig: store language-server diagnostics and draw their marks
 - `1f5bc95` docs: say what the Zig server runs
-- `dba7e6e` zig: stream captured commands into a read-only buffer
-- `8a2f462` zig: vendor Lua 5.4 and bind the config VM's API
-- `f1c9a21` zig: evaluate and validate init.lua's config schema
+- `59e14b3` zig: stream captured commands into a read-only buffer
+- `ff4f4ab` zig: vendor Lua 5.4 and bind the config VM's API
+- `43abba9` zig: evaluate and validate init.lua's config schema
 - `61ca877` zig: load init.lua in the server and apply its sections
 
 P5のサーバー側の穴はすべて埋まり、P6のうち capture と Lua 設定の読み込みまで進んだ。残りはテーマ・キーマップの適用、プラグイン（wasm ABI と SDK）、そしてP7。
