@@ -415,6 +415,7 @@ pub const SocketServer = struct {
         const services = s.services orelse {
             switch (job) {
                 .query => |q| s.sendTo(conn.id, .{ .query_error = .{ .id = q.id, .message = "no services" } }),
+                .lsp => |l| s.sendTo(conn.id, .{ .lsp_response = .{ .id = l.id, .@"error" = "no services" } }),
                 .view => {},
             }
             return job.destroy(s.gpa);
@@ -428,6 +429,7 @@ pub const SocketServer = struct {
             log.err("conn={d} cannot start a query thread: {t}", .{ conn.id, e });
             switch (job) {
                 .query => |q| s.sendTo(conn.id, .{ .query_error = .{ .id = q.id, .message = "the server cannot start a thread for the query" } }),
+                .lsp => |l| s.sendTo(conn.id, .{ .lsp_response = .{ .id = l.id, .@"error" = "the server cannot start a thread for the request" } }),
                 .view => {},
             }
             job.destroy(s.gpa);
@@ -449,6 +451,18 @@ pub const SocketServer = struct {
                     .err => |e| .{ .query_error = .{ .id = q.id, .message = e } },
                 };
                 log.debug("conn={d} -> {t} #{d} ({d} ms)", .{ conn_id, msg, q.id, started.untilNow(s.io).raw.toMilliseconds() });
+                s.sendTo(conn_id, msg);
+            },
+            .lsp => |j| {
+                defer j.destroy(s.gpa);
+                var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+                defer arena_state.deinit();
+                const started = Io.Clock.Timestamp.now(s.io, .awake);
+                const msg: ServerMessage = switch (services.lspRaw(arena_state.allocator(), j.path, j.method, j.params)) {
+                    .value => |v| .{ .lsp_response = .{ .id = j.id, .result = v } },
+                    .err => |e| .{ .lsp_response = .{ .id = j.id, .@"error" = e } },
+                };
+                log.debug("conn={d} -> lsp #{d} {s} ({d} ms)", .{ conn_id, j.id, j.method, started.untilNow(s.io).raw.toMilliseconds() });
                 s.sendTo(conn_id, msg);
             },
             .view => |j| {

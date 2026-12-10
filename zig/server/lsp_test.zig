@@ -173,6 +173,25 @@ test "opens, changes, saves and closes reach the language servers" {
     }
 }
 
+test "a language-server request becomes a job that owns its parameters" {
+    var s: Server = .init(gpa, t.io);
+    defer s.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const params = try std.json.parseFromSliceLeaky(std.json.Value, arena_state.allocator(), "{\"a\":{\"b\":1}}", .{});
+    var o = s.handle(.{ .lsp_request = .{ .id = 3, .path = "src/a.rs", .method = "custom/method", .params = params } });
+    defer o.deinit();
+    try t.expectEqual(@as(usize, 0), o.direct_replies.items.len);
+    try t.expectEqual(@as(usize, 1), o.jobs.items.len);
+    const job = o.jobs.items[0].lsp;
+    try t.expectEqual(@as(u64, 3), job.id);
+    try t.expectEqualStrings("src/a.rs", job.path);
+    try t.expectEqualStrings("custom/method", job.method);
+    try t.expectEqual(@as(i64, 1), job.params.object.get("a").?.object.get("b").?.integer);
+    // The request outlives the message that carried it: its parameters are its own copy.
+    try t.expect(@intFromPtr(&job.params.object.get("a").?) != @intFromPtr(&params.object.get("a").?));
+}
+
 test "the status reports the configured servers and raw requests need one" {
     const fx = try Fixture.create();
     defer fx.destroy();

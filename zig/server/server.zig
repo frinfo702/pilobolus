@@ -196,15 +196,32 @@ pub const ViewJob = struct {
     }
 };
 
+/// A raw request passed through to the language server of `path` (Rust's `Job::Lsp`); the
+/// answer goes back as `lsp_response`. Owns its copy of the parameters.
+pub const LspJob = struct {
+    arena_state: std.heap.ArenaAllocator,
+    id: u64,
+    path: []const u8,
+    method: []const u8,
+    params: std.json.Value,
+
+    pub fn destroy(j: *LspJob, gpa: Allocator) void {
+        j.arena_state.deinit();
+        gpa.destroy(j);
+    }
+};
+
 /// Work a message hands out to run without the server lock.
 pub const Job = union(enum) {
     query: *QueryJob,
     view: *ViewJob,
+    lsp: *LspJob,
 
     pub fn destroy(j: Job, gpa: Allocator) void {
         switch (j) {
             .query => |q| q.destroy(gpa),
             .view => |v| v.destroy(gpa),
+            .lsp => |l| l.destroy(gpa),
         }
     }
 };
@@ -840,7 +857,22 @@ pub const Server = struct {
                 o.should_shutdown = true;
             },
             .query => |q| o.jobs.append(o.arena(), .{ .query = s.queryJob(q.id, q.query) }) catch oom(),
-            .lsp_request => |l| o.reply(.{ .lsp_response = .{ .id = l.id, .@"error" = "this server does not run language servers yet" } }),
+            .lsp_request => |l| {
+                const gpa = s.gpa;
+                const job = gpa.create(LspJob) catch oom();
+                job.* = .{
+                    .arena_state = .init(gpa),
+                    .id = l.id,
+                    .path = undefined,
+                    .method = undefined,
+                    .params = undefined,
+                };
+                const a = job.arena_state.allocator();
+                job.path = a.dupe(u8, l.path) catch oom();
+                job.method = a.dupe(u8, l.method) catch oom();
+                job.params = sup.cloneValue(a, l.params);
+                o.jobs.append(o.arena(), .{ .lsp = job }) catch oom();
+            },
             .apply_edits => |a| o.reply(.{ .edits_applied = .{ .id = a.id, .@"error" = "this server does not apply plugin edits yet" } }),
             .subscribe => |sub| o.subscribe = clone.clone([]const events.Topic, o.arena(), sub.topics) catch oom(),
             .post_message => |m| if (s.messages) |log| {
