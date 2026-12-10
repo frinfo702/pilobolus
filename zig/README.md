@@ -124,6 +124,10 @@ whose `build_options` carry its path, so `pb-zig` neither builds nor depends on 
 command queue, and the threads reading the server's output and errors. Unlike Rust, which
 detaches those threads, it joins them, so each server leads its own process group and is
 killed with it: a child holding the server's stdout would otherwise keep the reader waiting.
+`supervisor.zig` is one configured server: a `Slot` whose thread starts it on first use, keeps
+the open documents in sync, sends requests (callers wait with a timeout), answers the server's
+own requests, turns diagnostics into byte points of the version they describe, and restarts
+it with backoff until it gives up. Unlike Rust, a slot does not start again once shut down.
 
 `zig/unicode/` splits text into grapheme clusters like the `unicode-segmentation` crate,
 from tables generated for the same Unicode version (17.0.0). Bump both together. Its

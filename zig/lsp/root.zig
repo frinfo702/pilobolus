@@ -6,8 +6,10 @@ const std = @import("std");
 pub const wire = @import("wire.zig");
 pub const protocol = @import("protocol.zig");
 pub const proc = @import("proc.zig");
+pub const supervisor = @import("supervisor.zig");
 
 test {
     std.testing.refAllDecls(@This());
     _ = @import("fake_lsp_test.zig");
+    _ = @import("supervisor_test.zig");
 }
