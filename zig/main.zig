@@ -103,6 +103,7 @@ pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "query")) return queryMain(init, argv[2..]);
+    if (argv.len > 1 and std.mem.eql(u8, argv[1], "server")) return serverMain(init, argv[2..]);
     var why: ArgError = undefined;
     const parsed = parseArgs(argv, &why) catch {
         std.log.err("{s}: {s}", .{ why.message, why.arg });
@@ -171,6 +172,81 @@ fn queryMain(init: std.process.Init, args: []const [:0]const u8) !u8 {
         .cache_base = cache_base,
         .xdg_runtime_dir = init.environ_map.get("XDG_RUNTIME_DIR"),
     }, &out.interface, &err.interface);
+}
+
+/// `pb-zig server stop|status`: shuts the workspace's server down through the socket, or
+/// says whether one is listening there.
+fn serverMain(init: std.process.Init, args: []const [:0]const u8) !u8 {
+    const gpa = init.gpa;
+    const io = init.io;
+    var action: enum { stop, status } = .stop;
+    var socket_arg: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "stop")) {
+            action = .stop;
+        } else if (std.mem.eql(u8, a, "status")) {
+            action = .status;
+        } else if (std.mem.eql(u8, a, "--socket")) {
+            i += 1;
+            if (i == args.len) {
+                std.log.err("--socket requires a path", .{});
+                return 2;
+            }
+            socket_arg = args[i];
+        } else {
+            std.log.err("unknown action {s} (expected stop or status)", .{a});
+            return 2;
+        }
+    }
+    if (args.len == 0) {
+        std.log.err("usage: pb-zig server <stop|status> [--socket <path>]", .{});
+        return 2;
+    }
+    const cwd = try Io.Dir.cwd().realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(cwd);
+    const root = try paths.detectWorkspaceRoot(gpa, io, cwd);
+    defer gpa.free(root);
+    const socket = if (socket_arg) |s| try gpa.dupe(u8, s) else try paths.defaultSocketPath(gpa, io, root, init.environ_map.get("XDG_RUNTIME_DIR"));
+    defer gpa.free(socket);
+    var out = Io.File.stdout().writerStreaming(io, &.{});
+
+    const addr: Io.net.UnixAddress = try .init(socket);
+    const stream = addr.connect(io) catch {
+        try out.interface.print("no server listening on {s}\n", .{socket});
+        return 1;
+    };
+    defer stream.close(io);
+    if (action == .status) {
+        try out.interface.print("running at {s}\n", .{socket});
+        return 0;
+    }
+    var wbuf: [4096]u8 = undefined;
+    var writer = stream.writer(io, &wbuf);
+    var enc: protocol.codec.Encoder = .init(gpa);
+    defer enc.deinit();
+    const shutdown: protocol.ClientMessage = .shutdown;
+    try enc.writeFrame(&writer.interface, shutdown);
+    try writer.interface.flush();
+
+    var rbuf: [4096]u8 = undefined;
+    var reader = stream.reader(io, &rbuf);
+    var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    while (true) {
+        if (try std.posix.poll(&fds, 5000) == 0) {
+            std.log.err("the server at {s} did not answer", .{socket});
+            return 1;
+        }
+        const msg = protocol.codec.readMessage(protocol.ServerMessage, &reader.interface, gpa) catch {
+            std.log.err("the server at {s} closed the connection", .{socket});
+            return 1;
+        } orelse return 1;
+        defer msg.deinit();
+        if (msg.value == .shutdown_ack) break;
+    }
+    try out.interface.print("stopped {s}\n", .{socket});
+    return 0;
 }
 
 /// Serves the workspace at `root` on `socket` until a client shuts the server down.

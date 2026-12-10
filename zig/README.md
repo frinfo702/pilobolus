@@ -15,7 +15,8 @@ Zig 0.17.
 | `zig build test -Dtest-filter=<text>` | Runs only the tests whose names contain `<text>`; the full-size build runs only when the filter names its tests (`… at full size`). |
 | `zig build` | Builds `zig-out/bin/pb-zig`, the Zig client. |
 | `zig build run -- [file]` | Runs `pb-zig`: it attaches to the workspace's server, or starts the Rust `pb --server` (`--server-exe`, `$PB_SERVER_EXE`, else `pb` on `PATH`). |
-| `zig build run -- --server [--socket <path>]` | Runs the Zig server; it reads `init.lua` like `pb` does (theme, keymap and plugins are not applied yet). |
+| `zig build run -- --server [--socket <path>]` | Runs the Zig server; it reads `init.lua` like `pb` does (plugins are not applied yet). |
+| `zig build run -- server stop [--socket <path>]` | Shuts the workspace's server down over its socket (or says whether one is listening there with `server status`). |
 | `python3 zig/tools/pty_smoke.py zig-out/bin/pb-zig target/debug/pb` | Edits, saves, resizes and quits in a real terminal against the Rust server; pass `zig-out/bin/pb-zig` as the second argument to run it against the Zig server. |
 | `zig fmt build.zig build.zig.zon zig` | Formats the Zig code. CI runs it with `--check`. |
 | `UPDATE_FIXTURES=1 cargo test -p editor_protocol` | Regenerates `testdata/protocol/`. |
