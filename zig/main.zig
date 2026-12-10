@@ -20,6 +20,7 @@ const usage =
     \\    pb-zig [--socket <path>] [--config <path>] [--server-exe <pb>] [file]
     \\    pb-zig --server [--socket <path>]
     \\    pb-zig --log-path [--socket <path>]
+    \\    pb-zig query [--json] <command> [args] (see pb-zig query --help)
     \\
     \\Attaches to the workspace's server, starting `pb --server` when none is running.
     \\--server-exe names the server to start (default: `pb` on PATH, or $PB_SERVER_EXE;
@@ -101,6 +102,7 @@ pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
     const io = init.io;
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
+    if (argv.len > 1 and std.mem.eql(u8, argv[1], "query")) return queryMain(init, argv[2..]);
     var why: ArgError = undefined;
     const parsed = parseArgs(argv, &why) catch {
         std.log.err("{s}: {s}", .{ why.message, why.arg });
@@ -152,6 +154,23 @@ pub fn main(init: std.process.Init) !u8 {
         return err;
     };
     return 0;
+}
+
+/// `pb-zig query …`: exits 0 with results, 1 without, 2 on errors.
+fn queryMain(init: std.process.Init, args: []const [:0]const u8) !u8 {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const plain = try arena.alloc([]const u8, args.len);
+    for (plain, args) |*p, a| p.* = a;
+    const cwd = Io.Dir.cwd().realPathFileAlloc(io, ".", arena) catch ".";
+    const cache_base = try pb.index.paths.cacheBase(arena, init.environ_map);
+    var out_buf: [64 * 1024]u8 = undefined;
+    var out = Io.File.stdout().writerStreaming(io, &out_buf);
+    var err = Io.File.stderr().writerStreaming(io, &.{});
+    return pb.app.query_cli.exec(arena, init.gpa, io, plain, cwd, .{
+        .cache_base = cache_base,
+        .xdg_runtime_dir = init.environ_map.get("XDG_RUNTIME_DIR"),
+    }, &out.interface, &err.interface);
 }
 
 /// Serves the workspace at `root` on `socket` until a client shuts the server down.

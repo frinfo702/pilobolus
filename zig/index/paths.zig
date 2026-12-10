@@ -20,16 +20,21 @@ pub fn workspaceHash(gpa: Allocator, io: Io, root: []const u8) Allocator.Error![
     return out;
 }
 
-/// `$XDG_CACHE_HOME/pilobolus` when that is absolute, else `$HOME/.cache/pilobolus`, else
-/// `/tmp/pilobolus`. Empty variables count as unset.
+/// The directory of indexes under the cache home. Rust's is `pilobolus`; the two formats
+/// differ (trigram segments, manifest), so until the cutover the Zig index keeps apart
+/// rather than make each implementation rebuild the other's.
+pub const dir_name = "pilobolus-zig";
+
+/// `$XDG_CACHE_HOME/<dir_name>` when that is absolute, else `$HOME/.cache/<dir_name>`, else
+/// `/tmp/<dir_name>`. Empty variables count as unset.
 pub fn cacheBase(gpa: Allocator, env: *const std.process.Environ.Map) Allocator.Error![]u8 {
     if (env.get("XDG_CACHE_HOME")) |x| {
-        if (x.len > 0 and std.fs.path.isAbsolute(x)) return std.fs.path.join(gpa, &.{ x, "pilobolus" });
+        if (x.len > 0 and std.fs.path.isAbsolute(x)) return std.fs.path.join(gpa, &.{ x, dir_name });
     }
     if (env.get("HOME")) |h| {
-        if (h.len > 0) return std.fs.path.join(gpa, &.{ h, ".cache", "pilobolus" });
+        if (h.len > 0) return std.fs.path.join(gpa, &.{ h, ".cache", dir_name });
     }
-    return gpa.dupe(u8, "/tmp/pilobolus");
+    return std.fs.path.join(gpa, &.{ "/tmp", dir_name });
 }
 
 /// The index directory of the workspace at `root` under `base` (see `cacheBase`).
@@ -60,12 +65,12 @@ test "the cache base follows XDG, then HOME" {
     var env: std.process.Environ.Map = .init(gpa);
     defer env.deinit();
     const cases = [_]struct { xdg: ?[]const u8, home: ?[]const u8, want: []const u8 }{
-        .{ .xdg = "/x/cache", .home = "/h", .want = "/x/cache/pilobolus" },
-        .{ .xdg = "relative", .home = "/h", .want = "/h/.cache/pilobolus" },
-        .{ .xdg = "", .home = "/h", .want = "/h/.cache/pilobolus" },
-        .{ .xdg = null, .home = "/h", .want = "/h/.cache/pilobolus" },
-        .{ .xdg = null, .home = "", .want = "/tmp/pilobolus" },
-        .{ .xdg = "rel", .home = null, .want = "/tmp/pilobolus" },
+        .{ .xdg = "/x/cache", .home = "/h", .want = "/x/cache/pilobolus-zig" },
+        .{ .xdg = "relative", .home = "/h", .want = "/h/.cache/pilobolus-zig" },
+        .{ .xdg = "", .home = "/h", .want = "/h/.cache/pilobolus-zig" },
+        .{ .xdg = null, .home = "/h", .want = "/h/.cache/pilobolus-zig" },
+        .{ .xdg = null, .home = "", .want = "/tmp/pilobolus-zig" },
+        .{ .xdg = "rel", .home = null, .want = "/tmp/pilobolus-zig" },
     };
     for (cases) |c| {
         _ = env.swapRemove("XDG_CACHE_HOME");

@@ -86,6 +86,12 @@ overlay, and keeps the message history. Rust's index handles keep the index aliv
 query runs; here queries hold a lock that `shutdown` takes before closing it. Live
 language-server answers come next.
 
+`pb-zig query` (`app/query_cli.zig`) is `pb query`: it asks the workspace's server, Rust or
+Zig, over the shared socket, or with none running reads the Zig index read-only. Its output
+matches `pb query`'s byte for byte (`docs/pb-query.md`). The Zig index lives in
+`$XDG_CACHE_HOME/pilobolus-zig/`, apart from Rust's `pilobolus/`: the trigram formats differ,
+and sharing a directory would make each implementation rebuild the other's index.
+
 `zig/index/` is the workspace index, ported bottom up: so far what is extracted from each
 file (`lang.zig`, `extract.zig`, and trigram extraction in `trigram.zig`) and finding the
 files (`scan.zig`). The Rust walk is the `ignore` crate's, so `ignore.zig` ports its
