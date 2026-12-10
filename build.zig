@@ -40,7 +40,30 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run the Zig port's tests");
     const test_filter = b.option([]const u8, "test-filter", "Run only the tests whose names contain this");
     const filters: []const []const u8 = if (test_filter) |f| b.dupeStrings(&.{f}) else &.{};
-    for ([_]*std.Build.Module{ mod, exe_mod }) |m| {
+
+    // The language server the LSP tests drive. It does not import the port's module, so its
+    // path can reach the tests through their options; the tests build a copy of the module
+    // for that, leaving `pb-zig` without the fake.
+    const fake_lsp_mod = b.createModule(.{
+        .root_source_file = b.path("zig/fake_lsp_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    fake_lsp_mod.addOptions("build_options", buildOptions(b, false));
+    const fake_lsp = b.addExecutable(.{ .name = "pb-fake-lsp", .root_module = fake_lsp_mod });
+    const test_options = buildOptions(b, true);
+    test_options.addOptionPath("fake_lsp", fake_lsp.getEmittedBin());
+    const test_mod = b.createModule(.{
+        .root_source_file = b.path("zig/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    test_mod.addOptions("build_options", test_options);
+    tree_sitter.addTo(test_mod);
+    test_mod.linkLibrary(sqlite);
+    for ([_]*std.Build.Module{ test_mod, exe_mod }) |m| {
         const tests = b.addTest(.{ .root_module = m, .filters = filters });
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }

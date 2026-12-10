@@ -117,6 +117,9 @@ JSON-RPC messages, maps paths to `file://` URIs and back (decoding escapes as Ru
 UTF-16 columns. `protocol.zig` builds and reads the payloads: `didChange` content changes
 (edits last first, or the whole text when the snapshots diverged or there are over 256 edits),
 the capabilities exchanged at `initialize`, hover text and symbol kinds.
+`fake_lsp.zig` is the language server the tests drive, as `pb_fake_lsp` is for Rust's. It is
+its own executable (`zig/fake_lsp_main.zig`), and the tests build a copy of the port's module
+whose `build_options` carry its path, so `pb-zig` neither builds nor depends on it.
 
 `zig/unicode/` splits text into grapheme clusters like the `unicode-segmentation` crate,
 from tables generated for the same Unicode version (17.0.0). Bump both together. Its

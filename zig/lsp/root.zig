@@ -8,4 +8,5 @@ pub const protocol = @import("protocol.zig");
 
 test {
     std.testing.refAllDecls(@This());
+    _ = @import("fake_lsp_test.zig");
 }
