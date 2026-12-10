@@ -804,6 +804,53 @@ pub const Reader = struct {
         };
     }
 
+    /// Everything stored about the files, as sorted lines with ids left out (tests compare an
+    /// incrementally updated index with a rebuilt one). Allocated in `arena`.
+    pub fn dump(r: *const Reader, arena: Allocator) Error![]const []const u8 {
+        var names: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+        const Ctx = struct { names: *std.AutoHashMapUnmanaged(u32, []const u8), arena: Allocator };
+        try r.allNames(Ctx{ .names = &names, .arena = arena }, struct {
+            fn put(c: Ctx, id: u32, n: []const u8) void {
+                c.names.put(c.arena, id, c.arena.dupe(u8, n) catch oom()) catch oom();
+            }
+        }.put);
+        const DumpFile = struct { id: u32, path: []const u8, size: i64, hash: u64, tier: i64, lang: ?[]const u8, module: ?[]const u8 };
+        const files = try collect(DumpFile, r.conn, arena, "SELECT id, path, size, hash, tier, lang, module FROM files", &.{}, struct {
+            fn read(st: sqlite.Stmt, a: Allocator) DumpFile {
+                return .{
+                    .id = u32Of(st.int(0)),
+                    .path = st.textAlloc(a, 1),
+                    .size = st.int(2),
+                    .hash = hashFromSql(st.int(3)),
+                    .tier = st.int(4),
+                    .lang = st.optTextAlloc(a, 5),
+                    .module = st.optTextAlloc(a, 6),
+                };
+            }
+        }.read);
+        var out: std.ArrayList([]const u8) = .empty;
+        const print = struct {
+            fn line(a: Allocator, o: *std.ArrayList([]const u8), comptime fmt: []const u8, args: anytype) void {
+                o.append(a, std.fmt.allocPrint(a, fmt, args) catch oom()) catch oom();
+            }
+        }.line;
+        for (files) |f| {
+            print(arena, &out, "file {s} {d} {x} {d} {?s} {?s}", .{ f.path, f.size, f.hash, f.tier, f.lang, f.module });
+            for (try r.defsInFile(arena, f.path)) |d|
+                print(arena, &out, "def {s} {s} {t} {d}:{d}-{d}:{d}", .{ f.path, d.name, d.kind, d.span.line, d.span.col, d.span.end_line, d.span.end_col });
+            for (try r.refsOfFile(arena, f.id)) |e|
+                print(arena, &out, "ref {s} {s} {t} {d}:{d}", .{ f.path, names.get(e.name_id) orelse "?", e.kind, e.line, e.col });
+            for (try r.importsOf(arena, f.path)) |i|
+                print(arena, &out, "import {s} {s} {s} {?s} {d}", .{ f.path, i.module, i.key, i.target, i.line });
+        }
+        std.mem.sort([]const u8, out.items, {}, struct {
+            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lessThan);
+        return out.items;
+    }
+
     /// Every file id.
     pub fn fileIds(r: *const Reader, gpa: Allocator) Error![]u32 {
         return collect(u32, r.conn, gpa, "SELECT id FROM files", &.{}, struct {

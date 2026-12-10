@@ -97,6 +97,20 @@ port's HIR, which is shaped differently from regex-syntax's in places, so the qu
 more or less selective than Rust's; it is checked to be sound (no file with a match is left
 out), which is all grep needs, as it checks every candidate against the regex.
 
+`index.zig` runs the index as Rust's `Index` does: a writer thread that reconciles the stores
+at startup, scans, and applies file events, edges and rebuilds in the order they were sent;
+extraction threads at the lowest priority, fed in chunks through a bounded queue; and a
+merge thread for the segments. `query.zig` answers symbol, definition, reference, grep, deps
+and edge queries from any thread, with unsaved buffers overlaid. Porting it turned up four
+Rust bugs, fixed there first: a limited grep or reference query returned whichever files came
+first by id and CPU count rather than by path; a grep line cut inside a character kept a
+U+FFFD; `sync()` could return before edges sent ahead of it were written; and files indexed
+under other size limits were never reindexed for their new tier. As the segment
+format differs, a Zig index and a Rust index must not share a cache directory (each would
+throw the other's trigram store away and rebuild). `index_test.zig`, `incremental_test.zig`
+and `sigkill_test.zig` port the Rust integration tests; the last forks the test process as
+the child it kills.
+
 `zig/unicode/` splits text into grapheme clusters like the `unicode-segmentation` crate,
 from tables generated for the same Unicode version (17.0.0). Bump both together. Its
 character properties and case mappings (`chars.zig`) answer as Rust's `char` methods do, so
