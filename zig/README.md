@@ -128,6 +128,9 @@ killed with it: a child holding the server's stdout would otherwise keep the rea
 the open documents in sync, sends requests (callers wait with a timeout), answers the server's
 own requests, turns diagnostics into byte points of the version they describe, and restarts
 it with backoff until it gives up. Unlike Rust, a slot does not start again once shut down.
+`manager.zig` routes documents and requests to the server of each file's language and reads
+answers (locations and links, document and workspace symbols, hover) into byte points, using
+the open document's text or else the file's. Answers are copied into the caller's arena.
 
 `zig/unicode/` splits text into grapheme clusters like the `unicode-segmentation` crate,
 from tables generated for the same Unicode version (17.0.0). Bump both together. Its
