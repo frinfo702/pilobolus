@@ -311,10 +311,14 @@ pub const Proc = struct {
     }
 
     /// Sends a request whose answer goes to `reply` (which takes one reference). On a write
-    /// error the reply is failed instead.
+    /// error the reply is failed instead. `params` of `null` are left out.
     pub fn request(p: *Proc, id: i64, method: []const u8, params: anytype, reply: *Reply) void {
         p.pending.insert(id, reply);
-        p.send(.{ .jsonrpc = "2.0", .id = id, .method = method, .params = params }) catch |e| {
+        const sent = if (@TypeOf(params) == @TypeOf(null))
+            p.send(.{ .jsonrpc = "2.0", .id = id, .method = method })
+        else
+            p.send(.{ .jsonrpc = "2.0", .id = id, .method = method, .params = params });
+        sent catch |e| {
             if (p.pending.take(id)) |r| {
                 r.fail("cannot write to {s}: {t}", .{ p.label, e });
                 r.release();

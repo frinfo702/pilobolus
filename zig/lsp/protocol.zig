@@ -16,10 +16,22 @@ const BufferSnapshot = text.BufferSnapshot;
 pub const Range = struct { start: wire.Position, end: wire.Position };
 
 /// One of `didChange`'s `contentChanges`: an edit of `range`, or the whole text when `range`
-/// is null (serialize with `emit_null_optional_fields = false`).
+/// is null.
 pub const Change = struct {
     range: ?Range = null,
     text: []const u8,
+
+    /// Without `range` when it is null: a whole-text change has none, not a null one.
+    pub fn jsonStringify(c: Change, w: anytype) !void {
+        try w.beginObject();
+        if (c.range) |r| {
+            try w.objectField("range");
+            try w.write(r);
+        }
+        try w.objectField("text");
+        try w.write(c.text);
+        try w.endObject();
+    }
 };
 
 /// Past this many edits, the whole text is sent instead.
@@ -369,4 +381,14 @@ test "the client's capabilities are JSON" {
     try t.expectEqual(0, v.object.get("workspace").?.object.get("symbol").?.object.count());
     try t.expectEqual(0, v.object.get("textDocument").?.object.get("references").?.object.count());
     try t.expectEqual(0, v.object.get("window").?.object.get("showMessage").?.object.count());
+}
+
+test "a whole-text change has no range" {
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try std.json.Stringify.value(&[_]Change{
+        .{ .text = "all" },
+        .{ .range = .{ .start = .{ .line = 0, .character = 1 }, .end = .{ .line = 2, .character = 3 } }, .text = "x" },
+    }, .{}, &w);
+    try t.expectEqualStrings("[{\"text\":\"all\"},{\"range\":{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":2,\"character\":3}},\"text\":\"x\"}]", w.buffered());
 }

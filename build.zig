@@ -93,6 +93,7 @@ pub fn build(b: *std.Build) void {
 fn buildOptions(b: *std.Build, small_sizes: bool) *std.Build.Step.Options {
     const options = b.addOptions();
     options.addOption(bool, "small_sizes", small_sizes);
+    options.addOption([]const u8, "version", @import("build.zig.zon").version);
     // The language-neutral E2E scenarios, read by the tests at run time: they sit outside the
     // module's root, where `@embedFile` cannot reach.
     options.addOption([]const u8, "snap_dir", b.root.joinString(b.allocator, "crates/pilobolus/tests/fixtures") catch @panic("out of memory"));
