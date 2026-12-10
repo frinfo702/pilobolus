@@ -1,7 +1,8 @@
 //! The headless workspace server: documents, the views attached to them, prompts (`:`, `/`),
 //! outside writes, and the incremental `ViewDiff`s each view is sent. Port of the core of
-//! `crates/editor_server/src/server.rs`, unconfigured: no Lua config, index, language
-//! servers, capture or plugins yet (navigation that needs them says so in the status line).
+//! `crates/editor_server/src/server.rs`, unconfigured: no Lua config, language servers,
+//! capture or plugins yet (navigation that needs them says so in the status line). Queries
+//! leave the server as `QueryJob`s, which `services.zig` answers off its lock.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -27,6 +28,9 @@ const RegisterBank = document.RegisterBank;
 const syntax = @import("../core/syntax/syntax.zig");
 const ts = @import("../core/syntax/ts.zig");
 const LanguageId = syntax.LanguageId;
+const query_ = @import("../protocol/query.zig");
+const events = @import("../protocol/events.zig");
+const services = @import("services.zig");
 const chars = @import("../unicode/chars.zig");
 const viewport = @import("viewport.zig");
 const line_ops = @import("line_ops.zig");
@@ -46,6 +50,12 @@ pub const Config = struct {
     watch: bool = true,
     /// How long the watcher waits for a burst of file events to end (`external.debounce_ms`).
     debounce_ms: u16 = 20,
+    /// Index the workspace (`index.enabled`); read once, when the server starts.
+    index_enabled: bool = true,
+    /// Globs the index skips (`index.exclude`).
+    index_exclude: []const []const u8 = &.{},
+    /// Index threads (`index.threads`); 0 for logical cores minus one.
+    index_threads: u16 = 0,
 
     pub fn layoutOptions(c: Config) layout.LayoutOptions {
         return .{
@@ -140,6 +150,24 @@ const ViewSession = struct {
 
 pub const Broadcast = struct { view_id: ViewId, msg: ServerMessage };
 
+/// A query to answer off the server's lock (Rust's `Job::Query`), with what it needs of the
+/// open documents. Owns everything it holds; `destroy` frees it.
+pub const QueryJob = struct {
+    arena_state: std.heap.ArenaAllocator,
+    id: u64,
+    query: query_.Query,
+    ctx: services.QueryContext,
+
+    pub fn destroy(j: *QueryJob, gpa: Allocator) void {
+        for (j.ctx.docs) |d| {
+            var rope = d.rope;
+            rope.deinit(gpa);
+        }
+        j.arena_state.deinit();
+        gpa.destroy(j);
+    }
+};
+
 /// A reparse handed out by `Server.takeSyntaxJobs`.
 pub const SyntaxJob = struct { document_id: DocumentId, job: syntax.ParseJob };
 
@@ -154,12 +182,18 @@ pub const Outcome = struct {
     attached_view: ?ViewId = null,
     detached_view: ?ViewId = null,
     should_shutdown: bool = false,
+    /// Queries to answer off the lock. Owned by the outcome until taken (set to empty).
+    jobs: std.ArrayList(*QueryJob) = .empty,
+    /// The event topics the connection now wants (replacing what it wanted before).
+    subscribe: ?[]const events.Topic = null,
 
     pub fn init(gpa: Allocator) Outcome {
         return .{ .arena_state = .init(gpa) };
     }
 
     pub fn deinit(o: *Outcome) void {
+        const gpa = o.arena_state.child_allocator;
+        for (o.jobs.items) |j| j.destroy(gpa);
         o.arena_state.deinit();
         o.* = undefined;
     }
@@ -231,6 +265,8 @@ pub const Server = struct {
     paths_generation: u64 = 0,
     /// Where relative paths under the cursor are looked up last (owned).
     workspace_root: ?[]u8 = null,
+    /// The message history clients post to (`Services.messages`), when there is one.
+    messages: ?*services.MessageLog = null,
 
     pub fn init(gpa: Allocator, io: Io) Server {
         return .{ .gpa = gpa, .io = io };
@@ -656,12 +692,40 @@ pub const Server = struct {
                 o.reply(.shutdown_ack);
                 o.should_shutdown = true;
             },
-            .query => |q| o.reply(.{ .query_error = .{ .id = q.id, .message = "queries need the workspace index, which this server does not have yet" } }),
+            .query => |q| o.jobs.append(o.arena(), s.queryJob(q.id, q.query)) catch oom(),
             .lsp_request => |l| o.reply(.{ .lsp_response = .{ .id = l.id, .@"error" = "this server does not run language servers yet" } }),
             .apply_edits => |a| o.reply(.{ .edits_applied = .{ .id = a.id, .@"error" = "this server does not apply plugin edits yet" } }),
-            .subscribe, .post_message, .capture => {},
+            .subscribe => |sub| o.subscribe = clone.clone([]const events.Topic, o.arena(), sub.topics) catch oom(),
+            .post_message => |m| if (s.messages) |log| {
+                const source = std.fmt.allocPrint(o.arena(), "client:{s}", .{m.source}) catch oom();
+                // Errors and warnings show in the status line.
+                const show = @backingInt(m.level) <= @backingInt(query_.MessageLevel.warning);
+                _ = log.post(m.level, source, m.text, show);
+            },
+            .capture => {},
         }
         return o;
+    }
+
+    /// A job for query `q`, holding cheap copies of the open documents' ropes.
+    fn queryJob(s: *Server, id: u64, q: query_.Query) *QueryJob {
+        const job = s.gpa.create(QueryJob) catch oom();
+        job.* = .{ .arena_state = .init(s.gpa), .id = id, .query = undefined, .ctx = .{} };
+        const a = job.arena_state.allocator();
+        job.query = clone.clone(query_.Query, a, q) catch oom();
+        var docs: std.ArrayList(services.OpenDoc) = .empty;
+        for (s.documents.values()) |m| {
+            const path = m.path orelse continue;
+            docs.append(a, .{
+                .id = m.id,
+                .path = a.dupe(u8, path) catch oom(),
+                .version = m.doc.snapshot().version.clone(a) catch oom(),
+                .rope = m.doc.rope().clone(s.gpa),
+                .dirty = m.doc.isDirty(),
+            }) catch oom();
+        }
+        job.ctx.docs = docs.items;
+        return job;
     }
 
     fn failed(o: *Outcome, view_id: ViewId) Outcome {

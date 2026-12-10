@@ -74,6 +74,14 @@ pub const MessageLog = struct {
         l.sink = sink;
     }
 
+    /// Stops passing messages on, waiting out a delivery in progress (the sink's owner is
+    /// about to go away).
+    pub fn clearSink(l: *MessageLog) void {
+        l.sink_lock.lockUncancelable(l.io);
+        defer l.sink_lock.unlock(l.io);
+        l.sink = null;
+    }
+
     /// Passes an event other than a message (a capture record) to the sink.
     pub fn emit(l: *MessageLog, event: protocol.events.Event) void {
         l.sink_lock.lockSharedUncancelable(l.io);
@@ -188,6 +196,10 @@ pub const Services = struct {
     root: ?[]const u8,
     registry: *const lang.LanguageRegistry,
     messages: MessageLog,
+    /// Where index directories live (`index/paths.zig`), and the user's global gitignore,
+    /// for a server that opens the index itself; borrowed.
+    cache_base: ?[]const u8 = null,
+    global_gitignore: ?[]const u8 = null,
     /// Queries wait for an index that is still opening rather than report it off.
     index_enabled: bool = false,
     /// Held shared by every query and exclusively by `shutdown`: the index lives while a
@@ -264,6 +276,16 @@ pub const Services = struct {
         defer s.state_lock.unlock(s.io);
         s.owner = index;
         s.index = index.handle();
+    }
+
+    /// Records that no index will open after all (its thread could not start), so queries
+    /// stop waiting for one.
+    pub fn giveUpIndex(s: *Services) void {
+        s.state_lock.lockUncancelable(s.io);
+        defer s.state_lock.unlock(s.io);
+        s.index_enabled = false;
+        s.settled = true;
+        s.settled_cond.broadcast(s.io);
     }
 
     /// Uses an already open index (read-only for `pb query`, harnesses, tests); the caller
@@ -499,7 +521,12 @@ const Call = struct {
                     .regex = m.regex,
                     .case_insensitive = m.case_insensitive,
                     .limit = @max(m.limit, 1),
-                }, c.overlayNow()) catch |e| return c.indexFailed(e);
+                }, c.overlayNow()) catch |e| return switch (e) {
+                    // Rust's text, without regex-syntax's caret diagram.
+                    error.InvalidPattern => c.fail("invalid pattern {f}: regex parse error", .{debugStr(m.pattern)}),
+                    error.Unsupported => c.fail("invalid pattern {f}: not supported here (Unicode properties, (?-u) and (?R) are not)", .{debugStr(m.pattern)}),
+                    else => c.indexFailed(e),
+                };
                 return .{ .hits = c.finishHits(hits) };
             },
             .deps => |m| {
@@ -533,7 +560,7 @@ const Call = struct {
 
     fn parseKinds(c: *Call, kinds: []const []const u8) Error![]const SymbolKind {
         const out = c.a.alloc(SymbolKind, kinds.len) catch oom();
-        for (out, kinds) |*o, k| o.* = SymbolKind.fromName(k) orelse return c.fail("unknown symbol kind \"{s}\"", .{k});
+        for (out, kinds) |*o, k| o.* = SymbolKind.fromName(k) orelse return c.fail("unknown symbol kind {f}", .{debugStr(k)});
         return out;
     }
 
@@ -661,6 +688,30 @@ const Call = struct {
     }
 };
 
+/// `s` quoted and escaped as Rust's `{:?}` writes a string, so messages read the same.
+pub fn debugStr(s: []const u8) DebugStr {
+    return .{ .s = s };
+}
+
+pub const DebugStr = struct {
+    s: []const u8,
+
+    pub fn format(d: DebugStr, w: *Io.Writer) Io.Writer.Error!void {
+        try w.writeByte('"');
+        for (d.s) |c| switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            0 => try w.writeAll("\\0"),
+            1...8, 0x0b, 0x0c, 0x0e...0x1f, 0x7f => try w.print("\\u{{{x}}}", .{c}),
+            else => try w.writeByte(c),
+        };
+        try w.writeByte('"');
+    }
+};
+
 fn edgeKind(kind: NavKind) store.EdgeKind {
     return switch (kind) {
         .definition => .definition,
@@ -718,6 +769,11 @@ pub fn wordAtCol(line: []const u8, col_in: usize) ?[]const u8 {
 }
 
 const t = std.testing;
+
+test "strings quoted as Rust's Debug does" {
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("\"a\\\\b\\\"c\\n\\u{1b}é\"", try std.fmt.bufPrint(&buf, "{f}", .{debugStr("a\\b\"c\n\x1bé")}));
+}
 
 test "words at columns" {
     try t.expectEqualStrings("foo_bar", wordAtCol("let foo_bar = baz;", 5).?);

@@ -122,6 +122,10 @@ test "queries answer from the index" {
     const grep = try hitsOf(s.runQuery(a, .{ .grep = .{ .pattern = "area_of(", .limit = 10 } }, &none));
     try t.expectEqualStrings("lua/main.lua:2:12 lua/pb/util.lua:2:12 src/lib.rs:4:8", locs(a, ws, grep));
     try t.expectEqualStrings("print(util.area_of(1))", grep[0].text);
+    try t.expectEqualStrings("invalid pattern \"a(b\": regex parse error", try errOf(s.runQuery(a, .{ .grep = .{ .pattern = "a(b", .regex = true, .limit = 10 } }, &none)));
+    try t.expect(std.mem.startsWith(u8, try errOf(s.runQuery(a, .{ .grep = .{ .pattern = "\\p{Han}", .regex = true, .limit = 10 } }, &none)), "invalid pattern \"\\\\p{Han}\": not supported"));
+    // Literal by default: the same text is no pattern.
+    try t.expectEqual(0, (try hitsOf(s.runQuery(a, .{ .grep = .{ .pattern = "a(b", .limit = 10 } }, &none))).len);
 
     const deps = s.runQuery(a, .{ .deps = .{ .path = "lua/main.lua" } }, &none).reply.deps;
     try t.expectEqual(1, deps.len);

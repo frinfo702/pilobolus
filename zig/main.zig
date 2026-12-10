@@ -26,8 +26,8 @@ const usage =
     \\--server-exe names the server to start (default: `pb` on PATH, or $PB_SERVER_EXE;
     \\`pb-zig` itself works too).
     \\
-    \\--server runs the Zig server, which has no index, language servers, Lua configuration
-    \\or plugins yet. It logs to stderr.
+    \\--server runs the Zig server, which has no language servers, Lua configuration or
+    \\plugins yet. It logs to stderr.
     \\
     \\KEYBINDINGS:
     \\    Ctrl+S   Save current file
@@ -119,7 +119,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer gpa.free(root);
     const socket = if (args.socket) |s| try gpa.dupe(u8, s) else try paths.defaultSocketPath(gpa, io, root, init.environ_map.get("XDG_RUNTIME_DIR"));
     defer gpa.free(socket);
-    if (args.server) return runServer(gpa, io, socket, root, args.config);
+    if (args.server) return runServer(gpa, io, socket, root, args.config, init.environ_map);
     if (args.log_path) {
         const log = try paths.serverLogPath(gpa, socket);
         defer gpa.free(log);
@@ -174,11 +174,22 @@ fn queryMain(init: std.process.Init, args: []const [:0]const u8) !u8 {
 }
 
 /// Serves the workspace at `root` on `socket` until a client shuts the server down.
-fn runServer(gpa: Allocator, io: Io, socket: []const u8, root: []const u8, config: ?[]const u8) !u8 {
+fn runServer(gpa: Allocator, io: Io, socket: []const u8, root: []const u8, config: ?[]const u8, env: *const std.process.Environ.Map) !u8 {
     if (config) |c| std.log.warn("the Zig server reads no Lua configuration yet; ignoring {s}, using the defaults", .{c});
+    var registry: pb.index.lang.LanguageRegistry = .builtin(gpa);
+    defer registry.deinit();
+    const cache_base = try pb.index.paths.cacheBase(gpa, env);
+    defer gpa.free(cache_base);
+    const global_gitignore = pb.index.ignore.gitconfigExcludesPath(gpa, io, env);
+    defer if (global_gitignore) |g| gpa.free(g);
+    // Declared before the socket server, so it outlives it: the server's threads use it.
+    var services: pb.server.services.Services = .init(gpa, io, root, &registry);
+    defer services.deinit();
+    services.cache_base = cache_base;
+    services.global_gitignore = global_gitignore;
     var server: pb.server.Server = .init(gpa, io);
     server.setWorkspaceRoot(root);
-    const s = pb.server.ipc.SocketServer.bind(gpa, io, socket, server) catch |e| {
+    const s = pb.server.ipc.SocketServer.bind(gpa, io, socket, server, &services) catch |e| {
         server.deinit();
         switch (e) {
             error.AlreadyListening => std.log.err("an active editor server is already listening on {s}", .{socket}),

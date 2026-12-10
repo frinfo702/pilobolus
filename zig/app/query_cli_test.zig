@@ -8,6 +8,10 @@ const index_mod = @import("../index/index.zig");
 const index_paths = @import("../index/paths.zig");
 const lang = @import("../index/lang.zig");
 const query_cli = @import("query_cli.zig");
+const protocol = @import("../protocol/root.zig");
+const server_mod = @import("../server/root.zig");
+const Services = server_mod.services.Services;
+const SocketServer = server_mod.ipc.SocketServer;
 
 const t = std.testing;
 const gpa = t.allocator;
@@ -100,9 +104,8 @@ fn normalize(a: Allocator, s: []const u8) []const u8 {
     return out.items;
 }
 
-test "without a server, query reads the index and starts nothing" {
-    const fx = try Fixture.create(true);
-    defer fx.destroy();
+/// The answers `pb query` gives on the fixture, from a server or from the index alone.
+fn checkFormats(fx: *Fixture) !void {
     const a = fx.arena_state.allocator();
 
     // Text: path:line:col: text, 1-based, paths relative to the working directory.
@@ -146,6 +149,12 @@ test "without a server, query reads the index and starts nothing" {
     const bad = fx.pb("", &.{"frobnicate"});
     try t.expectEqual(2, bad.code);
     try t.expectEqualStrings("pb-zig query: unknown query \"frobnicate\" (see pb-zig query --help)\n", bad.err);
+}
+
+test "without a server, query reads the index and starts nothing" {
+    const fx = try Fixture.create(true);
+    defer fx.destroy();
+    try checkFormats(fx);
     // Messages live only in a server.
     const msgs = fx.pb("", &.{"messages"});
     try t.expectEqual(2, msgs.code);
@@ -166,4 +175,111 @@ test "without a server or an index, query says so and creates nothing" {
     try t.expect(std.mem.indexOf(u8, out.err, "has no index yet") != null);
     try t.expectError(error.FileNotFound, Io.Dir.cwd().access(t.io, fx.socket, .{}));
     try t.expectError(error.FileNotFound, Io.Dir.cwd().access(t.io, fx.cache, .{}));
+}
+
+/// A bare protocol client.
+const Peer = struct {
+    stream: Io.net.Stream,
+    out_buf: [4096]u8 = undefined,
+    in_buf: [16 * 1024]u8 = undefined,
+    writer: Io.net.Stream.Writer = undefined,
+    reader: Io.net.Stream.Reader = undefined,
+    encoder: protocol.codec.Encoder,
+
+    fn connect(path: []const u8) !*Peer {
+        const addr: Io.net.UnixAddress = try .init(path);
+        const p = try gpa.create(Peer);
+        p.* = .{ .stream = try addr.connect(t.io), .encoder = .init(gpa) };
+        // A frame that never comes fails the test rather than hanging it.
+        const timeout: std.posix.timeval = .{ .sec = 10, .usec = 0 };
+        try std.posix.setsockopt(p.stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout));
+        p.writer = p.stream.writer(t.io, &p.out_buf);
+        p.reader = p.stream.reader(t.io, &p.in_buf);
+        return p;
+    }
+
+    fn close(p: *Peer) void {
+        p.stream.close(t.io);
+        p.encoder.deinit();
+        gpa.destroy(p);
+    }
+
+    fn send(p: *Peer, msg: protocol.ClientMessage) !void {
+        try p.encoder.writeFrame(&p.writer.interface, msg);
+    }
+
+    fn recv(p: *Peer) !protocol.serde.Parsed(protocol.ServerMessage) {
+        const frame = try protocol.codec.readFrame(&p.reader.interface, gpa) orelse return error.EndOfStream;
+        defer gpa.free(frame);
+        return protocol.serde.parse(protocol.ServerMessage, gpa, frame);
+    }
+};
+
+test "query a running server" {
+    const fx = try Fixture.create(true);
+    defer fx.destroy();
+    var registry: lang.LanguageRegistry = .builtin(gpa);
+    defer registry.deinit();
+    var services: Services = .init(gpa, t.io, fx.root, &registry);
+    defer services.deinit();
+    services.cache_base = fx.cache;
+    var server: server_mod.Server = .init(gpa, t.io);
+    server.setWorkspaceRoot(fx.root);
+    const s = SocketServer.bind(gpa, t.io, fx.socket, server, &services) catch |e| {
+        server.deinit();
+        return e;
+    };
+    defer s.destroy();
+    const thread = try std.Thread.spawn(.{}, SocketServer.run, .{s});
+    defer {
+        s.requestShutdown();
+        thread.join();
+    }
+
+    // The server opens the index itself; it rescans what changed since, which is nothing.
+    var tries: usize = 0;
+    while (std.mem.indexOf(u8, try fx.stdout(&.{ "--json", "status" }), "\"state\":\"idle\"") == null) : (tries += 1) {
+        if (tries == 500) return error.IndexNeverIdle;
+        try Io.sleep(t.io, .fromMilliseconds(10), .awake);
+    }
+    try checkFormats(fx);
+
+    // Messages go through the server's history, and to subscribers.
+    const listener = try Peer.connect(fx.socket);
+    defer listener.close();
+    try listener.send(.{ .subscribe = .{ .topics = &.{.messages} } });
+    // Subscribed once the server answers what came after.
+    try listener.send(.{ .query = .{ .id = 9, .query = .status } });
+    (try listener.recv()).deinit();
+    const poster = try Peer.connect(fx.socket);
+    defer poster.close();
+    try poster.send(.{ .post_message = .{ .level = .warning, .source = "test", .text = "hello from a plugin" } });
+    {
+        const heard = try listener.recv();
+        defer heard.deinit();
+        const m = heard.value.event.message;
+        try t.expectEqualStrings("client:test", m.source);
+        try t.expectEqualStrings("hello from a plugin", m.text);
+        try t.expect(m.show);
+    }
+    // Below warning, not shown; and only subscribers hear it: the poster's next frame is
+    // the answer to its own query.
+    try poster.send(.{ .post_message = .{ .level = .info, .source = "test", .text = "quiet" } });
+    {
+        const heard = try listener.recv();
+        defer heard.deinit();
+        try t.expect(!heard.value.event.message.show);
+    }
+    try poster.send(.{ .query = .{ .id = 3, .query = .status } });
+    {
+        const answer = try poster.recv();
+        defer answer.deinit();
+        try t.expectEqual(3, answer.value.query_result.id);
+    }
+    const msgs = try fx.stdout(&.{ "--json", "messages", "--level", "warning" });
+    const raw = std.mem.trimEnd(u8, msgs, "\n");
+    try t.expect(std.mem.startsWith(u8, raw, "{\"seq\":"));
+    try t.expect(std.mem.indexOf(u8, raw, ",\"level\":\"warning\",\"source\":\"client:test\",\"text\":\"hello from a plugin\",\"timestamp_ms\":") != null);
+    // Below the level asked for, nothing.
+    try t.expectEqual(1, fx.pb("", &.{ "messages", "--level", "error" }).code);
 }

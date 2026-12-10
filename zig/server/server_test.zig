@@ -406,3 +406,44 @@ test "gf looks in the workspace root after the document's directory" {
     try sendKeys(&s, v, "gf");
     try expectStatus(&s, v, "opening files under the cursor needs the jump list, which this server does not have yet");
 }
+
+test "a query leaves the server as a job with the open files' contents" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const saved = try d.path("saved.txt");
+    defer t.allocator.free(saved);
+    try writeFile(saved, "one\n");
+    const edited = try d.path("edited.txt");
+    defer t.allocator.free(edited);
+    try writeFile(edited, "two\n");
+
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    _ = try attach(&s, saved);
+    const v = try attach(&s, edited);
+    try sendKeys(&s, v, "ix<esc>");
+    _ = s.openScratchDocument("no path\n");
+    var o = s.handle(.{ .query = .{ .id = 7, .query = .{ .grep = .{ .pattern = "x", .limit = 3 } } } });
+    defer o.deinit();
+    try t.expectEqual(0, o.direct_replies.items.len);
+    try t.expectEqual(1, o.jobs.items.len);
+    const job = o.jobs.items[0];
+    try t.expectEqual(7, job.id);
+    try t.expectEqualStrings("x", job.query.grep.pattern);
+    // Documents without a path are left out; each keeps its text as of the query.
+    try t.expectEqual(2, job.ctx.docs.len);
+    try sendKeys(&s, v, "iy<esc>");
+    for (job.ctx.docs) |doc| {
+        const text = doc.rope.toOwnedSlice(t.allocator);
+        defer t.allocator.free(text);
+        if (std.mem.eql(u8, doc.path, edited)) {
+            try t.expectEqualStrings("xtwo\n", text);
+            try t.expect(doc.dirty);
+        } else {
+            try t.expectEqualStrings(saved, doc.path);
+            try t.expectEqualStrings("one\n", text);
+            try t.expect(!doc.dirty);
+        }
+        try t.expect(doc.version.eql(&s.document(doc.id).?.snapshot().version) == !doc.dirty);
+    }
+}

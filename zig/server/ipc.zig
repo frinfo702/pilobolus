@@ -1,11 +1,13 @@
 //! The Unix socket listener hosting a `Server`. Port of `crates/editor_server/src/ipc.rs`,
-//! without the index, language servers and plugins.
+//! without language servers and plugins.
 //!
 //! One thread accepts connections. Each connection has a thread reading its frames and one
 //! writing its outbox, so a slow client stalls only itself. The server sits behind one lock;
 //! replies and broadcasts are encoded and queued while it is held, so each view gets its
 //! diffs in the order they were built (every diff is incremental on the one before). A
 //! syntax worker parses stale documents off the lock and pushes the refreshed highlights.
+//! Queries run on threads of their own against `Services`, so a slow one holds up neither
+//! input nor other queries.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -21,6 +23,10 @@ const Server = server_.Server;
 const Outcome = server_.Outcome;
 const SyntaxJob = server_.SyntaxJob;
 const watcher = @import("watcher.zig");
+const services_ = @import("services.zig");
+const Services = services_.Services;
+const QueryJob = server_.QueryJob;
+const events = protocol.events;
 
 /// Longest a burst of file events can hold back ingesting, however long it keeps going.
 const max_watch_batch_delay_ms = 250;
@@ -80,6 +86,8 @@ const Connection = struct {
     /// The views this connection attached and has not detached; only its reader thread
     /// touches it.
     views: std.ArrayList(ViewId) = .empty,
+    /// The event topics it subscribed to; under `peers_mutex`.
+    topics: std.EnumSet(events.Topic) = .empty,
 };
 
 /// Reparses waiting for the syntax worker.
@@ -116,11 +124,18 @@ pub const SocketServer = struct {
     watch_inbox: ?watcher.Inbox = null,
     /// The server's `paths_generation` the watcher last heard about; under `server_mutex`.
     paths_seen: u64 = 0,
+    /// Answers queries (borrowed); without it they fail.
+    services: ?*Services,
+    /// Query threads still running; `run` waits for them before returning.
+    jobs_mutex: Io.Mutex = .init,
+    jobs_done: Io.Condition = .init,
+    jobs_running: usize = 0,
 
     /// Binds a socket at `socket_path`, removing a stale socket nothing listens on, and takes
     /// over `server`. `error.AlreadyListening` when another server is listening there (for
-    /// the caller to report); other failures are logged.
-    pub fn bind(gpa: Allocator, io: Io, socket_path: []const u8, server: Server) (BindError || Allocator.Error)!*SocketServer {
+    /// the caller to report); other failures are logged. With `services`, the index opens in
+    /// the background once `run` starts (when `index_enabled`), and queries are answered.
+    pub fn bind(gpa: Allocator, io: Io, socket_path: []const u8, server: Server, services: ?*Services) (BindError || Allocator.Error)!*SocketServer {
         if (std.fs.path.dirname(socket_path)) |parent| {
             if (parent.len > 0) Io.Dir.cwd().createDirPath(io, parent) catch |e| {
                 log.warn("failed to create socket directory {s}: {t}", .{ parent, e });
@@ -149,7 +164,12 @@ pub const SocketServer = struct {
             .socket_path = try gpa.dupe(u8, socket_path),
             .listener = listener,
             .server = server,
+            .services = services,
         };
+        if (services) |sv| {
+            if (server.config.index_enabled and sv.root != null) sv.index_enabled = true;
+            s.server.messages = &sv.messages;
+        }
         return s;
     }
 
@@ -172,6 +192,11 @@ pub const SocketServer = struct {
     /// then closes every connection and waits for their threads.
     pub fn run(s: *SocketServer) !void {
         log.info("listening on {s}", .{s.socket_path});
+        if (s.services) |sv| sv.messages.setSink(.{ .ctx = s, .func = deliverEvent });
+        defer if (s.services) |sv| sv.messages.clearSink();
+        s.startIndex();
+        // After the connections: a query thread replies to its connection, if still there.
+        defer s.waitForJobs();
         const syntax_worker = try std.Thread.spawn(.{}, runSyntaxWorker, .{s});
         const file_watcher = s.startWatcher();
         var threads: std.ArrayList(std.Thread) = .empty;
@@ -314,11 +339,125 @@ pub const SocketServer = struct {
             for (o.direct_replies.items) |reply| {
                 conn.outbox.push(s.gpa, s.io, .{ .bytes = s.encode(reply), .last = reply == .shutdown_ack });
             }
+            if (o.subscribe) |topics| {
+                conn.topics = .initMany(topics);
+            }
             s.deliverLocked(&o);
         }
+        for (o.jobs.items) |job| s.spawnQuery(conn, job);
+        o.jobs.clearRetainingCapacity();
         s.queueSyntaxJobs();
         s.forwardWatchChanges();
         return o.should_shutdown;
+    }
+
+    /// Answers `job` on a thread of its own, taking it over.
+    fn spawnQuery(s: *SocketServer, conn: *Connection, job: *QueryJob) void {
+        const services = s.services orelse {
+            s.sendTo(conn.id, .{ .query_error = .{ .id = job.id, .message = "no services" } });
+            return job.destroy(s.gpa);
+        };
+        {
+            s.jobs_mutex.lockUncancelable(s.io);
+            defer s.jobs_mutex.unlock(s.io);
+            s.jobs_running += 1;
+        }
+        const thread = std.Thread.spawn(.{}, runQuery, .{ s, services, conn.id, job }) catch |e| {
+            log.err("conn={d} cannot start a query thread: {t}", .{ conn.id, e });
+            s.sendTo(conn.id, .{ .query_error = .{ .id = job.id, .message = "the server cannot start a thread for the query" } });
+            job.destroy(s.gpa);
+            return s.jobDone();
+        };
+        thread.detach();
+    }
+
+    fn runQuery(s: *SocketServer, services: *Services, conn_id: u64, job: *QueryJob) void {
+        defer s.jobDone();
+        defer job.destroy(s.gpa);
+        var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena_state.deinit();
+        const started = Io.Clock.Timestamp.now(s.io, .awake);
+        const msg: ServerMessage = switch (services.runQuery(arena_state.allocator(), job.query, &job.ctx)) {
+            .reply => |r| .{ .query_result = .{ .id = job.id, .reply = r } },
+            .err => |e| .{ .query_error = .{ .id = job.id, .message = e } },
+        };
+        log.debug("conn={d} -> {t} #{d} ({d} ms)", .{ conn_id, msg, job.id, started.untilNow(s.io).raw.toMilliseconds() });
+        s.sendTo(conn_id, msg);
+    }
+
+    fn jobDone(s: *SocketServer) void {
+        s.jobs_mutex.lockUncancelable(s.io);
+        defer s.jobs_mutex.unlock(s.io);
+        s.jobs_running -= 1;
+        if (s.jobs_running == 0) s.jobs_done.broadcast(s.io);
+    }
+
+    fn waitForJobs(s: *SocketServer) void {
+        s.jobs_mutex.lockUncancelable(s.io);
+        defer s.jobs_mutex.unlock(s.io);
+        while (s.jobs_running > 0) s.jobs_done.waitUncancelable(s.io, &s.jobs_mutex);
+    }
+
+    /// Queues `msg` for connection `id`, unless it has gone away.
+    fn sendTo(s: *SocketServer, id: u64, msg: ServerMessage) void {
+        const bytes = s.encode(msg);
+        s.peers_mutex.lockUncancelable(s.io);
+        defer s.peers_mutex.unlock(s.io);
+        const conn = s.connections.get(id) orelse return s.gpa.free(bytes);
+        conn.outbox.push(s.gpa, s.io, .{ .bytes = bytes });
+    }
+
+    /// Sends `event` to every connection subscribed to its topic (the message log's sink).
+    fn deliverEvent(ctx: *anyopaque, event: events.Event) void {
+        const s: *SocketServer = @ptrCast(@alignCast(ctx));
+        const topic: events.Topic = switch (event) {
+            .message => .messages,
+            .diagnostics => .diagnostics,
+            .capture => .capture,
+        };
+        s.peers_mutex.lockUncancelable(s.io);
+        defer s.peers_mutex.unlock(s.io);
+        var bytes: ?[]u8 = null;
+        defer if (bytes) |b| s.gpa.free(b);
+        for (s.connections.values()) |c| {
+            if (!c.topics.contains(topic)) continue;
+            if (bytes == null) bytes = s.encode(.{ .event = event });
+            c.outbox.push(s.gpa, s.io, .{ .bytes = s.gpa.dupe(u8, bytes.?) catch oom() });
+        }
+    }
+
+    /// Opens the index on its own thread when `index_enabled`: the previous run's index
+    /// answers queries as soon as it is open, and the first frame never waits for it.
+    fn startIndex(s: *SocketServer) void {
+        const services = s.services orelse return;
+        if (!services.index_enabled) return;
+        const cache_base = services.cache_base orelse {
+            log.warn("no cache directory for the index; running without one", .{});
+            return;
+        };
+        const config = s.server.config;
+        const settings: services_.IndexSettings = .{
+            .exclude = config.index_exclude,
+            .threads = config.index_threads,
+            .cache_base = cache_base,
+            .global_gitignore = services.global_gitignore,
+        };
+        {
+            s.jobs_mutex.lockUncancelable(s.io);
+            defer s.jobs_mutex.unlock(s.io);
+            s.jobs_running += 1;
+        }
+        const thread = std.Thread.spawn(.{}, openIndex, .{ s, services, settings }) catch |e| {
+            log.err("cannot start the index: {t}", .{e});
+            services.giveUpIndex();
+            return s.jobDone();
+        };
+        thread.detach();
+    }
+
+    fn openIndex(s: *SocketServer, services: *Services, settings: services_.IndexSettings) void {
+        defer s.jobDone();
+        services.startIndex(settings);
     }
 
     /// Queues `o`'s broadcasts and global messages. Hold `server_mutex` and `peers_mutex`.

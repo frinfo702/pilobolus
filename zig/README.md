@@ -83,8 +83,11 @@ CI's Linux job covers inotify.
 
 `services.zig` answers queries from the index off the server's lock, with unsaved buffers as an
 overlay, and keeps the message history. Rust's index handles keep the index alive while a
-query runs; here queries hold a lock that `shutdown` takes before closing it. Live
-language-server answers come next.
+query runs; here queries hold a lock that `shutdown` takes before closing it. The socket
+server opens the index in the background when it starts, answers each query on a thread of
+its own, and passes posted messages to the connections subscribed to them. Not yet ported:
+live language-server answers, the status-line indicators, and following the workspace on
+disk (Rust watches it recursively for the index; the Zig index is as of the server's start).
 
 `pb-zig query` (`app/query_cli.zig`) is `pb query`: it asks the workspace's server, Rust or
 Zig, over the shared socket, or with none running reads the Zig index read-only. Its output

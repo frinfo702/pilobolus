@@ -84,7 +84,7 @@ const Scratch = struct {
 fn startServer(path: []const u8, text: ?[]const u8) !struct { *SocketServer, std.Thread } {
     var server: Server = .init(t.allocator, t.io);
     if (text) |txt| _ = server.openScratchDocument(txt);
-    const s = SocketServer.bind(t.allocator, t.io, path, server) catch |e| {
+    const s = SocketServer.bind(t.allocator, t.io, path, server, null) catch |e| {
         server.deinit();
         return e;
     };

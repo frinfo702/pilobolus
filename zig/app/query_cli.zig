@@ -11,6 +11,7 @@ const index_mod = @import("../index/index.zig");
 const index_paths = @import("../index/paths.zig");
 const lang = @import("../index/lang.zig");
 const services = @import("../server/services.zig");
+const debugStr = services.debugStr;
 
 const Q = protocol.query;
 const Query = Q.Query;
@@ -125,7 +126,7 @@ pub fn parseArgs(arena: Allocator, io: Io, args: []const []const u8, cwd: []cons
             else if (eql(v, "log"))
                 .log
             else
-                return diag.fail(arena, "unknown level \"{s}\"", .{v});
+                return diag.fail(arena, "unknown level {f}", .{debugStr(v)});
         } else if (eql(arg, "--")) {
             positional.appendSlice(arena, args[i + 1 ..]) catch oom();
             break;
@@ -171,9 +172,9 @@ pub fn parseArgs(arena: Allocator, io: Io, args: []const []const u8, cwd: []cons
     else if (eql(command, "messages"))
         .{ .messages = .{ .after_seq = after, .min_level = level, .limit = limit orelse 200 } }
     else
-        return diag.fail(arena, "unknown query \"{s}\" (see pb-zig query --help)", .{command});
+        return diag.fail(arena, "unknown query {f} (see pb-zig query --help)", .{debugStr(command)});
     const used: usize = if (takes_operand) 2 else 1;
-    if (pos.len > used) return diag.fail(arena, "unexpected argument \"{s}\"", .{pos[used]});
+    if (pos.len > used) return diag.fail(arena, "unexpected argument {f}", .{debugStr(pos[used])});
     return .{ .query = query, .json = json, .socket = socket };
 }
 
@@ -230,7 +231,7 @@ fn parseDecimal(comptime T: type, s: []const u8) ?T {
 fn numberArg(comptime T: type, arena: Allocator, diag: *Diag, flag: []const u8, v: []const u8) Diag.Error!T {
     return switch (parseNumber(T, v)) {
         .ok => |n| n,
-        .bad => |b| diag.fail(arena, "bad {s} \"{s}\": {s}", .{ flag, v, b.text() }),
+        .bad => |b| diag.fail(arena, "bad {s} {f}: {s}", .{ flag, debugStr(v), b.text() }),
     };
 }
 
