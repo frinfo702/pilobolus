@@ -280,7 +280,6 @@ impl Index {
             files: FxHashMap::default(),
             next_name_id: 0,
             merge_tx,
-            tx: tx.clone(),
         };
         let writer = thread::Builder::new()
             .name("pb-index-writer".into())
@@ -497,7 +496,6 @@ struct Writer {
     files: FxHashMap<String, FileState>,
     next_name_id: u32,
     merge_tx: mpsc::Sender<()>,
-    tx: mpsc::Sender<Cmd>,
 }
 
 /// Commit after this many files or this many bytes of source. Extracted data is about three
@@ -514,7 +512,9 @@ impl Writer {
             log::error!("index startup failed: {e:#}");
             self.fail(&e);
         }
-        while let Ok(cmd) = rx.recv() {
+        // A command the coalescing below took from the channel, to run before anything else.
+        let mut held: Option<Cmd> = None;
+        while let Some(cmd) = held.take().or_else(|| rx.recv().ok()) {
             let result = match cmd {
                 Cmd::Shutdown => break,
                 Cmd::Barrier(done) => {
@@ -536,7 +536,8 @@ impl Writer {
                                 break;
                             }
                             other => {
-                                let _ = self.tx.send(other);
+                                // Still ahead of whatever was sent after it (a barrier, say).
+                                held = Some(other);
                                 break;
                             }
                         }

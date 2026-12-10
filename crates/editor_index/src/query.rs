@@ -92,7 +92,12 @@ pub type Overlay = FxHashMap<String, Arc<OverlayFile>>;
 
 /// The `n`th line of `bytes` without its line ending, cut to 512 bytes.
 pub fn line_text(bytes: &[u8], n: u32) -> String {
-    let line = bytes.split(|&b| b == b'\n').nth(n as usize).unwrap_or(&[]);
+    display_text(bytes.split(|&b| b == b'\n').nth(n as usize).unwrap_or(&[]))
+}
+
+/// A line as results show it: without a `\r` ending, cut to 512 bytes, without the remains of
+/// a character the cut splits.
+fn display_text(line: &[u8]) -> String {
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     let mut text = String::from_utf8_lossy(&line[..line.len().min(512)]).into_owned();
     if line.len() > 512 {
@@ -327,23 +332,14 @@ impl IndexHandle {
         if let Some(name_id) = name_id {
             let candidates = self.shared.text.candidates(&TrigramQuery::literal(name))?;
             self.shared.with_reader(|r| {
-                for id in &candidates {
+                for (id, path) in candidate_paths(r, &candidates, overlay)? {
                     if hits.len() >= limit {
                         break;
                     }
                     let refs = r.refs_of_file(id)?;
-                    if !refs.iter().any(|e| e.name_id == name_id) {
-                        continue;
-                    }
-                    let Some(file) = r.file_by_id(id)? else {
-                        continue;
-                    };
-                    if overlay.contains_key(&file.path) {
-                        continue;
-                    }
                     for e in refs.iter().filter(|e| e.name_id == name_id) {
                         hits.push(Hit {
-                            path: file.path.clone(),
+                            path: path.clone(),
                             span: Span {
                                 line: e.line,
                                 col: e.col,
@@ -461,24 +457,15 @@ impl IndexHandle {
         let generation = self.generation();
         let (re, tq) = compile_grep(q)?;
         let candidates = self.shared.text.candidates(&tq)?;
-        let ids: Vec<u32> = candidates.iter().collect();
+        let files = self
+            .shared
+            .with_reader(|r| candidate_paths(r, &candidates, overlay))?;
         let mut hits = Vec::new();
         let step = rayon::current_num_threads().max(1) * 8;
-        for chunk in ids.chunks(step) {
-            let files: Vec<String> = self.shared.with_reader(|r| {
-                let mut v = Vec::with_capacity(chunk.len());
-                for &id in chunk {
-                    if let Some(f) = r.file_by_id(id)?
-                        && !overlay.contains_key(&f.path)
-                    {
-                        v.push(f.path);
-                    }
-                }
-                Ok(v)
-            })?;
-            let found: Vec<Vec<Hit>> = files
+        for chunk in files.chunks(step) {
+            let found: Vec<Vec<Hit>> = chunk
                 .par_iter()
-                .map(|rel| {
+                .map(|(_, rel)| {
                     let Ok(bytes) = std::fs::read(self.shared.root.join(rel)) else {
                         return Vec::new();
                     };
@@ -625,6 +612,26 @@ impl IndexHandle {
     }
 }
 
+/// The indexed files among `candidates`, but those the overlay replaces, in path order: a
+/// query that stops at its limit then keeps the first results by path, whatever the file ids
+/// (which follow the order files were indexed in).
+fn candidate_paths(
+    r: &dyn SymbolReader,
+    candidates: &roaring::RoaringBitmap,
+    overlay: &Overlay,
+) -> Result<Vec<(u32, String)>> {
+    let mut files = Vec::with_capacity(candidates.len() as usize);
+    for id in candidates {
+        if let Some(f) = r.file_by_id(id)?
+            && !overlay.contains_key(&f.path)
+        {
+            files.push((id, f.path));
+        }
+    }
+    files.sort_by(|a, b| a.1.cmp(&b.1));
+    Ok(files)
+}
+
 fn def_hit(d: DefRow, generation: u64) -> Hit {
     Hit {
         path: d.path,
@@ -754,9 +761,7 @@ pub fn grep_bytes(re: &regex::bytes::Regex, bytes: &[u8], max: usize) -> Vec<(Sp
             .position(|&b| b == b'\n')
             .map_or(bytes.len(), |p| line_start + p);
         let end = m.end().min(line_end);
-        let mut text_bytes = &bytes[line_start..line_end];
-        text_bytes = text_bytes.strip_suffix(b"\r").unwrap_or(text_bytes);
-        let text = String::from_utf8_lossy(&text_bytes[..text_bytes.len().min(512)]).into_owned();
+        let text = display_text(&bytes[line_start..line_end]);
         out.push((
             Span {
                 line,

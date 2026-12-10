@@ -590,3 +590,89 @@ fn a_schema_mismatch_or_damage_rebuilds() {
         1
     );
 }
+
+#[test]
+fn limited_results_are_the_first_by_path_whatever_the_file_ids() {
+    let ws = Ws::new();
+    // `b.rs` is indexed first, so it has the lower file id.
+    ws.write(
+        "b.rs",
+        "fn shared_name() {}\nfn caller() { shared_name(); }\n",
+    );
+    let index = ws.open();
+    let h = index.handle();
+    let a = ws.write("a.rs", "fn other() { shared_name(); }\n");
+    h.notify_paths(vec![a]);
+    h.sync();
+    let none = Overlay::default();
+    let q = GrepQuery {
+        pattern: "shared_name()".into(),
+        regex: false,
+        case_insensitive: false,
+        limit: 1,
+    };
+    assert_eq!(locs(&h.grep(&q, &none).unwrap()), vec!["a.rs:1:14"]);
+    assert_eq!(
+        locs(&h.tag_references("shared_name", 1, &none).unwrap()),
+        vec!["a.rs:1:14"]
+    );
+}
+
+#[test]
+fn grep_text_cut_inside_a_character_drops_its_remains() {
+    let ws = Ws::new();
+    // The 512-byte cut falls inside the second byte of `é`.
+    ws.write("cut.txt", &format!("needle{}é tail\n", "x".repeat(505)));
+    let index = ws.open();
+    let h = index.handle();
+    let q = GrepQuery {
+        pattern: "needle".into(),
+        regex: false,
+        case_insensitive: false,
+        limit: 10,
+    };
+    let hits = h.grep(&q, &Overlay::default()).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].text, format!("needle{}", "x".repeat(505)));
+}
+
+#[test]
+fn sync_waits_for_work_queued_behind_file_events() {
+    let ws = Ws::new();
+    for i in 0..300 {
+        ws.write(&format!("src/f{i}.rs"), &format!("pub fn f{i}() {{}}\n"));
+    }
+    let index = ws.open();
+    let h = index.handle();
+    let none = Overlay::default();
+    let site = |rel: &str, line| Site {
+        path: rel.into(),
+        span: Span {
+            line,
+            col: 7,
+            end_line: line,
+            end_col: 9,
+        },
+        hash: h.hash_of(rel, &none).unwrap(),
+    };
+    let def = site("src/f0.rs", 0);
+    let edge = editor_index::Edge {
+        kind: EdgeKind::Reference,
+        name: "f0".into(),
+        def: def.clone(),
+        site: site("src/f1.rs", 0),
+    };
+    // The rescan keeps the writer busy while the rest queues up behind it: a file event,
+    // then edges, then the barrier.
+    h.rescan();
+    h.notify_paths(vec![ws.root.join("src/f2.rs")]);
+    h.record_edges(vec![edge], vec![(EdgeKind::Reference, def)]);
+    h.sync();
+    assert_eq!(
+        locs(
+            &h.edges_from_def("src/f0.rs", 0, 7, EdgeKind::Reference, &none)
+                .unwrap()
+        ),
+        vec!["src/f1.rs:1:8"]
+    );
+}
