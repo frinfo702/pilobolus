@@ -362,6 +362,41 @@ test "watch changes count the documents in each directory" {
     try t.expect(s.diskWatchTarget(b) == null);
 }
 
+test "the statusline indicators reach every view when they change" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v1 = try attach(&s, null);
+    const v2 = try attach(&s, null);
+
+    var o: Outcome = .init(t.allocator);
+    defer o.deinit();
+    s.setIndicators(&o, &.{.{ .text = "index 40%", .level = .busy }});
+    // Both views are told; the diff carries the indicators.
+    try t.expectEqual(@as(usize, 2), o.broadcasts.items.len);
+    try t.expectEqualStrings("index 40%", o.broadcasts.items[0].msg.view_update.indicators[0].text);
+    try t.expectEqualStrings("index 40%", viewOf(&s, v2).indicators[0].text);
+
+    // Nothing changes: no broadcast, and an equal set is a no-op.
+    var o2: Outcome = .init(t.allocator);
+    defer o2.deinit();
+    s.setIndicators(&o2, &.{.{ .text = "index 40%", .level = .busy }});
+    try t.expectEqual(@as(usize, 0), o2.broadcasts.items.len);
+
+    // Cleared once the index is idle again.
+    var o3: Outcome = .init(t.allocator);
+    defer o3.deinit();
+    s.setIndicators(&o3, &.{});
+    try t.expectEqual(@as(usize, 2), o3.broadcasts.items.len);
+    try t.expectEqual(@as(usize, 0), viewOf(&s, v1).indicators.len);
+}
+
+fn viewOf(s: *Server, view_id: protocol.view.ViewId) protocol.view.ViewDiff {
+    var o: Outcome = .init(t.allocator);
+    defer o.deinit();
+    const diff = s.fullViewDiff(o.arena(), view_id).?;
+    return diff;
+}
+
 fn expectStatus(s: *Server, view_id: protocol.view.ViewId, want: ?[]const u8) !void {
     const got = s.views.get(view_id).?.status_message;
     if (want == null or got == null) return t.expectEqual(want == null, got == null);

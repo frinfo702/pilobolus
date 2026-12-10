@@ -308,8 +308,10 @@ pub const Server = struct {
     messages: ?*services.MessageLog = null,
     /// Tokens for view navigation queries, increasing.
     next_query_token: u64 = 0,
-    /// The statusline indicators, cloned into every view diff (`setIndicators`).
+    /// The statusline indicators, cloned into every view diff (`setIndicators` owns the
+    /// slice and each text).
     indicators: []const view_.StatusIndicator = &.{},
+    indicator_strings: std.ArrayList([]const u8) = .empty,
 
     pub fn init(gpa: Allocator, io: Io) Server {
         return .{ .gpa = gpa, .io = io };
@@ -328,8 +330,43 @@ pub const Server = struct {
         s.watched_dirs.deinit(gpa);
         for (s.watch_changes.items) |c| gpa.free(c.path());
         s.watch_changes.deinit(gpa);
+        s.freeIndicators();
         if (s.workspace_root) |r| gpa.free(r);
         s.* = undefined;
+    }
+
+    fn freeIndicators(s: *Server) void {
+        for (s.indicator_strings.items) |str| s.gpa.free(str);
+        // `ArrayList.deinit` takes the list by value; reset the field as well, since the
+        // server keeps using it.
+        s.indicator_strings.deinit(s.gpa);
+        s.indicator_strings = .empty;
+        if (s.indicators.len > 0) s.gpa.free(@constCast(s.indicators));
+        s.indicators = &.{};
+    }
+
+    /// Replaces the statusline indicators (index progress, language servers) and adds the
+    /// update of every view to `o`, since they all show them.
+    pub fn setIndicators(s: *Server, o: *Outcome, list: []const view_.StatusIndicator) void {
+        const gpa = s.gpa;
+        var same = list.len == s.indicators.len;
+        if (same) for (list, s.indicators) |n, old| {
+            if (n.level != old.level or !std.mem.eql(u8, n.text, old.text)) {
+                same = false;
+                break;
+            }
+        };
+        if (same) return;
+        s.freeIndicators();
+        const owned = gpa.alloc(view_.StatusIndicator, list.len) catch oom();
+        for (owned, list) |*dst, src| {
+            dst.* = .{ .text = gpa.dupe(u8, src.text) catch oom(), .level = src.level };
+            s.indicator_strings.append(gpa, dst.text) catch oom();
+        }
+        s.indicators = owned;
+        for (s.views.values()) |v| {
+            if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
+        }
     }
 
     fn freeDocument(gpa: Allocator, m: *ManagedDocument) void {

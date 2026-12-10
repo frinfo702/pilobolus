@@ -198,6 +198,7 @@ pub const SocketServer = struct {
         // After the connections: a query thread replies to its connection, if still there.
         defer s.waitForJobs();
         const syntax_worker = try std.Thread.spawn(.{}, runSyntaxWorker, .{s});
+        const indicator_poller = s.startIndicatorPoller();
         const file_watcher = s.startWatcher();
         var threads: std.ArrayList(std.Thread) = .empty;
         defer threads.deinit(s.gpa);
@@ -230,6 +231,7 @@ pub const SocketServer = struct {
 
         s.closeAllStreams();
         for (threads.items) |t| t.join();
+        if (indicator_poller) |p| p.join();
         {
             s.syntax.mutex.lockUncancelable(s.io);
             defer s.syntax.mutex.unlock(s.io);
@@ -485,6 +487,71 @@ pub const SocketServer = struct {
     fn openIndex(s: *SocketServer, services: *Services, settings: services_.IndexSettings) void {
         defer s.jobDone();
         services.startIndex(settings);
+    }
+
+    /// Keeps the statusline indicators (index progress, language servers) current: every
+    /// 250 ms while something is busy, every 2 s otherwise. It takes the server lock only
+    /// when an indicator changed, and does nothing with the index and LSP off.
+    fn startIndicatorPoller(s: *SocketServer) ?std.Thread {
+        const thread = std.Thread.spawn(.{}, pollIndicators, .{s}) catch |e| {
+            log.err("cannot start the indicator poller: {t}", .{e});
+            return null;
+        };
+        return thread;
+    }
+
+    fn pollIndicators(s: *SocketServer) void {
+        const services = s.services orelse return;
+        if (!services.index_enabled) return;
+        var last: []const protocol.view.StatusIndicator = &.{};
+        var last_texts: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (last_texts.items) |str| s.gpa.free(str);
+            last_texts.deinit(s.gpa);
+            if (last.len > 0) s.gpa.free(@constCast(last));
+        }
+        // The 250 ms sleep doubles as the shutdown check; while nothing is busy the update
+        // itself runs only every 2 s.
+        var tick: usize = 0;
+        while (!s.shutting_down.load(.acquire)) {
+            tick += 1;
+            var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+            defer arena_state.deinit();
+            const list = services.indicators(arena_state.allocator());
+            var busy = false;
+            for (list) |i| if (i.level == .busy) {
+                busy = true;
+                break;
+            };
+            if (!busy and tick % 8 != 1) {
+                Io.sleep(s.io, .fromMilliseconds(250), .awake) catch break;
+                continue;
+            }
+            var same = list.len == last.len;
+            if (same) for (list, last) |n, old| {
+                if (n.level != old.level or !std.mem.eql(u8, n.text, old.text)) {
+                    same = false;
+                    break;
+                }
+            };
+            if (!same) {
+                for (last_texts.items) |str| s.gpa.free(str);
+                last_texts.clearRetainingCapacity();
+                const owned = s.gpa.alloc(protocol.view.StatusIndicator, list.len) catch oom();
+                for (owned, list) |*dst, src| {
+                    dst.* = .{ .text = s.gpa.dupe(u8, src.text) catch oom(), .level = src.level };
+                    last_texts.append(s.gpa, dst.text) catch oom();
+                }
+                last = owned;
+                s.server_mutex.lockUncancelable(s.io);
+                var o: Outcome = .init(s.gpa);
+                defer o.deinit();
+                s.server.setIndicators(&o, list);
+                s.deliver(&o);
+                s.server_mutex.unlock(s.io);
+            }
+            Io.sleep(s.io, .fromMilliseconds(250), .awake) catch break;
+        }
     }
 
     /// Queues `o`'s broadcasts and global messages. Hold `server_mutex` and `peers_mutex`.
