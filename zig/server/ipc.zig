@@ -54,9 +54,16 @@ const LspBridge = struct {
     }
 
     fn diagnostics(ctx: *anyopaque, language: []const u8, d: sup.FileDiagnostics) void {
-        _ = ctx;
-        _ = language;
-        _ = d;
+        const bridge: *LspBridge = @ptrCast(@alignCast(ctx));
+        const s = bridge.s;
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        var o: Outcome = .init(s.gpa);
+        defer o.deinit();
+        const event = s.server.setDiagnostics(&o, language, d);
+        s.deliver(&o);
+        // To the subscribers' queues, like a message event.
+        SocketServer.deliverEvent(s, event);
     }
 
     fn message(ctx: *anyopaque, level: sup.MessageLevel, source: []const u8, text: []const u8, show: bool) void {

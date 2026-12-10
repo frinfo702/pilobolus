@@ -362,6 +362,47 @@ test "watch changes count the documents in each directory" {
     try t.expect(s.diskWatchTarget(b) == null);
 }
 
+test "diagnostics are anchored in the text and drawn in the view" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const path = try d.path("a.rs");
+    defer t.allocator.free(path);
+    try writeFile(path, "let bad = 1;\nlet fine = 2;\n");
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attach(&s, path);
+
+    var o: Outcome = .init(t.allocator);
+    defer o.deinit();
+    const event = s.setDiagnostics(&o, "rust", .{
+        .path = path,
+        .basis = null,
+        .items = &.{.{ .start = .{ .row = 0, .column = 4 }, .end = .{ .row = 0, .column = 7 }, .severity = .@"error", .message = "bad name" }},
+    });
+    // The views of the document get the marks, and subscribers the event.
+    try t.expectEqual(@as(usize, 1), o.broadcasts.items.len);
+    const diff = o.broadcasts.items[0].msg.view_update;
+    try t.expectEqual(@as(usize, 1), diff.line_ops[0].splice.insert[0].marks.len);
+    try t.expectEqual(@as(u32, 4), diff.line_ops[0].splice.insert[0].marks[0].start_byte);
+    try t.expectEqual(@as(u32, 7), diff.line_ops[0].splice.insert[0].marks[0].end_byte);
+    try t.expectEqual(protocol.events.Severity.@"error", diff.line_ops[0].splice.insert[0].gutter.?);
+    const diag_event = event.diagnostics;
+    try t.expectEqualStrings(path, diag_event.path);
+    try t.expectEqual(@as(usize, 1), diag_event.items.len);
+    try t.expectEqualStrings("bad name", diag_event.items[0].message);
+    try t.expectEqualStrings("rust", diag_event.items[0].source);
+
+    // An edit above the diagnostic moves it: line 0 becomes line 1.
+    try sendKeys(&s, v, "ggOnew line<esc>");
+    var fresh: Outcome = .init(t.allocator);
+    defer fresh.deinit();
+    const moved = s.fullViewDiff(fresh.arena(), v).?;
+    const lines = moved.line_ops[0].splice.insert;
+    try t.expectEqual(@as(usize, 0), lines[0].marks.len);
+    try t.expectEqual(@as(usize, 1), lines[1].marks.len);
+    try t.expectEqual(@as(u32, 4), lines[1].marks[0].start_byte);
+}
+
 test "the statusline indicators reach every view when they change" {
     var s: Server = .init(t.allocator, t.io);
     defer s.deinit();

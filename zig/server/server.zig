@@ -35,6 +35,7 @@ const chars = @import("../unicode/chars.zig");
 const viewport = @import("viewport.zig");
 const line_ops = @import("line_ops.zig");
 const rope_types = @import("../rope/types.zig");
+const rope_mod = @import("../rope/rope.zig");
 const nav = @import("nav.zig");
 const fuzzyScore = @import("../index/names.zig").fuzzyScore;
 const lsp_sync = @import("lsp_sync.zig");
@@ -91,6 +92,8 @@ const ManagedDocument = struct {
     disk_synced: bool,
     /// Rejects edits.
     read_only: bool = false,
+    /// What the language servers reported, anchored in `doc`'s text.
+    diagnostics: std.ArrayList(lsp_sync.StoredDiagnostic) = .empty,
 };
 
 /// A directory the file watcher should start or stop observing (the path is owned by the
@@ -394,6 +397,7 @@ pub const Server = struct {
     fn freeDocument(gpa: Allocator, m: *ManagedDocument) void {
         if (m.path) |p| gpa.free(p);
         gpa.free(m.title);
+        m.diagnostics.deinit(gpa);
         m.doc.deinit();
         gpa.destroy(m);
     }
@@ -1141,6 +1145,64 @@ pub const Server = struct {
         return .{ .docs = docs.items };
     }
 
+    /// Replaces the diagnostics of the document at `d.path` (if open) and adds the update of
+    /// every view showing it to `o`, returning the event for subscribers. The diagnostics are
+    /// anchored in the text their points describe, so they move with later edits.
+    pub fn setDiagnostics(s: *Server, o: *Outcome, source: []const u8, d: sup.FileDiagnostics) events.Event {
+        const a = o.arena();
+        const items = a.alloc(events.DiagnosticItem, d.items.len) catch oom();
+        for (items, d.items) |*it, di| it.* = .{
+            .line = di.start.row,
+            .col = di.start.column,
+            .end_line = di.end.row,
+            .end_col = di.end.column,
+            .severity = di.severity,
+            .message = a.dupe(u8, di.message) catch oom(),
+            .code = if (di.code) |c| a.dupe(u8, c) catch oom() else null,
+            .source = a.dupe(u8, di.source orelse source) catch oom(),
+        };
+        const event: events.Event = .{ .diagnostics = .{
+            .path = a.dupe(u8, d.path) catch oom(),
+            .items = items,
+        } };
+        const doc_id = s.path_index.get(d.path) orelse return event;
+        const m = s.documents.get(doc_id) orelse return event;
+        const current = m.doc.snapshot();
+        // Anchor in the text the points describe; a basis from another buffer (the document
+        // was reopened) cannot anchor here, so fall back to the current text.
+        const basis = if (d.basis) |b|
+            (if (b.remote_id == current.remote_id and !b.version.changedSince(&current.version)) b else current)
+        else
+            current;
+        const rope = basis.asRope();
+        const clamp = struct {
+            fn at(r: *const rope_mod.Rope, p: rope_mod.Point) rope_mod.Point {
+                const max = r.maxPoint();
+                if (p.row > max.row) return max;
+                return .{ .row = p.row, .column = @min(p.column, r.lineLen(p.row)) };
+            }
+        }.at;
+        m.diagnostics.clearRetainingCapacity();
+        for (d.items) |di| {
+            m.diagnostics.append(s.gpa, .{
+                .start = basis.anchorAfter(rope.pointToOffset(clamp(rope, di.start))),
+                .end = basis.anchorBefore(rope.pointToOffset(clamp(rope, di.end))),
+                .severity = di.severity,
+            }) catch oom();
+        }
+        // Least severe first: the client draws later marks over earlier ones.
+        std.mem.sort(lsp_sync.StoredDiagnostic, m.diagnostics.items, {}, struct {
+            fn lessThan(_: void, x: lsp_sync.StoredDiagnostic, y: lsp_sync.StoredDiagnostic) bool {
+                return @intFromEnum(x.severity) > @intFromEnum(y.severity);
+            }
+        }.lessThan);
+        for (s.views.values()) |v| {
+            if (v.document_id != doc_id) continue;
+            if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
+        }
+        return event;
+    }
+
     /// Opens `loc` (a file path; opening it if needed) and jumps there.
     fn jumpToLocation(s: *Server, o: *Outcome, v: *ViewSession, loc: nav.Location) void {
         var why: []const u8 = "";
@@ -1684,6 +1746,7 @@ pub const Server = struct {
         const m = s.documents.get(v.document_id) orelse return null;
         var scroll = v.scroll;
         const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, s.config.layoutOptions(), &scroll);
+        applyDiagnostics(arena, m, scroll.top_line, snap);
         const ops = arena.alloc(view_.LinePatchOp, 1) catch oom();
         ops[0] = .{ .splice = .{ .index = 0, .delete_count = 0, .insert = snap.visible_lines } };
         return s.viewDiffOf(arena, v, m, scroll, snap, true, m.title, ops);
@@ -1697,6 +1760,7 @@ pub const Server = struct {
         const v = s.views.get(view_id) orelse return null;
         const m = s.documents.get(v.document_id) orelse return null;
         const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, s.config.layoutOptions(), &v.scroll);
+        applyDiagnostics(arena, m, v.scroll.top_line, snap);
 
         v.revision += 1;
         var is_full = false;
@@ -1719,6 +1783,17 @@ pub const Server = struct {
         };
 
         return s.viewDiffOf(arena, v, m, v.scroll, snap, is_full, title, ops);
+    }
+
+    /// Puts the diagnostics' marks on the lines `snap` shows of `m`, anchored in the
+    /// document's current text.
+    fn applyDiagnostics(arena: Allocator, m: *const ManagedDocument, first: u32, snap: viewport.Snapshot) void {
+        if (m.diagnostics.items.len == 0 or snap.visible_lines.len == 0) return;
+        const marks = lsp_sync.rowMarks(arena, m.doc.snapshot(), m.diagnostics.items, first, snap.visible_lines.len);
+        for (snap.visible_lines, marks) |*line, rm| {
+            line.marks = rm.marks;
+            line.gutter = rm.gutter;
+        }
     }
 
     fn viewDiffOf(

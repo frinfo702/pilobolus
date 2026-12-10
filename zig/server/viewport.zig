@@ -14,7 +14,8 @@ const syntax = @import("../core/syntax/syntax.zig");
 
 pub const Snapshot = struct {
     total_lines: u32,
-    visible_lines: []const view.VisibleLine,
+    /// Mutable so the server can put diagnostics' marks on the lines it showed.
+    visible_lines: []view.VisibleLine,
     selections: []const view.ViewSelection,
 };
 
