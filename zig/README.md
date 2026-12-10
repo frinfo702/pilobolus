@@ -97,8 +97,18 @@ diagnostics are stored anchored in the documents they describe and drawn as mark
 statusline shows index progress and the servers that are starting or failed. Captured
 commands (`:output`) stream into one read-only buffer, `[p`/`]p` move between them, `gf`
 resolves paths against a command's directory, and the oldest records go past
-`capture.max_records`/`capture.max_bytes`. What remains is the Lua configuration file (its
-servers, command lines and keymaps) and plugins.
+`capture.max_records`/`capture.max_bytes`.
+
+`zig/lua/` binds Lua 5.4 by hand (`build.zig.zon` fetches the `lua-src` crate the Rust
+build's mlua vendors, so both ports evaluate `init.lua` in the same interpreter), and
+`server/config.zig` is the config schema: the file runs in the same sandbox as Rust's (no
+io/os/package/debug, no `print`, 16 MiB of Lua memory, 1M instructions), `pb.setup` works,
+and the sections are validated with serde's shapes and `deny_unknown_fields`. The server
+applies dialect, editor, syntax, ui, external, index, capture, plugin_workers and the lsp
+servers (built-in choices merged with the user's, `.git` among the root markers); `theme`,
+`keymap` and `plugins` are parsed but not applied yet, and the server says so. Rust's JSON
+config cache and generated LuaCATS are not ported: the file is evaluated on each start. What
+remains is applying the theme and keymap, and the plugins themselves.
 
 `pb-zig query` (`app/query_cli.zig`) is `pb query`: it asks the workspace's server, Rust or
 Zig, over the shared socket, or with none running reads the Zig index read-only. Its output

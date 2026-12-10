@@ -174,8 +174,28 @@ fn queryMain(init: std.process.Init, args: []const [:0]const u8) !u8 {
 }
 
 /// Serves the workspace at `root` on `socket` until a client shuts the server down.
-fn runServer(gpa: Allocator, io: Io, socket: []const u8, root: []const u8, config: ?[]const u8, env: *const std.process.Environ.Map) !u8 {
-    if (config) |c| std.log.warn("the Zig server reads no Lua configuration yet; ignoring {s}, using the defaults", .{c});
+fn runServer(gpa: Allocator, io: Io, socket: []const u8, root: []const u8, config_arg: ?[]const u8, env: *const std.process.Environ.Map) !u8 {
+    var why: []const u8 = "";
+    var loaded = pb.server.config.load(gpa, io, config_arg, env, &why) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Config => {
+            defer gpa.free(why);
+            std.log.err("{s}", .{why});
+            return 1;
+        },
+    };
+    defer {
+        gpa.free(loaded.path);
+        loaded.config.deinit();
+    }
+    const c = &loaded.config;
+    if (loaded.from_file) {
+        std.log.info("configuration from {s}", .{loaded.path});
+    } else if (config_arg != null) {
+        std.log.warn("no configuration at {s}; using the defaults", .{loaded.path});
+    }
+    for (c.warnings.items) |w| std.log.warn("{s}", .{w});
+
     var registry: pb.index.lang.LanguageRegistry = .builtin(gpa);
     defer registry.deinit();
     const cache_base = try pb.index.paths.cacheBase(gpa, env);
@@ -189,6 +209,26 @@ fn runServer(gpa: Allocator, io: Io, socket: []const u8, root: []const u8, confi
     services.global_gitignore = global_gitignore;
     var server: pb.server.Server = .init(gpa, io);
     server.setWorkspaceRoot(root);
+    server.config = .{
+        .dialect = if (c.dialect == .vim) .vim else .helix,
+        .tab_width = c.tab_width,
+        .insert_spaces = c.insert_spaces,
+        .syntax = .{ .enabled = c.syntax_enabled, .highlight = c.syntax_highlight, .selection = c.syntax_selection },
+        .line_numbers = c.line_numbers,
+        .relative_line_numbers = c.relative_line_numbers,
+        .statusline = c.statusline,
+        .watch = c.watch,
+        .debounce_ms = c.debounce_ms,
+        .index_enabled = c.index_enabled,
+        .index_exclude = c.index_exclude,
+        .index_threads = c.index_threads,
+        .lsp_specs = pb.server.config.resolveServers(c),
+        .lsp_timeout_ms = c.lsp_timeout_ms,
+        .lsp_max_restarts = c.lsp_max_restarts,
+        .capture_enabled = c.capture_enabled,
+        .capture_max_records = c.capture_max_records,
+        .capture_max_bytes = c.capture_max_bytes,
+    };
     const s = pb.server.ipc.SocketServer.bind(gpa, io, socket, server, &services) catch |e| {
         server.deinit();
         switch (e) {

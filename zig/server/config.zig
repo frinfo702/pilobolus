@@ -8,7 +8,9 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 const lua = @import("../lua/lua.zig");
+const sup = @import("../lsp/supervisor.zig");
 const Value = std.json.Value;
 const oom = @import("../sum_tree/sum_tree.zig").oom;
 
@@ -23,9 +25,9 @@ pub const Server = struct {
     /// Owned.
     command: ?[]u8 = null,
     /// Owned slice and strings.
-    args: [][]u8 = &.{},
+    args: [][]const u8 = &.{},
     /// Owned slice and strings; null keeps the built-in markers.
-    root_markers: ?[][]u8 = null,
+    root_markers: ?[][]const u8 = null,
     /// In the config's JSON arena.
     init_options: ?Value = null,
     /// In the config's JSON arena.
@@ -45,7 +47,7 @@ pub const Server = struct {
 pub const Plugin = struct {
     enabled: bool = true,
     /// Owned slice and strings.
-    allow: [][]u8 = &.{},
+    allow: [][]const u8 = &.{},
 
     fn deinit(p: *Plugin, gpa: Allocator) void {
         for (p.allow) |a| gpa.free(a);
@@ -68,7 +70,7 @@ pub const Config = struct {
     debounce_ms: u16 = 20,
     index_enabled: bool = true,
     /// Owned slice and strings.
-    index_exclude: [][]u8 = &.{},
+    index_exclude: [][]const u8 = &.{},
     index_threads: u16 = 0,
     lsp_enabled: bool = true,
     lsp_timeout_ms: u32 = 2000,
@@ -83,6 +85,8 @@ pub const Config = struct {
     json: std.heap.ArenaAllocator,
     /// Sections accepted but not applied yet, reported once each.
     warnings: std.ArrayList([]u8) = .empty,
+    /// The servers to run (`resolveServers`), in the JSON arena.
+    resolved: []sup.ServerSpec = &.{},
 
     pub fn init(gpa: Allocator) Config {
         return .{ .gpa = gpa, .json = .init(gpa) };
@@ -241,7 +245,7 @@ const Parser = struct {
     }
 
     /// Reads the string list field `name`; owned by the config. Null when absent.
-    fn stringList(p: *Parser, idx: c_int, name: []const u8) error{Config}!?[][]u8 {
+    fn stringList(p: *Parser, idx: c_int, name: []const u8) error{Config}!?[][]const u8 {
         p.vm.getfield(idx, name);
         defer p.vm.pop(1);
         if (p.vm.isNil(-1)) return null;
@@ -249,7 +253,7 @@ const Parser = struct {
             return p.fail("`{s}` must be an array of strings, got {s}", .{ name, p.typeNameAt(-1) });
         const arr = lua.lua_absindex(p.vm.L, -1);
         const n = lua.lua_rawlen(p.vm.L, arr);
-        const out = p.gpa().alloc([]u8, n) catch oom();
+        const out = p.gpa().alloc([]const u8, n) catch oom();
         var filled: usize = 0;
         errdefer {
             for (out[0..filled]) |s| p.gpa().free(s);
@@ -511,6 +515,126 @@ fn validPluginName(name: []const u8) bool {
     return true;
 }
 
+/// The built-in language servers of `config.rs`, with the root markers it knows.
+const builtin = [_]struct {
+    language: []const u8,
+    command: []const u8,
+    args: []const []const u8,
+    markers: []const []const u8,
+}{
+    .{ .language = "rust", .command = "rust-analyzer", .args = &.{}, .markers = &.{ "Cargo.toml", "rust-project.json" } },
+    .{ .language = "lua", .command = "lua-language-server", .args = &.{}, .markers = &.{ ".luarc.json", ".luarc.jsonc", ".stylua.toml" } },
+    .{ .language = "python", .command = "pyright-langserver", .args = &.{"--stdio"}, .markers = &.{ "pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "pyrightconfig.json" } },
+};
+
+/// The servers to run: the built-ins and the user's choices, minus the disabled, each with
+/// `.git` among its root markers when it has none. The list lives in the config's JSON
+/// arena; `init_options`/`settings` of servers the user configured point at config values.
+pub fn resolveServers(c: *Config) []sup.ServerSpec {
+    if (!c.lsp_enabled) return &.{};
+    if (c.resolved.len > 0) return c.resolved;
+    const arena = c.json.allocator();
+    var out: std.ArrayList(sup.ServerSpec) = .empty;
+    var languages: std.ArrayList([]const u8) = .empty;
+    for (builtin) |b| languages.append(arena, b.language) catch oom();
+    for (c.lsp_servers.keys()) |lang| {
+        var known = false;
+        for (builtin) |b| {
+            if (std.mem.eql(u8, b.language, lang)) known = true;
+        }
+        if (!known) languages.append(arena, lang) catch oom();
+    }
+    for (languages.items) |lang| {
+        const user: ?*const Server = if (c.lsp_servers.getPtr(lang)) |u| u else null;
+        if (user) |u| if (!u.enabled) continue;
+        const b = blk: {
+            for (builtin) |b| if (std.mem.eql(u8, b.language, lang)) break :blk b;
+            break :blk null;
+        };
+        const command = if (user) |u| (u.command orelse if (b) |bb| bb.command else null) else if (b) |bb| bb.command else null;
+        const cmd = command orelse continue;
+        var args: []const []const u8 = &.{};
+        if (user) |u| {
+            if (u.args.len > 0) {
+                const list = arena.alloc([]const u8, u.args.len) catch oom();
+                for (list, u.args) |*o, a| o.* = a;
+                args = list;
+            } else if (b != null and std.mem.eql(u8, cmd, b.?.command)) {
+                // Keep the built-in arguments only when the command is the built-in one.
+                args = b.?.args;
+            }
+        } else if (b) |bb| args = bb.args;
+        const base_markers = if (user) |u| (u.root_markers orelse if (b) |bb| bb.markers else &.{}) else if (b) |bb| bb.markers else &.{};
+        var markers: []const []const u8 = base_markers;
+        var has_git = false;
+        for (base_markers) |m| {
+            if (std.mem.eql(u8, m, ".git")) has_git = true;
+        }
+        if (!has_git) {
+            const list = arena.alloc([]const u8, base_markers.len + 1) catch oom();
+            for (list[0..base_markers.len], base_markers) |*o, m| o.* = m;
+            list[base_markers.len] = ".git";
+            markers = list;
+        }
+        out.append(arena, .{
+            .language = lang,
+            .command = cmd,
+            .args = args,
+            .root_markers = markers,
+            .init_options = if (user) |u| u.init_options else null,
+            .settings = if (user) |u| u.settings else null,
+        }) catch oom();
+    }
+    c.resolved = out.items;
+    return c.resolved;
+}
+
+/// Where `init.lua` lives when `--config` does not name it.
+pub fn configPath(gpa: Allocator, io: Io, explicit: ?[]const u8, env: *const std.process.Environ.Map) Allocator.Error![]u8 {
+    if (explicit) |p| {
+        if (std.fs.path.isAbsolute(p)) return gpa.dupe(u8, p);
+        const cwd = Io.Dir.cwd().realPathFileAlloc(io, ".", gpa) catch return gpa.dupe(u8, p);
+        defer gpa.free(cwd);
+        return std.fs.path.join(gpa, &.{ cwd, p });
+    }
+    const base: []const u8 = if (env.get("XDG_CONFIG_HOME")) |x|
+        (if (x.len > 0) x else ".")
+    else if (env.get("HOME")) |h|
+        (if (h.len > 0) h else ".")
+    else
+        ".";
+    const dir = if (env.get("XDG_CONFIG_HOME")) |x| (if (x.len > 0) false else true) else true;
+    if (dir) {
+        return std.fs.path.join(gpa, &.{ base, ".config", "pilobolus", "init.lua" });
+    }
+    return std.fs.path.join(gpa, &.{ base, "pilobolus", "init.lua" });
+}
+
+/// A loaded config: the validated one, where it came from, and whether the file was there.
+pub const Loaded = struct {
+    config: Config,
+    path: []u8,
+    from_file: bool,
+};
+
+/// Reads and evaluates the config file; a missing file is the default config, as Rust's
+/// loader has it. On failure `why` is an owned message.
+pub fn load(gpa: Allocator, io: Io, explicit: ?[]const u8, env: *const std.process.Environ.Map, why: *[]const u8) error{ Config, OutOfMemory }!Loaded {
+    why.* = "";
+    const path = configPath(gpa, io, explicit, env) catch oom();
+    errdefer gpa.free(path);
+    const source = Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited) catch |e| switch (e) {
+        error.FileNotFound => return .{ .config = .init(gpa), .path = path, .from_file = false },
+        else => {
+            why.* = std.fmt.allocPrint(gpa, "failed to read {s}: {t}", .{ path, e }) catch oom();
+            return error.Config;
+        },
+    };
+    defer gpa.free(source);
+    const c = try eval(gpa, source, why);
+    return .{ .config = c, .path = path, .from_file = true };
+}
+
 const t = std.testing;
 
 fn evalOk(source: []const u8) !Config {
@@ -652,6 +776,82 @@ test "theme and keymap are accepted and reported" {
     var c = try evalOk("return { theme = { keyword = 'red' }, keymap = { helix = { normal = {} } } }");
     defer c.deinit();
     try t.expectEqual(@as(usize, 2), c.warnings.items.len);
+}
+
+test "the built-in servers, the user's choices and lsp.enabled" {
+    var c = try evalOk("return {}");
+    defer c.deinit();
+    const all = resolveServers(&c);
+    try t.expectEqual(@as(usize, 3), all.len);
+    try t.expectEqualStrings("rust-analyzer", all[0].command);
+    try t.expectEqualStrings(".git", all[0].root_markers[all[0].root_markers.len - 1]);
+    try t.expectEqual(@as(usize, 1), all[2].args.len);
+    try t.expectEqualStrings("--stdio", all[2].args[0]);
+
+    var u = try evalOk("return { lsp = { servers = { rust = { command = 'ra-wrapper', args = { '--log' } }, lua = { enabled = false }, zig = { command = 'zls', root_markers = { 'build.zig' } } } } }");
+    defer u.deinit();
+    const servers = resolveServers(&u);
+    try t.expectEqual(@as(usize, 3), servers.len);
+    try t.expectEqualStrings("ra-wrapper", servers[0].command);
+    try t.expectEqualStrings("--log", servers[0].args[0]);
+    // lua is disabled: python takes its place in the list.
+    try t.expectEqualStrings("python", servers[1].language);
+    try t.expectEqualStrings("pyright-langserver", servers[1].command);
+    try t.expectEqualStrings("zig", servers[2].language);
+    try t.expectEqualStrings("build.zig", servers[2].root_markers[0]);
+    try t.expectEqualStrings(".git", servers[2].root_markers[1]);
+
+    var off = try evalOk("return { lsp = { enabled = false } }");
+    defer off.deinit();
+    try t.expectEqual(@as(usize, 0), resolveServers(&off).len);
+}
+
+test "the config file's path follows --config, XDG_HOME, then HOME" {
+    var env: std.process.Environ.Map = .init(t.allocator);
+    defer env.deinit();
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const explicit = try configPath(t.allocator, io, "/etc/pb.lua", &env);
+    defer t.allocator.free(explicit);
+    try t.expectEqualStrings("/etc/pb.lua", explicit);
+    try env.put("HOME", "/home/u");
+    const fallback = try configPath(t.allocator, io, null, &env);
+    defer t.allocator.free(fallback);
+    try t.expectEqualStrings("/home/u/.config/pilobolus/init.lua", fallback);
+    try env.put("XDG_CONFIG_HOME", "/x");
+    const xdg = try configPath(t.allocator, io, null, &env);
+    defer t.allocator.free(xdg);
+    try t.expectEqualStrings("/x/pilobolus/init.lua", xdg);
+
+    // A missing file loads the defaults.
+    var why: []const u8 = "";
+    const missing = try load(t.allocator, io, "/nonexistent/pb-init.lua", &env, &why);
+    defer t.allocator.free(missing.path);
+    var mc = missing.config;
+    defer mc.deinit();
+    try t.expect(!missing.from_file);
+    try t.expectEqual(Dialect.helix, mc.dialect);
+}
+
+test "a config file is read, evaluated and validated" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "init.lua", .data = "return { dialect = 'vim', capture = { max_records = 7 } }\n" });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "init.lua", t.allocator);
+    defer t.allocator.free(path);
+    var env: std.process.Environ.Map = .init(t.allocator);
+    defer env.deinit();
+    var why: []const u8 = "";
+    const loaded = try load(t.allocator, t.io, path, &env, &why);
+    defer t.allocator.free(loaded.path);
+    var cfg = loaded.config;
+    defer cfg.deinit();
+    try t.expect(loaded.from_file);
+    try t.expectEqualStrings(path, loaded.path);
+    try t.expectEqual(Dialect.vim, cfg.dialect);
+    try t.expectEqual(@as(u32, 7), cfg.capture_max_records);
 }
 
 test "a non-table result is an error" {

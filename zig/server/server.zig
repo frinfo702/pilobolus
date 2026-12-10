@@ -71,6 +71,12 @@ pub const Config = struct {
     index_exclude: []const []const u8 = &.{},
     /// Index threads (`index.threads`); 0 for logical cores minus one.
     index_threads: u16 = 0,
+    /// The language servers to run (`config.resolveServers`); none starts nothing.
+    lsp_specs: []const sup.ServerSpec = &.{},
+    /// Language-server timeout (`lsp.timeout_ms`).
+    lsp_timeout_ms: u32 = 2000,
+    /// Restarts before a server is given up (`lsp.max_restarts`).
+    lsp_max_restarts: u32 = 5,
 
     pub fn layoutOptions(c: Config) layout.LayoutOptions {
         return .{

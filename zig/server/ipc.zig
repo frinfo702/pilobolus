@@ -31,13 +31,6 @@ const sup = @import("../lsp/supervisor.zig");
 const lsp_manager = @import("../lsp/manager.zig");
 const syntax = @import("../core/syntax/syntax.zig");
 
-/// Built-in language servers, as `config.rs` has them (with `.git` among the root markers).
-const builtin_servers = [_]sup.ServerSpec{
-    .{ .language = "rust", .command = "rust-analyzer", .root_markers = &.{ "Cargo.toml", "rust-project.json", ".git" } },
-    .{ .language = "lua", .command = "lua-language-server", .root_markers = &.{ ".luarc.json", ".luarc.jsonc", ".stylua.toml", ".git" } },
-    .{ .language = "python", .command = "pyright-langserver", .args = &.{"--stdio"}, .root_markers = &.{ "pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "pyrightconfig.json", ".git" } },
-};
-
 /// The language of the server covering `path`.
 fn languageOf(_: ?*anyopaque, path: []const u8) ?[]const u8 {
     const lang = syntax.LanguageId.fromPath(path) orelse return null;
@@ -572,14 +565,16 @@ pub const SocketServer = struct {
     fn startLsp(s: *SocketServer) void {
         const services = s.services orelse return;
         const root = services.root orelse return;
+        const config = s.server.config;
+        if (config.lsp_specs.len == 0) return;
         const bridge = s.gpa.create(LspBridge) catch oom();
         bridge.* = .{ .s = s };
         s.lsp_bridge = bridge;
         const manager = lsp_manager.Manager.create(s.gpa, s.io, .{
             .root = root,
-            .timeout_ms = 2000,
-            .max_restarts = 5,
-            .servers = &builtin_servers,
+            .timeout_ms = config.lsp_timeout_ms,
+            .max_restarts = config.lsp_max_restarts,
+            .servers = config.lsp_specs,
             .language_of = .{ .func = languageOf },
         }, bridge.events());
         services.setLsp(manager);
