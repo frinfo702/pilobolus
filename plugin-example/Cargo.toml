@@ -2,7 +2,7 @@
 # editor's workspace and need the wasm32-wasip3 target: `./build.sh` writes each plugin's
 # component next to its plugin.toml.
 [workspace]
-members = ["example", "surround", "todo"]
+members = ["case", "example", "sort", "surround", "todo", "trim"]
 resolver = "3"
 
 [workspace.package]

@@ -30,6 +30,36 @@ Needs `buffer.read` and `buffer.edit`.
 
 For example, `e` on `word` followed by `:surround.add (` gives `(word)`, still selected.
 
+## case
+
+Needs `buffer.read` and `buffer.edit`.
+
+| Command | What it does |
+| --- | --- |
+| `:case.upper` / `:case.lower` | Uppercases or lowercases each selection, or the word under the cursor. |
+| `:case.snake` / `:case.kebab` / `:case.camel` | Rewrites each selection in snake_case, kebab-case or lowerCamelCase. |
+
+Selections stay on the transformed text.
+
+## sort
+
+Needs `buffer.read` and `buffer.edit`.
+
+| Command | What it does |
+| --- | --- |
+| `:sort.asc` / `:sort.desc` | Sorts the selected lines (the whole buffer when nothing is selected), byte order. |
+| `:sort.unique` | Sorts and drops duplicate lines. |
+
+## trim
+
+Needs `buffer.read` and `buffer.edit`.
+
+| Command | What it does |
+| --- | --- |
+| `:trim.trailing` | Removes spaces and tabs at the ends of lines. |
+
+The plugin also subscribes to saves and trims the buffer on each save.
+
 ## todo
 
 Needs `buffer.read` and `query`.

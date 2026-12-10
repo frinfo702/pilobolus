@@ -102,7 +102,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "pilobolus-plugin-case"
+version = "0.1.0"
+dependencies = [
+ "pilobolus-plugin",
+]
+
+[[package]]
 name = "pilobolus-plugin-example"
+version = "0.1.0"
+dependencies = [
+ "pilobolus-plugin",
+]
+
+[[package]]
+name = "pilobolus-plugin-sort"
 version = "0.1.0"
 dependencies = [
  "pilobolus-plugin",
@@ -121,6 +135,13 @@ version = "0.1.0"
 dependencies = [
  "pilobolus-plugin",
  "serde_json",
+]
+
+[[package]]
+name = "pilobolus-plugin-trim"
+version = "0.1.0"
+dependencies = [
+ "pilobolus-plugin",
 ]
 
 [[package]]

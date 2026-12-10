@@ -317,6 +317,50 @@ mod tests {
     }
 
     #[test]
+    fn case_sort_and_trim_plugins_edit() {
+        let host = Arc::new(MockHost::default());
+        let rt = runtime(&host, Limits::default());
+        let case = rt.load(&sample("case", "case", |t| t), READ_EDIT).unwrap();
+        assert_eq!(
+            case.commands(),
+            ["upper", "lower", "snake", "kebab", "camel"]
+        );
+        let buf = host.open("hello world\n");
+        let out = rt.block_on(case.run("upper", host.context(buf)));
+        assert_eq!(out, Ok(Some("cased 1 selection(s)".to_owned())));
+        assert_eq!(host.text(buf), "HELLO world\n");
+        // The selection stays on the transformed word.
+        let (sel, _) = host.selections(buf);
+        assert_eq!(sel[0].anchor, pos(0, 0));
+        assert_eq!(sel[0].head, pos(0, 5));
+        let out = rt.block_on(case.run("snake", host.context(buf)));
+        assert_eq!(out, Ok(Some("cased 1 selection(s)".to_owned())));
+        assert_eq!(host.text(buf), "hello world\n");
+
+        let sort = rt.load(&sample("sort", "sort", |t| t), READ_EDIT).unwrap();
+        let buf2 = host.open("b\na\nc\n");
+        let out = rt.block_on(sort.run("asc", host.context(buf2)));
+        assert_eq!(out, Ok(Some("sorted 3 line(s)".to_owned())));
+        assert_eq!(host.text(buf2), "a\nb\nc\n");
+        let out = rt.block_on(sort.run("desc", host.context(buf2)));
+        assert_eq!(out, Ok(Some("sorted 3 line(s)".to_owned())));
+        assert_eq!(host.text(buf2), "c\nb\na\n");
+        let out = rt.block_on(sort.run("unique", host.context(buf2)));
+        assert_eq!(out, Ok(Some("sorted 3 line(s)".to_owned())));
+        assert_eq!(host.text(buf2), "a\nb\nc\n");
+        let dup = host.open("b\na\nb\n");
+        let out = rt.block_on(sort.run("unique", host.context(dup)));
+        assert_eq!(out, Ok(Some("sorted 2 line(s)".to_owned())));
+        assert_eq!(host.text(dup), "a\nb\n");
+
+        let trim = rt.load(&sample("trim", "trim", |t| t), READ_EDIT).unwrap();
+        let buf3 = host.open("a  \nb\t\n");
+        let out = rt.block_on(trim.run("trailing", host.context(buf3)));
+        assert_eq!(out, Ok(Some("trimmed 2 line(s)".to_owned())));
+        assert_eq!(host.text(buf3), "a\nb\n");
+    }
+
+    #[test]
     fn events_reach_the_plugin_in_order() {
         let host = Arc::new(MockHost::default());
         let rt = runtime(&host, Limits::default());
