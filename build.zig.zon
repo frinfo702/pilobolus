@@ -36,6 +36,14 @@
             .url = "https://static.crates.io/crates/libsqlite3-sys/libsqlite3-sys-0.38.2.crate",
             .hash = "N-V-__8AAIf1SQH0eH8btL6KKgSm6gqkpYAsYl4i9u9xrcjh",
         },
+        .@"./build.zig.zon" = .{
+            .url = "https://static.crates.io/crates/lua-src/lua-src-550.0.0.crate",
+            .hash = "N-V-__8AACbeMwCWCNi2z0M-XdM5FhrfInNiW0ZXN-ThvDua",
+        },
+        .lua_src = .{
+            .url = "https://static.crates.io/crates/lua-src/lua-src-550.0.0.crate",
+            .hash = "N-V-__8AACbeMwCWCNi2z0M-XdM5FhrfInNiW0ZXN-ThvDua",
+        },
     },
     .paths = .{
         "build.zig",

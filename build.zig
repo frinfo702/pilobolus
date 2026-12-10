@@ -22,6 +22,8 @@ pub fn build(b: *std.Build) void {
     tree_sitter.addTo(mod);
     const sqlite = sqlite3(b, target, optimize);
     mod.linkLibrary(sqlite);
+    const lua_lib = lua(b, target, optimize);
+    mod.linkLibrary(lua_lib);
 
     // `pb-zig`, the client, until it replaces `pb` at the cutover.
     const exe_mod = b.createModule(.{
@@ -63,6 +65,7 @@ pub fn build(b: *std.Build) void {
     test_mod.addOptions("build_options", test_options);
     tree_sitter.addTo(test_mod);
     test_mod.linkLibrary(sqlite);
+    test_mod.linkLibrary(lua_lib);
     for ([_]*std.Build.Module{ test_mod, exe_mod }) |m| {
         const tests = b.addTest(.{ .root_module = m, .filters = filters });
         test_step.dependOn(&b.addRunArtifact(tests).step);
@@ -79,6 +82,7 @@ pub fn build(b: *std.Build) void {
     full_size.addOptions("build_options", buildOptions(b, false));
     tree_sitter.addTo(full_size);
     full_size.linkLibrary(sqlite);
+    full_size.linkLibrary(lua_lib);
     // Filters match any of them, so a narrower one replaces "at full size" only when it
     // names full-size tests itself.
     const full_size_filter = test_filter orelse "at full size";
@@ -161,6 +165,47 @@ fn treeSitter(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     const root = queries.add("queries.zig", source.items);
     return .{ .lib = lib, .queries = b.createModule(.{ .root_source_file = root }) };
 }
+
+/// Lua 5.4, from the sources the `lua-src` crate the Rust build's mlua vendors (Lua 5.4.8),
+/// with the definitions `lua-src`'s build script passes for the platform.
+fn lua(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    const lib = b.addLibrary(.{
+        .name = "lua",
+        .linkage = .static,
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+    });
+    const dep = b.dependency("lua_src", .{});
+    const m = lib.root_module;
+    m.addIncludePath(dep.path("lua-5.4.8"));
+    var flags: std.ArrayList([]const u8) = .empty;
+    flags.append(b.allocator, "-DLUA_COMPAT_5_3") catch @panic("OOM");
+    switch (target.result.os.tag) {
+        .macos, .ios, .tvos, .watchos, .visionos => flags.append(b.allocator, "-DLUA_USE_MACOSX") catch @panic("OOM"),
+        else => flags.append(b.allocator, "-DLUA_USE_LINUX") catch @panic("OOM"),
+    }
+    if (optimize == .debug) flags.append(b.allocator, "-DLUA_USE_APICHECK") catch @panic("OOM");
+    m.addCSourceFiles(.{
+        .root = dep.path("lua-5.4.8"),
+        .files = &lua_sources,
+        .flags = flags.items,
+    });
+    // The math and loadable-package helpers need libm and dl; the index never loads C
+    // modules, but the symbols are in the library all the same.
+    lib.root_module.linkSystemLibrary("m", .{});
+    if (target.result.os.tag == .linux) lib.root_module.linkSystemLibrary("dl", .{});
+    return lib;
+}
+
+/// Every Lua source except the standalone interpreter (`lua.c`) and compiler (`luac.c`),
+/// which the crate does not ship.
+const lua_sources = [_][]const u8{
+    "lapi.c",    "lauxlib.c",  "lbaselib.c", "lcode.c",    "lcorolib.c", "lctype.c",
+    "ldblib.c",  "ldebug.c",   "ldo.c",      "ldump.c",    "lfunc.c",    "lgc.c",
+    "linit.c",   "liolib.c",   "llex.c",     "lmathlib.c", "lmem.c",     "loadlib.c",
+    "lobject.c", "lopcodes.c", "loslib.c",   "lparser.c",  "lstate.c",   "lstring.c",
+    "lstrlib.c", "ltable.c",   "ltablib.c",  "ltm.c",      "lundump.c",  "lutf8lib.c",
+    "lvm.c",     "lzio.c",
+};
 
 /// SQLite, from the amalgamation `libsqlite3-sys` bundles (the version Cargo.lock pins), with
 /// the flags its `build.rs` passes for rusqlite's `bundled` feature, but without loadable
