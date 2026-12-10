@@ -46,6 +46,17 @@ pub fn build(b: *std.Build) void {
     // The language server the LSP tests drive. It does not import the port's module, so its
     // path can reach the tests through their options; the tests build a copy of the module
     // for that, leaving `pb-zig` without the fake.
+    // The indexing child the SIGKILL test spawns. It must be a process of its own: the test
+    // used to fork itself, and forking the test runner after its threads exist made the run
+    // fail now and then.
+    const index_child_mod = b.createModule(.{
+        .root_source_file = b.path("zig/index/sigkill_child.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "pilobolus", .module = mod }},
+    });
+    const index_child = b.addExecutable(.{ .name = "pb-index-child", .root_module = index_child_mod });
+
     const fake_lsp_mod = b.createModule(.{
         .root_source_file = b.path("zig/fake_lsp_main.zig"),
         .target = target,
@@ -56,6 +67,7 @@ pub fn build(b: *std.Build) void {
     const fake_lsp = b.addExecutable(.{ .name = "pb-fake-lsp", .root_module = fake_lsp_mod });
     const test_options = buildOptions(b, true);
     test_options.addOptionPath("fake_lsp", fake_lsp.getEmittedBin());
+    test_options.addOptionPath("index_child", index_child.getEmittedBin());
     const test_mod = b.createModule(.{
         .root_source_file = b.path("zig/root.zig"),
         .target = target,

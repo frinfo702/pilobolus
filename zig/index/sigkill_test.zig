@@ -2,20 +2,21 @@
 //! the index it ends up with matches a fresh build. Port of
 //! `crates/editor_index/tests/sigkill.rs`.
 //!
-//! The indexing child is a fork of the test process (Rust re-runs its test binary instead):
-//! it opens the index, reports through a pipe, and waits to be killed with SIGKILL after a
+//! The indexing child is its own executable (`sigkill_child.zig`, `pb-index-child`): it
+//! opens the index, reports through its stdout, and waits to be killed with SIGKILL after a
 //! varying delay. Then some files change, and it starts again. The parent opens no index
-//! until the kills are over, so it forks with no index thread running.
+//! until the kills are over.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const t = std.testing;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const c = std.c;
+const posix = std.posix;
 const index = @import("index.zig");
 const query = @import("query.zig");
 const lang = @import("lang.zig");
+const child_exe = @import("build_options").index_child;
 
 fn opts(root: []const u8, cache: []const u8, registry: *const lang.LanguageRegistry) index.Options {
     return .{ .root = root, .dir = cache, .threads = 2, .registry = registry, .segment_flush_files = 150 };
@@ -45,29 +46,13 @@ fn snapshot(a: Allocator, idx: *index.Index) ![]const []const u8 {
     return lines.items;
 }
 
-/// The child: opens the index, says so ('O'), syncs ('S'), and waits to be killed.
-fn child(fd: c.fd_t, root: []const u8, cache: []const u8, registry: *const lang.LanguageRegistry) noreturn {
-    // The parent reads the pipe, not the child's warnings; the build driver reads the
-    // parent's stdout, which the child must not write into either.
-    const null_fd = c.open("/dev/null", .{ .ACCMODE = .WRONLY });
-    if (null_fd >= 0) {
-        _ = c.dup2(null_fd, 2);
-        _ = c.dup2(null_fd, 1);
-    }
-    const idx = index.Index.open(std.heap.c_allocator, t.io, opts(root, cache, registry)) catch c._exit(1);
-    _ = c.write(fd, "O", 1);
-    idx.handle().sync();
-    _ = c.write(fd, "S", 1);
-    _ = c.poll(&.{}, 0, 60_000);
-    c._exit(2);
-}
-
-/// Waits up to `ms` for a byte from `fd`; null on timeout or end of file.
-fn readByte(fd: c.fd_t, ms: i64) ?u8 {
-    var fds = [_]c.pollfd{.{ .fd = fd, .events = c.POLL.IN, .revents = 0 }};
-    if (c.poll(&fds, 1, @intCast(@max(ms, 0))) <= 0) return null;
+/// Waits up to `ms` for a byte on `file`; null on timeout or end of file.
+fn readByte(file: Io.File, ms: i64) ?u8 {
+    var fds = [_]posix.pollfd{.{ .fd = file.handle, .events = posix.POLL.IN, .revents = 0 }};
+    if ((posix.poll(&fds, @intCast(@max(ms, 0))) catch return null) == 0) return null;
     var b: [1]u8 = undefined;
-    return if (c.read(fd, &b, 1) == 1) b[0] else null;
+    const n = posix.read(file.handle, &b) catch return null;
+    return if (n == 1) b[0] else null;
 }
 
 fn nowMs() i64 {
@@ -100,20 +85,16 @@ test "a hundred kills during builds never break a restart" {
     }.f;
     var synced_before_kill: usize = 0;
     for (1..kills + 1) |round| {
-        var fds: [2]c.fd_t = undefined;
-        try t.expectEqual(0, c.pipe(&fds));
-        const pid = c.fork();
-        if (pid == 0) {
-            _ = c.close(fds[0]);
-            child(fds[1], root, cache, &registry);
-        }
-        try t.expect(pid > 0);
-        _ = c.close(fds[1]);
-        defer _ = c.close(fds[0]);
+        var child = try std.process.spawn(t.io, .{
+            .argv = &.{ child_exe, root, cache },
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        });
+        const out = child.stdout.?;
         // Every start must get as far as opening the index.
-        if (readByte(fds[0], 30_000) != 'O') {
-            _ = c.kill(pid, .KILL);
-            _ = c.waitpid(pid, null, 0);
+        if (readByte(out, 30_000) != 'O') {
+            child.kill(t.io);
             std.debug.print("round {d}: the index failed to open\n", .{round});
             return error.TestUnexpectedResult;
         }
@@ -121,16 +102,20 @@ test "a hundred kills during builds never break a restart" {
         const delay: i64 = @intCast(if (next(&seed) % 10 < 7) next(&seed) % 400 else 400 + next(&seed) % 2500);
         const deadline = nowMs() + delay;
         while (nowMs() < deadline) {
-            if (readByte(fds[0], deadline - nowMs()) == 'S') synced_before_kill += 1;
+            if (readByte(out, deadline - nowMs()) == 'S') synced_before_kill += 1;
         }
-        _ = c.kill(pid, .KILL);
-        var status: c_int = 0;
-        _ = c.waitpid(pid, &status, 0);
-        // Killed by a signal, not exited by itself (`WIFSIGNALED`).
-        const sig = status & 0x7f;
-        if (sig == 0 or sig == 0x7f) {
-            std.debug.print("round {d}: the child exited by itself: {d}\n", .{ round, status });
+        posix.kill(child.id.?, posix.SIG.KILL) catch {};
+        const term = child.wait(t.io) catch |e| {
+            std.debug.print("round {d}: wait failed: {t}\n", .{ round, e });
             return error.TestUnexpectedResult;
+        };
+        // Killed by a signal, not exited by itself.
+        switch (term) {
+            .signal => {},
+            else => {
+                std.debug.print("round {d}: the child ended by itself: {f}\n", .{ round, term });
+                return error.TestUnexpectedResult;
+            },
         }
         // Change a few files so the next start has work of both kinds to do.
         for (0..next(&seed) % 40) |_| {

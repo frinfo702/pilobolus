@@ -145,8 +145,8 @@ U+FFFD; `sync()` could return before edges sent ahead of it were written; and fi
 under other size limits were never reindexed for their new tier. As the segment
 format differs, a Zig index and a Rust index must not share a cache directory (each would
 throw the other's trigram store away and rebuild). `index_test.zig`, `incremental_test.zig`
-and `sigkill_test.zig` port the Rust integration tests; the last forks the test process as
-the child it kills.
+and `sigkill_test.zig` port the Rust integration tests; the last spawns a small
+`pb-index-child` executable as the child it kills.
 
 `zig/lsp/` is the language server client, ported from `crates/editor_lsp`. `wire.zig` frames
 JSON-RPC messages, maps paths to `file://` URIs and back (decoding escapes as Rust's
