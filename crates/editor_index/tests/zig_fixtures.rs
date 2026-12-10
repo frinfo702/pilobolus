@@ -1096,3 +1096,360 @@ fn query_json(q: &editor_index::trigram::TrigramQuery) -> Value {
         }
     }
 }
+
+/// A text as JSON: a string when it is UTF-8, its bytes otherwise.
+fn bytes_json(b: &[u8]) -> Value {
+    match std::str::from_utf8(b) {
+        Ok(s) => json!(s),
+        Err(_) => json!(b),
+    }
+}
+
+const REGEX_ATOMS: &[&str] = &[
+    "a",
+    "b",
+    "c",
+    "x",
+    "k",
+    "K",
+    "s",
+    "S",
+    "é",
+    "日",
+    "ſ",
+    "Ⅳ",
+    "٣",
+    "1",
+    "_",
+    " ",
+    "#",
+    ".",
+    "\\d",
+    "\\D",
+    "\\w",
+    "\\W",
+    "\\s",
+    "\\S",
+    "\\b",
+    "\\B",
+    "^",
+    "$",
+    "\\A",
+    "\\z",
+    "\\<",
+    "\\>",
+    "\\b{start}",
+    "\\b{end}",
+    "\\b{start-half}",
+    "\\b{end-half}",
+    "[a-c]",
+    "[^ab]",
+    "[]a]",
+    "[-a]",
+    "[a-]",
+    "[^\\n]",
+    "[é-ê]",
+    "[[:alpha:]]",
+    "[[:^digit:]]",
+    "[[:word:][:space:]]",
+    "[a-z&&[^aeiou]]",
+    "[\\w--\\d]",
+    "[a-c~~b-d]",
+    "[k&&K]",
+    "[\\W\\s]",
+    "[^\\W]",
+    "\\x41",
+    "\\u{e9}",
+    "\\x{212A}",
+    "\\n",
+    "\\.",
+    "\\*",
+    "\\-",
+    "\\ ",
+    "\\#",
+    "(?i)",
+    "(?-i)",
+    "(?s)",
+    "(?m)",
+    "(?-m)",
+    "(?U)",
+    "(?x)",
+    "(?ix)",
+];
+const REGEX_QUANTS: &[&str] = &[
+    "*", "+", "?", "{2}", "{1,2}", "{0,}", "{0}", "*?", "+?", "??", "{1,3}?", "{ 2 }",
+];
+const REGEX_GROUPS: &[&str] = &[
+    "(", "(?:", "(?i:", "(?-i:", "(?s:", "(?m:", "(?U:", "(?P<n>", "(?<m>",
+];
+const REGEX_SOUP: &[&str] = &[
+    "(",
+    ")",
+    "|",
+    "[",
+    "]",
+    "-",
+    "{",
+    "}",
+    "\\",
+    "&&",
+    "--",
+    "~~",
+    "\\1",
+    "\\e",
+    "\\x",
+    "\\x{}",
+    "\\x{D800}",
+    "[:alpha:]",
+    "[[:foo:]]",
+    "(?)",
+    "(?-)",
+    "(?ii)",
+    "{,3}",
+    "{3,1}",
+    "[z-a]",
+    "[a-\\d]",
+    "\\b{x}",
+    "(?P<>",
+];
+const REGEX_TEXT: &[&[u8]] = &[
+    b"a",
+    b"b",
+    b"c",
+    b"x",
+    b"A",
+    b"k",
+    b"K",
+    b"s",
+    b"S",
+    b"1",
+    b"_",
+    b" ",
+    b"\n",
+    b"\t",
+    b"-",
+    b"#",
+    b"]",
+    b"ab",
+    b"\xff",
+    b"\xc3",
+    b"\xe6\x97",
+    "é".as_bytes(),
+    "É".as_bytes(),
+    "\u{212A}".as_bytes(),
+    "ſ".as_bytes(),
+    "日".as_bytes(),
+    "٣".as_bytes(),
+    "Ⅳ".as_bytes(),
+    "ⅳ".as_bytes(),
+    "ê".as_bytes(),
+    "\u{1D7CE}".as_bytes(),
+];
+
+/// A pattern built from the grammar: concatenations of atoms and groups, with alternation and
+/// repetition.
+fn random_regex(rng: &mut Rng, depth: usize) -> String {
+    let mut s = String::new();
+    for _ in 0..1 + rng.below(4) {
+        if depth < 3 && rng.below(5) == 0 {
+            let open = REGEX_GROUPS[rng.below(REGEX_GROUPS.len())];
+            let open = if open.contains('<') { "(" } else { open }; // One name of each at most.
+            write!(s, "{open}{})", random_regex(rng, depth + 1)).unwrap();
+        } else {
+            s.push_str(REGEX_ATOMS[rng.below(REGEX_ATOMS.len())]);
+        }
+        if rng.below(3) == 0 {
+            s.push_str(REGEX_QUANTS[rng.below(REGEX_QUANTS.len())]);
+        }
+        if rng.below(7) == 0 {
+            s.push('|');
+        }
+    }
+    s
+}
+
+/// What `regex::bytes::Regex` (the index's grep) answers: whether a pattern compiles under
+/// the builder's options, and where `find_iter` matches in texts.
+#[test]
+fn regex_fixtures() {
+    const PATTERNS: &[&str] = &[
+        "",
+        "a**",
+        "a*?",
+        "a*??",
+        "a+*",
+        "a{2}*",
+        "a{2}{3}",
+        "^*",
+        "$+",
+        "\\b*",
+        "(?:)*",
+        "()",
+        "*a",
+        "a|*",
+        "{",
+        "a{",
+        "a{}",
+        "a{,3}",
+        "a{2,1}",
+        "a{ 2 }",
+        "a{2 ,3}",
+        "x{1,2}?",
+        "a{4294967296}",
+        "\\b{x}",
+        "\\Q",
+        "\\e",
+        "\\0",
+        "\\8",
+        "\\%",
+        "\\@",
+        "\\_",
+        "\\é",
+        "\\x7",
+        "\\x7F",
+        "\\x{}",
+        "\\x{110000}",
+        "\\x{D800}",
+        "\\u0041",
+        "\\U00000041",
+        "\\U{41}",
+        "\\cA",
+        "\\v",
+        "\\f",
+        "\\a",
+        "[]a]",
+        "[]",
+        "[^]a]",
+        "[a-b-c]",
+        "[z-a]",
+        "[a-\\d]",
+        "[\\d-z]",
+        "[:alpha:]",
+        "[[:foo:]]",
+        "[&&a]",
+        "[a&&]",
+        "[a--]",
+        "[[]]",
+        "[\\]]",
+        "[\\[]",
+        "[a\\-z]",
+        "(?i)",
+        "(?)",
+        "(?-)",
+        "(?ii)",
+        "(?i-i)",
+        "(?i-s:a)",
+        "(?x) a # c",
+        "(?P<n>a)(?P<n>b)",
+        "(?P<1a>x)",
+        "(?P<a.b[1]>x)",
+        "(?P<>x)",
+        "(?u)a",
+        "a)",
+        "(a",
+        "(?:a",
+        "a|",
+        "|",
+        "x{0}",
+        "(?x)a{ 2 }",
+        "(?x)[ a ]",
+        "(?x)\\ ",
+        "(?s).",
+        "[\\x00-\\x{10FFFF}]",
+        "(?i)[^k]",
+        "a{,}",
+        "a{1,}",
+        "a{0,0}",
+        "(?i)ǅ",
+        "(?i)[a-z]",
+        "(?i)\\x{1F0}",
+        "\\b{start}*",
+        "(?i)(?-i:K)k",
+        "a(?i)*",
+        "(?x)[a - c]",
+        "(?x)a{2, 3}",
+        "(?x)# x\na",
+        "[\\x{FF}-\\x{100}]",
+        "(?i)[[:upper:]]",
+        "(?i)[^[:lower:]]",
+        "(?U)a+",
+        "(?U)a+?",
+        "a|ab",
+        "ab|a",
+        "(a|ab)(c|bcd)",
+        "(?m)^$",
+        "(?m)$^",
+        "\\B",
+        "é|\\B",
+        "\\b{start-half}",
+        "$|\\b{end-half}",
+        "\\x{0000000041}",
+        "\\x{FFFFFFFFF}",
+        "\\x{ 41}",
+        "(?x)\\x{ 4 1 }",
+        "(?x)\\x 4 1",
+        "(?x)\\u 0 0 e 9",
+        "(?x)\\x{#c\n41}",
+        "\\x{10FFFF}",
+        "\\x{110000}",
+        "\\x{-1}",
+        "[-]",
+        "[^-]",
+        "[-]a]",
+        "(?i)[[:^upper:]]",
+        "(?i)[[:^lower:]]",
+    ];
+    let mut rng = Rng(0x72_6567_6578);
+    let mut patterns: Vec<String> = PATTERNS.iter().map(|p| (*p).to_owned()).collect();
+    for _ in 0..1200 {
+        let p = if rng.below(5) == 0 {
+            // A soup of tokens, mostly invalid.
+            (0..1 + rng.below(6))
+                .map(|_| match rng.below(3) {
+                    0 => REGEX_SOUP[rng.below(REGEX_SOUP.len())],
+                    1 => REGEX_QUANTS[rng.below(REGEX_QUANTS.len())],
+                    _ => REGEX_ATOMS[rng.below(REGEX_ATOMS.len())],
+                })
+                .collect()
+        } else {
+            random_regex(&mut rng, 0)
+        };
+        patterns.push(p);
+    }
+    let mut cases = Vec::new();
+    let mut compiled = 0;
+    for pattern in patterns {
+        let opts = [
+            rng.below(2) == 0,
+            rng.below(4) != 0,
+            rng.below(6) == 0,
+            rng.below(8) == 0,
+            rng.below(8) == 0,
+        ];
+        let re = regex::bytes::RegexBuilder::new(&pattern)
+            .case_insensitive(opts[0])
+            .multi_line(opts[1])
+            .dot_matches_new_line(opts[2])
+            .swap_greed(opts[3])
+            .ignore_whitespace(opts[4])
+            .build();
+        let Ok(re) = re else {
+            cases.push(json!({ "pattern": pattern, "opts": opts, "ok": false }));
+            continue;
+        };
+        compiled += 1;
+        let texts: Vec<Value> = (0..6)
+            .map(|_| {
+                let text: Vec<u8> = (0..rng.below(9))
+                    .flat_map(|_| REGEX_TEXT[rng.below(REGEX_TEXT.len())].iter().copied())
+                    .collect();
+                let spans: Vec<[usize; 2]> =
+                    re.find_iter(&text).map(|m| [m.start(), m.end()]).collect();
+                json!([bytes_json(&text), spans])
+            })
+            .collect();
+        cases.push(json!({ "pattern": pattern, "opts": opts, "ok": true, "texts": texts }));
+    }
+    assert!(compiled > 800, "{compiled} patterns compiled");
+    check_or_write("index/regex.jsonl", cases);
+}

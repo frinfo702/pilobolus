@@ -27,7 +27,6 @@ test {
     _ = @import("dialect/dialect_fixture_test.zig");
     std.testing.refAllDecls(syntax);
     std.testing.refAllDecls(@import("syntax/query.zig"));
-    std.testing.refAllDecls(@import("syntax/regex.zig"));
     _ = @import("syntax/syntax_test.zig");
     _ = @import("syntax/syntax_fixture_test.zig");
     _ = @import("syntax/regex_fixture_test.zig");

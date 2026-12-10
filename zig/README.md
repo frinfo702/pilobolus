@@ -24,7 +24,7 @@ Zig 0.17.
 | `UPDATE_FIXTURES=1 cargo test -p editor_core --test crdt_fixtures` | Regenerates `testdata/crdt/*.jsonl` (`clock`, `rope`, `text`). |
 | `python3 zig/tools/gen_grapheme_tables.py <ucd-dir> > zig/unicode/grapheme_tables.zig` | Regenerates the grapheme tables; the script says which UCD files and version. |
 | `python3 zig/tools/gen_char_tables.py <ucd-dir> > zig/unicode/char_tables.zig` | Regenerates the character property and case tables; the script says which UCD files and version. |
-| `python3 zig/tools/gen_regex_tables.py <regex-syntax-dir> > zig/core/syntax/regex_tables.zig` | Regenerates the `\d` table of the query regexes from the `regex-syntax` crate Cargo.lock pins. |
+| `python3 zig/tools/gen_regex_tables.py <regex-syntax-dir> > zig/regex/tables.zig` | Regenerates the regexes' Unicode tables (`\d`, `\s`, `\w`, simple case folding) from the `regex-syntax` crate Cargo.lock pins. |
 | `UPDATE_FIXTURES=1 cargo test -p editor_core --test zig_fixtures` | Regenerates the `editor_core` fixtures (`testdata/unicode/chars.jsonl`, `testdata/core/*.jsonl`). |
 | `UPDATE_FIXTURES=1 cargo test -p editor_server --test zig_fixtures` | Regenerates `testdata/server/server.jsonl`. |
 
@@ -55,8 +55,16 @@ queries; bump them together. SQLite is the amalgamation in the `libsqlite3-sys` 
 built with the flags rusqlite's `bundled` feature passes. The C API is bound by hand in
 `zig/core/syntax/ts.zig`. The
 Rust binding filters query matches by text predicates (`#eq?`, `#match?`, `#any-of?`)
-itself, with the `regex` crate; `zig/core/syntax/query.zig` and `regex.zig` do the same, the
-regex engine covering only the syntax the queries use.
+itself, with the `regex` crate; `zig/core/syntax/query.zig` does the same with `zig/regex/`.
+
+`zig/regex/` is a regular expression engine with the semantics of Rust's `regex` crate, for
+the query predicates and the index's grep. `syntax.zig` parses as `regex-syntax` does (its
+syntax, its errors, its case folding and class operations) into an HIR, and `regex.zig` runs
+it as a Pike VM over bytes: leftmost-first matches, `find_iter`'s handling of empty matches,
+and the word boundaries `regex-automata` decides for text that is not UTF-8. Unicode
+properties (`\p`), `(?-u)` and `(?R)` are not ported and fail to compile with
+`error.Unsupported` instead of matching differently. The tables (`tables.zig`) come from the
+`regex-syntax` crate Cargo.lock pins (Unicode 16.0.0).
 
 `zig/diff/` is the part of the `similar` crate (2.7) the editor uses: Myers' diff and the
 hooks `similar` runs after it, which decide among the equally short edit scripts. Line diffs
@@ -83,7 +91,11 @@ in `sqlite.zig`), and `paths.zig` places the database in the private cache direc
 in-memory name table for exact, prefix and fuzzy symbol search. `segment.zig` is the trigram
 store (segments, in-memory delta, tombstones, merges) with Rust's behavior on a file format
 of its own: sorted id sets (`idset.zig`) instead of roaring bitmaps and a sorted trigram
-table instead of an `fst` map, so its manifest is version 2 and it never reads Rust's.
+table instead of an `fst` map, so its manifest is version 2 and it never reads Rust's. A
+regex search's trigram query (`regexQuery` in `trigram.zig`) is Rust's analysis run on the
+port's HIR, which is shaped differently from regex-syntax's in places, so the query can be
+more or less selective than Rust's; it is checked to be sound (no file with a match is left
+out), which is all grep needs, as it checks every candidate against the regex.
 
 `zig/unicode/` splits text into grapheme clusters like the `unicode-segmentation` crate,
 from tables generated for the same Unicode version (17.0.0). Bump both together. Its
@@ -176,6 +188,10 @@ The Zig code is not compared with Rust through FFI. Generic, shared-ownership ty
   - `testdata/index/segment.jsonl`: random inserts, removals, flushes, merges, clears and
     reopenings of the trigram store, each followed by the candidates of literal and composite
     (`and`/`or`/`all`) queries, the live files and the counts.
+  - `testdata/index/regex.jsonl`: what `regex::bytes::Regex` answers for hand-picked and
+    random patterns (well-formed or token soup) under random builder options: whether they
+    compile, and the matches `find_iter` gives on texts with folding cases, non-ASCII word
+    characters and bytes that are not UTF-8.
 - **Process**: the client and server talk over a Unix socket with length-prefixed JSON
   frames (`crates/editor_protocol/src/codec.rs`). A Zig client can drive the Rust server,
   and later the Zig server must satisfy the same client. End-to-end scenarios are the

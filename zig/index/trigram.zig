@@ -1,4 +1,4 @@
-//! Trigram extraction. Port of the first half of `crates/editor_index/src/trigram.rs`.
+//! Trigram extraction and the queries of searches. Port of `crates/editor_index/src/trigram.rs`.
 //!
 //! Trigrams are three consecutive bytes with ASCII letters folded to lowercase, so one index
 //! serves case-sensitive and case-insensitive searches; candidates are always verified against
@@ -7,6 +7,11 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const oom = @import("../sum_tree/sum_tree.zig").oom;
+const syntax = @import("../regex/syntax.zig");
+const Hir = syntax.Hir;
+const ranges = @import("../regex/ranges.zig");
+const regex = @import("../regex/regex.zig");
+const testdata = @import("../testdata.zig");
 
 /// A trigram packed as `b0 << 16 | b1 << 8 | b2`.
 pub const Trigram = u32;
@@ -169,6 +174,160 @@ pub const Query = union(enum) {
     }
 };
 
+/// The files a match of `hir` could be in: sound (never excludes a file with a match) and as
+/// selective as the literal strings `hir` requires allow. Port of `TrigramQuery::regex`, run
+/// on the port's HIR, whose shape differs from regex-syntax's in places (literals are not
+/// merged, alternations of characters stay alternations); the query can then differ too, but
+/// it stays sound, and grep checks every candidate against the regex.
+pub fn regexQuery(arena: Allocator, hir: Hir) Query {
+    return analyze(arena, hir).query(arena);
+}
+
+/// Bound on the number of strings an exact set may hold before it is turned into a query.
+const max_exact = 64;
+/// Classes with more characters than this are treated as "any character".
+const max_class_chars = 16;
+
+const Info = struct {
+    /// Every string the expression can match (ASCII-folded), when there are few of them.
+    exact: ?[]const []const u8,
+    /// What any match requires, beyond what `exact` already says.
+    required: Query,
+
+    const any: Info = .{ .exact = null, .required = .all };
+
+    /// An exact set, sorted and distinct.
+    fn of(set: [][]const u8) Info {
+        std.mem.sortUnstable([]const u8, set, {}, struct {
+            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lessThan);
+        var n: usize = 0;
+        for (set) |s| {
+            if (n > 0 and std.mem.eql(u8, set[n - 1], s)) continue;
+            set[n] = s;
+            n += 1;
+        }
+        return .{ .exact = set[0..n], .required = .all };
+    }
+
+    fn query(info: Info, arena: Allocator) Query {
+        const set = info.exact orelse return info.required;
+        const alts = arena.alloc(Query, set.len) catch oom();
+        for (alts, set) |*a, s| a.* = Query.ofTrigrams(arena, literalTrigrams(arena, s));
+        return Query.andOf(arena, &.{ info.required, Query.orOf(arena, alts) });
+    }
+
+    fn isExact(info: Info) bool {
+        return info.exact != null and info.required == .all;
+    }
+};
+
+fn single(arena: Allocator, s: []const u8) Info {
+    const set = arena.alloc([]const u8, 1) catch oom();
+    set[0] = s;
+    return Info.of(set);
+}
+
+/// A character's UTF-8 bytes, ASCII-folded.
+fn folded(arena: Allocator, c: u21) ?[]const u8 {
+    var buf: [4]u8 = undefined;
+    const n = std.unicode.utf8Encode(c, &buf) catch return null; // A surrogate: matches nothing.
+    const out = arena.alloc(u8, n) catch oom();
+    for (out, buf[0..n]) |*o, b| o.* = std.ascii.toLower(b);
+    return out;
+}
+
+fn analyze(arena: Allocator, hir: Hir) Info {
+    switch (hir) {
+        .empty, .look => return single(arena, ""),
+        .literal => |c| return single(arena, folded(arena, c).?),
+        .class => |rs| return classInfo(arena, rs),
+        .repeat => |r| {
+            if (r.min == 0) return .any;
+            const sub = analyze(arena, r.sub.*);
+            if (r.max == 1) return sub;
+            return .{ .exact = null, .required = sub.query(arena) };
+        },
+        .concat => |subs| {
+            // `run` is the exact set of the current stretch of exact sub-expressions; `done`
+            // collects what earlier stretches and non-exact parts require.
+            var done: std.ArrayList(Query) = .empty;
+            var run: ?[]const []const u8 = &.{""};
+            var whole_is_exact = true;
+            for (subs) |sub| {
+                const info = analyze(arena, sub);
+                if (info.required != .all) whole_is_exact = false;
+                done.append(arena, info.required) catch oom();
+                const acc = run orelse {
+                    run = info.exact;
+                    continue;
+                };
+                if (info.exact) |next| if (acc.len * next.len <= max_exact) {
+                    const product = arena.alloc([]const u8, acc.len * next.len) catch oom();
+                    var k: usize = 0;
+                    for (acc) |a| for (next) |b| {
+                        product[k] = std.mem.concat(arena, u8, &.{ a, b }) catch oom();
+                        k += 1;
+                    };
+                    run = Info.of(product).exact;
+                    continue;
+                };
+                whole_is_exact = false;
+                done.append(arena, exactQuery(arena, acc)) catch oom();
+                run = info.exact;
+            }
+            if (run) |set| {
+                // Every part was exact and the product stayed small: keep it exact so an
+                // enclosing concatenation can extend it.
+                if (whole_is_exact) return .{ .exact = set, .required = .all };
+                done.append(arena, exactQuery(arena, set)) catch oom();
+            }
+            return .{ .exact = null, .required = Query.andOf(arena, done.items) };
+        },
+        .alt => |subs| {
+            const infos = arena.alloc(Info, subs.len) catch oom();
+            var all_exact = true;
+            var total: usize = 0;
+            for (infos, subs) |*info, sub| {
+                info.* = analyze(arena, sub);
+                if (!info.isExact()) all_exact = false;
+                if (info.exact) |e| total += e.len;
+            }
+            if (all_exact and total <= max_exact) {
+                var set: std.ArrayList([]const u8) = .empty;
+                for (infos) |info| set.appendSlice(arena, info.exact.?) catch oom();
+                return Info.of(set.items);
+            }
+            const alts = arena.alloc(Query, infos.len) catch oom();
+            for (alts, infos) |*a, info| a.* = info.query(arena);
+            return .{ .exact = null, .required = Query.orOf(arena, alts) };
+        },
+    }
+}
+
+fn exactQuery(arena: Allocator, set: []const []const u8) Query {
+    return (Info{ .exact = set, .required = .all }).query(arena);
+}
+
+/// The ASCII-folded strings of a small class, `any` for a large one.
+fn classInfo(arena: Allocator, rs: []const ranges.Range) Info {
+    var total: usize = 0;
+    for (rs) |r| total += @as(usize, r[1]) - r[0] + 1;
+    if (total > max_class_chars * 2) return .any;
+    var set: std.ArrayList([]const u8) = .empty;
+    for (rs) |r| {
+        var c: u21 = r[0];
+        while (true) : (c += 1) {
+            if (folded(arena, c)) |s| set.append(arena, s) catch oom();
+            if (c == r[1]) break;
+        }
+    }
+    const info = Info.of(set.items);
+    return if (info.exact.?.len <= max_class_chars) info else .any;
+}
+
 const t = std.testing;
 
 fn tri(s: *const [3]u8) Trigram {
@@ -208,4 +367,164 @@ test "literal queries need every trigram of every line" {
     try t.expect(Query.literal(arena, "aaaa").eql(.{ .tri = literalTrigrams(arena, "aaa")[0] }));
     try t.expect(Query.orOf(arena, &.{ abc, .all }).eql(.all));
     try t.expect(Query.orOf(arena, &.{ abc, abc }).eql(abc));
+}
+
+fn regexQueryOf(arena: Allocator, pattern: []const u8) !Query {
+    return regexQuery(arena, try syntax.parse(arena, pattern, .{}));
+}
+
+fn allOf(arena: Allocator, comptime names: []const *const [3]u8) Query {
+    const out = arena.alloc(Query, names.len) catch oom();
+    inline for (out, names) |*o, n| o.* = .{ .tri = tri(n) };
+    return .{ .@"and" = out };
+}
+
+test "regex queries keep required literals" {
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try t.expect((try regexQueryOf(arena, "foo.*")).eql(.{ .tri = tri("foo") }));
+    try t.expect((try regexQueryOf(arena, "a*")).eql(.all));
+    try t.expect((try regexQueryOf(arena, "(?i)Load")).eql(allOf(arena, &.{ "loa", "oad" })));
+    try t.expect((try regexQueryOf(arena, "abc|xyz")).eql(.{ .@"or" = &.{ .{ .tri = tri("abc") }, .{ .tri = tri("xyz") } } }));
+    // Concatenation across a large class: both sides still required.
+    try t.expect((try regexQueryOf(arena, "load_\\w+_config")).eql(allOf(arena, &.{ "_co", "ad_", "con", "fig", "loa", "nfi", "oad", "onf" })));
+    var digits: [10]Query = undefined;
+    for (&digits, 0..) |*d, i| d.* = .{ .tri = tri(&.{ 'x', '0' + @as(u8, @intCast(i)), 'y' }) };
+    try t.expect((try regexQueryOf(arena, "x[0-9]y")).eql(.{ .@"or" = &digits }));
+    try t.expect((try regexQueryOf(arena, "(ab)+c")).eql(.all));
+    // Repeated at least twice: what one copy requires.
+    try t.expect((try regexQueryOf(arena, "(?:abcd){2,}")).eql(allOf(arena, &.{ "abc", "bcd" })));
+    try t.expect((try regexQueryOf(arena, "")).eql(.all));
+    try t.expect((try regexQueryOf(arena, "[^\\s\\S]abc")).eql(.all));
+    // A single copy, and an assertion, keep the string exact.
+    try t.expect((try regexQueryOf(arena, "ab(?:c){1}d")).eql(allOf(arena, &.{ "abc", "bcd" })));
+    try t.expect((try regexQueryOf(arena, "ab\\Bcd")).eql(allOf(arena, &.{ "abc", "bcd" })));
+    // Twenty characters fit the class bound but not the set bound: any character.
+    try t.expect((try regexQueryOf(arena, "x[a-t]y")).eql(.all));
+    // Cases fold before the set bound: one string, not 2^8.
+    try t.expect((try regexQueryOf(arena, "(?i)abcdefgh")).eql(allOf(arena, &.{ "abc", "bcd", "cde", "def", "efg", "fgh" })));
+}
+
+/// Whether a file with these (sorted) trigrams passes `q`.
+fn passes(q: Query, have: []const Trigram) bool {
+    return switch (q) {
+        .all => true,
+        .tri => |x| std.sort.binarySearch(Trigram, have, x, struct {
+            fn order(a: Trigram, b: Trigram) std.math.Order {
+                return std.math.order(a, b);
+            }
+        }.order) != null,
+        .@"and" => |qs| for (qs) |p| {
+            if (!passes(p, have)) break false;
+        } else true,
+        .@"or" => |qs| for (qs) |p| {
+            if (passes(p, have)) break true;
+        } else false,
+    };
+}
+
+// Soundness: no text a pattern of the regex fixture matches is excluded by the pattern's
+// query. The texts are the fixture's and random ones the engine (checked against Rust by the
+// fixture) matches.
+test "regex queries never exclude a match" {
+    const gpa = t.allocator;
+    var scratch: Scratch = .init(gpa);
+    defer scratch.deinit();
+    var re_scratch: regex.Scratch = .init(gpa);
+    defer re_scratch.deinit();
+    var prng: std.Random.DefaultPrng = .init(0x7472_6967);
+    const random = prng.random();
+    const pieces = [_][]const u8{ "a", "b", "c", "x", "k", "K", "s", "1", "_", " ", "\n", "ab", "abc", "é", "\u{212A}", "ſ", "日", "\xff", "\u{1D7CE}" };
+    var lines = testdata.lines(testdata.index_regex);
+    var matched: usize = 0;
+    var filtered: usize = 0;
+    while (lines.next()) |line| {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const case = (try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{})).object;
+        if (!case.get("ok").?.bool) continue;
+        const pattern = case.get("pattern").?.string;
+        const o = case.get("opts").?.array.items;
+        const opts: regex.Options = .{
+            .case_insensitive = o[0].bool,
+            .multi_line = o[1].bool,
+            .dot_matches_new_line = o[2].bool,
+            .swap_greed = o[3].bool,
+            .ignore_whitespace = o[4].bool,
+        };
+        const q = regexQuery(arena, try syntax.parse(arena, pattern, opts));
+        var re = try regex.Regex.compile(gpa, pattern, opts);
+        defer re.deinit();
+        var texts: std.ArrayList([]const u8) = .empty;
+        for (case.get("texts").?.array.items) |pair| try texts.append(arena, switch (pair.array.items[0]) {
+            .string => |str| str,
+            else => |v| blk: {
+                const bytes = try arena.alloc(u8, v.array.items.len);
+                for (v.array.items, bytes) |b, *out| out.* = @intCast(b.integer);
+                break :blk bytes;
+            },
+        });
+        for (0..40) |_| {
+            var text: std.ArrayList(u8) = .empty;
+            for (0..random.uintLessThan(usize, 12)) |_| try text.appendSlice(arena, pieces[random.uintLessThan(usize, pieces.len)]);
+            try texts.append(arena, text.items);
+        }
+        for (texts.items) |text| {
+            if (!re.isMatch(&re_scratch, text)) continue;
+            matched += 1;
+            if (q != .all) filtered += 1;
+            t.expect(passes(q, scratch.extract(text))) catch |e| {
+                std.debug.print("pattern {s} excludes {any}\n", .{ pattern, text });
+                return e;
+            };
+        }
+    }
+    try t.expect(matched > 10000);
+}
+
+// The same on patterns made of words, whose queries do require trigrams.
+test "regex queries of words never exclude a match" {
+    const gpa = t.allocator;
+    var scratch: Scratch = .init(gpa);
+    defer scratch.deinit();
+    var re_scratch: regex.Scratch = .init(gpa);
+    defer re_scratch.deinit();
+    var prng: std.Random.DefaultPrng = .init(0x776f_7264);
+    const random = prng.random();
+    const tokens = [_][]const u8{
+        "abc",  "foo",  "Load", "ab",  "c", "x",          "k",            "(?i)",  "[ab]",    "[a-d]",
+        "\\w+", ".*",   "\\s",  "\\b", "|", "(?:abc|xy)", "(?:foo|load)", "a{2}",  "(?:ab)+", "(?:oo)?",
+        "\\n",  "[^x]", "\\d",  "^",   "$", "(?:",        ")",            "x{2,}",
+        "é",
+        "日本",
+    };
+    const words = [_][]const u8{ "abc", "ab", "c", "foo", "FOO", "load", "LOAD", "x", "xy", "k", "K", "\n", " ", "a", "oo", "1", "é", "日本", "\u{212A}" };
+    var matched: usize = 0;
+    var filtered: usize = 0;
+    for (0..3000) |_| {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var pattern: std.ArrayList(u8) = .empty;
+        for (0..1 + random.uintLessThan(usize, 6)) |_| try pattern.appendSlice(arena, tokens[random.uintLessThan(usize, tokens.len)]);
+        const opts: regex.Options = .{ .case_insensitive = random.boolean(), .multi_line = true };
+        const hir = syntax.parse(arena, pattern.items, opts) catch continue;
+        const q = regexQuery(arena, hir);
+        var re = try regex.Regex.compile(gpa, pattern.items, opts);
+        defer re.deinit();
+        for (0..40) |_| {
+            var text: std.ArrayList(u8) = .empty;
+            for (0..random.uintLessThan(usize, 8)) |_| try text.appendSlice(arena, words[random.uintLessThan(usize, words.len)]);
+            if (!re.isMatch(&re_scratch, text.items)) continue;
+            matched += 1;
+            if (q != .all) filtered += 1;
+            t.expect(passes(q, scratch.extract(text.items))) catch |e| {
+                std.debug.print("pattern {s} excludes \"{s}\"\n", .{ pattern.items, text.items });
+                return e;
+            };
+        }
+    }
+    try t.expect(matched > 10000 and filtered > 1000);
 }

@@ -4,7 +4,7 @@
 const std = @import("std");
 const t = std.testing;
 const testdata = @import("../../testdata.zig");
-const regex = @import("regex.zig");
+const regex = @import("../../regex/regex.zig");
 const Regex = regex.Regex;
 
 test "regexes match the Rust fixtures" {
@@ -19,8 +19,8 @@ test "regexes match the Rust fixtures" {
         defer parsed.deinit();
         const case = parsed.value.object;
         if (case.get("digit_runs")) |runs| {
-            var digit = try Regex.compile(gpa, "^\\d$");
-            defer digit.deinit(gpa);
+            var digit = try Regex.compile(gpa, "^\\d$", .{});
+            defer digit.deinit();
             var buf: [4]u8 = undefined;
             var next: u21 = 0;
             for (runs.array.items) |run| {
@@ -47,8 +47,8 @@ test "regexes match the Rust fixtures" {
             continue;
         }
         const pattern = case.get("pattern").?.string;
-        var re = try Regex.compile(gpa, pattern);
-        defer re.deinit(gpa);
+        var re = try Regex.compile(gpa, pattern, .{});
+        defer re.deinit();
         for (case.get("checks").?.array.items) |check| {
             const text = check.array.items[0].string;
             t.expectEqual(check.array.items[1].bool, re.isMatch(&scratch, text)) catch |err| {

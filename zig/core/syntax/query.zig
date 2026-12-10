@@ -8,7 +8,7 @@ const Allocator = std.mem.Allocator;
 const oom = @import("../../sum_tree/sum_tree.zig").oom;
 const Rope = @import("../../rope/rope.zig").Rope;
 const ts = @import("ts.zig");
-const regex_ = @import("regex.zig");
+const regex_ = @import("../../regex/regex.zig");
 const Regex = regex_.Regex;
 
 pub const Error = error{
@@ -97,7 +97,7 @@ fn freeInner(gpa: Allocator, preds: []const TextPredicate) void {
     for (preds) |p| switch (p) {
         .match => |m| {
             var regex = m.regex;
-            regex.deinit(gpa);
+            regex.deinit();
         },
         .any_string => |a| gpa.free(a.strings),
         else => {},
@@ -141,11 +141,11 @@ fn parsePredicates(gpa: Allocator, q: *const ts.Query, index: u32) Error![]const
                 .{ .eq_string = .{ .capture = p[1].value_id, .string = stringValue(q, p[2].value_id), .positive = positive, .match_all = match_all } });
         } else if (eqlAny(op, &.{ "match?", "not-match?", "any-match?", "any-not-match?" })) {
             if (p.len != 3 or p[1].type != .capture or p[2].type == .capture) return error.Predicate;
-            var regex = Regex.compile(gpa, stringValue(q, p[2].value_id)) catch |e| switch (e) {
+            var regex = Regex.compile(gpa, stringValue(q, p[2].value_id), .{}) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.Predicate,
             };
-            errdefer regex.deinit(gpa);
+            errdefer regex.deinit();
             try preds.append(gpa, .{ .match = .{
                 .capture = p[1].value_id,
                 .regex = regex,
@@ -420,7 +420,8 @@ test "queries with bad predicates or regexes do not compile" {
         "((string) @s (#eq? @s))",
         "((string) @s (#eq? \"x\" @s))",
         "((string) @s (#match? @s @s))",
-        "((string) @s (#match? @s \"a{2}\"))",
+        "((string) @s (#match? @s \"a(\"))",
+        "((string) @s (#match? @s \"\\\\p{L}\"))", // Unsupported by the port.
         "((string) @s (#any-of? @s @s))",
     }) |source| {
         try std.testing.expectError(error.Predicate, Query.init(gpa, lang, source, null));
