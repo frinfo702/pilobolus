@@ -15,7 +15,7 @@ const PointUtf16 = rope_mod.PointUtf16;
 const max_message = 256 << 20;
 
 pub const ReadError = error{
-    /// The stream ended inside a header.
+    /// The stream ended inside a message.
     Truncated,
     MalformedHeader,
     BadContentLength,
@@ -23,6 +23,20 @@ pub const ReadError = error{
     /// The body is not JSON.
     NotJson,
 } || Reader.Error || Reader.DelimiterError || Allocator.Error;
+
+/// `err` in words, for the message saying a server's stream broke. Rust's texts, except that
+/// it also names the size of a message too large, and says "failed to fill whole buffer" for a
+/// body cut short.
+pub fn describe(err: ReadError) []const u8 {
+    return switch (err) {
+        error.Truncated => "end of stream inside a message",
+        error.MalformedHeader => "malformed header",
+        error.BadContentLength => "bad Content-Length",
+        error.MessageTooLarge => "message is too large",
+        error.NotJson => "message is not JSON",
+        else => |e| @errorName(e),
+    };
+}
 
 /// Reads one message; null at a clean end of stream. The value lives in the result's arena.
 pub fn readMessage(r: *Reader, gpa: Allocator) ReadError!?std.json.Parsed(Value) {
@@ -240,6 +254,7 @@ test "bad frames are errors" {
         var r: Reader = .fixed(c[0]);
         try t.expectError(c[1], readMessage(&r, gpa));
     }
+    try t.expectEqualStrings("malformed header", describe(error.MalformedHeader));
     // Blank lines before the headers are skipped.
     var r: Reader = .fixed("\r\n\r\nContent-Length: 1\r\n\r\n7");
     const got = (try readMessage(&r, gpa)).?;

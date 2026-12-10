@@ -120,6 +120,10 @@ the capabilities exchanged at `initialize`, hover text and symbol kinds.
 `fake_lsp.zig` is the language server the tests drive, as `pb_fake_lsp` is for Rust's. It is
 its own executable (`zig/fake_lsp_main.zig`), and the tests build a copy of the port's module
 whose `build_options` carry its path, so `pb-zig` neither builds nor depends on it.
+`proc.zig` runs a server process: replies callers wait for with a timeout, the supervisor's
+command queue, and the threads reading the server's output and errors. Unlike Rust, which
+detaches those threads, it joins them, so each server leads its own process group and is
+killed with it: a child holding the server's stdout would otherwise keep the reader waiting.
 
 `zig/unicode/` splits text into grapheme clusters like the `unicode-segmentation` crate,
 from tables generated for the same Unicode version (17.0.0). Bump both together. Its
