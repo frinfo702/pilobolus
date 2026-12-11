@@ -12,6 +12,7 @@ const protocol = pb.protocol;
 const paths = pb.app.paths;
 const terminal = pb.tui.terminal;
 const TuiClient = pb.tui.client.TuiClient;
+const connectOrSpawn = pb.app.connect.connectOrSpawn;
 
 const usage =
     \\pb-zig — the Zig client of Pilobolus (port in progress)
@@ -21,13 +22,19 @@ const usage =
     \\    pb-zig --server [--socket <path>]
     \\    pb-zig --log-path [--socket <path>]
     \\    pb-zig query [--json] <command> [args] (see pb-zig query --help)
+    \\    pb-zig run [--socket <path>] [--config <path>] -- <cmd> [args]
+    \\    pb-zig shell [--socket <path>] [--config <path>]
     \\
     \\Attaches to the workspace's server, starting `pb --server` when none is running.
     \\--server-exe names the server to start (default: `pb` on PATH, or $PB_SERVER_EXE;
     \\`pb-zig` itself works too).
     \\
+    \\`run` runs one command under a pseudo-terminal and records it in the editor's
+    \\*capture* buffer (see :output); `shell` runs your shell the same way.
+    \\
     \\--server runs the Zig server. It reads init.lua (--config, or the file under
-    \\XDG_CONFIG_HOME); its theme, keymap and plugins are not applied yet. It logs to stderr.
+    \\XDG_CONFIG_HOME), applying its theme, keymap and settings; plugins are not run yet. It
+    \\logs to stderr.
     \\
     \\KEYBINDINGS:
     \\    Ctrl+S   Save current file
@@ -104,6 +111,8 @@ pub fn main(init: std.process.Init) !u8 {
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "query")) return queryMain(init, argv[2..]);
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "server")) return serverMain(init, argv[2..]);
+    if (argv.len > 1 and std.mem.eql(u8, argv[1], "run")) return captureMain(init, argv[2..], .run);
+    if (argv.len > 1 and std.mem.eql(u8, argv[1], "shell")) return captureMain(init, argv[2..], .shell);
     var why: ArgError = undefined;
     const parsed = parseArgs(argv, &why) catch {
         std.log.err("{s}: {s}", .{ why.message, why.arg });
@@ -326,41 +335,80 @@ fn runServer(gpa: Allocator, io: Io, socket: []const u8, root: []const u8, confi
     return 0;
 }
 
-/// Connects to the server on `socket`, or starts one and waits up to two seconds for it.
-fn connectOrSpawn(gpa: Allocator, io: Io, socket: []const u8, config: ?[]const u8, server_exe: []const u8) !Io.net.Stream {
-    const addr: Io.net.UnixAddress = try .init(socket);
-    if (addr.connect(io)) |s| return s else |_| {}
+const CaptureMode = enum { run, shell };
 
-    // The log records every key typed at the default level, so only the user may read it.
-    // An old log is removed rather than truncated, and an exclusive create will not follow a
-    // symlink left in its place.
-    const log_path = try paths.serverLogPath(gpa, socket);
-    defer gpa.free(log_path);
-    Io.Dir.deleteFileAbsolute(io, log_path) catch {};
-    const log: ?Io.File = Io.Dir.createFileAbsolute(io, log_path, .{
-        .exclusive = true,
-        .permissions = .fromMode(0o600),
-    }) catch null;
-    defer if (log) |f| f.close(io);
-
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(gpa);
-    try argv.appendSlice(gpa, &.{ server_exe, "--server", "--socket", socket });
-    if (config) |c| try argv.appendSlice(gpa, &.{ "--config", c });
-    _ = try std.process.spawn(io, .{
-        .argv = argv.items,
-        .stdin = .ignore,
-        .stdout = .ignore,
-        .stderr = if (log) |f| .{ .file = f } else .ignore,
-    });
-
-    var tries: usize = 0;
-    while (tries < 1000) : (tries += 1) {
-        if (addr.connect(io)) |s| return s else |_| {}
-        try Io.sleep(io, .fromMilliseconds(2), .awake);
+/// `pb-zig run [--socket p] [--config p] [--server-exe pb] [--] cmd…` and
+/// `pb-zig shell [--socket p] [--config p]`: runs the command (or the user's shell) under a
+/// pseudo-terminal, recording it through the workspace server, and exits with its code.
+fn captureMain(init: std.process.Init, args: []const [:0]const u8, mode: CaptureMode) !u8 {
+    const gpa = init.gpa;
+    const io = init.io;
+    const help_text = if (mode == .run) run_usage else shell_usage;
+    const mode_name = if (mode == .run) "run" else "shell";
+    var socket_arg: ?[]const u8 = null;
+    var config: ?[]const u8 = null;
+    var server_exe_arg: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--")) {
+            i += 1;
+            break;
+        }
+        if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+            try Io.File.stdout().writeStreamingAll(io, help_text);
+            return 0;
+        }
+        const value: *?[]const u8 = if (std.mem.eql(u8, a, "--socket"))
+            &socket_arg
+        else if (std.mem.eql(u8, a, "--config"))
+            &config
+        else if (std.mem.eql(u8, a, "--server-exe"))
+            &server_exe_arg
+        else if (std.mem.startsWith(u8, a, "-")) {
+            std.log.err("{s}: unknown option {s}", .{ mode_name, a });
+            return 2;
+        } else break;
+        i += 1;
+        if (i == args.len) {
+            std.log.err("{s}: {s} requires a value", .{ mode_name, a });
+            return 2;
+        }
+        value.* = args[i];
     }
-    return error.ServerDidNotStart;
+    const command = args[i..];
+    if (mode == .run and command.len == 0) {
+        try Io.File.stderr().writeStreamingAll(io, run_usage);
+        return 2;
+    }
+    if (mode == .shell and command.len != 0) {
+        std.log.err("shell: unexpected argument {s}", .{command[0]});
+        return 2;
+    }
+    const cwd = try Io.Dir.cwd().realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(cwd);
+    const root = try paths.detectWorkspaceRoot(gpa, io, cwd);
+    defer gpa.free(root);
+    const socket = if (socket_arg) |s| try gpa.dupe(u8, s) else try paths.defaultSocketPath(gpa, io, root, init.environ_map.get("XDG_RUNTIME_DIR"));
+    defer gpa.free(socket);
+    const server_exe = server_exe_arg orelse init.environ_map.get("PB_SERVER_EXE") orelse "pb";
+    var sink = pb.shell.sink.Sink.connect(gpa, io, socket, config, server_exe);
+    defer sink.close();
+    if (mode == .run) return pb.shell.run.run(gpa, io, command, &sink);
+    const runtime_dir = try std.fs.path.resolve(gpa, &.{ cwd, std.fs.path.dirname(socket) orelse "/tmp" });
+    defer gpa.free(runtime_dir);
+    return pb.shell.run.shell(gpa, io, &sink, runtime_dir, init.environ_map);
 }
+
+const run_usage =
+    \\usage: pb-zig run [--socket <path>] [--config <path>] [--server-exe <pb>] -- <command> [args]
+    \\
+;
+
+const shell_usage =
+    \\usage: pb-zig shell [--socket <path>] [--config <path>] [--server-exe <pb>]
+    \\
+;
 
 /// The client, its connection and the terminal, driven by one `poll` loop.
 const Session = struct {

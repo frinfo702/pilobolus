@@ -75,6 +75,7 @@ P5のサーバー側の穴はすべて埋まり、P6のうち capture・Lua 設�
 - **server コマンド**: `pb-zig server stop|status` でソケット経由の停止と確認。pkill 不要に
 - **UI**: ピッカーとホバー箱を角丸ボーダーに、選択行に `▍` マーカー、ステータスラインの未保存マークを `●` に。Rust と Zig の両クライアントを同じセルで描き、スナップショットとトランスクリプトを再生成
 - **テーマプリセット**: `docs/themes/` に midnight と gruvbox の完全な `init.lua` 例。config のテストが両方を評価して壊れていないことを確認
+- **`pb-zig run` / `pb-zig shell`**: `pb run` と `pb shell` を `zig/shell/` に移植。擬似端末を開いて子をセッションリーダーにし、端末の入出力とリサイズをそのまま通す。`run` はコマンド行と整形済み出力を、`shell` は zsh/bash の OSC 133 統合スクリプト（ソケット隣の私有ディレクトリ、終了時に削除）を介して各コマンドを capture としてサーバーへ送る。`CaptureSink` と同じハンドシェイク（サーバーの自動起動、`capture.enabled` の尊重）を行い、フレームは呼び出しスレッドで書く
 
 ### P6の残り
 
@@ -85,7 +86,7 @@ P5のサーバー側の穴はすべて埋まり、P6のうち capture・Lua 設�
 
 ### P7
 
-- `pb` バイナリ、PTY シェル
+- `pb` バイナリ（`pb run` と `pb shell` は移植済み）
 - ベンチマーク（`zig/bench/baseline.json` との比較）
 - Rust の削除
 

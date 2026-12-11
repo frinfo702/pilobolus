@@ -17,6 +17,8 @@ Zig 0.17.
 | `zig build run -- [file]` | Runs `pb-zig`: it attaches to the workspace's server, or starts the Rust `pb --server` (`--server-exe`, `$PB_SERVER_EXE`, else `pb` on `PATH`). |
 | `zig build run -- --server [--socket <path>]` | Runs the Zig server; it reads `init.lua` like `pb` does (plugins are not applied yet). |
 | `zig build run -- server stop [--socket <path>]` | Shuts the workspace's server down over its socket (or says whether one is listening there with `server status`). |
+| `zig build run -- run -- <cmd>` | Runs one command under a pseudo-terminal and records it in the editor's `:output` buffer. |
+| `zig build run -- shell` | Runs your shell under a pseudo-terminal, recording each command it runs. |
 | `python3 zig/tools/pty_smoke.py zig-out/bin/pb-zig target/debug/pb` | Edits, saves, resizes and quits in a real terminal against the Rust server; pass `zig-out/bin/pb-zig` as the second argument to run it against the Zig server. |
 | `zig fmt build.zig build.zig.zon zig` | Formats the Zig code. CI runs it with `--check`. |
 | `UPDATE_FIXTURES=1 cargo test -p editor_protocol` | Regenerates `testdata/protocol/`. |
@@ -111,6 +113,14 @@ servers (built-in choices merged with the user's, `.git` among the root markers)
 (bindings run as if typed after `:`, validated as Rust validates them). `plugins` are parsed
 but not run yet, and the server says so. Rust's JSON config cache and generated LuaCATS are
 not ported: the file is evaluated on each start. What remains is the plugin runtime.
+
+`pb-zig run -- <cmd>` and `pb-zig shell` (`shell/`) are `pb run` and `pb shell`: both open a
+pseudo-terminal, start the child as its own session leader, pass the terminal's bytes through
+untouched and forward resizes. `run` records the command itself; `shell` writes the zsh/bash
+integration scripts into a private directory next to the socket and lets the shell's OSC 133
+marks report each command, as Rust does. The sink does the handshake Rust's `CaptureSink`
+does (starting the server when none is listening, and honoring `capture.enabled`), but writes
+each frame on the calling thread.
 
 `pb-zig query` (`app/query_cli.zig`) is `pb query`: it asks the workspace's server, Rust or
 Zig, over the shared socket, or with none running reads the Zig index read-only. Its output

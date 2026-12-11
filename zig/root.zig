@@ -19,6 +19,7 @@ pub const lsp = @import("lsp/root.zig");
 pub const lua = @import("lua/root.zig");
 pub const server = @import("server/root.zig");
 pub const app = @import("app/root.zig");
+pub const shell = @import("shell/root.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

@@ -57,6 +57,22 @@ pub const RawTerminal = struct {
     }
 };
 
+/// Raw mode alone, without the alternate screen or the editor's keyboard modes, for a
+/// program run under a pseudo-terminal (`pb-zig run`).
+pub const RawMode = struct {
+    original: posix.termios,
+
+    pub fn enter() !RawMode {
+        const original = try posix.tcgetattr(stdin_fd);
+        try posix.tcsetattr(stdin_fd, .FLUSH, makeRaw(original));
+        return .{ .original = original };
+    }
+
+    pub fn leave(m: RawMode) void {
+        posix.tcsetattr(stdin_fd, .DRAIN, m.original) catch {};
+    }
+};
+
 fn writeAll(bytes: []const u8) error{WriteFailed}!void {
     var rest = bytes;
     while (rest.len > 0) {
