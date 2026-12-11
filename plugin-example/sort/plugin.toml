@@ -1,6 +1,0 @@
-# Read by the editor when it loads the plugin from <config dir>/plugins/sort/.
-name = "sort"
-version = "0.1.0"
-wasm = "sort.wasm"
-api = "0.1"
-permissions = ["buffer.read", "buffer.edit"]

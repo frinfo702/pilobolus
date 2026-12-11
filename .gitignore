@@ -1,5 +1,3 @@
-/target
-**/*.rs.bk
 .DS_Store
 
 # Locally installed agent skills (`npx skills`), not part of the project.

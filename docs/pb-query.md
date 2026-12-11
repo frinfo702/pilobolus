@@ -118,7 +118,7 @@ the protocol unchanged.
 ```
 
 `level` is `error`, `warning`, `info` or `log`. `source` is `editor`, `lsp:<language>`, or
-`client:<name>` for messages a plugin or tool posted. `timestamp_ms` is Unix time in
+`client:<name>` for messages a client or tool posted. `timestamp_ms` is Unix time in
 milliseconds. Pass the last `seq` you saw to `--after` to follow new messages.
 
 ## Stability

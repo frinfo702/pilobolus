@@ -1,5 +1,0 @@
-# The editor's toolchain plus the WASI 0.3 target plugins are built for.
-[toolchain]
-channel = "1.100.0"
-profile = "minimal"
-targets = ["wasm32-wasip3"]

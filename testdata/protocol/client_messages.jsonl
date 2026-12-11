@@ -1,0 +1,58 @@
+{"Hello":{"protocol_version":4,"client_name":"pb-tui"}}
+{"Hello":{"protocol_version":0,"client_name":"q\"b\\s/ \n\r\t\b\f\u0000\u001b[1m é 漢字 🦀 👩‍💻"}}
+{"AttachView":{"document":null,"size":{"width":80,"height":24}}}
+{"AttachView":{"document":"/tmp/a file/漢字.rs","size":{"width":65535,"height":1}}}
+{"Input":{"view_id":1,"seq":0,"event":{"Key":{"code":{"Char":"a"},"modifiers":0}}}}
+{"Input":{"view_id":1,"seq":1,"event":{"Key":{"code":{"Char":"\""},"modifiers":1}}}}
+{"Input":{"view_id":1,"seq":2,"event":{"Key":{"code":{"Char":"\\"},"modifiers":2}}}}
+{"Input":{"view_id":1,"seq":3,"event":{"Key":{"code":{"Char":"漢"},"modifiers":4}}}}
+{"Input":{"view_id":1,"seq":4,"event":{"Key":{"code":{"Char":"🦀"},"modifiers":8}}}}
+{"Input":{"view_id":1,"seq":5,"event":{"Key":{"code":"Enter","modifiers":15}}}}
+{"Input":{"view_id":1,"seq":6,"event":{"Key":{"code":"Escape","modifiers":0}}}}
+{"Input":{"view_id":1,"seq":7,"event":{"Key":{"code":"Backspace","modifiers":1}}}}
+{"Input":{"view_id":1,"seq":8,"event":{"Key":{"code":"Delete","modifiers":2}}}}
+{"Input":{"view_id":1,"seq":9,"event":{"Key":{"code":"Tab","modifiers":4}}}}
+{"Input":{"view_id":1,"seq":10,"event":{"Key":{"code":"Up","modifiers":8}}}}
+{"Input":{"view_id":1,"seq":11,"event":{"Key":{"code":"Down","modifiers":15}}}}
+{"Input":{"view_id":1,"seq":12,"event":{"Key":{"code":"Left","modifiers":0}}}}
+{"Input":{"view_id":1,"seq":13,"event":{"Key":{"code":"Right","modifiers":1}}}}
+{"Input":{"view_id":1,"seq":14,"event":{"Key":{"code":"Home","modifiers":2}}}}
+{"Input":{"view_id":1,"seq":15,"event":{"Key":{"code":"End","modifiers":4}}}}
+{"Input":{"view_id":1,"seq":16,"event":{"Key":{"code":"PageUp","modifiers":8}}}}
+{"Input":{"view_id":1,"seq":17,"event":{"Key":{"code":"PageDown","modifiers":15}}}}
+{"Input":{"view_id":1,"seq":18446744073709551615,"event":{"Paste":"q\"b\\s/ \n\r\t\b\f\u0000\u001b[1m é 漢字 🦀 👩‍💻"}}}
+{"Input":{"view_id":1,"seq":7,"event":{"Paste":""}}}
+{"Resize":{"view_id":18446744073709551615,"size":{"width":0,"height":0}}}
+{"RequestFullSync":{"view_id":2}}
+{"Save":{"view_id":3}}
+{"DetachView":{"view_id":4}}
+"Shutdown"
+{"Query":{"id":0,"query":{"kind":"symbol","query":"parse","mode":"fuzzy","kinds":[],"limit":50}}}
+{"Query":{"id":1,"query":{"kind":"symbol","query":"q\"b\\s/ \n\r\t\b\f\u0000\u001b[1m é 漢字 🦀 👩‍💻","mode":"exact","kinds":["function","method"],"limit":1}}}
+{"Query":{"id":2,"query":{"kind":"symbol","query":"Pa","mode":"prefix","kinds":[],"limit":4294967295}}}
+{"Query":{"id":3,"query":{"kind":"definition","target":{"name":"Rope"},"kinds":["struct"]}}}
+{"Query":{"id":4,"query":{"kind":"definition","target":{"position":{"path":"src/main.rs","line":12,"col":4}},"kinds":[]}}}
+{"Query":{"id":5,"query":{"kind":"references","target":{"position":{"path":"src/main.rs","line":12,"col":4}},"limit":100}}}
+{"Query":{"id":6,"query":{"kind":"type_definition","target":{"position":{"path":"src/main.rs","line":12,"col":4}}}}}
+{"Query":{"id":7,"query":{"kind":"implementation","target":{"name":"Item"}}}}
+{"Query":{"id":8,"query":{"kind":"document_symbols","path":"crates/rope/src/rope.rs"}}}
+{"Query":{"id":9,"query":{"kind":"grep","pattern":"fn \\w+\\(","regex":true,"case_insensitive":true,"limit":10}}}
+{"Query":{"id":10,"query":{"kind":"grep","pattern":"TODO","regex":false,"case_insensitive":false,"limit":0}}}
+{"Query":{"id":11,"query":{"kind":"deps","path":"src/lib.rs","direction":"imports"}}}
+{"Query":{"id":12,"query":{"kind":"deps","path":"src/lib.rs","direction":"importers"}}}
+{"Query":{"id":13,"query":{"kind":"status"}}}
+{"Query":{"id":14,"query":{"kind":"messages","after_seq":null,"min_level":null,"limit":20}}}
+{"Query":{"id":15,"query":{"kind":"messages","after_seq":18446744073709551615,"min_level":"warning","limit":1}}}
+{"Subscribe":{"topics":[]}}
+{"Subscribe":{"topics":["messages","diagnostics","capture"]}}
+{"PostMessage":{"level":"error","source":"plugin:todo","text":"q\"b\\s/ \n\r\t\b\f\u0000\u001b[1m é 漢字 🦀 👩‍💻"}}
+{"PostMessage":{"level":"warning","source":"plugin:todo","text":"q\"b\\s/ \n\r\t\b\f\u0000\u001b[1m é 漢字 🦀 👩‍💻"}}
+{"PostMessage":{"level":"info","source":"plugin:todo","text":"q\"b\\s/ \n\r\t\b\f\u0000\u001b[1m é 漢字 🦀 👩‍💻"}}
+{"PostMessage":{"level":"log","source":"plugin:todo","text":"q\"b\\s/ \n\r\t\b\f\u0000\u001b[1m é 漢字 🦀 👩‍💻"}}
+{"Capture":{"kind":"start","id":180388626433,"command":"cargo test"}}
+{"Capture":{"kind":"start","id":2,"command":"q\"b\\s/ \n\r\t\b\f\u0000\u001b[1m é 漢字 🦀 👩‍💻","cwd":"/home/u/proj"}}
+{"Capture":{"kind":"output","id":2,"text":"q\"b\\s/ \n\r\t\b\f\u0000\u001b[1m é 漢字 🦀 👩‍💻"}}
+{"Capture":{"kind":"end","id":2,"exit_code":-1}}
+{"Capture":{"kind":"end","id":3,"exit_code":null}}
+{"LspRequest":{"id":9,"path":"src/main.rs","method":"textDocument/hover","params":{"position":{"character":7,"line":3},"textDocument":{"uri":"file:///src/main.rs"},"z":[null,true,false,1.5,-2,18446744073709551615,"é"]}}}
+{"LspRequest":{"id":10,"path":"","method":"workspace/symbol","params":null}}

@@ -8,7 +8,7 @@ command line, its output (as the terminal finally showed it) and its exit code, 
 
 ```sh
 pb shell                 # your $SHELL, recording every command
-pb run -- cargo test     # one command
+pb run -- zig build test   # one command
 ```
 
 `pb shell` runs your shell under a pseudo-terminal and passes every byte through untouched:
@@ -49,7 +49,7 @@ recorded; its record says `[full-screen program: output not recorded]`.
 `:output` (or `:capture`) opens `*capture*`:
 
 ```text
-$ cargo test
+$ zig build test
 running 2 tests
 test result: FAILED. 1 passed; 1 failed
 [exit 101]

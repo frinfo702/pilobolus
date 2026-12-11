@@ -1,0 +1,262 @@
+//! The view protocol between the headless server and its clients: semantic, not a grid of
+//! cells. Port of `crates/editor_protocol/src/view.rs`.
+
+const std = @import("std");
+const wire = @import("serde.zig");
+const events = @import("events.zig");
+const input = @import("input.zig");
+const query = @import("query.zig");
+const LayoutOptions = @import("layout.zig").LayoutOptions;
+
+pub const protocol_version: u32 = 4;
+
+pub const ViewId = enum(u64) { _ };
+pub const DocumentId = enum(u64) { _ };
+
+pub const ViewportSize = struct {
+    width: u16,
+    height: u16,
+};
+
+pub const TextPoint = struct {
+    line: u32,
+    column_byte: u32,
+
+    /// Document order: by line, then by byte in the line.
+    pub fn order(a: TextPoint, b: TextPoint) std.math.Order {
+        return switch (std.math.order(a.line, b.line)) {
+            .eq => std.math.order(a.column_byte, b.column_byte),
+            else => |o| o,
+        };
+    }
+
+    /// Whether `start <= p < end`.
+    pub fn within(p: TextPoint, start: TextPoint, end: TextPoint) bool {
+        return p.order(start) != .lt and p.order(end) == .lt;
+    }
+};
+
+pub const ViewSelection = struct {
+    start: TextPoint,
+    end: TextPoint,
+    cursor: TextPoint,
+    is_primary: bool,
+};
+
+pub const SpanKind = enum {
+    keyword,
+    function,
+    type,
+    string,
+    number,
+    comment,
+    constant,
+    operator,
+    variable,
+    property,
+    attribute,
+    punctuation,
+};
+
+pub const WireColor = union(enum) {
+    default,
+    ansi: u8,
+    ansi256: u8,
+    rgb: [3]u8,
+};
+
+pub const WireCellStyle = struct {
+    fg: ?WireColor = null,
+    bg: ?WireColor = null,
+    bold: ?bool = null,
+    dim: ?bool = null,
+    italic: ?bool = null,
+    underline: ?bool = null,
+    reverse: ?bool = null,
+
+    pub const serde: wire.Options = .{ .skip_all_empty = true };
+};
+
+pub const ThemeWireSpec = struct {
+    text: ?WireCellStyle = null,
+    gutter: ?WireCellStyle = null,
+    gutter_active: ?WireCellStyle = null,
+    eof_tilde: ?WireCellStyle = null,
+    selection_primary: ?WireCellStyle = null,
+    selection_secondary: ?WireCellStyle = null,
+    cursor_secondary: ?WireCellStyle = null,
+    statusline: ?WireCellStyle = null,
+    statusline_normal: ?WireCellStyle = null,
+    statusline_select: ?WireCellStyle = null,
+    statusline_insert: ?WireCellStyle = null,
+    statusline_error: ?WireCellStyle = null,
+    keyword: ?WireCellStyle = null,
+    function: ?WireCellStyle = null,
+    type_name: ?WireCellStyle = null,
+    string: ?WireCellStyle = null,
+    number: ?WireCellStyle = null,
+    comment: ?WireCellStyle = null,
+    constant: ?WireCellStyle = null,
+    operator: ?WireCellStyle = null,
+    variable: ?WireCellStyle = null,
+    property: ?WireCellStyle = null,
+    attribute: ?WireCellStyle = null,
+    punctuation: ?WireCellStyle = null,
+
+    pub const serde: wire.Options = .{ .skip_all_empty = true };
+};
+
+pub const ClientConfigSpec = struct {
+    layout: LayoutOptions,
+    syntax_colors: bool,
+    theme: ThemeWireSpec,
+
+    pub const default: ClientConfigSpec = .{
+        .layout = .default,
+        .syntax_colors = true,
+        .theme = .{},
+    };
+};
+
+pub const PromptView = struct {
+    prefix: input.Char,
+    input: []const u8,
+    cursor_byte: u32,
+};
+
+pub const SemanticSpan = struct {
+    start_byte: u32,
+    end_byte: u32,
+    kind: SpanKind,
+};
+
+pub const MarkKind = union(enum) {
+    diagnostic: events.Severity,
+
+    pub const serde: wire.Options = .{ .case = .snake };
+};
+
+pub const MarkSpan = struct {
+    start_byte: u32,
+    end_byte: u32,
+    kind: MarkKind,
+};
+
+pub const VisibleLine = struct {
+    text: []const u8,
+    spans: []const SemanticSpan,
+    marks: []const MarkSpan = &.{},
+    gutter: ?events.Severity = null,
+
+    pub const serde: wire.Options = .{ .skip_if_empty = &.{ "marks", "gutter" } };
+};
+
+pub const PickerItem = struct {
+    label: []const u8,
+    detail: []const u8,
+};
+
+pub const PickerView = struct {
+    title: []const u8,
+    query: []const u8,
+    cursor_byte: u32,
+    items: []const PickerItem,
+    offset: u32,
+    selected: u32,
+    total: u32,
+    loading: bool,
+};
+
+pub const PopupView = struct {
+    anchor: TextPoint,
+    lines: []const []const u8,
+};
+
+pub const IndicatorLevel = enum {
+    normal,
+    busy,
+    @"error",
+
+    pub const serde: wire.Options = .{ .case = .lower };
+};
+
+pub const StatusIndicator = struct {
+    text: []const u8,
+    level: IndicatorLevel,
+};
+
+pub const LinePatchOp = union(enum) {
+    splice: struct {
+        index: u32,
+        delete_count: u32,
+        insert: []const VisibleLine,
+    },
+};
+
+pub const ViewportState = struct {
+    top_line: u32,
+    sub_line_row_offset: u16,
+    total_lines: u32,
+    size: ViewportSize,
+};
+
+pub const ViewDiff = struct {
+    view_id: ViewId,
+    document_id: DocumentId,
+    revision: u64,
+    ack_seq: u64,
+    is_full: bool,
+    viewport: ViewportState,
+    mode: input.Mode,
+    dirty: bool,
+    title: ?[]const u8,
+    line_ops: []const LinePatchOp,
+    selections: []const ViewSelection,
+    prompt: ?PromptView = null,
+    status_message: ?[]const u8 = null,
+    picker: ?PickerView = null,
+    popup: ?PopupView = null,
+    indicators: []const StatusIndicator = &.{},
+    read_only: bool = false,
+
+    pub const serde: wire.Options = .{
+        .skip_if_empty = &.{ "prompt", "status_message", "picker", "popup", "indicators" },
+    };
+};
+
+pub const ClientMessage = union(enum) {
+    hello: struct { protocol_version: u32, client_name: []const u8 },
+    attach_view: struct { document: ?[]const u8, size: ViewportSize },
+    input: struct { view_id: ViewId, seq: u64, event: input.InputEvent },
+    resize: struct { view_id: ViewId, size: ViewportSize },
+    request_full_sync: struct { view_id: ViewId },
+    save: struct { view_id: ViewId },
+    detach_view: struct { view_id: ViewId },
+    shutdown,
+    query: struct { id: u64, query: query.Query },
+    subscribe: struct { topics: []const events.Topic },
+    post_message: struct { level: query.MessageLevel, source: []const u8, text: []const u8 },
+    capture: events.CaptureEvent,
+    lsp_request: struct { id: u64, path: []const u8, method: []const u8, params: std.json.Value },
+};
+
+pub const ServerMessage = union(enum) {
+    welcome: struct { protocol_version: u32 },
+    client_config: ClientConfigSpec,
+    view_attached: struct { view_id: ViewId, document_id: DocumentId },
+    view_detached: struct { view_id: ViewId },
+    view_update: ViewDiff,
+    saved: struct { document_id: DocumentId },
+    @"error": struct { view_id: ?ViewId, message: []const u8 },
+    shutdown_ack,
+    query_result: struct { id: u64, reply: query.QueryReply },
+    query_error: struct { id: u64, message: []const u8 },
+    event: events.Event,
+    lsp_response: struct {
+        id: u64,
+        result: ?std.json.Value = null,
+        @"error": ?[]const u8 = null,
+
+        pub const serde: wire.Options = .{ .skip_all_empty = true };
+    },
+};

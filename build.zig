@@ -1,5 +1,5 @@
-//! Build for the Zig port of Pilobolus. The Rust workspace (Cargo.toml) stays the shipping
-//! build until the migration's cutover; see zig/README.md.
+//! Build for Pilobolus: the editor client, the workspace server, the tests and the
+//! benchmarks.
 
 const std = @import("std");
 
@@ -7,10 +7,10 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // One module for the whole port. Its root is `zig/root.zig`, so files under `zig/`
-    // (including `zig/testdata/`) are reachable from `@embedFile`.
+    // One module for the whole project. Its root is `root.zig`, so files under `testdata/`
+    // are reachable from `@embedFile`.
     const mod = b.addModule("pilobolus", .{
-        .root_source_file = b.path("zig/root.zig"),
+        .root_source_file = b.path("root.zig"),
         .target = target,
         .optimize = optimize,
         // The terminal, sockets and the C dependencies (tree-sitter, SQLite, later Lua) go
@@ -25,24 +25,24 @@ pub fn build(b: *std.Build) void {
     const lua_lib = lua(b, target, optimize);
     mod.linkLibrary(lua_lib);
 
-    // `pb-zig`, the client, until it replaces `pb` at the cutover.
+    // `pb`, the client, until it replaces `pb` at the cutover.
     const exe_mod = b.createModule(.{
-        .root_source_file = b.path("zig/main.zig"),
+        .root_source_file = b.path("main.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "pilobolus", .module = mod }},
     });
-    const exe = b.addExecutable(.{ .name = "pb-zig", .root_module = exe_mod });
+    const exe = b.addExecutable(.{ .name = "pb", .root_module = exe_mod });
     b.installArtifact(exe);
     const run_exe = b.addRunArtifact(exe);
     run_exe.addPassthruArgs();
-    const run_step = b.step("run", "Run pb-zig");
+    const run_step = b.step("run", "Run pb");
     run_step.dependOn(&run_exe.step);
 
     // The rope benchmarks. Build in release (`-Doptimize=ReleaseFast`) for numbers that
     // compare with criterion's.
     const bench_mod = b.createModule(.{
-        .root_source_file = b.path("zig/bench/run.zig"),
+        .root_source_file = b.path("bench/run.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -53,18 +53,18 @@ pub fn build(b: *std.Build) void {
     const bench_step = b.step("bench", "Run the rope benchmarks (use -Doptimize=ReleaseFast)");
     bench_step.dependOn(&run_bench.step);
 
-    const test_step = b.step("test", "Run the Zig port's tests");
+    const test_step = b.step("test", "Run the tests");
     const test_filter = b.option([]const u8, "test-filter", "Run only the tests whose names contain this");
     const filters: []const []const u8 = if (test_filter) |f| b.dupeStrings(&.{f}) else &.{};
 
     // The language server the LSP tests drive. It does not import the port's module, so its
     // path can reach the tests through their options; the tests build a copy of the module
-    // for that, leaving `pb-zig` without the fake.
+    // for that, leaving `pb` without the fake.
     // The indexing child the SIGKILL test spawns. It must be a process of its own: the test
     // used to fork itself, and forking the test runner after its threads exist made the run
     // fail now and then.
     const index_child_mod = b.createModule(.{
-        .root_source_file = b.path("zig/index/sigkill_child.zig"),
+        .root_source_file = b.path("index/sigkill_child.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "pilobolus", .module = mod }},
@@ -72,7 +72,7 @@ pub fn build(b: *std.Build) void {
     const index_child = b.addExecutable(.{ .name = "pb-index-child", .root_module = index_child_mod });
 
     const fake_lsp_mod = b.createModule(.{
-        .root_source_file = b.path("zig/fake_lsp_main.zig"),
+        .root_source_file = b.path("fake_lsp_main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -83,7 +83,7 @@ pub fn build(b: *std.Build) void {
     test_options.addOptionPath("fake_lsp", fake_lsp.getEmittedBin());
     test_options.addOptionPath("index_child", index_child.getEmittedBin());
     const test_mod = b.createModule(.{
-        .root_source_file = b.path("zig/root.zig"),
+        .root_source_file = b.path("root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -100,7 +100,7 @@ pub fn build(b: *std.Build) void {
     // The same module with the sizes the shipping build uses, for the tests that compare
     // with what the Rust code returned at those sizes (the rope's chunks, say).
     const full_size = b.createModule(.{
-        .root_source_file = b.path("zig/root.zig"),
+        .root_source_file = b.path("root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -126,7 +126,7 @@ fn buildOptions(b: *std.Build, small_sizes: bool) *std.Build.Step.Options {
     options.addOption([]const u8, "version", @import("build.zig.zon").version);
     // The language-neutral E2E scenarios, read by the tests at run time: they sit outside the
     // module's root, where `@embedFile` cannot reach.
-    options.addOption([]const u8, "snap_dir", b.root.joinString(b.allocator, "crates/pilobolus/tests/fixtures") catch @panic("out of memory"));
+    options.addOption([]const u8, "snap_dir", b.root.joinString(b.allocator, "testdata/snap") catch @panic("out of memory"));
     return options;
 }
 

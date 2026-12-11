@@ -1,9 +1,0 @@
-# Read by the editor when it loads the plugin from <config dir>/plugins/example/.
-name = "example"
-version = "0.1.0"
-# The component, relative to this file.
-wasm = "example.wasm"
-# The host API (crates/editor_plugin/wit/plugin.wit) this plugin was built against.
-api = "0.1"
-# What the plugin asks for; init.lua decides what it gets.
-permissions = ["buffer.read", "buffer.edit"]
