@@ -920,10 +920,24 @@ fn client_scenarios() -> Vec<(&'static str, &'static str, (u16, u16), Vec<Scenar
                 view_update(json!({
                     "revision": 7, "is_full": false, "viewport": viewport(0, 0, 2, 30, 10),
                     "selections": [sel((0, 0), (0, 1), (0, 0), true)],
-                    "prompt": {"prefix": "/", "input": "be日本", "cursor_byte": 4},
+                    "picker": {"title": "Grep", "query": "zzz", "cursor_byte": 3,
+                               "items": [], "offset": 0, "selected": 0, "total": 0,
+                               "loading": true},
                 })),
                 view_update(json!({
                     "revision": 8, "is_full": false, "viewport": viewport(0, 0, 2, 30, 10),
+                    "selections": [sel((0, 0), (0, 1), (0, 0), true)],
+                    "picker": {"title": "Grep", "query": "zzz", "cursor_byte": 3,
+                               "items": [], "offset": 0, "selected": 0, "total": 0,
+                               "loading": false},
+                })),
+                view_update(json!({
+                    "revision": 9, "is_full": false, "viewport": viewport(0, 0, 2, 30, 10),
+                    "selections": [sel((0, 0), (0, 1), (0, 0), true)],
+                    "prompt": {"prefix": "/", "input": "be日本", "cursor_byte": 4},
+                })),
+                view_update(json!({
+                    "revision": 10, "is_full": false, "viewport": viewport(0, 0, 2, 30, 10),
                     "mode": "Insert", "selections": [sel((1, 4), (1, 4), (1, 4), true)],
                     "prompt": {"prefix": ":", "input": "", "cursor_byte": 0},
                 })),

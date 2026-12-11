@@ -441,7 +441,11 @@ fn renderPicker(grid: *ScreenGrid, picker: view.PickerView, ed_rows: u16, theme:
     try grid.putGrapheme(top, left, "╭", 1, border);
     try grid.putGrapheme(top, left + box_w - 1, "╮", 1, border);
     if (picker.loading) {
-        buf.writer.print("… {d}", .{picker.total}) catch return error.OutOfMemory;
+        if (picker.total == 0) {
+            buf.writer.writeAll("…") catch return error.OutOfMemory;
+        } else {
+            buf.writer.print("… {d}", .{picker.total}) catch return error.OutOfMemory;
+        }
     } else {
         buf.writer.print("{d}/{d}", .{ @min(picker.selected +% 1, picker.total), picker.total }) catch return error.OutOfMemory;
     }
@@ -473,6 +477,10 @@ fn renderPicker(grid: *ScreenGrid, picker: view.PickerView, ed_rows: u16, theme:
             grid.fillRect(row, left + 1, inner, 1, theme.picker);
             try grid.putGrapheme(row, left, "│", 1, border);
             try grid.putGrapheme(row, left + box_w - 1, "│", 1, border);
+            if (i == 0 and picker.items.len == 0) {
+                const msg = if (picker.loading) "loading…" else "no matches";
+                _ = try writeTruncatedText(grid, row, left + 3, inner -| 2, msg, theme.picker_detail);
+            }
             continue;
         }
         const item = picker.items[i];

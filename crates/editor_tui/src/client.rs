@@ -555,7 +555,11 @@ fn render_picker(grid: &mut ScreenGrid, picker: &PickerView, ed_rows: u16, theme
     corner(grid, top, left, "╭");
     corner(grid, top, left + width - 1, "╮");
     let count = if picker.loading {
-        format!("… {}", picker.total)
+        if picker.total == 0 {
+            "…".to_owned()
+        } else {
+            format!("… {}", picker.total)
+        }
     } else {
         format!(
             "{}/{}",
@@ -600,6 +604,21 @@ fn render_picker(grid: &mut ScreenGrid, picker: &PickerView, ed_rows: u16, theme
             grid.fill_rect(row, left + 1, inner, 1, theme.picker);
             corner(grid, row, left, "│");
             corner(grid, row, left + width - 1, "│");
+            if i == 0 && picker.items.is_empty() {
+                let msg = if picker.loading {
+                    "loading…"
+                } else {
+                    "no matches"
+                };
+                write_truncated_text(
+                    grid,
+                    row,
+                    left + 3,
+                    inner.saturating_sub(2),
+                    msg,
+                    theme.picker_detail,
+                );
+            }
             continue;
         };
         let selected = picker.offset + u32::from(i) == picker.selected;
