@@ -1,6 +1,7 @@
 //! The self-contained server benches from `crates/pilobolus/benches`: evaluating `init.lua`
-//! in a fresh Lua VM and streaming 4 KB of command output into the capture buffer. The socket,
-//! index and e2e benches in the baseline are not ported yet.
+//! in a fresh Lua VM, streaming 4 KB of command output into the capture buffer, and typing
+//! into large Rust buffers (with and without 200 outside writes). The socket, index and e2e
+//! benches in the baseline are not ported yet.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -70,4 +71,131 @@ pub fn run(gpa: Allocator, io: Io, results: *harness.Results) !void {
     }
     var capture_ctx = CaptureCtx{ .gpa = gpa, .server = &server, .chunk = chunk_text };
     try results.add("capture_output_append_4kb", try harness.time(gpa, io, &capture_ctx, capture, 10, 5));
+
+    for ([_]usize{ 1, 10 }) |mb| try benchInputPath(gpa, io, results, mb);
+    try benchAfterOutsideWrites(gpa, io, results);
+}
+
+const input = pb.protocol.input;
+const ViewId = pb.protocol.view.ViewId;
+
+fn makeRustSource(gpa: Allocator, approx_bytes: usize) ![]u8 {
+    const block =
+        "/// Computes a weighted score.\n" ++
+        "fn score_item(idx: usize, label: &str) -> usize {\n" ++
+        "    let base = idx * 2;\n" ++
+        "    base + label.len()\n" ++
+        "}\n\n";
+    const repeats = @max(approx_bytes / block.len, 1);
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(gpa);
+    for (0..repeats) |_| try text.appendSlice(gpa, block);
+    return text.toOwnedSlice(gpa);
+}
+
+fn touchLines(gpa: Allocator, text: []const u8, stride: usize, offset: usize, suffix: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var i: usize = 0;
+    var line: usize = 0;
+    while (i < text.len) : (line += 1) {
+        const end = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse text.len;
+        try out.appendSlice(gpa, text[i..end]);
+        if (line % stride == offset) try out.appendSlice(gpa, suffix);
+        try out.append(gpa, '\n');
+        i = if (end < text.len) end + 1 else text.len;
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+const InputCtx = struct {
+    server: *Server,
+    view_id: ViewId,
+    seq: u64 = 0,
+    insert: bool = false,
+};
+fn inputKey(c: *InputCtx) void {
+    c.insert = !c.insert;
+    const key = if (c.insert) input.KeyEvent.char('x') else input.KeyEvent.key(.backspace);
+    c.seq += 1;
+    var outcome = c.server.handle(.{ .input = .{
+        .view_id = c.view_id,
+        .seq = c.seq,
+        .event = .{ .key = key },
+    } });
+    defer outcome.deinit();
+    for (outcome.direct_replies.items) |msg| switch (msg) {
+        .@"error" => std.debug.assert(false),
+        else => {},
+    };
+}
+
+fn attachView(server: *Server) !ViewId {
+    var outcome = server.handle(.{ .attach_view = .{
+        .document = null,
+        .size = .{ .width = 100, .height = 36 },
+    } });
+    defer outcome.deinit();
+    return outcome.attached_view orelse error.NoView;
+}
+
+fn startInsert(server: *Server, view_id: ViewId) void {
+    var outcome = server.handle(.{ .input = .{
+        .view_id = view_id,
+        .seq = 1,
+        .event = .{ .key = input.KeyEvent.char('i') },
+    } });
+    outcome.deinit();
+}
+
+fn benchInputPath(gpa: Allocator, io: Io, results: *harness.Results, mb: usize) !void {
+    const source = try makeRustSource(gpa, mb << 20);
+    defer gpa.free(source);
+    var server = Server.init(gpa, io);
+    defer server.deinit();
+    const doc = server.openScratchDocument(source);
+    server.setDocumentLanguage(doc, .rust);
+    {
+        var outcome = Outcome.init(gpa);
+        defer outcome.deinit();
+        server.parseSyntaxNow(&outcome);
+    }
+    const view_id = try attachView(&server);
+    startInsert(&server, view_id);
+    var ctx = InputCtx{ .server = &server, .view_id = view_id };
+    const name = try std.fmt.allocPrint(gpa, "keystroke_input_path_{d}mb_rs", .{mb});
+    defer gpa.free(name);
+    try results.add(name, try harness.time(gpa, io, &ctx, inputKey, 10, 5));
+    std.debug.assert(server.document(doc).?.isDirty());
+}
+
+fn benchAfterOutsideWrites(gpa: Allocator, io: Io, results: *harness.Results) !void {
+    const base = try makeRustSource(gpa, 1 << 20);
+    defer gpa.free(base);
+    var server = Server.init(gpa, io);
+    defer server.deinit();
+    const doc = server.openScratchDocument(base);
+    server.setDocumentLanguage(doc, .rust);
+    var disk = try gpa.dupe(u8, base);
+    defer gpa.free(disk);
+    const line_count = std.mem.count(u8, base, "\n");
+    const stride = @max(line_count / 50, 1);
+    for (0..200) |round| {
+        const next = try touchLines(gpa, disk, stride, round % stride, " //");
+        gpa.free(disk);
+        disk = next;
+        var outcome = Outcome.init(gpa);
+        defer outcome.deinit();
+        server.applyExternalWrite(&outcome, doc, disk);
+    }
+    {
+        var outcome = Outcome.init(gpa);
+        defer outcome.deinit();
+        server.parseSyntaxNow(&outcome);
+    }
+    const view_id = try attachView(&server);
+    startInsert(&server, view_id);
+    var ctx = InputCtx{ .server = &server, .view_id = view_id };
+    try results.add("keystroke_after_200_outside_writes_1mb_rs", try harness.time(gpa, io, &ctx, inputKey, 10, 5));
+    std.debug.assert(server.document(doc).?.isDirty());
 }
