@@ -96,8 +96,18 @@ P5のサーバー側の穴はすべて埋まり、P6のうち capture・Lua 設�
 ### P7
 
 - `pb` バイナリの切り替え（クライアント・`query`・`run`・`shell`・`server` は移植済み）
-- ベンチマーク（`zig/bench/baseline.json` との比較）
+- ベンチマーク: `zig build bench -Doptimize=ReleaseFast` で rope の18件を測定し、`zig/bench/compare.py` で `baseline.json` と比較できる（初回の結果は下記）
 - Rust の削除
+
+### rope ベンチマーク（初回、Apple M4）
+
+`zig build bench -Doptimize=ReleaseFast > zig-bench.json` と `python3 zig/bench/compare.py zig/bench/baseline.json zig-bench.json` で Rust の criterion 値と比較した。入力の乱数（Zig の PRNG と rand）とサンプリング方法が違うため、倍率は範囲の目安。
+
+- ほぼ同等以上: append（0.4〜1.0倍）、slice（0.9〜1.6倍）、bytes_in_range（0.9〜1.6倍）、point_to_offset（0.9〜1.0倍）、append many（0.5倍）
+- 遅い: push（2.1〜3.8倍）、clip_point（2.0〜3.2倍）、chars（13〜22倍）
+- Zig が速い: cursor（0.2倍。Rust の Cursor の作り方との違い）
+
+次に効きそうなのは `Chars` の ASCII fast path と、push/clip_point のチャンク割り当て。18件の幾何平均は 1.31 倍。
 
 ## 検証
 

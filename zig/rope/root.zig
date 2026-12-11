@@ -18,6 +18,7 @@ pub const PointUtf16 = rope.PointUtf16;
 pub const OffsetUtf16 = rope.OffsetUtf16;
 pub const TextSummary = rope.TextSummary;
 pub const Bias = rope.Bias;
+pub const random_text = @import("random_text.zig");
 
 test {
     _ = @import("chunk_test.zig");

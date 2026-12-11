@@ -39,6 +39,20 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run pb-zig");
     run_step.dependOn(&run_exe.step);
 
+    // The rope benchmarks. Build in release (`-Doptimize=ReleaseFast`) for numbers that
+    // compare with criterion's.
+    const bench_mod = b.createModule(.{
+        .root_source_file = b.path("zig/bench/run.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "pilobolus", .module = mod }},
+    });
+    const bench_exe = b.addExecutable(.{ .name = "pb-bench", .root_module = bench_mod });
+    const run_bench = b.addRunArtifact(bench_exe);
+    const bench_step = b.step("bench", "Run the rope benchmarks (use -Doptimize=ReleaseFast)");
+    bench_step.dependOn(&run_bench.step);
+
     const test_step = b.step("test", "Run the Zig port's tests");
     const test_filter = b.option([]const u8, "test-filter", "Run only the tests whose names contain this");
     const filters: []const []const u8 = if (test_filter) |f| b.dupeStrings(&.{f}) else &.{};

@@ -25,6 +25,7 @@ Zig 0.17.
 | `UPDATE_FIXTURES=1 cargo test -p pilobolus --test phase1_e2e client_transcript_fixtures` | Regenerates `testdata/tui/transcripts.jsonl`. |
 | `UPDATE_FIXTURES=1 cargo test -p editor_capture --test zig_fixtures` | Regenerates `testdata/capture/recorder.jsonl`. |
 | `UPDATE_FIXTURES=1 cargo test -p editor_core --test crdt_fixtures` | Regenerates `testdata/crdt/*.jsonl` (`clock`, `rope`, `text`). |
+| `zig build bench -Doptimize=ReleaseFast > zig-bench.json` | Times the rope port and writes JSON for `python3 zig/bench/compare.py zig/bench/baseline.json zig-bench.json`. |
 | `python3 zig/tools/gen_grapheme_tables.py <ucd-dir> > zig/unicode/grapheme_tables.zig` | Regenerates the grapheme tables; the script says which UCD files and version. |
 | `python3 zig/tools/gen_char_tables.py <ucd-dir> > zig/unicode/char_tables.zig` | Regenerates the character property and case tables; the script says which UCD files and version. |
 | `python3 zig/tools/gen_regex_tables.py <regex-syntax-dir> > zig/regex/tables.zig` | Regenerates the regexes' Unicode tables (`\d`, `\s`, `\w`, simple case folding) from the `regex-syntax` crate Cargo.lock pins. |
@@ -316,6 +317,17 @@ The `phase4_benchmark` report part (corpus build, index size, query latency tabl
 in the baseline: at the recorded commit it stops on a consistency check
 (`expected 10 stored references for rs/c2/m1173.rs:4, got 9`). Its criterion benches are
 included; run them alone with `PB_BENCH_REPORT=0`.
+
+The rope benches run as `zig build bench`, in a release build (the debug build is far slower):
+
+```sh
+zig build bench -Doptimize=ReleaseFast > zig-bench.json
+python3 zig/bench/compare.py zig/bench/baseline.json zig-bench.json
+```
+
+The Zig text comes from its own PRNG rather than `rand`, and each case is repeated a fixed
+number of times instead of criterion's sampling, so the ratios are a range check. The other
+groups in the baseline (`editor_core`, the server and the socket benches) are not ported yet.
 
 ## Conventions
 
