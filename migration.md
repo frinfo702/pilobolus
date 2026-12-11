@@ -29,8 +29,9 @@
 - `e1916d8` ui: say when a picker is loading or has no matches
 - `9e5e36b` ui: draw a scrollbar on long pickers
 - `856a3cd` ui: keep the cursor position when the statusline is narrow
+- `c237ded` zig: time the rope port against the Rust baseline
 
-P5のサーバー側の穴はすべて埋まり、P6のうち capture・Lua 設定（テーマとキーマップの適用まで）・サンプルプラグインの追加まで進んだ。残りは Zig 側のプラグインランタイムとP7。
+P5のサーバー側の穴はすべて埋まり、P6の capture・Lua 設定（テーマとキーマップの適用まで）・サンプルプラグインと、P7の `pb run`/`pb shell`・rope ベンチマークまで進んだ。残りは Zig 側のプラグインランタイム、ほかのベンチマーク、`pb` の切り替えと Rust 削除。
 
 ## 実装の要点
 
