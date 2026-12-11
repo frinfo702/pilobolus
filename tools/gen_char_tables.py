@@ -10,9 +10,9 @@ Usage: gen_char_tables.py <ucd-dir> > unicode/char_tables.zig
   UnicodeData.txt             (ucd/)
   SpecialCasing.txt           (ucd/)
 
-The tables answer what Rust's `char` methods do (`is_alphanumeric`, `is_whitespace`,
-`is_lowercase`, `to_lowercase`, `to_uppercase`), so the version must match Rust's
-`char::UNICODE_VERSION` for the toolchain in rust-toolchain.toml:
+The tables answer what the editor's `char` methods do (`is_alphanumeric`,
+`is_whitespace`, `is_lowercase`, `to_lowercase`, `to_uppercase`), at the Unicode version
+the recorded fixtures use (18.0.0):
 
   V=18.0.0; for f in DerivedCoreProperties.txt PropList.txt extracted/DerivedGeneralCategory.txt \\
       UnicodeData.txt SpecialCasing.txt; do curl -sSfLO https://www.unicode.org/Public/$V/ucd/$f; done

@@ -3,10 +3,10 @@
 
 Usage: gen_regex_tables.py <regex-syntax-dir> > regex/tables.zig
 
-<regex-syntax-dir> is the source of the regex-syntax version Cargo.lock pins, for example
-~/.cargo/registry/src/index.crates.io-*/regex-syntax-0.8.12. Rust's `regex` crate answers
-`\\d`, `\\s`, `\\w` and case-insensitive matching from these tables, at their Unicode version
-(not Rust's `char::UNICODE_VERSION`), so the port takes them from the same place.
+<regex-syntax-dir> is the source of regex-syntax 0.8.12 (download the crate from
+crates.io). Rust's `regex` crate answers `\\d`, `\\s`, `\\w` and case-insensitive matching
+from these tables, at their Unicode version (not Rust's `char::UNICODE_VERSION`), so the
+tables come from the same place.
 """
 
 import re

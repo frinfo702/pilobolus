@@ -1,4 +1,4 @@
-//! `pb-bench`: the rope and editor-core benches, written as JSON on stdout.
+//! `pb-bench`: the rope, editor-core, server and socket benches, written as JSON on stdout.
 
 const std = @import("std");
 const harness = @import("harness.zig");

@@ -1,7 +1,7 @@
 //! The self-contained server benches from `crates/pilobolus/benches`: evaluating `init.lua`
 //! in a fresh Lua VM, streaming 4 KB of command output into the capture buffer, and typing
-//! into large Rust buffers (with and without 200 outside writes). The socket, index and e2e
-//! benches in the baseline are not ported yet.
+//! into large Rust buffers (with and without 200 outside writes). The index and e2e benches
+//! in the baseline are not ported yet.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

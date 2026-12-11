@@ -1,5 +1,5 @@
-//! Where a workspace's index lives: `$XDG_CACHE_HOME/pilobolus/<workspace-hash>/`, readable
-//! by the user alone. Nothing is ever written inside the workspace. Port of
+//! Where a workspace's index lives: `$XDG_CACHE_HOME/pilobolus-zig/<workspace-hash>/`,
+//! readable by the user alone. Nothing is ever written inside the workspace. Port of
 //! `crates/editor_index/src/paths.rs`.
 
 const std = @import("std");
@@ -21,8 +21,8 @@ pub fn workspaceHash(gpa: Allocator, io: Io, root: []const u8) Allocator.Error![
 }
 
 /// The directory of indexes under the cache home. Rust's is `pilobolus`; the two formats
-/// differ (trigram segments, manifest), so until the cutover the Zig index keeps apart
-/// rather than make each implementation rebuild the other's.
+/// differ (trigram segments, manifest), so the Zig index keeps its own name rather than
+/// make an old Rust server rebuild its index.
 pub const dir_name = "pilobolus-zig";
 
 /// `$XDG_CACHE_HOME/<dir_name>` when that is absolute, else `$HOME/.cache/<dir_name>`, else

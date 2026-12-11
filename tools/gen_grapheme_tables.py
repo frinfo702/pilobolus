@@ -8,8 +8,8 @@ Usage: gen_grapheme_tables.py <ucd-dir> > unicode/grapheme_tables.zig
   emoji-data.txt             (ucd/emoji/)
   DerivedCoreProperties.txt  (ucd/)
 
-The version must match the `unicode-segmentation` crate the Rust code uses (its
-`UNICODE_VERSION`), so both sides split text into the same grapheme clusters:
+The version must match the recorded grapheme fixtures, so both split text into the same
+grapheme clusters (17.0.0):
 
   V=17.0.0; for f in auxiliary/GraphemeBreakProperty.txt emoji/emoji-data.txt \\
       DerivedCoreProperties.txt; do curl -sSfLO https://www.unicode.org/Public/$V/ucd/$f; done

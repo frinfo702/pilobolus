@@ -1,6 +1,6 @@
 //! Where a workspace's server listens: the workspace root, and a socket named after it in a
-//! private per-user directory. Must match Rust's `detect_workspace_root` and
-//! `default_socket_path` (`crates/pilobolus/src/lib.rs`), so `pb` and `pb` share servers.
+//! private per-user directory. Keeps the naming of Rust's `detect_workspace_root` and
+//! `default_socket_path`, so a client can still reach a server the old binary left running.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

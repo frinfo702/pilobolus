@@ -1,4 +1,4 @@
-//! Events pushed to subscribed clients, command capture, and edits from outside tools.
+//! Events pushed to subscribed clients and command capture.
 //! Port of `crates/editor_protocol/src/events.rs`.
 
 const wire = @import("serde.zig");

@@ -25,7 +25,7 @@ pub fn build(b: *std.Build) void {
     const lua_lib = lua(b, target, optimize);
     mod.linkLibrary(lua_lib);
 
-    // `pb`, the client, until it replaces `pb` at the cutover.
+    // `pb`: the client, and with `--server` the workspace server.
     const exe_mod = b.createModule(.{
         .root_source_file = b.path("main.zig"),
         .target = target,
@@ -50,7 +50,7 @@ pub fn build(b: *std.Build) void {
     });
     const bench_exe = b.addExecutable(.{ .name = "pb-bench", .root_module = bench_mod });
     const run_bench = b.addRunArtifact(bench_exe);
-    const bench_step = b.step("bench", "Run the rope benchmarks (use -Doptimize=ReleaseFast)");
+    const bench_step = b.step("bench", "Run the benchmarks (use -Doptimize=ReleaseFast)");
     bench_step.dependOn(&run_bench.step);
 
     const test_step = b.step("test", "Run the tests");
@@ -153,7 +153,7 @@ const TreeSitter = struct {
 };
 
 /// tree-sitter and its grammars, built from the crates.io sources the Rust build compiles
-/// (the same versions as Cargo.lock), with the flags their `build.rs` files pass.
+/// (the versions `build.zig.zon` pins), with the flags their `build.rs` files pass.
 fn treeSitter(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) TreeSitter {
     const lib = b.addLibrary(.{
         .name = "tree-sitter",
@@ -233,7 +233,7 @@ const lua_sources = [_][]const u8{
     "lvm.c",     "lzio.c",
 };
 
-/// SQLite, from the amalgamation `libsqlite3-sys` bundles (the version Cargo.lock pins), with
+/// SQLite, from the amalgamation `libsqlite3-sys` bundles (the version `build.zig.zon` pins), with
 /// the flags its `build.rs` passes for rusqlite's `bundled` feature, but without loadable
 /// extensions, which the index never loads.
 fn sqlite3(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {

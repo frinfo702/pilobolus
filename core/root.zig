@@ -1,5 +1,5 @@
 //! The headless editing engine: the command algebra, cluster and word boundaries,
-//! selections and keymap dialects. Port of `crates/editor_core`, in progress.
+//! selections and keymap dialects. Port of `crates/editor_core`.
 
 const std = @import("std");
 
