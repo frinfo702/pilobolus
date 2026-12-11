@@ -110,7 +110,7 @@ P5のサーバー側の穴はすべて埋まり、P6の capture・Lua 設定（�
 - 遅い: push（2.1〜3.7倍）、clip_point（1.9〜2.8倍）、chars（1.4〜2.4倍）
 - Zig が速い: cursor（0.2倍。Rust の Cursor の作り方との違い）
 
-editor_core は keystroke 0.62倍、external diff 0.65倍、multicursor 0.90倍で、Zig が速い。21件の幾何平均は 1.00 倍。
+editor_core は keystroke 0.57〜0.62倍、external diff 0.59〜0.65倍、multicursor 0.87〜0.90倍で、Zig が安定して速い。21件の幾何平均は実行ごとに 0.97〜1.13 倍（rope の入力差とサンプリングのばらつき）。
 
 最初の計測では chars が13〜22倍遅く見えた。Rust の `chars().count()` は非継続バイトをワード単位で数える特殊化を使っており、Zig 側は `next()` の文字ループだったためで、`Chars.count()` を同じ方式で追加して計測を揃えた。次に効きそうなのは push と clip_point のチャンク割り当て。
 
