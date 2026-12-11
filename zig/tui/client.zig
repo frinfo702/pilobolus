@@ -24,6 +24,9 @@ const Theme = style_mod.Theme;
 const AnsiRenderer = @import("renderer.zig").AnsiRenderer;
 const InputDecoder = @import("input_decoder.zig").InputDecoder;
 
+const StatusSegment = struct { start: usize, end: usize };
+const PlacedSegment = struct { x: u16, seg: StatusSegment };
+
 /// What the caller should do after the client handled input or a server message.
 pub const Action = enum { @"continue", rendered, quit };
 
@@ -381,29 +384,83 @@ pub const ClientViewState = struct {
         const title = if (s.overlay.status_message) |m| m else if (s.title.len == 0) "[scratch]" else s.title;
 
         const tab_size: u32 = @max(s.layout.tab_width, 1);
-        s.appendRight(tw, primary, tab_size) catch return error.OutOfMemory;
+        var segs: std.ArrayList(StatusSegment) = .empty;
+        defer segs.deinit(s.gpa);
+        s.appendRight(tw, primary, tab_size, &segs) catch return error.OutOfMemory;
         const right = text.written();
 
-        const right_w: u16 = @truncate(width.strWidth(right, tab_size));
+        // Place the right side from the right edge, leaving the title a share of the line.
+        // A part that does not fit is dropped; the cursor position is kept anyway, so it
+        // survives the narrowest terminal.
         const rem = w -| col;
+        const title_w: u16 = @truncate(width.strWidth(title, tab_size));
+        const right_limit = rem -| @min(@min(title_w, 10), rem / 2);
+        const pos_index: ?usize = if (primary != null and segs.items.len > 0) segs.items.len - 1 else null;
+        var edge = w;
+        var placed: std.ArrayList(PlacedSegment) = .empty;
+        defer placed.deinit(s.gpa);
+        if (pos_index) |pi| {
+            const seg = segs.items[pi];
+            const seg_w: u16 = @truncate(width.strWidth(right[seg.start..seg.end], tab_size));
+            if (seg_w <= rem) {
+                edge = w - seg_w;
+                try placed.append(s.gpa, .{ .x = edge, .seg = seg });
+            } else if (rem > 0) {
+                try placed.append(s.gpa, .{ .x = col, .seg = seg });
+                edge = col;
+            }
+        }
+        var i = segs.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (pos_index != null and i == pos_index.?) continue;
+            const seg = segs.items[i];
+            const seg_w: u16 = @truncate(width.strWidth(right[seg.start..seg.end], tab_size));
+            if (seg_w == 0) continue;
+            const room = @min(right_limit -| (w - edge), edge -| col);
+            if (seg_w <= room) {
+                edge -= seg_w;
+                try placed.append(s.gpa, .{ .x = edge, .seg = seg });
+            }
+        }
+        i = placed.items.len;
+        while (i > 0) {
+            i -= 1;
+            const p = placed.items[i];
+            _ = try writeClippedText(grid, row, p.x, w - p.x, right[p.seg.start..p.seg.end], theme.statusline);
+        }
+
+        const right_w = w - edge;
         const title_col = @min(col +| 1, w);
         const avail_title = (w -| title_col) -| right_w;
         if (avail_title > 0) _ = try writeTruncatedText(grid, row, title_col, avail_title, title, theme.statusline);
-        if (right_w > 0 and rem > 0) {
-            const fit = @min(right_w, rem);
-            _ = try writeClippedText(grid, row, w - fit, fit, right, theme.statusline);
-        }
     }
 
-    /// The right side of the statusline: indicators, flags, selection count and position.
-    fn appendRight(s: *const ClientViewState, tw: *Writer, primary: ?ViewSelection, tab_size: u32) Writer.Error!void {
+    /// The right side of the statusline, in display order: indicators, flags, selection
+    /// count and position. Each part is recorded so the caller can drop the least important
+    /// ones on a narrow line.
+    fn appendRight(s: *const ClientViewState, tw: *Writer, primary: ?ViewSelection, tab_size: u32, segs: *std.ArrayList(StatusSegment)) (Writer.Error || Allocator.Error)!void {
         for (s.overlay.indicators) |ind| {
+            const start = tw.buffered().len;
             try tw.print(" {s}", .{ind.text});
             if (ind.level == .@"error") try tw.writeByte('!');
+            try segs.append(s.gpa, .{ .start = start, .end = tw.buffered().len });
         }
-        if (s.read_only) try tw.writeAll(" [RO]");
-        if (s.dirty) try tw.writeAll(" ●");
-        if (s.overlay.selections.len > 1) try tw.print(" ({d} sel)", .{s.overlay.selections.len});
+        if (s.read_only) {
+            const start = tw.buffered().len;
+            try tw.writeAll(" [RO]");
+            try segs.append(s.gpa, .{ .start = start, .end = tw.buffered().len });
+        }
+        if (s.dirty) {
+            const start = tw.buffered().len;
+            try tw.writeAll(" ●");
+            try segs.append(s.gpa, .{ .start = start, .end = tw.buffered().len });
+        }
+        if (s.overlay.selections.len > 1) {
+            const start = tw.buffered().len;
+            try tw.print(" ({d} sel)", .{s.overlay.selections.len});
+            try segs.append(s.gpa, .{ .start = start, .end = tw.buffered().len });
+        }
         if (primary) |sel| {
             const disp_col: u32 = col: {
                 if (sel.cursor.line >= s.viewport.top_line) {
@@ -415,7 +472,9 @@ pub const ClientViewState = struct {
                 }
                 break :col sel.cursor.column_byte +% 1;
             };
+            const start = tw.buffered().len;
             try tw.print(" {d}:{d} ", .{ sel.cursor.line +% 1, disp_col });
+            try segs.append(s.gpa, .{ .start = start, .end = tw.buffered().len });
         }
     }
 };

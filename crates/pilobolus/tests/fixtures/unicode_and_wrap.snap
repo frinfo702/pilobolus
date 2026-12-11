@@ -206,7 +206,7 @@ size=16x6 cursor=Some((1, 3)) shape=Block
 |2 second        |
 |~               |
 |~               |
-| NOR  [… ● 1:16 |
+| NOR  [sc… 1:16 |
 +----------------+
 === end ===
 

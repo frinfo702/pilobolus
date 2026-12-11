@@ -483,22 +483,22 @@ impl ClientViewState {
         };
 
         let tab_size = u32::from(self.layout.tab_width.max(1));
-        let mut right = String::new();
+        let mut segments: Vec<(String, bool)> = Vec::new();
         for ind in &self.indicators {
-            right.push(' ');
-            right.push_str(&ind.text);
+            let mut text = format!(" {}", ind.text);
             if ind.level == IndicatorLevel::Error {
-                right.push('!');
+                text.push('!');
             }
+            segments.push((text, false));
         }
         if self.read_only {
-            right.push_str(" [RO]");
+            segments.push((" [RO]".to_owned(), false));
         }
         if self.dirty {
-            right.push_str(" ●");
+            segments.push((" ●".to_owned(), false));
         }
         if self.selections.len() > 1 {
-            right.push_str(&format!(" ({} sel)", self.selections.len()));
+            segments.push((format!(" ({} sel)", self.selections.len()), false));
         }
         if let Some(sel) = primary_sel {
             let disp_col = sel
@@ -512,20 +512,54 @@ impl ClientViewState {
                     );
                     str_display_width_with_tab(&line.text[..b], tab_size) + 1
                 });
-            right.push_str(&format!(" {}:{} ", sel.cursor.line + 1, disp_col));
+            segments.push((format!(" {}:{} ", sel.cursor.line + 1, disp_col), true));
         }
 
-        let right_w = str_display_width_with_tab(&right, tab_size) as u16;
+        // Place the right side from the right edge, leaving the title a share of the line.
+        // A part that does not fit is dropped; the cursor position is kept anyway, so it
+        // survives the narrowest terminal.
         let rem = w.saturating_sub(col);
+        let title_w = str_display_width_with_tab(title, tab_size) as u16;
+        let right_limit = rem.saturating_sub(title_w.min(10).min(rem / 2));
+        let position = if segments.last().is_some_and(|(_, p)| *p) {
+            segments.pop()
+        } else {
+            None
+        };
+        let mut edge = w;
+        let mut placed: Vec<(u16, &str)> = Vec::new();
+        if let Some((text, _)) = &position {
+            let seg_w = str_display_width_with_tab(text, tab_size) as u16;
+            if seg_w <= rem {
+                edge = w - seg_w;
+                placed.push((edge, text.as_str()));
+            } else if rem > 0 {
+                placed.push((col, text.as_str()));
+                edge = col;
+            }
+        }
+        for (text, _) in segments.iter().rev() {
+            let seg_w = str_display_width_with_tab(text, tab_size) as u16;
+            if seg_w == 0 {
+                continue;
+            }
+            let room = right_limit
+                .saturating_sub(w.saturating_sub(edge))
+                .min(edge.saturating_sub(col));
+            if seg_w <= room {
+                edge -= seg_w;
+                placed.push((edge, text.as_str()));
+            }
+        }
+        for (x, text) in placed.iter().rev() {
+            write_clipped_text(grid, row, *x, w - *x, text, theme.statusline);
+        }
+
+        let right_w = w.saturating_sub(edge);
         let title_col = col.saturating_add(1).min(w);
         let avail_title = w.saturating_sub(title_col).saturating_sub(right_w);
         if avail_title > 0 {
             write_truncated_text(grid, row, title_col, avail_title, title, theme.statusline);
-        }
-        if right_w > 0 && rem > 0 {
-            let fit = right_w.min(rem);
-            let right_col = w - fit;
-            write_clipped_text(grid, row, right_col, fit, &right, theme.statusline);
         }
     }
 }
