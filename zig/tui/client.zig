@@ -469,14 +469,26 @@ fn renderPicker(grid: *ScreenGrid, picker: view.PickerView, ed_rows: u16, theme:
     grid.cursor_pos = .{ .row = qrow, .col = @min(cursor_col, left + box_w - 2) };
     grid.cursor_shape = .bar;
 
+    // A scrollbar on the right border when the list is longer than the box.
+    const scroll = item_rows >= 3 and picker.total > @as(u32, item_rows);
+    var thumb_start: u16 = 0;
+    var thumb_len: u16 = 0;
+    if (scroll) {
+        thumb_len = @intCast(@max((@as(u64, item_rows) * @as(u64, item_rows)) / @as(u64, picker.total), 1));
+        thumb_start = @intCast((@as(u64, picker.offset) * @as(u64, item_rows)) / @as(u64, picker.total));
+        thumb_start = @min(thumb_start, item_rows - thumb_len);
+    }
+
     // Items, with a marker on the selected one.
     var i: u16 = 0;
     while (i < item_rows) : (i += 1) {
         const row = qrow + 1 + i;
+        const in_thumb = scroll and i >= thumb_start and i < thumb_start + thumb_len;
+        const right_border: []const u8 = if (in_thumb) "┃" else "│";
         if (i >= picker.items.len) {
             grid.fillRect(row, left + 1, inner, 1, theme.picker);
             try grid.putGrapheme(row, left, "│", 1, border);
-            try grid.putGrapheme(row, left + box_w - 1, "│", 1, border);
+            try grid.putGrapheme(row, left + box_w - 1, right_border, 1, border);
             if (i == 0 and picker.items.len == 0) {
                 const msg = if (picker.loading) "loading…" else "no matches";
                 _ = try writeTruncatedText(grid, row, left + 3, inner -| 2, msg, theme.picker_detail);
@@ -489,7 +501,7 @@ fn renderPicker(grid: *ScreenGrid, picker: view.PickerView, ed_rows: u16, theme:
         const detail_st = if (selected) theme.picker_selected else theme.picker_detail;
         grid.fillRect(row, left + 1, inner, 1, st);
         try grid.putGrapheme(row, left, "│", 1, border);
-        try grid.putGrapheme(row, left + box_w - 1, "│", 1, border);
+        try grid.putGrapheme(row, left + box_w - 1, right_border, 1, border);
         if (selected) try grid.putGrapheme(row, left + 1, "▍", 1, st);
         const text_left = left + 3;
         const text_w = inner -| 2;

@@ -914,8 +914,13 @@ fn client_scenarios() -> Vec<(&'static str, &'static str, (u16, u16), Vec<Scenar
                     "revision": 6, "is_full": false, "viewport": viewport(0, 0, 2, 30, 10),
                     "selections": [sel((0, 0), (0, 1), (0, 0), true)],
                     "picker": {"title": "Symbols", "query": "", "cursor_byte": 0,
-                               "items": [{"label": "main", "detail": "fn"}],
-                               "offset": 2, "selected": 2, "total": 120, "loading": true},
+                               "items": [
+                                   {"label": "search", "detail": "fn src/a.rs:40"},
+                                   {"label": "select", "detail": "fn src/a.rs:41"},
+                                   {"label": "send", "detail": "fn src/a.rs:42"},
+                                   {"label": "serve", "detail": "fn src/a.rs:43"},
+                                   {"label": "shutdown", "detail": "fn src/a.rs:44"}],
+                               "offset": 40, "selected": 42, "total": 120, "loading": true},
                 })),
                 view_update(json!({
                     "revision": 7, "is_full": false, "viewport": viewport(0, 0, 2, 30, 10),

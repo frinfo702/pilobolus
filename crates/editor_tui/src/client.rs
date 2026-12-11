@@ -597,13 +597,33 @@ fn render_picker(grid: &mut ScreenGrid, picker: &PickerView, ed_rows: u16, theme
     grid.cursor_pos = Some((qrow, cursor_col.min(left + width - 2)));
     grid.cursor_shape = CursorShape::Bar;
 
+    // A scrollbar on the right border when the list is longer than the box.
+    let scroll = item_rows >= 3 && picker.total > u32::from(item_rows);
+    let thumb_len = if scroll {
+        ((u64::from(item_rows) * u64::from(item_rows)) / u64::from(picker.total)).max(1) as u16
+    } else {
+        0
+    };
+    let thumb_start = if scroll {
+        let start =
+            (u64::from(picker.offset) * u64::from(item_rows) / u64::from(picker.total)) as u16;
+        start.min(item_rows - thumb_len)
+    } else {
+        0
+    };
+
     // Items, with a marker on the selected one.
     for i in 0..item_rows {
+        let right_border = if scroll && i >= thumb_start && i < thumb_start + thumb_len {
+            "┃"
+        } else {
+            "│"
+        };
         let row = qrow + 1 + i;
         let Some(item) = picker.items.get(usize::from(i)) else {
             grid.fill_rect(row, left + 1, inner, 1, theme.picker);
             corner(grid, row, left, "│");
-            corner(grid, row, left + width - 1, "│");
+            corner(grid, row, left + width - 1, right_border);
             if i == 0 && picker.items.is_empty() {
                 let msg = if picker.loading {
                     "loading…"
@@ -629,7 +649,7 @@ fn render_picker(grid: &mut ScreenGrid, picker: &PickerView, ed_rows: u16, theme
         };
         grid.fill_rect(row, left + 1, inner, 1, style);
         corner(grid, row, left, "│");
-        corner(grid, row, left + width - 1, "│");
+        corner(grid, row, left + width - 1, right_border);
         if selected {
             grid.put_grapheme(row, left + 1, "▍", 1, style);
         }
