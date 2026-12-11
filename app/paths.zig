@@ -3,6 +3,7 @@
 //! `default_socket_path`, so a client can still reach a server the old binary left running.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -80,7 +81,7 @@ pub fn checkPrivateDir(gpa: Allocator, dir: []const u8, uid: std.c.uid_t) !void 
     const z = try gpa.dupeSentinel(u8, dir, 0);
     defer gpa.free(z);
     var st = try lstat(z);
-    if (st.mode & std.c.S.IFMT != std.c.S.IFDIR) return error.NotADirectory;
+    if (st.mode & std.posix.S.IFMT != std.posix.S.IFDIR) return error.NotADirectory;
     if (st.uid != uid) return error.WrongOwner;
     if (st.mode & 0o077 != 0) {
         if (std.c.chmod(z, 0o700) != 0) return error.NotPrivate;
@@ -89,10 +90,28 @@ pub fn checkPrivateDir(gpa: Allocator, dir: []const u8, uid: std.c.uid_t) !void 
     }
 }
 
-fn lstat(path: [*:0]const u8) PrivateDirError!std.c.Stat {
+const StatInfo = struct { mode: u32, uid: std.c.uid_t };
+
+/// `lstat` without following a symlink. Linux keeps no `stat` struct in `std.c`
+/// (the layouts vary by libc and target), so it uses `statx` there.
+fn lstat(path: [*:0]const u8) PrivateDirError!StatInfo {
+    if (builtin.os.tag == .linux) {
+        var stx = std.mem.zeroes(std.os.linux.Statx);
+        const rc = std.os.linux.statx(std.os.linux.AT.FDCWD, path, std.os.linux.AT.SYMLINK_NOFOLLOW, .{
+            .TYPE = true,
+            .MODE = true,
+            .UID = true,
+        }, &stx);
+        switch (std.os.linux.errno(rc)) {
+            .SUCCESS => {},
+            else => return error.StatFailed,
+        }
+        if (!stx.mask.TYPE or !stx.mask.MODE or !stx.mask.UID) return error.StatFailed;
+        return .{ .mode = stx.mode, .uid = stx.uid };
+    }
     var st: std.c.Stat = undefined;
     if (std.c.fstatat(std.c.AT.FDCWD, path, &st, std.c.AT.SYMLINK_NOFOLLOW) != 0) return error.StatFailed;
-    return st;
+    return .{ .mode = @intCast(st.mode), .uid = st.uid };
 }
 
 /// Where a server spawned for `socket` writes its log: the socket path with a `.log`
