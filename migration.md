@@ -97,18 +97,20 @@ P5のサーバー側の穴はすべて埋まり、P6の capture・Lua 設定（�
 ### P7
 
 - `pb` バイナリの切り替え（クライアント・`query`・`run`・`shell`・`server` は移植済み）
-- ベンチマーク: `zig build bench -Doptimize=ReleaseFast` で rope の18件を測定し、`zig/bench/compare.py` で `baseline.json` と比較できる（初回の結果は下記）
+- ベンチマーク: `zig build bench -Doptimize=ReleaseFast` で rope と editor_core の21件を測定し、`zig/bench/compare.py` で `baseline.json` と比較できる（初回の結果は下記）
 - Rust の削除
 
-### rope ベンチマーク（初回、Apple M4）
+### ベンチマーク（初回、Apple M4）
 
-`zig build bench -Doptimize=ReleaseFast > zig-bench.json` と `python3 zig/bench/compare.py zig/bench/baseline.json zig-bench.json` で Rust の criterion 値と比較した。入力の乱数（Zig の PRNG と rand）とサンプリング方法が違うため、倍率は範囲の目安。
+`zig build bench -Doptimize=ReleaseFast > zig-bench.json` と `python3 zig/bench/compare.py zig/bench/baseline.json zig-bench.json` で Rust の criterion 値と比較した。rope の入力の乱数（Zig の PRNG と rand）とサンプリング方法が違うため、倍率は範囲の目安。editor_core の入力は同じ。
 
 - ほぼ同等以上: append（0.4〜1.0倍）、slice（0.8〜1.4倍）、bytes_in_range（0.8〜1.5倍）、point_to_offset（0.8〜1.0倍）、append many（0.4〜0.5倍）
 - 遅い: push（2.1〜3.7倍）、clip_point（1.9〜2.8倍）、chars（1.4〜2.4倍）
 - Zig が速い: cursor（0.2倍。Rust の Cursor の作り方との違い）
 
-最初の計測では chars が13〜22倍遅く見えた。Rust の `chars().count()` は非継続バイトをワード単位で数える特殊化を使っており、Zig 側は `next()` の文字ループだったためで、`Chars.count()` を同じ方式で追加して計測を揃えた。18件の幾何平均は 1.31 倍から 0.97 倍になった。次に効きそうなのは push と clip_point のチャンク割り当て。
+editor_core は keystroke 0.62倍、external diff 0.65倍、multicursor 0.90倍で、Zig が速い。21件の幾何平均は 1.00 倍。
+
+最初の計測では chars が13〜22倍遅く見えた。Rust の `chars().count()` は非継続バイトをワード単位で数える特殊化を使っており、Zig 側は `next()` の文字ループだったためで、`Chars.count()` を同じ方式で追加して計測を揃えた。次に効きそうなのは push と clip_point のチャンク割り当て。
 
 ## 検証
 

@@ -23,6 +23,7 @@ const Rope = pb.rope.Rope;
 const Bias = pb.rope.Bias;
 const Point = pb.rope.Point;
 const random_text = pb.rope.random_text;
+const harness = @import("harness.zig");
 
 const seed = 9999;
 const KB = 1024;
@@ -30,26 +31,6 @@ const sizes = [_]usize{ 4 * KB, 64 * KB };
 const range_max_len = 50;
 
 const Range = struct { start: usize, end: usize };
-const Timing = struct { mean_ns: u64, median_ns: u64 };
-const Result = struct { name: []const u8, mean_ns: u64, median_ns: u64 };
-
-/// One operation, repeated `samples` times in batches of `batch`; the clock is read once per
-/// batch, so its cost is small next to the fastest cases.
-fn time(gpa: Allocator, io: Io, ctx: anytype, comptime routine: anytype, samples: usize, batch: usize) !Timing {
-    routine(ctx);
-    const times = try gpa.alloc(u64, samples);
-    defer gpa.free(times);
-    for (times) |*slot| {
-        const started = Io.Clock.Timestamp.now(io, .awake);
-        for (0..batch) |_| routine(ctx);
-        const elapsed = started.durationTo(Io.Clock.Timestamp.now(io, .awake));
-        slot.* = @intCast(@divTrunc(elapsed.raw.nanoseconds, batch));
-    }
-    std.mem.sort(u64, times, {}, std.sort.asc(u64));
-    var sum: u128 = 0;
-    for (times) |t| sum += t;
-    return .{ .mean_ns = @intCast(sum / times.len), .median_ns = times[times.len / 2] };
-}
 
 const PushCtx = struct { gpa: Allocator, text: []const u8 };
 fn push(c: *const PushCtx) void {
@@ -178,20 +159,7 @@ const Data = struct {
     }
 };
 
-fn addResult(gpa: Allocator, results: *std.ArrayList(Result), name: []const u8, timing: Timing) !void {
-    try results.append(gpa, .{
-        .name = try gpa.dupe(u8, name),
-        .mean_ns = timing.mean_ns,
-        .median_ns = timing.median_ns,
-    });
-}
-
-fn addSized(gpa: Allocator, results: *std.ArrayList(Result), name: []const u8, size: usize, timing: Timing) !void {
-    const full = try std.fmt.allocPrint(gpa, "{s}/{d}", .{ name, size });
-    try results.append(gpa, .{ .name = full, .mean_ns = timing.mean_ns, .median_ns = timing.median_ns });
-}
-
-pub fn run(gpa: Allocator, io: Io, out: *std.Io.Writer) !void {
+pub fn run(gpa: Allocator, io: Io, results: *harness.Results) !void {
     var prng: std.Random.DefaultPrng = .init(seed);
     const rng = prng.random();
 
@@ -203,45 +171,28 @@ pub fn run(gpa: Allocator, io: Io, out: *std.Io.Writer) !void {
         data_len += 1;
     }
 
-    var results: std.ArrayList(Result) = .empty;
-    defer {
-        for (results.items) |r| gpa.free(r.name);
-        results.deinit(gpa);
-    }
-
     for (data[0..data_len], sizes) |*d, size| {
         var push_ctx = PushCtx{ .gpa = gpa, .text = d.text };
-        try addSized(gpa, &results, "push", size, try time(gpa, io, &push_ctx, push, 10, 5));
+        try results.addSized("push", size, try harness.time(gpa, io, &push_ctx, push, 10, 5));
         var append_ctx = AppendCtx{ .gpa = gpa, .ropes = d.five };
-        try addSized(gpa, &results, "append", size, try time(gpa, io, &append_ctx, append, 10, 5));
+        try results.addSized("append", size, try harness.time(gpa, io, &append_ctx, append, 10, 5));
         var slice_ctx = SliceCtx{ .gpa = gpa, .rope = &d.rope, .ranges = d.ranges };
-        try addSized(gpa, &results, "slice", size, try time(gpa, io, &slice_ctx, slice, 10, 5));
+        try results.addSized("slice", size, try harness.time(gpa, io, &slice_ctx, slice, 10, 5));
         var bytes_ctx = BytesCtx{ .rope = &d.rope, .ranges = d.ranges };
-        try addSized(gpa, &results, "bytes_in_range", size, try time(gpa, io, &bytes_ctx, bytes, 10, 5));
+        try results.addSized("bytes_in_range", size, try harness.time(gpa, io, &bytes_ctx, bytes, 10, 5));
         var chars_ctx = CharsCtx{ .rope = &d.rope };
-        try addSized(gpa, &results, "chars", size, try time(gpa, io, &chars_ctx, chars, 10, 5));
+        try results.addSized("chars", size, try harness.time(gpa, io, &chars_ctx, chars, 10, 5));
         var clip_ctx = ClipPointCtx{ .rope = &d.rope, .points = d.points };
-        try addSized(gpa, &results, "clip_point", size, try time(gpa, io, &clip_ctx, clipPoint, 10, 5));
+        try results.addSized("clip_point", size, try harness.time(gpa, io, &clip_ctx, clipPoint, 10, 5));
         var pto_ctx = PointToOffsetCtx{ .rope = &d.rope, .points = d.points };
-        try addSized(gpa, &results, "point_to_offset", size, try time(gpa, io, &pto_ctx, pointToOffset, 10, 5));
+        try results.addSized("point_to_offset", size, try harness.time(gpa, io, &pto_ctx, pointToOffset, 10, 5));
         var cursor_ctx = CursorCtx{ .gpa = gpa, .rope = &d.rope, .offsets = d.offsets };
-        try addSized(gpa, &results, "cursor", size, try time(gpa, io, &cursor_ctx, cursor, 10, 5));
+        try results.addSized("cursor", size, try harness.time(gpa, io, &cursor_ctx, cursor, 10, 5));
     }
 
     const small_text: [128]u8 = @splat('A');
     var many_ctx = AppendManyCtx{ .gpa = gpa, .small = Rope.fromSlice(gpa, &small_text) };
     defer many_ctx.small.deinit(gpa);
-    try addResult(gpa, &results, "append many/small to large", try time(gpa, io, &many_ctx, appendManySmallToLarge, 5, 1));
-    try addResult(gpa, &results, "append many/large to small", try time(gpa, io, &many_ctx, appendManyLargeToSmall, 5, 1));
-
-    try out.print("{{\n  \"note\": \"The rope benchmarks timed on the Zig port; Zig's PRNG supplies the text, so the inputs differ from criterion's.\",\n  \"seed\": {d},\n  \"benches\": {{\n", .{seed});
-    for (results.items, 0..) |r, i| {
-        try out.print("    \"{s}\": {{\"mean_ns\": {d}, \"median_ns\": {d}}}{s}\n", .{
-            r.name,
-            r.mean_ns,
-            r.median_ns,
-            if (i + 1 < results.items.len) "," else "",
-        });
-    }
-    try out.writeAll("  }\n}\n");
+    try results.add("append many/small to large", try harness.time(gpa, io, &many_ctx, appendManySmallToLarge, 5, 1));
+    try results.add("append many/large to small", try harness.time(gpa, io, &many_ctx, appendManyLargeToSmall, 5, 1));
 }
