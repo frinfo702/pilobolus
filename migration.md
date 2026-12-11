@@ -1,4 +1,4 @@
-# Zig移行の進捗（2026-12-10 時点）
+# Zig移行の進捗（2026-12-11 時点）
 
 ブランチ: `zig-p1`（作業ツリーはクリーン）
 
@@ -20,6 +20,12 @@
 - `f9cc09b` plugins: add case, sort and trim
 - `bf922d7` zig: add pb-zig server stop and status
 - `34c19ad` ui: a rounded picker and hover box, and a quiet dirty mark
+- `c8e4f00` docs: ship midnight and gruvbox theme presets
+- `b77c109` docs: the Zig server applies themes and keymaps now
+- `647b52c` docs: how to install and enable the sample plugins
+- `dcfb325` zig: spawn a small indexing executable for the SIGKILL test
+- `814aeef` zig: drop unreadable messages instead of closing the connection
+- `0e56367` zig: run commands and the shell under a pty, recording them
 
 P5のサーバー側の穴はすべて埋まり、P6のうち capture・Lua 設定（テーマとキーマップの適用まで）・サンプルプラグインの追加まで進んだ。残りは Zig 側のプラグインランタイムとP7。
 
@@ -86,13 +92,13 @@ P5のサーバー側の穴はすべて埋まり、P6のうち capture・Lua 設�
 
 ### P7
 
-- `pb` バイナリ（`pb run` と `pb shell` は移植済み）
+- `pb` バイナリの切り替え（クライアント・`query`・`run`・`shell`・`server` は移植済み）
 - ベンチマーク（`zig/bench/baseline.json` との比較）
 - Rust の削除
 
 ## 検証
 
-- `zig build test`: 全テスト通過（361件、355 pass / 6 skip）。コンパイル直後の初回は上記の不安定さがあるため、失敗時は再実行で確認
+- `zig build test`: 全テスト通過（430件、424 pass / 6 skip）。コンパイル直後の初回は上記の不安定さがあるため、失敗時は再実行で確認
 - `cargo test --workspace`: セッション開始時に全通過
 - `zig fmt build.zig build.zig.zon zig`: 差分なし
 
