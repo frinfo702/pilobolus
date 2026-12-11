@@ -87,6 +87,22 @@ pub fn run(gpa: Allocator, io: Io, results: *harness.Results) !void {
     }
     const multi_keys = try input.parseKeyNotation(gpa, "99C");
     defer gpa.free(multi_keys);
+    // The timed routine must really edit 100 cursors; check the setup once, outside it.
+    {
+        var check_doc = Document.init(gpa, text.items);
+        defer check_doc.deinit();
+        var check_helix = Dialect.init(.helix);
+        var check_cmds: std.ArrayList(Command) = .empty;
+        defer check_cmds.deinit(gpa);
+        for (multi_keys) |key| {
+            check_cmds.clearRetainingCapacity();
+            check_helix.onKey(gpa, key, &check_cmds);
+            check_doc.executeAll(check_cmds.items);
+        }
+        var set = check_doc.selections();
+        defer set.deinit(gpa);
+        std.debug.assert(set.len() == 100);
+    }
     var multi_ctx = MultiCursorCtx{ .gpa = gpa, .text = text.items, .keys = multi_keys };
     try results.add("multicursor_100_insert_and_delete", try harness.time(gpa, io, &multi_ctx, multicursor, 5, 1));
 
