@@ -923,7 +923,43 @@ pub const Chars = struct {
         defer c.current = c.current[n..];
         return std.unicode.utf8Decode(c.current[0..n]) catch unreachable;
     }
+
+    /// The number of characters left. Counts non-continuation bytes a machine word at a
+    /// time, as Rust's `Chars::count` does.
+    pub fn count(c: *Chars) usize {
+        var total = countChars(c.current);
+        while (c.chunks.next()) |text| total += countChars(text);
+        c.current = "";
+        return total;
+    }
 };
+
+/// Non-continuation bytes (UTF-8 leading bytes), a word at a time.
+fn countChars(text: []const u8) usize {
+    const word_size = @sizeOf(usize);
+    const lsb: usize = std.math.maxInt(usize) / 0xFF;
+    var total: usize = 0;
+    var counts: usize = 0;
+    var words: usize = 0;
+    var i: usize = 0;
+    while (i + word_size <= text.len) : (i += word_size) {
+        const word = std.mem.readInt(usize, text[i..][0..word_size], .little);
+        counts +%= ((~word >> 7) | (word >> 6)) & lsb;
+        words += 1;
+        // Each byte lane counts at most a chunk's words; 24 keeps the lanes from
+        // overflowing before they are summed.
+        if (words == 24) {
+            total += ((counts *% lsb) >> ((word_size - 1) * 8)) & 0xFF;
+            counts = 0;
+            words = 0;
+        }
+    }
+    total += ((counts *% lsb) >> ((word_size - 1) * 8)) & 0xFF;
+    for (text[i..]) |b| {
+        if ((b & 0xC0) != 0x80) total += 1;
+    }
+    return total;
+}
 
 /// Iterates the bytes of a range in the slices the chunks hold, forward or backward (each
 /// slice still in forward order).

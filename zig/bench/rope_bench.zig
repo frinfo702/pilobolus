@@ -85,10 +85,8 @@ fn bytes(c: *const BytesCtx) void {
 
 const CharsCtx = struct { rope: *const Rope };
 fn chars(c: *const CharsCtx) void {
-    var count: usize = 0;
     var it = c.rope.chars();
-    while (it.next()) |_| count += 1;
-    std.mem.doNotOptimizeAway(count);
+    std.mem.doNotOptimizeAway(it.count());
 }
 
 const ClipPointCtx = struct { rope: *const Rope, points: []const Point };

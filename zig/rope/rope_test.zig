@@ -545,6 +545,33 @@ test "replace, slice, rows, clone and chars" {
     try testing.expectEqualStrings("eno", &out);
 }
 
+test "chars count matches the iterator" {
+    var rng_state: std.Random.DefaultPrng = .init(0x63686172_7300);
+    const rng = rng_state.random();
+    for ([_]usize{ 0, 1, 7, 8, 23, 24, 25, 32, 191, 192, 193, 1000, 4096 }) |len| {
+        const text = util.randomStringWithUtf8Len(gpa, rng, len);
+        defer gpa.free(text);
+        var r = Rope.fromSlice(gpa, text);
+        defer r.deinit(gpa);
+        var it = r.chars();
+        var want: usize = 0;
+        while (it.next()) |_| want += 1;
+        var counted = r.chars();
+        try testing.expectEqual(want, counted.count());
+        var reversed = r.reversedCharsAt(r.len());
+        try testing.expectEqual(want, reversed.count());
+
+        // The rest of a partly consumed iterator counts the same.
+        var started = r.chars();
+        _ = started.next();
+        var rest = r.chars();
+        _ = rest.next();
+        var rest_want: usize = 0;
+        while (rest.next()) |_| rest_want += 1;
+        try testing.expectEqual(rest_want, started.count());
+    }
+}
+
 test "cursor summaries in each dimension" {
     const text = "ab\n🏀c\nd";
     var r = Rope.fromSlice(gpa, text);

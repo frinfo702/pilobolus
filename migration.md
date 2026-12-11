@@ -104,11 +104,11 @@ P5のサーバー側の穴はすべて埋まり、P6の capture・Lua 設定（�
 
 `zig build bench -Doptimize=ReleaseFast > zig-bench.json` と `python3 zig/bench/compare.py zig/bench/baseline.json zig-bench.json` で Rust の criterion 値と比較した。入力の乱数（Zig の PRNG と rand）とサンプリング方法が違うため、倍率は範囲の目安。
 
-- ほぼ同等以上: append（0.4〜1.0倍）、slice（0.9〜1.6倍）、bytes_in_range（0.9〜1.6倍）、point_to_offset（0.9〜1.0倍）、append many（0.5倍）
-- 遅い: push（2.1〜3.8倍）、clip_point（2.0〜3.2倍）、chars（13〜22倍）
+- ほぼ同等以上: append（0.4〜1.0倍）、slice（0.8〜1.4倍）、bytes_in_range（0.8〜1.5倍）、point_to_offset（0.8〜1.0倍）、append many（0.4〜0.5倍）
+- 遅い: push（2.1〜3.7倍）、clip_point（1.9〜2.8倍）、chars（1.4〜2.4倍）
 - Zig が速い: cursor（0.2倍。Rust の Cursor の作り方との違い）
 
-次に効きそうなのは `Chars` の ASCII fast path と、push/clip_point のチャンク割り当て。18件の幾何平均は 1.31 倍。
+最初の計測では chars が13〜22倍遅く見えた。Rust の `chars().count()` は非継続バイトをワード単位で数える特殊化を使っており、Zig 側は `next()` の文字ループだったためで、`Chars.count()` を同じ方式で追加して計測を揃えた。18件の幾何平均は 1.31 倍から 0.97 倍になった。次に効きそうなのは push と clip_point のチャンク割り当て。
 
 ## 検証
 
