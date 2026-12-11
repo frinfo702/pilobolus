@@ -327,8 +327,8 @@ python3 zig/bench/compare.py zig/bench/baseline.json zig-bench.json
 ```
 
 The rope text comes from Zig's own PRNG rather than `rand`, and each case is repeated a fixed
-number of times instead of criterion's sampling, so the ratios are a range check. The socket,
-index and e2e benches in the baseline are not ported yet.
+number of times instead of criterion's sampling, so the ratios are a range check. The cold-open
+first-frame, in-memory, index and report benches in the baseline are not ported yet.
 
 ## Conventions
 

@@ -76,6 +76,7 @@ pub fn run(gpa: Allocator, io: Io, results: *harness.Results) !void {
 
     for ([_]usize{ 1, 10 }) |mb| try benchInputPath(gpa, io, results, mb);
     try benchAfterOutsideWrites(gpa, io, results);
+    for ([_]bool{ false, true }) |on| try benchTracking(gpa, io, results, on);
 }
 
 const input = pb.protocol.input;
@@ -202,4 +203,64 @@ fn benchAfterOutsideWrites(gpa: Allocator, io: Io, results: *harness.Results) !v
     var ctx = InputCtx{ .server = &server, .view_id = view_id, .seq = 1 };
     try results.add("keystroke_after_200_outside_writes_1mb_rs", try harness.time(gpa, io, &ctx, inputKey, 10, 5));
     std.debug.assert(server.document(doc).?.isDirty());
+}
+
+const TrackCtx = struct {
+    gpa: Allocator,
+    server: *Server,
+    view_id: ViewId,
+    seq: u64 = 1,
+    insert: bool = false,
+    on: bool,
+};
+fn trackingKey(c: *TrackCtx) void {
+    c.insert = !c.insert;
+    const key = if (c.insert) input.KeyEvent.char('x') else input.KeyEvent.key(.backspace);
+    c.seq += 1;
+    var outcome = c.server.handle(.{ .input = .{
+        .view_id = c.view_id,
+        .seq = c.seq,
+        .event = .{ .key = key },
+    } });
+    defer outcome.deinit();
+    if (c.on) {
+        const syncs = c.server.takeLspSync();
+        defer c.gpa.free(syncs);
+        for (syncs) |*ev| ev.deinit(c.gpa);
+    }
+}
+
+fn benchTracking(gpa: Allocator, io: Io, results: *harness.Results, on: bool) !void {
+    const path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/pb-bench-track-{d}.rs", .{std.c.getpid()});
+    defer gpa.free(path);
+    const source = try makeRustSource(gpa, 100 * 1024);
+    defer gpa.free(source);
+    {
+        const f = try Io.Dir.cwd().createFile(io, path, .{});
+        defer f.close(io);
+        try f.writeStreamingAll(io, source);
+    }
+    defer Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    var server = Server.init(gpa, io);
+    defer server.deinit();
+    server.config.watch = false;
+    var outcome = Outcome.init(gpa);
+    defer outcome.deinit();
+    var why: []const u8 = "";
+    _ = server.openFile(&outcome, path, &why) catch {
+        std.debug.panic("open {s}: {s}", .{ path, why });
+    };
+    const view_id = try attachView(&server);
+    server.setLspTracking(on);
+    {
+        const syncs = server.takeLspSync();
+        defer gpa.free(syncs);
+        for (syncs) |*ev| ev.deinit(gpa);
+    }
+    startInsert(&server, view_id);
+    var ctx = TrackCtx{ .gpa = gpa, .server = &server, .view_id = view_id, .on = on };
+    const name = try std.fmt.allocPrint(gpa, "keystroke_input_path_100kb_rs_tracking_{s}", .{if (on) "on" else "off"});
+    defer gpa.free(name);
+    try results.add(name, try harness.time(gpa, io, &ctx, trackingKey, 10, 5));
 }
