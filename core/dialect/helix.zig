@@ -305,11 +305,11 @@ pub const HelixDialect = struct {
                 const reg = d.takeRegister();
                 return e.push(.{ .edit = .{ .paste = .{ .direction = if (ch == 'p') .forward else .backward, .register = reg, .count = count } } });
             },
-            '>' => return e.push(.{ .edit = .{ .indent = .{ .count = d.takeCount() } } }),
+            '>' => return e.push(.{ .edit = .{ .indent = .{ .count = d.takeCount(), .skip_empty = true } } }),
             '<' => return e.push(.{ .edit = .{ .outdent = .{ .count = d.takeCount() } } }),
             'J' => {
                 d.clearPrefixes();
-                return e.push(.{ .edit = .join_lines });
+                return e.push(.{ .edit = .{ .join_lines = .{} } });
             },
             '~', '`' => {
                 d.clearPrefixes();

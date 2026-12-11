@@ -1,6 +1,8 @@
 //! Replays `testdata/core/document.jsonl`: the same keys through the same dialect, and the
 //! same outside rewrites, disk writes, saves, outside edits and undos, must leave the Zig
-//! document exactly as they left the Rust one after every step.
+//! document exactly as the fixture records after every step. The fixture started as the Rust
+//! one's; cases whose behavior was corrected since record the Zig behavior.
+//! `PB_UPDATE_FIXTURES=1` rewrites it from the current implementation.
 //!
 //! At full size only: the small test build splits insertions into 16-byte fragments, and
 //! where an edit lands next to deleted text (before it or after) depends on the fragments
@@ -38,15 +40,19 @@ fn int(v: Value) usize {
 test "the document matches the Rust fixtures at full size" {
     if (build_options.small_sizes) return error.SkipZigTest;
     const gpa = t.allocator;
+    const update = if (std.c.getenv("PB_UPDATE_FIXTURES")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
     var cases = testdata.lines(testdata.core_document);
     var n: usize = 0;
     var cmds: std.ArrayList(command.Command) = .empty;
     defer cmds.deinit(gpa);
+    var file: std.ArrayList(u8) = .empty;
+    defer file.deinit(gpa);
     while (cases.next()) |line| : (n += 1) {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const case = (try std.json.parseFromSliceLeaky(Value, arena, line, .{})).object;
+        var root = try std.json.parseFromSliceLeaky(Value, arena, line, .{});
+        const case = root.object;
         const kind: command.DialectKind = if (std.mem.eql(u8, case.get("dialect").?.string, "Vim")) .vim else .helix;
         const initial = case.get("text").?.string;
 
@@ -75,10 +81,12 @@ test "the document matches the Rust fixtures at full size" {
         var want_disk: Value = .{ .string = initial };
         var want_regs: Value = .null;
 
-        for (case.get("steps").?.array.items, 0..) |step_value, i| {
+        const steps = root.object.getPtr("steps").?.array.items;
+        for (steps, 0..) |*step_value, i| {
             errdefer std.debug.print("case {d} ({s}), step {d}: {f}\n", .{ n, @tagName(kind), i, std.json.fmt(step_value.object.get("step").?, .{}) });
             const step = step_value.object.get("step").?.object;
-            const want_result = step_value.object.get("result").?;
+            const want_result = step_value.object.get("result") orelse Value.null;
+            var got_result: ?Value = null;
             if (step.get("keys")) |keys| {
                 for (keys.array.items) |k| {
                     const key = try serde.read(KeyEvent, arena, k);
@@ -87,15 +95,20 @@ test "the document matches the Rust fixtures at full size" {
                     doc.executeAllFor(&ctx, &regs, cmds.items);
                 }
             } else if (step.get("diff")) |new| {
-                try expectTx(want_result, doc.applyExternalTextDiff(&stale, new.string));
+                const tx = doc.applyExternalTextDiff(&stale, new.string);
+                got_result = txValue(tx);
+                if (!update) try expectTx(want_result, tx);
             } else if (step.get("disk")) |new| {
-                try expectTx(want_result, doc.applyExternalDiskWrite(new.string));
+                const tx = doc.applyExternalDiskWrite(new.string);
+                got_result = txValue(tx);
+                if (!update) try expectTx(want_result, tx);
             } else if (step.get("save") != null) {
                 doc.resetDiskSnapshotToBuffer();
             } else if (step.get("undo")) |undo| {
                 const actor: command.Actor = if (std.mem.eql(u8, step.get("actor").?.string, "Human")) .human else .external;
                 const done = if (undo.bool) doc.undoActorFor(&ctx, actor) else doc.redoActorFor(&ctx, actor);
-                try t.expectEqual(want_result.bool, done);
+                got_result = .{ .bool = done };
+                if (!update) try t.expectEqual(want_result.bool, done);
             } else if (step.get("stale") != null) {
                 stale.deinit(gpa);
                 stale = doc.snapshot().clone(gpa);
@@ -107,9 +120,11 @@ test "the document matches the Rust fixtures at full size" {
                     .text = e.array.items[2].string,
                 };
                 if (doc.applyExternalEdits(&stale, list)) |tx| {
-                    try expectTx(want_result, tx);
+                    got_result = txValue(tx);
+                    if (!update) try expectTx(want_result, tx);
                 } else |_| {
-                    try t.expectEqualStrings("err", want_result.string);
+                    got_result = .{ .string = "err" };
+                    if (!update) try t.expectEqualStrings("err", want_result.string);
                 }
             } else if (step.get("search")) |pattern| {
                 regs.setSearchPattern(gpa, pattern.string);
@@ -122,27 +137,105 @@ test "the document matches the Rust fixtures at full size" {
             } else unreachable;
             doc.parseSyntaxNow();
 
-            const state = step_value.object.get("state").?.object;
-            if (state.get("text")) |v| want_text = v;
-            if (state.get("disk")) |v| want_disk = v;
-            if (state.get("regs")) |v| want_regs = v;
-            try expectState(gpa, state, &doc, &ctx, &regs, want_text.string, want_disk.string, want_regs);
+            if (update) {
+                if (got_result) |r| try step_value.object.put(arena, "result", r);
+                try step_value.object.put(arena, "state", try actualState(arena, &doc, &ctx, &regs));
+            } else {
+                const state = step_value.object.get("state").?.object;
+                if (state.get("text")) |v| want_text = v;
+                if (state.get("disk")) |v| want_disk = v;
+                if (state.get("regs")) |v| want_regs = v;
+                try expectState(gpa, state, &doc, &ctx, &regs, want_text.string, want_disk.string, want_regs);
+            }
         }
 
-        const lines = doc.highlightLines(0, doc.rope().maxPoint().row + 1);
-        defer syntax.freeLines(gpa, lines);
-        const want = case.get("highlight").?.array.items;
-        try t.expectEqual(want.len, lines.len);
-        for (want, lines) |w, got| {
-            try t.expectEqual(w.array.items.len, got.len);
-            for (w.array.items, got) |span, g| {
-                try t.expectEqual(int(span.array.items[0]), g.start_byte);
-                try t.expectEqual(int(span.array.items[1]), g.end_byte);
-                try t.expect(std.ascii.eqlIgnoreCase(span.array.items[2].string, @tagName(g.kind)));
+        if (update) {
+            try root.object.put(arena, "highlight", try actualHighlight(arena, &doc));
+            var encoded: std.Io.Writer.Allocating = .init(gpa);
+            defer encoded.deinit();
+            try std.json.Stringify.value(root, .{}, &encoded.writer);
+            try file.appendSlice(gpa, encoded.written());
+            try file.append(gpa, '\n');
+        } else {
+            const lines = doc.highlightLines(0, doc.rope().maxPoint().row + 1);
+            defer syntax.freeLines(gpa, lines);
+            const want = case.get("highlight").?.array.items;
+            try t.expectEqual(want.len, lines.len);
+            for (want, lines) |w, got| {
+                try t.expectEqual(w.array.items.len, got.len);
+                for (w.array.items, got) |span, g| {
+                    try t.expectEqual(int(span.array.items[0]), g.start_byte);
+                    try t.expectEqual(int(span.array.items[1]), g.end_byte);
+                    try t.expect(std.ascii.eqlIgnoreCase(span.array.items[2].string, @tagName(g.kind)));
+                }
             }
         }
     }
     try t.expectEqual(120, n);
+    if (update) try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = "testdata/core/document.jsonl", .data = file.items });
+}
+
+fn txValue(tx: ?u64) Value {
+    return if (tx) |id| .{ .integer = @intCast(id) } else .null;
+}
+
+const fixture_registers = [_]u21{ '"', 'a', 'b', '0', '/' };
+
+fn actualState(a: Allocator, doc: *const Document, ctx: *const document.ViewContext, regs: *const document.RegisterBank) !Value {
+    var state: std.json.ObjectMap = .{};
+    try state.put(a, "text", .{ .string = doc.text(a) });
+    try state.put(a, "disk", .{ .string = doc.diskText(a) });
+    var sel = doc.selectionsFor(ctx);
+    defer sel.deinit(doc.gpa);
+    var sels = std.json.Array.init(a);
+    for (sel.items()) |r| {
+        var s = std.json.Array.init(a);
+        try s.append(.{ .integer = @intCast(r.anchor) });
+        try s.append(.{ .integer = @intCast(r.head) });
+        if (r.goal_column) |goal| try s.append(.{ .integer = @intCast(goal) }) else try s.append(.null);
+        try sels.append(.{ .array = s });
+    }
+    try state.put(a, "sels", .{ .array = sels });
+    try state.put(a, "primary", .{ .integer = @intCast(sel.primary_index) });
+    try state.put(a, "mode", .{ .string = modeName(ctx.mode) });
+    try state.put(a, "dirty", .{ .bool = doc.isDirty() });
+    try state.put(a, "deferred", .{ .bool = doc.hasDeferredOps() });
+    var ext = std.json.Array.init(a);
+    try ext.append(.{ .integer = @intCast(doc.externalUndoDepth()) });
+    try ext.append(.{ .integer = @intCast(doc.externalRedoDepth()) });
+    if (doc.lastExternalTxId()) |id| try ext.append(.{ .integer = @intCast(id) }) else try ext.append(.null);
+    try state.put(a, "ext", .{ .array = ext });
+    var bank = std.json.Array.init(a);
+    for (fixture_registers) |reg| {
+        if (regs.get(reg)) |value| {
+            var o: std.json.ObjectMap = .{};
+            try o.put(a, "linewise", .{ .bool = value.linewise });
+            var values = std.json.Array.init(a);
+            for (value.values) |s| try values.append(.{ .string = try a.dupe(u8, s) });
+            try o.put(a, "values", .{ .array = values });
+            try bank.append(.{ .object = o });
+        } else try bank.append(.null);
+    }
+    try state.put(a, "regs", .{ .array = bank });
+    return .{ .object = state };
+}
+
+fn actualHighlight(a: Allocator, doc: *const Document) !Value {
+    const lines = doc.highlightLines(0, doc.rope().maxPoint().row + 1);
+    defer syntax.freeLines(doc.gpa, lines);
+    var out = std.json.Array.init(a);
+    for (lines) |spans| {
+        var line = std.json.Array.init(a);
+        for (spans) |span| {
+            var s = std.json.Array.init(a);
+            try s.append(.{ .integer = @intCast(span.start_byte) });
+            try s.append(.{ .integer = @intCast(span.end_byte) });
+            try s.append(.{ .string = @tagName(span.kind) });
+            try line.append(.{ .array = s });
+        }
+        try out.append(.{ .array = line });
+    }
+    return .{ .array = out };
 }
 
 fn expectTx(want: Value, got: ?u64) !void {

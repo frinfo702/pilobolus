@@ -65,7 +65,7 @@ const VimOperator = union(enum) {
             .delete => if (linewise) .{ .delete_selection_linewise = .{ .register = register } } else .{ .delete_selection = .{ .register = register } },
             .change => if (linewise) .{ .change_selection_linewise = .{ .register = register } } else .{ .delete_selection = .{ .register = register } },
             .yank => if (linewise) .{ .yank_linewise = .{ .register = register } } else .{ .yank = .{ .register = register } },
-            .indent => .{ .indent = .{ .count = 1 } },
+            .indent => .{ .indent = .{ .count = 1, .skip_empty = true } },
             .outdent => .{ .outdent = .{ .count = 1 } },
             .case => |mode| .{ .switch_case = .{ .mode = mode } },
         };
@@ -309,7 +309,7 @@ pub const VimDialect = struct {
     }
 
     fn emitOperatorLinewise(d: *VimDialect, e: *Emitter, op: VimOperator, reg: u21, count: u32) void {
-        const select: Command = .{ .select = .{ .select_line = .{ .count = count } } };
+        const select: Command = .{ .select = .{ .select_lines = .{ .count = count } } };
         const edit: Command = .{ .edit = op.toEdit(reg, true) };
         if (op == .change) {
             return d.beginInsertSession(e, &.{ .{ .history = .begin_transaction }, .{ .set_mode = .insert }, .{ .select = .collapse_to_cursor }, select, edit });
@@ -419,12 +419,12 @@ pub const VimDialect = struct {
             },
             '>', '<' => {
                 const count = d.takeCount();
-                return d.visualEdit(e, if (c == '>') .{ .indent = .{ .count = count } } else .{ .outdent = .{ .count = count } });
+                return d.visualEdit(e, if (c == '>') .{ .indent = .{ .count = count, .skip_empty = true } } else .{ .outdent = .{ .count = count } });
             },
             '~' => return d.visualEdit(e, .{ .switch_case = .{ .mode = .toggle } }),
             'u' => return d.visualEdit(e, .{ .switch_case = .{ .mode = .lower } }),
             'U' => return d.visualEdit(e, .{ .switch_case = .{ .mode = .upper } }),
-            'J' => return d.visualEdit(e, .join_lines),
+            'J' => return d.visualEdit(e, .{ .join_lines = .{ .vim = true } }),
             else => d.visualMotion(key, e),
         } else if (alt and !ctrl and key.code == .char and key.code.char.cp == 'o') {
             d.clearPrefixes();
@@ -734,11 +734,12 @@ pub const VimDialect = struct {
             'T' => return d.setPending(.{ .find_char = .{ .dir = .backward, .inclusive = false } }),
             // Visual modes.
             'v', 'V' => {
+                const count = d.takeCount();
                 d.clearPrefixes();
                 d.mode = .select;
                 d.visual_line = ch == 'V';
                 e.push(.{ .set_mode = .select });
-                if (ch == 'V') e.push(.{ .select = .{ .select_line = .{ .count = 1 } } });
+                if (ch == 'V') e.push(.{ .select = .{ .select_lines = .{ .count = count } } });
                 return;
             },
             // Insert mode.
@@ -750,7 +751,7 @@ pub const VimDialect = struct {
                     'i' => &.{ begin, insert, .{ .select = .place_point_at_start } },
                     'a' => &.{ begin, insert, .{ .select = .place_point_at_end } },
                     'I' => &.{ begin, .{ .select = .{ .goto_first_non_blank = .{ .behavior = .move } } }, insert, .{ .select = .place_point_at_start } },
-                    'A' => &.{ begin, .{ .select = .{ .goto_line_end = .{ .behavior = .move } } }, insert, .{ .select = .place_point_at_end } },
+                    'A' => &.{ begin, insert, .{ .select = .{ .goto_line_end = .{ .behavior = .move } } }, .{ .select = .place_point_at_end } },
                     'o' => &.{ begin, insert, .{ .edit = .{ .open_line = .{ .direction = .forward } } } },
                     else => &.{ begin, insert, .{ .edit = .{ .open_line = .{ .direction = .backward } } } },
                 });
@@ -762,9 +763,9 @@ pub const VimDialect = struct {
                 return d.emitOperatorOnMotion(e, if (ch == 's') .change else .delete, reg, false, false, .{ .move_grapheme_on_line = .{ .dir = if (ch == 'X') .backward else .forward, .count = count, .behavior = .extend, .clamp_before_eol = false } });
             },
             'D', 'C' => {
-                _ = d.takeExplicitCount();
+                const count = d.takeCount();
                 const reg = d.takeRegister();
-                return d.emitOperatorOnMotion(e, if (ch == 'C') .change else .delete, reg, false, false, .{ .goto_line_end = .{ .behavior = .extend } });
+                return d.emitOperatorOnMotion(e, if (ch == 'C') .change else .delete, reg, false, false, .{ .select_to_line_end = .{ .count = count } });
             },
             'S', 'Y' => {
                 const count = d.takeCount();
@@ -772,12 +773,17 @@ pub const VimDialect = struct {
                 return d.emitOperatorLinewise(e, if (ch == 'S') .change else .yank, reg, count);
             },
             'J' => {
-                d.clearPrefixes();
-                e.push(.{ .edit = .join_lines });
+                // Vim joins `count` lines, default two (the current and the next).
+                const count = @max(d.takeExplicitCount() orelse 2, 2);
+                e.pushAll(&.{
+                    .{ .select = .{ .select_lines = .{ .count = count } } },
+                    .{ .edit = .{ .join_lines = .{ .vim = true } } },
+                });
                 return d.recordNormalChange();
             },
             '~' => {
-                d.clearPrefixes();
+                const count = d.takeCount();
+                if (count > 1) e.push(.{ .select = .{ .move_grapheme_on_line = .{ .dir = .forward, .count = count - 1, .behavior = .extend, .clamp_before_eol = false } } });
                 e.pushAll(&.{
                     .{ .edit = .{ .switch_case = .{ .mode = .toggle } } },
                     .{ .select = .{ .move_grapheme_on_line = .{ .dir = .forward, .count = 1, .behavior = .move, .clamp_before_eol = true } } },

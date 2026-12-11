@@ -102,6 +102,11 @@ pub const SelectionTransform = union(enum) {
     goto_matching_bracket: struct { behavior: MoveBehavior },
     /// Helix `x`: select whole lines, extending by `count` lines if already line-wise.
     select_line: struct { count: u32 },
+    /// Vim's linewise operators: the cursor's line through `count` lines, clamped to the
+    /// last line. Unlike `select_line`, an already line-wise selection does not extend it.
+    select_lines: struct { count: u32 },
+    /// Vim `D`/`C`: from the cursor through the end of the `count`th line down, clamped.
+    select_to_line_end: struct { count: u32 },
     select_all,
     text_object: struct { object: TextObject, scope: TextObjectScope },
     expand_syntax,
@@ -147,9 +152,9 @@ pub const EditCommand = union(enum) {
     yank_linewise: struct { register: u21 },
     paste: struct { direction: Direction, register: u21, count: u32 },
     open_line: struct { direction: Direction },
-    indent: struct { count: u32 },
+    indent: struct { count: u32, skip_empty: bool = false },
     outdent: struct { count: u32 },
-    join_lines,
+    join_lines: struct { vim: bool = false },
     switch_case: struct { mode: CaseMode },
 };
 
@@ -366,7 +371,7 @@ test "formats as Rust's Debug" {
     try expectDebug("Edit(DeleteSelection { register: None })", .{ .edit = .{ .delete_selection = .{ .register = null } } });
     try expectDebug("Edit(ReplaceWithChar('\\t'))", .{ .edit = .{ .replace_with_char = '\t' } });
     try expectDebug("Edit(Paste { direction: Forward, register: 'a', count: 3 })", .{ .edit = .{ .paste = .{ .direction = .forward, .register = 'a', .count = 3 } } });
-    try expectDebug("Edit(JoinLines)", .{ .edit = .join_lines });
+    try expectDebug("Edit(JoinLines { vim: false })", .{ .edit = .{ .join_lines = .{} } });
     try expectDebug("History(Undo { actor: Human, count: 1 })", .{ .history = .{ .undo = .{ .actor = .human, .count = 1 } } });
     try expectDebug("SetMode(Insert)", .{ .set_mode = .insert });
     try expectDebug("Navigate(TypeDefinition)", .{ .navigate = .type_definition });

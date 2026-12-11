@@ -561,7 +561,10 @@ pub const Document = struct {
                 const extend = m.behavior == .extend;
                 for (rs) |*r| {
                     const line = g.lineContentRange(r_, r_.offsetToPoint(r.cursor(r_)).row);
-                    const target = if (line.end > line.start) g.prevGraphemeBoundary(r_, line.end) else line.end;
+                    // An insert-mode motion puts the point after the last character; a
+                    // normal-mode one puts it on it. An operator's Extend must still stop
+                    // before the newline (putCursor makes the end inclusive).
+                    const target = if (insert_mode and !extend) line.end else if (line.end > line.start) g.prevGraphemeBoundary(r_, line.end) else line.end;
                     r.* = if (line.end == line.start and extend and insert_mode and r.isEmpty())
                         .point(line.start)
                     else
@@ -618,6 +621,30 @@ pub const Document = struct {
                     const extra = if (r.from() == start and r.to() == end) count else count - 1;
                     const new_end_row = @min(end_row +| extra, max_row);
                     r.* = .init(start, lineOffset(r_, max_row, new_end_row + 1));
+                }
+                next.normalize();
+            },
+            .select_lines => |m| {
+                // Vim linewise operators: the cursor's line, then `count - 1` below it.
+                // No "already selected" extension; an empty line must stay one line.
+                const count = @max(m.count, 1);
+                const max_row = r_.maxPoint().row;
+                for (rs) |*r| {
+                    const row = r_.offsetToPoint(r.cursor(r_)).row;
+                    const last = @min(row +| (count - 1), max_row);
+                    r.* = .init(lineOffset(r_, max_row, row), lineOffset(r_, max_row, last + 1));
+                }
+                next.normalize();
+            },
+            .select_to_line_end => |m| {
+                const count = @max(m.count, 1);
+                const max_row = r_.maxPoint().row;
+                for (rs) |*r| {
+                    const cur = r.cursor(r_);
+                    const row = r_.offsetToPoint(cur).row;
+                    const target = @min(row +| (count - 1), max_row);
+                    const end = g.lineContentRange(r_, target).end;
+                    r.* = .init(@min(cur, end), end);
                 }
                 next.normalize();
             },
@@ -1029,12 +1056,15 @@ pub const Document = struct {
                 const unit: []const u8 = if (d.insert_spaces) repeat(arena, " ", @max(d.tab_width, 1)) else "\t";
                 const indent_str = repeat(arena, unit, @max(m.count, 1));
                 const rows = touchedRows(arena, r_, ranges);
-                const edits = arena.alloc(EditSpec, rows.len) catch oom();
-                for (rows, edits) |row, *e| {
+                var edits: std.ArrayList(EditSpec) = .empty;
+                for (rows) |row| {
+                    // An empty line stays empty; a whitespace-only line is indented.
+                    const line = g.lineContentRange(r_, row);
+                    if (m.skip_empty and line.start == line.end) continue;
                     const off = r_.pointToOffset(.{ .row = row, .column = 0 });
-                    e.* = .{ .start = off, .end = off, .text = indent_str };
+                    edits.append(arena, .{ .start = off, .end = off, .text = indent_str }) catch oom();
                 }
-                d.commitHumanEditsPreserveAnchorsFor(ctx, edits);
+                d.commitHumanEditsPreserveAnchorsFor(ctx, edits.items);
             },
             .outdent => |m| {
                 const max_remove: usize = @max(m.count, 1) * @as(usize, @max(d.tab_width, 1));
@@ -1059,7 +1089,7 @@ pub const Document = struct {
                 }
                 d.commitHumanEditsPreserveAnchorsFor(ctx, edits.items);
             },
-            .join_lines => {
+            .join_lines => |m| {
                 const max_row = r_.maxPoint().row;
                 var rows: std.ArrayList(u32) = .empty;
                 for (ranges) |r| {
@@ -1075,10 +1105,26 @@ pub const Document = struct {
                 }
                 var edits: std.ArrayList(EditSpec) = .empty;
                 for (sortDedup(u32, rows.items)) |row| {
-                    const line_end = g.lineContentRange(r_, row).end;
+                    const line = g.lineContentRange(r_, row);
                     const nxt = g.lineContentRange(r_, row + 1);
                     const ws = skipBlanks(r_, nxt.start, nxt.end);
-                    if (line_end < ws) edits.append(arena, .{ .start = line_end, .end = ws, .text = " " }) catch oom();
+                    if (!m.vim) {
+                        if (line.end < ws) edits.append(arena, .{ .start = line.end, .end = ws, .text = " " }) catch oom();
+                        continue;
+                    }
+                    if (nxt.start == nxt.end) {
+                        // Joining an empty line removes the newline before it; the empty
+                        // line's own newline then separates the two non-empty lines.
+                        if (line.end < r_.len()) edits.append(arena, .{ .start = line.end, .end = line.end + 1, .text = "" }) catch oom();
+                        continue;
+                    }
+                    const last = blk: {
+                        var it = r_.reversedCharsAt(line.end);
+                        break :blk it.next();
+                    };
+                    const ends_blank = if (last) |c| chars.isWhitespace(c) else true;
+                    const sep: []const u8 = if (ends_blank) "" else " ";
+                    if (line.end < ws) edits.append(arena, .{ .start = line.end, .end = ws, .text = sep }) catch oom();
                 }
                 d.commitHumanEditsPreserveAnchorsFor(ctx, edits.items);
             },
