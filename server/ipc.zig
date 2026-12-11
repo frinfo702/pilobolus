@@ -204,10 +204,24 @@ pub const SocketServer = struct {
             }
             Io.Dir.cwd().deleteFile(io, socket_path) catch {};
         } else |_| {}
-        const listener = addr.listen(io, .{}) catch |e| {
+        var listener = addr.listen(io, .{}) catch |e| {
             log.warn("failed to bind Unix socket {s}: {t}", .{ socket_path, e });
             return error.BindFailed;
         };
+        // The mode of a bound socket follows the umask. The default runtime directory is
+        // private already; a `--socket` elsewhere must not become group- or world-open.
+        {
+            const z = gpa.dupeSentinel(u8, socket_path, 0) catch {
+                listener.deinit(io);
+                return error.BindFailed;
+            };
+            defer gpa.free(z);
+            if (std.c.chmod(z, 0o600) != 0) {
+                log.warn("failed to restrict permissions on the socket {s}", .{socket_path});
+                listener.deinit(io);
+                return error.BindFailed;
+            }
+        }
         const s = try gpa.create(SocketServer);
         s.* = .{
             .gpa = gpa,
@@ -283,6 +297,9 @@ pub const SocketServer = struct {
         }
 
         s.closeAllStreams();
+        // A failed accept (EMFILE, say) leaves the loop without the shutdown flag set. The
+        // indicator poller below stops only when it is, so without this `run` never returns.
+        if (!s.shutting_down.load(.acquire)) s.requestShutdown();
         for (threads.items) |t| t.join();
         if (indicator_poller) |p| p.join();
         {
@@ -688,20 +705,35 @@ pub const SocketServer = struct {
         s.deliverLocked(o);
     }
 
-    /// One frame holding `msg`.
+    /// One frame holding `msg`. A message over the frame limit is replaced by a small error
+    /// naming it: a zero-length frame would make the client fail to parse and reconnect into
+    /// the same oversized message.
     fn encode(s: *SocketServer, msg: ServerMessage) []u8 {
+        return s.encodeOne(msg) catch |e| switch (e) {
+            error.FrameTooLarge => {
+                log.err("a message over {d} bytes; sending an error instead", .{codec.max_frame_bytes});
+                return s.encodeOne(oversizeError(msg)) catch oom();
+            },
+            error.WriteFailed, error.TruncatedFrame => oom(),
+        };
+    }
+
+    fn encodeOne(s: *SocketServer, msg: ServerMessage) (Io.Writer.Error || codec.FrameError)![]u8 {
         var out: Io.Writer.Allocating = .init(s.gpa);
         defer out.deinit();
         var enc: codec.Encoder = .init(s.gpa);
         defer enc.deinit();
-        enc.writeFrame(&out.writer, msg) catch |e| switch (e) {
-            error.FrameTooLarge => {
-                log.err("dropping a message over {d} bytes", .{codec.max_frame_bytes});
-                return s.gpa.alloc(u8, 0) catch oom();
-            },
-            error.WriteFailed, error.TruncatedFrame => oom(),
-        };
+        try enc.writeFrame(&out.writer, msg);
         return out.toOwnedSlice() catch oom();
+    }
+
+    fn oversizeError(msg: ServerMessage) ServerMessage {
+        return switch (msg) {
+            .view_update => |d| .{ .@"error" = .{ .view_id = d.view_id, .message = "the view is too large to send" } },
+            .query_result => |r| .{ .query_error = .{ .id = r.id, .message = "the answer is too large to send" } },
+            .lsp_response => |r| .{ .lsp_response = .{ .id = r.id, .@"error" = "the answer is too large to send" } },
+            else => .{ .@"error" = .{ .view_id = null, .message = "the message is too large to send" } },
+        };
     }
 
     /// Hands the server's stale syntax trees to the syntax worker. Hold `server_mutex`.

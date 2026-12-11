@@ -45,6 +45,9 @@ const server_config = @import("config.zig");
 const capture = @import("capture.zig");
 const sup = @import("../lsp/supervisor.zig");
 
+/// Makes each atomic-save temporary name unique within the process.
+var save_counter: std.atomic.Value(u64) = .init(0);
+
 /// The settings the server runs with: Rust's `EditorConfig::default()` for what this port
 /// covers.
 pub const Config = struct {
@@ -784,7 +787,7 @@ pub const Server = struct {
         }
         const text = m.doc.text(gpa);
         defer gpa.free(text);
-        Io.Dir.cwd().writeFile(s.io, .{ .sub_path = path, .data = text }) catch
+        writeFileAtomic(s, path, text) catch
             return failWith(o, why, "failed to write {s}", .{path});
         m.doc.resetDiskSnapshotToBuffer();
         m.disk_generation += 1;
@@ -797,6 +800,38 @@ pub const Server = struct {
                 if (c == .watch and std.mem.eql(u8, c.watch, dir)) break;
             } else s.watch_changes.append(gpa, .{ .watch = gpa.dupe(u8, dir) catch oom() }) catch oom();
         }
+    }
+
+    /// Writes `data` to `path` through a temporary file in the same directory, so a failed
+    /// write leaves the old file intact. Special files (a device, a FIFO) keep the direct
+    /// write: renaming over them would replace the node itself.
+    fn writeFileAtomic(s: *Server, path: []const u8, data: []const u8) !void {
+        const gpa = s.gpa;
+        const existing = Io.Dir.cwd().statFile(s.io, path, .{}) catch null;
+        if (existing) |st| {
+            if (st.kind != .file) {
+                return Io.Dir.cwd().writeFile(s.io, .{ .sub_path = path, .data = data });
+            }
+            // A writable directory would let the rename replace a read-only file; the
+            // direct write this save replaces would have failed instead.
+            if (st.permissions.readOnly() and std.c.getuid() != 0) return error.AccessDenied;
+        }
+        const permissions: Io.File.Permissions = if (existing) |st| st.permissions else .default_file;
+        const dir = std.fs.path.dirname(path) orelse ".";
+        const base = std.fs.path.basename(path);
+        const n = save_counter.fetchAdd(1, .monotonic);
+        const tmp = try std.fmt.allocPrint(gpa, "{s}/.{s}.pb-save-{d}-{d}", .{ dir, base, std.c.getpid(), n });
+        defer gpa.free(tmp);
+
+        const file = try Io.Dir.cwd().createFile(s.io, tmp, .{ .exclusive = true, .permissions = permissions });
+        var open = true;
+        defer if (open) file.close(s.io);
+        errdefer Io.Dir.cwd().deleteFile(s.io, tmp) catch {};
+        try file.writeStreamingAll(s.io, data);
+        try file.sync(s.io);
+        file.close(s.io);
+        open = false;
+        try Io.Dir.renameAbsolute(tmp, path, s.io);
     }
 
     /// Binds `doc_id` to `path` (`:w <path>`).

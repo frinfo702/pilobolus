@@ -227,6 +227,28 @@ test "a save merges a write the watcher has not delivered" {
     } else return error.NoBroadcast;
 }
 
+test "a failed save leaves the old file intact" {
+    if (std.c.getuid() == 0) return error.SkipZigTest;
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const path = try d.path("a.txt");
+    defer t.allocator.free(path);
+    try writeFile(path, "one\n");
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attach(&s, path);
+    try sendKeys(&s, v, "A!<esc>");
+
+    // No temporary file can be created here, so the save fails before touching the file.
+    try t.expectEqual(0, std.c.chmod(d.root, 0o500));
+    defer _ = std.c.chmod(d.root, 0o700);
+
+    var saved = s.handle(.{ .save = .{ .view_id = v } });
+    defer saved.deinit();
+    try t.expect(saved.direct_replies.items.len > 0);
+    try expectFile(path, "one\n");
+}
+
 test "save-as overwrites instead of merging" {
     var d: Tmp = try .init();
     defer d.deinit();
