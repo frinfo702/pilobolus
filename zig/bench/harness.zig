@@ -27,6 +27,25 @@ pub fn time(gpa: Allocator, io: Io, ctx: anytype, comptime routine: anytype, sam
     return .{ .mean_ns = @intCast(sum / times.len), .median_ns = times[times.len / 2] };
 }
 
+/// Like `time`, for a routine that needs a fresh state per sample: `setup` and `teardown`
+/// run outside the timed region.
+pub fn timeWithSetup(gpa: Allocator, io: Io, comptime setup: anytype, comptime teardown: anytype, comptime routine: anytype, samples: usize) !Timing {
+    const times = try gpa.alloc(u64, samples);
+    defer gpa.free(times);
+    for (times) |*slot| {
+        var state = try setup(gpa, io);
+        defer teardown(gpa, io, &state);
+        const started = Io.Clock.Timestamp.now(io, .awake);
+        routine(&state);
+        const elapsed = started.durationTo(Io.Clock.Timestamp.now(io, .awake));
+        slot.* = @intCast(elapsed.raw.nanoseconds);
+    }
+    std.mem.sort(u64, times, {}, std.sort.asc(u64));
+    var sum: u128 = 0;
+    for (times) |t| sum += t;
+    return .{ .mean_ns = @intCast(sum / times.len), .median_ns = times[times.len / 2] };
+}
+
 pub const Results = struct {
     gpa: Allocator,
     items: std.ArrayList(Result) = .empty,

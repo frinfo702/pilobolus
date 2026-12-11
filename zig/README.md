@@ -318,8 +318,8 @@ in the baseline: at the recorded commit it stops on a consistency check
 (`expected 10 stored references for rs/c2/m1173.rs:4, got 9`). Its criterion benches are
 included; run them alone with `PB_BENCH_REPORT=0`.
 
-The rope, editor-core and self-contained server benches run as `zig build bench`, in a
-release build (the debug build is far slower):
+The rope, editor-core, server and socket benches run as `zig build bench`, in a release
+build (the debug build is far slower):
 
 ```sh
 zig build bench -Doptimize=ReleaseFast > zig-bench.json
@@ -328,7 +328,7 @@ python3 zig/bench/compare.py zig/bench/baseline.json zig-bench.json
 
 The rope text comes from Zig's own PRNG rather than `rand`, and each case is repeated a fixed
 number of times instead of criterion's sampling, so the ratios are a range check. The cold-open
-first-frame, in-memory, index and report benches in the baseline are not ported yet.
+JSON-cache, in-memory and index benches in the baseline are not ported yet.
 
 ## Conventions
 

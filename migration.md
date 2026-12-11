@@ -99,7 +99,7 @@ P5のサーバー側の穴はすべて埋まり、P6の capture・Lua 設定（�
 ### P7
 
 - `pb` バイナリの切り替え（クライアント・`query`・`run`・`shell`・`server` は移植済み）
-- ベンチマーク: `zig build bench -Doptimize=ReleaseFast` で rope・editor_core・サーバー・ソケットの32件を測定し、`zig/bench/compare.py` で `baseline.json` と比較できる（初回の結果は下記）
+- ベンチマーク: `zig build bench -Doptimize=ReleaseFast` で rope・editor_core・サーバー・ソケットの36件を測定し、`zig/bench/compare.py` で `baseline.json` と比較できる（初回の結果は下記）
 - Rust の削除
 
 ### ベンチマーク（初回、Apple M4）
@@ -109,15 +109,17 @@ P5のサーバー側の穴はすべて埋まり、P6の capture・Lua 設定（�
 - ほぼ同等以上: append（0.4〜1.0倍）、slice（0.8〜1.4倍）、bytes_in_range（0.8〜1.5倍）、point_to_offset（0.8〜1.0倍）、append many（0.4〜0.5倍）
 - 遅い: push（2.1〜3.7倍）、clip_point（1.9〜2.8倍）、chars（1.4〜2.4倍）
 - Zig が速い: cursor（0.2倍。Rust の Cursor の作り方との違い）、サーバーの入力経路（1MB 0.28倍、10MB 0.28倍、200回の外部書き込み後 0.3〜0.5倍、100KB の LSP tracking 0.09〜0.10倍）、multipane broadcast 0.70〜0.72倍、warm attach 0.77倍
-- ソケット往復: local keystroke 1.73〜1.76倍遅い（サーバーの outbox スレッドとフレーム処理）、second pane は 1.06〜1.27倍
+- ソケット往復: local keystroke 1.73〜1.77倍遅い（サーバーの outbox スレッドとフレーム処理）、warm attach 0.77〜0.90倍、second pane 1.06〜1.27倍、multipane 0.70〜0.72倍
+- cold open: treesitter on/off 1.21〜1.28倍遅い、first frame 0.88〜0.90倍
+- ingest（20KB・50箇所）: 0.73倍
 
-editor_core は keystroke 0.56〜0.62倍、external diff 0.59〜0.65倍、multicursor 0.87〜1.03倍。サーバー単体は config 評価 0.63倍、capture 追記 0.88倍。32件の幾何平均は実行ごとに 0.80〜1.19 倍程度（rope の入力差とサンプリングのばらつき）。
+editor_core は keystroke 0.56〜0.62倍、external diff 0.59〜0.65倍、multicursor 0.87〜1.03倍。サーバー単体は config 評価 0.63倍、capture 追記 0.88倍。36件の幾何平均は実行ごとに 0.78〜1.19 倍程度（rope の入力差とサンプリングのばらつき）。
 
 最初の計測では chars が13〜22倍遅く見えた。Rust の `chars().count()` は非継続バイトをワード単位で数える特殊化を使っており、Zig 側は `next()` の文字ループだったためで、`Chars.count()` を同じ方式で追加して計測を揃えた。次に効きそうなのは push と clip_point のチャンク割り当て。
 
 ## 検証
 
-- `zig build test`: 全テスト通過（430件、424 pass / 6 skip）。コンパイル直後の初回は上記の不安定さがあるため、失敗時は再実行で確認
+- `zig build test`: 全テスト通過（431件、425 pass / 6 skip）。コンパイル直後の初回は上記の不安定さがあるため、失敗時は再実行で確認
 - `cargo test --workspace`: セッション開始時に全通過
 - `zig fmt build.zig build.zig.zon zig`: 差分なし
 

@@ -77,6 +77,7 @@ pub fn run(gpa: Allocator, io: Io, results: *harness.Results) !void {
     for ([_]usize{ 1, 10 }) |mb| try benchInputPath(gpa, io, results, mb);
     try benchAfterOutsideWrites(gpa, io, results);
     for ([_]bool{ false, true }) |on| try benchTracking(gpa, io, results, on);
+    try benchIngest(gpa, io, results);
 }
 
 const input = pb.protocol.input;
@@ -263,4 +264,52 @@ fn benchTracking(gpa: Allocator, io: Io, results: *harness.Results, on: bool) !v
     const name = try std.fmt.allocPrint(gpa, "keystroke_input_path_100kb_rs_tracking_{s}", .{if (on) "on" else "off"});
     defer gpa.free(name);
     try results.add(name, try harness.time(gpa, io, &ctx, trackingKey, 10, 5));
+}
+
+const IngestState = struct { server: *Server, doc: pb.protocol.view.DocumentId };
+const agent_suffix = " // agent";
+
+fn ingestSetup(gpa: Allocator, io: Io) !IngestState {
+    const base = try makeRustSource(gpa, 20 * 1024);
+    defer gpa.free(base);
+    const server = try gpa.create(Server);
+    server.* = Server.init(gpa, io);
+    server.config.watch = false;
+    const doc = server.openScratchDocument(base);
+    const view_id = try attachView(server);
+    for ([_]input.KeyEvent{ input.KeyEvent.char('i'), input.KeyEvent.char('!'), input.KeyEvent.key(.escape) }, 1..) |key, seq| {
+        var outcome = server.handle(.{ .input = .{ .view_id = view_id, .seq = seq, .event = .{ .key = key } } });
+        outcome.deinit();
+    }
+    return .{ .server = server, .doc = doc };
+}
+
+fn ingestTeardown(gpa: Allocator, io: Io, state: *IngestState) void {
+    state.server.deinit();
+    gpa.destroy(state.server);
+    _ = io;
+}
+
+fn ingestRoutine(state: *IngestState) void {
+    var outcome = Outcome.init(state.server.gpa);
+    defer outcome.deinit();
+    state.server.applyExternalWrite(&outcome, state.doc, agentText());
+    std.debug.assert(outcome.broadcasts.items.len == 1);
+}
+
+// The agent text is the same for every sample; build it once at first use.
+var agent_text: ?[]u8 = null;
+fn agentText() []const u8 {
+    return agent_text.?;
+}
+
+fn benchIngest(gpa: Allocator, io: Io, results: *harness.Results) !void {
+    const base = try makeRustSource(gpa, 20 * 1024);
+    defer gpa.free(base);
+    const line_count = std.mem.count(u8, base, "\n");
+    const stride = @max(line_count / 50, 1);
+    const agent = try touchLines(gpa, base, stride, 1, agent_suffix);
+    agent_text = agent;
+    defer gpa.free(agent);
+    try results.add("ingest_disk_write_20kb_50_hunks", try harness.timeWithSetup(gpa, io, ingestSetup, ingestTeardown, ingestRoutine, 5));
 }
