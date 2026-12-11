@@ -942,7 +942,7 @@ fn countChars(text: []const u8) usize {
     var counts: usize = 0;
     var words: usize = 0;
     var i: usize = 0;
-    while (i + word_size <= text.len) : (i += word_size) {
+    while (text.len - i >= word_size) : (i += word_size) {
         const word = std.mem.readInt(usize, text[i..][0..word_size], .little);
         counts +%= ((~word >> 7) | (word >> 6)) & lsb;
         words += 1;
