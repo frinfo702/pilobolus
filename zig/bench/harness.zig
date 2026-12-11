@@ -41,16 +41,15 @@ pub const Results = struct {
     }
 
     pub fn add(r: *Results, name: []const u8, timing: Timing) !void {
-        try r.items.append(r.gpa, .{
-            .name = try r.gpa.dupe(u8, name),
-            .mean_ns = timing.mean_ns,
-            .median_ns = timing.median_ns,
-        });
+        const owned = try r.gpa.dupe(u8, name);
+        errdefer r.gpa.free(owned);
+        try r.items.append(r.gpa, .{ .name = owned, .mean_ns = timing.mean_ns, .median_ns = timing.median_ns });
     }
 
     pub fn addSized(r: *Results, name: []const u8, size: usize, timing: Timing) !void {
-        const full = try std.fmt.allocPrint(r.gpa, "{s}/{d}", .{ name, size });
-        try r.items.append(r.gpa, .{ .name = full, .mean_ns = timing.mean_ns, .median_ns = timing.median_ns });
+        const owned = try std.fmt.allocPrint(r.gpa, "{s}/{d}", .{ name, size });
+        errdefer r.gpa.free(owned);
+        try r.items.append(r.gpa, .{ .name = owned, .mean_ns = timing.mean_ns, .median_ns = timing.median_ns });
     }
 
     /// `note` is written as-is: it must not contain quotes, backslashes or control
