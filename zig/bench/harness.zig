@@ -53,6 +53,8 @@ pub const Results = struct {
         try r.items.append(r.gpa, .{ .name = full, .mean_ns = timing.mean_ns, .median_ns = timing.median_ns });
     }
 
+    /// `note` is written as-is: it must not contain quotes, backslashes or control
+    /// characters (it is a developer-written literal).
     pub fn write(r: *const Results, out: *std.Io.Writer, note: []const u8) !void {
         try out.print("{{\n  \"note\": \"{s}\",\n  \"benches\": {{\n", .{note});
         for (r.items.items, 0..) |result, i| {

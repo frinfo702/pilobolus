@@ -30,6 +30,8 @@
 - `9e5e36b` ui: draw a scrollbar on long pickers
 - `856a3cd` ui: keep the cursor position when the statusline is narrow
 - `c237ded` zig: time the rope port against the Rust baseline
+- `39e6f18` zig: count chars a word at a time
+- `8446403` zig: time the editor-core benches too
 
 P5のサーバー側の穴はすべて埋まり、P6の capture・Lua 設定（テーマとキーマップの適用まで）・サンプルプラグインと、P7の `pb run`/`pb shell`・rope ベンチマークまで進んだ。残りは Zig 側のプラグインランタイム、ほかのベンチマーク、`pb` の切り替えと Rust 削除。
 

@@ -22,9 +22,10 @@ def main() -> int:
             continue
         ratio = result["median_ns"] / rust["median_ns"]
         ratios.append(ratio)
+        direction = "faster" if ratio < 1 else "slower"
         print(
             f"{name:38s} {rust['median_ns']:>10} ns {result['median_ns']:>10} ns"
-            f"  x{ratio:.2f}"
+            f"  x{ratio:.2f} {direction}"
         )
     if ratios:
         mean = math.exp(sum(math.log(r) for r in ratios) / len(ratios))
