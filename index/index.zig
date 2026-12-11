@@ -83,7 +83,9 @@ pub const Shared = struct {
     names_loaded: std.atomic.Value(bool) = .init(false),
     text: *segment.SegmentStore,
     readers_lock: Io.Mutex = .init,
-    readers: std.ArrayList(store.Reader) = .empty,
+    readers: std.ArrayList(ReaderLease) = .empty,
+    /// Bumped when the database is replaced; a reader from before must not rejoin the pool.
+    readers_epoch: u64 = 0,
     read_only: bool,
     status_lock: Io.Mutex = .init,
     /// `last_error` is owned.
@@ -113,7 +115,7 @@ pub const Shared = struct {
         const gpa = s.gpa;
         s.names.deinit();
         s.text.deinit();
-        for (s.readers.items) |*r| r.deinit();
+        for (s.readers.items) |*r| r.reader.deinit();
         s.readers.deinit(gpa);
         if (s.status.last_error) |e| gpa.free(e);
         gpa.free(s.root);
@@ -122,29 +124,39 @@ pub const Shared = struct {
         gpa.destroy(s);
     }
 
+    pub const ReaderLease = struct { reader: store.Reader, epoch: u64 };
+
     /// A read connection from the pool (or a new one); give it back with `releaseReader`.
-    pub fn acquireReader(s: *Shared) !store.Reader {
+    pub fn acquireReader(s: *Shared) !ReaderLease {
+        var epoch: u64 = 0;
         {
             s.readers_lock.lockUncancelable(s.io);
             defer s.readers_lock.unlock(s.io);
-            if (s.readers.pop()) |r| return r;
+            epoch = s.readers_epoch;
+            if (s.readers.pop()) |lease| {
+                if (lease.epoch == epoch) return lease;
+                // A reader opened before the database was replaced: its file is gone.
+                var stale = lease;
+                stale.reader.deinit();
+            }
         }
-        return store.openReader(s.db_path, s.read_only);
+        return .{ .reader = try store.openReader(s.db_path, s.read_only), .epoch = epoch };
     }
 
-    pub fn releaseReader(s: *Shared, r: store.Reader) void {
-        var reader = r;
+    pub fn releaseReader(s: *Shared, lease: ReaderLease) void {
+        var l = lease;
         s.readers_lock.lockUncancelable(s.io);
         defer s.readers_lock.unlock(s.io);
-        if (s.readers.items.len < 8) {
-            s.readers.append(s.gpa, reader) catch oom();
-        } else reader.deinit();
+        if (l.epoch == s.readers_epoch and s.readers.items.len < 8) {
+            s.readers.append(s.gpa, l) catch oom();
+        } else l.reader.deinit();
     }
 
     fn dropReaders(s: *Shared) void {
         s.readers_lock.lockUncancelable(s.io);
         defer s.readers_lock.unlock(s.io);
-        for (s.readers.items) |*r| r.deinit();
+        s.readers_epoch += 1;
+        for (s.readers.items) |*r| r.reader.deinit();
         s.readers.clearRetainingCapacity();
     }
 
@@ -243,9 +255,9 @@ pub const Handle = struct {
         out.generation = h.generation();
         out.trigram_segments = s.text.stats().segments;
         out.db_bytes = dirSize(s.gpa, s.io, s.dir);
-        if (s.acquireReader()) |r| {
-            defer s.releaseReader(r);
-            if (r.stats()) |st| {
+        if (s.acquireReader()) |lease| {
+            defer s.releaseReader(lease);
+            if (lease.reader.stats()) |st| {
                 out.files = st.files;
                 out.definitions = st.defs;
                 out.edges = st.edges;
@@ -489,7 +501,7 @@ pub const ReadOnly = struct {
         defer gpa.free(trigram_dir);
         const text = try segment.SegmentStore.openReadOnly(gpa, io, trigram_dir);
         const shared = Shared.create(gpa, io, root, dir, registry, .{}, text, true, generation);
-        shared.readers.append(gpa, reader) catch oom();
+        shared.readers.append(gpa, .{ .reader = reader, .epoch = shared.readers_epoch }) catch oom();
         return .{ .shared = shared };
     }
 
@@ -913,7 +925,9 @@ const Writer = struct {
                 rescan = true;
                 continue;
             }
-            const st_or_err = Io.Dir.cwd().statFile(s.io, path, .{});
+            // As the full walk: a symlink is not read, so a repository cannot point the
+            // index at a file outside the workspace through one.
+            const st_or_err = Io.Dir.cwd().statFile(s.io, path, .{ .follow_symlinks = false });
             if (st_or_err) |st| switch (st.kind) {
                 .directory => {
                     // A directory appeared or moved in: its files raise no events of their own.

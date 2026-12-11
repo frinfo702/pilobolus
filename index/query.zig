@@ -189,13 +189,15 @@ pub const Dep = struct {
 const Reading = struct {
     s: *index.Shared,
     r: store.Reader,
+    epoch: u64,
 
     fn get(h: Handle) !Reading {
-        return .{ .s = h.shared, .r = try h.shared.acquireReader() };
+        const lease = try h.shared.acquireReader();
+        return .{ .s = h.shared, .r = lease.reader, .epoch = lease.epoch };
     }
 
     fn release(rd: Reading) void {
-        rd.s.releaseReader(rd.r);
+        rd.s.releaseReader(.{ .reader = rd.r, .epoch = rd.epoch });
     }
 };
 

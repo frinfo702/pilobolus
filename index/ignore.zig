@@ -375,43 +375,52 @@ pub const Glob = struct {
     }
 
     pub fn isMatch(g: Glob, path: []const u8) bool {
-        return matchSeq(g.tokens, null, path, 0);
+        // shortcut: the matcher backtracks, so a pathological pattern with many `**`
+        // segments can take exponential time. Treat a match that needs more than this many
+        // steps as no match until the matcher is replaced by a linear one.
+        var budget: usize = max_match_steps;
+        return matchSeq(g.tokens, null, path, 0, &budget);
     }
 };
+
+/// Most backtracking steps one path may take against one glob.
+const max_match_steps: usize = 1_000_000;
 
 const Cont = struct { seq: []const Token, next: ?*const Cont };
 
 /// Whether `seq` then the continuations match `s[pos..]` to its end (backtracking).
-fn matchSeq(seq: []const Token, cont: ?*const Cont, s: []const u8, pos: usize) bool {
+fn matchSeq(seq: []const Token, cont: ?*const Cont, s: []const u8, pos: usize, budget: *usize) bool {
+    if (budget.* == 0) return false;
+    budget.* -= 1;
     if (seq.len == 0) {
-        if (cont) |c| return matchSeq(c.seq, c.next, s, pos);
+        if (cont) |c| return matchSeq(c.seq, c.next, s, pos, budget);
         return pos == s.len;
     }
     const rest = seq[1..];
     switch (seq[0]) {
-        .literal => |b| return pos < s.len and s[pos] == b and matchSeq(rest, cont, s, pos + 1),
-        .any => return pos < s.len and s[pos] != '/' and matchSeq(rest, cont, s, pos + 1),
-        .class => |set| return pos < s.len and set.isSet(s[pos]) and matchSeq(rest, cont, s, pos + 1),
+        .literal => |b| return pos < s.len and s[pos] == b and matchSeq(rest, cont, s, pos + 1, budget),
+        .any => return pos < s.len and s[pos] != '/' and matchSeq(rest, cont, s, pos + 1, budget),
+        .class => |set| return pos < s.len and set.isSet(s[pos]) and matchSeq(rest, cont, s, pos + 1, budget),
         .zero_or_more => {
             var p = pos;
             while (true) : (p += 1) {
-                if (matchSeq(rest, cont, s, p)) return true;
+                if (matchSeq(rest, cont, s, p, budget)) return true;
                 if (p == s.len or s[p] == '/') return false;
             }
         },
         .everything => {
             var p = pos;
             while (true) : (p += 1) {
-                if (matchSeq(rest, cont, s, p)) return true;
+                if (matchSeq(rest, cont, s, p, budget)) return true;
                 if (p == s.len or s[p] == '\n') return false;
             }
         },
         .recursive_prefix => {
             // `/?`, or `.*/`.
-            if (matchSeq(rest, cont, s, pos)) return true;
+            if (matchSeq(rest, cont, s, pos, budget)) return true;
             var p = pos;
             while (p < s.len and s[p] != '\n') : (p += 1) {
-                if (s[p] == '/' and matchSeq(rest, cont, s, p + 1)) return true;
+                if (s[p] == '/' and matchSeq(rest, cont, s, p + 1, budget)) return true;
             }
             return false;
         },
@@ -419,24 +428,24 @@ fn matchSeq(seq: []const Token, cont: ?*const Cont, s: []const u8, pos: usize) b
             if (pos >= s.len or s[pos] != '/') return false;
             var p = pos + 1;
             while (true) : (p += 1) {
-                if (matchSeq(rest, cont, s, p)) return true;
+                if (matchSeq(rest, cont, s, p, budget)) return true;
                 if (p == s.len or s[p] == '\n') return false;
             }
         },
         .recursive_zero_or_more => {
             // `/`, or `/.*/`.
             if (pos >= s.len or s[pos] != '/') return false;
-            if (matchSeq(rest, cont, s, pos + 1)) return true;
+            if (matchSeq(rest, cont, s, pos + 1, budget)) return true;
             var p = pos + 1;
             while (p < s.len and s[p] != '\n') : (p += 1) {
-                if (s[p] == '/' and matchSeq(rest, cont, s, p + 1)) return true;
+                if (s[p] == '/' and matchSeq(rest, cont, s, p + 1, budget)) return true;
             }
             return false;
         },
         .alternates => |alts| {
-            if (alts.len == 0) return matchSeq(rest, cont, s, pos);
+            if (alts.len == 0) return matchSeq(rest, cont, s, pos, budget);
             const c: Cont = .{ .seq = rest, .next = cont };
-            for (alts) |a| if (matchSeq(a, &c, s, pos)) return true;
+            for (alts) |a| if (matchSeq(a, &c, s, pos, budget)) return true;
             return false;
         },
     }
@@ -745,6 +754,22 @@ test "gitignore basics" {
     try expectMatch(&.{"[!a]b"}, "/r/ab", false, .none);
     try expectMatch(&.{"\\#c"}, "/r/#c", false, .ignore);
     try expectMatch(&.{"a\\ "}, "/r/a ", false, .ignore);
+}
+
+test "a pathological backtracking pattern is bounded" {
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var pattern: std.ArrayList(u8) = .empty;
+    for (0..20) |_| pattern.appendSlice(a, "a/**") catch @panic("out of memory");
+    pattern.appendSlice(a, "/x") catch @panic("out of memory");
+    const glob = try Glob.compile(a, pattern.items, false);
+    var path: std.ArrayList(u8) = .empty;
+    for (0..40) |_| path.appendSlice(a, "a/") catch @panic("out of memory");
+    path.appendSlice(a, "f.rs") catch @panic("out of memory");
+    // Without the step budget this explores ~C(40,20) paths. The result is unimportant;
+    // returning at all is the test.
+    _ = glob.isMatch(path.items);
 }
 
 test "excludesfile values" {
