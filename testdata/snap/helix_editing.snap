@@ -1,0 +1,348 @@
+=== case: initial_scratch
+size: 20x6
+--- text ---
+"hello\nworld"
+--- actions ---
+--- expect buffer ---
+"hello\nworld"
+--- expect snapshot ---
+size=20x6 cursor=Some((0, 2)) shape=Block
++--------------------+
+|1 hello             |
+|2 world             |
+|~                   |
+|~                   |
+|~                   |
+| NOR  [scratch] 1:1 |
++--------------------+
+=== end ===
+
+=== case: enter_insert_mode_status_and_bar_cursor
+size: 20x6
+--- text ---
+"hello\nworld"
+--- actions ---
+keys: i
+--- expect buffer ---
+"hello\nworld"
+--- expect snapshot ---
+size=20x6 cursor=Some((0, 2)) shape=Bar
++--------------------+
+|1 hello             |
+|2 world             |
+|~                   |
+|~                   |
+|~                   |
+| INS  [scratch] 1:1 |
++--------------------+
+=== end ===
+
+=== case: insert_and_word_change_undo_redo
+size: 24x6
+--- text ---
+"hello\nworld"
+--- actions ---
+keys: ihi <esc>wcgalaxy<esc>
+--- expect buffer ---
+"hi galaxy\nworld"
+--- expect snapshot ---
+size=24x6 cursor=Some((0, 11)) shape=Block
++------------------------+
+|1 hi galaxy             |
+|2 world                 |
+|~                       |
+|~                       |
+|~                       |
+| NOR  [scratch]  ● 1:10 |
++------------------------+
+=== end ===
+
+=== case: undo_after_word_change
+size: 24x6
+--- text ---
+"hello\nworld"
+--- actions ---
+keys: ihi <esc>wcgalaxy<esc>u
+--- expect buffer ---
+"hi hello\nworld"
+--- expect snapshot ---
+size=24x6 cursor=Some((0, 9)) shape=Block
++------------------------+
+|1 hi hello              |
+|2 world                 |
+|~                       |
+|~                       |
+|~                       |
+| NOR  [scratch]   ● 1:8 |
++------------------------+
+=== end ===
+
+=== case: redo_after_undo
+size: 24x6
+--- text ---
+"hello\nworld"
+--- actions ---
+keys: ihi <esc>wcgalaxy<esc>uU
+--- expect buffer ---
+"hi galaxy\nworld"
+--- expect snapshot ---
+size=24x6 cursor=Some((0, 11)) shape=Block
++------------------------+
+|1 hi galaxy             |
+|2 world                 |
+|~                       |
+|~                       |
+|~                       |
+| NOR  [scratch]  ● 1:10 |
++------------------------+
+=== end ===
+
+=== case: append_at_char
+size: 20x5
+--- text ---
+"hello"
+--- actions ---
+keys: laX<esc>
+--- expect buffer ---
+"heXllo"
+--- expect snapshot ---
+size=20x5 cursor=Some((0, 5)) shape=Block
++--------------------+
+|1 heXllo            |
+|~                   |
+|~                   |
+|~                   |
+| NOR  [scrat… ● 1:4 |
++--------------------+
+=== end ===
+
+=== case: append_at_line_end
+size: 24x5
+--- text ---
+"hello\nworld"
+--- actions ---
+keys: A!<esc>
+--- expect buffer ---
+"hello!\nworld"
+--- expect snapshot ---
+size=24x5 cursor=Some((0, 8)) shape=Block
++------------------------+
+|1 hello!                |
+|2 world                 |
+|~                       |
+|~                       |
+| NOR  [scratch]   ● 1:7 |
++------------------------+
+=== end ===
+
+=== case: insert_at_line_start
+size: 24x5
+--- text ---
+"  hello"
+--- actions ---
+keys: lllI><esc>
+--- expect buffer ---
+"  >hello"
+--- expect snapshot ---
+size=24x5 cursor=Some((0, 5)) shape=Block
++------------------------+
+|1   >hello              |
+|~                       |
+|~                       |
+|~                       |
+| NOR  [scratch]   ● 1:4 |
++------------------------+
+=== end ===
+
+=== case: open_line_below
+size: 22x6
+--- text ---
+"one\nthree"
+--- actions ---
+keys: otwo<esc>
+--- expect buffer ---
+"one\ntwo\nthree"
+--- expect snapshot ---
+size=22x6 cursor=Some((1, 5)) shape=Block
++----------------------+
+|1 one                 |
+|2 two                 |
+|3 three               |
+|~                     |
+|~                     |
+| NOR  [scratch] ● 2:4 |
++----------------------+
+=== end ===
+
+=== case: open_line_above
+size: 22x6
+--- text ---
+"two\nthree"
+--- actions ---
+keys: Oone<esc>
+--- expect buffer ---
+"one\ntwo\nthree"
+--- expect snapshot ---
+size=22x6 cursor=Some((0, 5)) shape=Block
++----------------------+
+|1 one                 |
+|2 two                 |
+|3 three               |
+|~                     |
+|~                     |
+| NOR  [scratch] ● 1:4 |
++----------------------+
+=== end ===
+
+=== case: line_select_delete
+size: 22x6
+--- text ---
+"first\nsecond\nthird\n"
+--- actions ---
+keys: jxd
+--- expect buffer ---
+"first\nthird\n"
+--- expect snapshot ---
+size=22x6 cursor=Some((1, 2)) shape=Block
++----------------------+
+|1 first               |
+|2 third               |
+|3                     |
+|~                     |
+|~                     |
+| NOR  [scratch] ● 2:1 |
++----------------------+
+=== end ===
+
+=== case: word_forward_and_backward_motions
+size: 26x5
+--- text ---
+"alpha beta gamma"
+--- actions ---
+keys: wwb
+--- expect buffer ---
+"alpha beta gamma"
+--- expect snapshot ---
+size=26x5 cursor=Some((0, 8)) shape=Block
++--------------------------+
+|1 alpha beta gamma        |
+|~                         |
+|~                         |
+|~                         |
+| NOR  [scratch]       1:7 |
++--------------------------+
+=== end ===
+
+=== case: word_end_motion_and_replace_char
+size: 26x5
+--- text ---
+"alpha beta"
+--- actions ---
+keys: erZ
+--- expect buffer ---
+"ZZZZZ beta"
+--- expect snapshot ---
+size=26x5 cursor=Some((0, 6)) shape=Block
++--------------------------+
+|1 ZZZZZ beta              |
+|~                         |
+|~                         |
+|~                         |
+| NOR  [scratch]     ● 1:5 |
++--------------------------+
+=== end ===
+
+=== case: switch_case_on_selection
+size: 24x5
+--- text ---
+"Hello World"
+--- actions ---
+keys: w~
+--- expect buffer ---
+"hELLO World"
+--- expect snapshot ---
+size=24x5 cursor=Some((0, 8)) shape=Block
++------------------------+
+|1 hELLO World           |
+|~                       |
+|~                       |
+|~                       |
+| NOR  [scratch]   ● 1:7 |
++------------------------+
+=== end ===
+
+=== case: select_mode_extend_and_delete
+size: 24x5
+--- text ---
+"abcdef"
+--- actions ---
+keys: lvllld
+--- expect buffer ---
+"af"
+--- expect snapshot ---
+size=24x5 cursor=Some((0, 3)) shape=Block
++------------------------+
+|1 af                    |
+|~                       |
+|~                       |
+|~                       |
+| NOR  [scratch]   ● 1:2 |
++------------------------+
+=== end ===
+
+=== case: goto_bottom_and_top
+size: 20x5
+--- text ---
+"l1\nl2\nl3\nl4\nl5"
+--- actions ---
+keys: Ggg
+--- expect buffer ---
+"l1\nl2\nl3\nl4\nl5"
+--- expect snapshot ---
+size=20x5 cursor=Some((0, 2)) shape=Block
++--------------------+
+|1 l1                |
+|2 l2                |
+|3 l3                |
+|4 l4                |
+| NOR  [scratch] 1:1 |
++--------------------+
+=== end ===
+
+=== case: yank_and_paste_after
+size: 24x5
+--- text ---
+"foo bar"
+--- actions ---
+keys: wyp
+--- expect buffer ---
+"foo foo bar"
+--- expect snapshot ---
+size=24x5 cursor=Some((0, 9)) shape=Block
++------------------------+
+|1 foo foo bar           |
+|~                       |
+|~                       |
+|~                       |
+| NOR  [scratch]   ● 1:8 |
++------------------------+
+=== end ===
+
+=== case: empty_buffer_typing
+size: 20x5
+--- text ---
+""
+--- actions ---
+keys: igalaxy<esc>
+--- expect buffer ---
+"galaxy"
+--- expect snapshot ---
+size=20x5 cursor=Some((0, 8)) shape=Block
++--------------------+
+|1 galaxy            |
+|~                   |
+|~                   |
+|~                   |
+| NOR  [scrat… ● 1:7 |
++--------------------+
+=== end ===

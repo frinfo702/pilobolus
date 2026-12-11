@@ -1,0 +1,272 @@
+//! Build for Pilobolus: the editor client, the workspace server, the tests and the
+//! benchmarks.
+
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    // One module for the whole project. Its root is `root.zig`, so files under `testdata/`
+    // are reachable from `@embedFile`.
+    const mod = b.addModule("pilobolus", .{
+        .root_source_file = b.path("root.zig"),
+        .target = target,
+        .optimize = optimize,
+        // The terminal, sockets and the C dependencies (tree-sitter, SQLite, later Lua) go
+        // through libc.
+        .link_libc = true,
+    });
+    mod.addOptions("build_options", buildOptions(b, true));
+    const tree_sitter = treeSitter(b, target, optimize);
+    tree_sitter.addTo(mod);
+    const sqlite = sqlite3(b, target, optimize);
+    mod.linkLibrary(sqlite);
+    const lua_lib = lua(b, target, optimize);
+    mod.linkLibrary(lua_lib);
+
+    // `pb`: the client, and with `--server` the workspace server.
+    const exe_mod = b.createModule(.{
+        .root_source_file = b.path("main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "pilobolus", .module = mod }},
+    });
+    const exe = b.addExecutable(.{ .name = "pb", .root_module = exe_mod });
+    b.installArtifact(exe);
+    const run_exe = b.addRunArtifact(exe);
+    run_exe.addPassthruArgs();
+    const run_step = b.step("run", "Run pb");
+    run_step.dependOn(&run_exe.step);
+
+    // The rope benchmarks. Build in release (`-Doptimize=ReleaseFast`) for numbers that
+    // compare with criterion's.
+    const bench_mod = b.createModule(.{
+        .root_source_file = b.path("bench/run.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "pilobolus", .module = mod }},
+    });
+    const bench_exe = b.addExecutable(.{ .name = "pb-bench", .root_module = bench_mod });
+    const run_bench = b.addRunArtifact(bench_exe);
+    const bench_step = b.step("bench", "Run the benchmarks (use -Doptimize=ReleaseFast)");
+    bench_step.dependOn(&run_bench.step);
+
+    const test_step = b.step("test", "Run the tests");
+    const test_filter = b.option([]const u8, "test-filter", "Run only the tests whose names contain this");
+    const filters: []const []const u8 = if (test_filter) |f| b.dupeStrings(&.{f}) else &.{};
+
+    // The language server the LSP tests drive. It does not import the port's module, so its
+    // path can reach the tests through their options; the tests build a copy of the module
+    // for that, leaving `pb` without the fake.
+    // The indexing child the SIGKILL test spawns. It must be a process of its own: the test
+    // used to fork itself, and forking the test runner after its threads exist made the run
+    // fail now and then.
+    const index_child_mod = b.createModule(.{
+        .root_source_file = b.path("index/sigkill_child.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "pilobolus", .module = mod }},
+    });
+    const index_child = b.addExecutable(.{ .name = "pb-index-child", .root_module = index_child_mod });
+
+    const fake_lsp_mod = b.createModule(.{
+        .root_source_file = b.path("fake_lsp_main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    fake_lsp_mod.addOptions("build_options", buildOptions(b, false));
+    const fake_lsp = b.addExecutable(.{ .name = "pb-fake-lsp", .root_module = fake_lsp_mod });
+    const test_options = buildOptions(b, true);
+    test_options.addOptionPath("fake_lsp", fake_lsp.getEmittedBin());
+    test_options.addOptionPath("index_child", index_child.getEmittedBin());
+    const test_mod = b.createModule(.{
+        .root_source_file = b.path("root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    test_mod.addOptions("build_options", test_options);
+    tree_sitter.addTo(test_mod);
+    test_mod.linkLibrary(sqlite);
+    test_mod.linkLibrary(lua_lib);
+    for ([_]*std.Build.Module{ test_mod, exe_mod }) |m| {
+        const tests = b.addTest(.{ .root_module = m, .filters = filters });
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
+
+    // The same module with the sizes the shipping build uses, for the tests that compare
+    // with what the Rust code returned at those sizes (the rope's chunks, say).
+    const full_size = b.createModule(.{
+        .root_source_file = b.path("root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    full_size.addOptions("build_options", buildOptions(b, false));
+    tree_sitter.addTo(full_size);
+    full_size.linkLibrary(sqlite);
+    full_size.linkLibrary(lua_lib);
+    // Filters match any of them, so a narrower one replaces "at full size" only when it
+    // names full-size tests itself.
+    const full_size_filter = test_filter orelse "at full size";
+    if (std.mem.indexOf(u8, full_size_filter, "at full size") != null) {
+        const full_size_tests = b.addTest(.{ .root_module = full_size, .filters = b.dupeStrings(&.{full_size_filter}) });
+        test_step.dependOn(&b.addRunArtifact(full_size_tests).step);
+    }
+}
+
+/// `small_sizes`: in tests, shrink the rope's chunks as upstream's tests do, so that short
+/// texts span many of them.
+fn buildOptions(b: *std.Build, small_sizes: bool) *std.Build.Step.Options {
+    const options = b.addOptions();
+    options.addOption(bool, "small_sizes", small_sizes);
+    options.addOption([]const u8, "version", @import("build.zig.zon").version);
+    // The language-neutral E2E scenarios, read by the tests at run time: they sit outside the
+    // module's root, where `@embedFile` cannot reach.
+    options.addOption([]const u8, "snap_dir", b.root.joinString(b.allocator, "testdata/snap") catch @panic("out of memory"));
+    return options;
+}
+
+/// The grammars `editor_core` parses with: their `build.zig.zon` dependency, whether they
+/// have an external scanner, and the queries the port embeds.
+const grammars = [_]struct { name: []const u8, dep: []const u8, scanner: bool, tags: bool }{
+    .{ .name = "rust", .dep = "tree_sitter_rust", .scanner = true, .tags = true },
+    .{ .name = "lua", .dep = "tree_sitter_lua", .scanner = true, .tags = true },
+    .{ .name = "toml", .dep = "tree_sitter_toml_ng", .scanner = true, .tags = false },
+    .{ .name = "json", .dep = "tree_sitter_json", .scanner = false, .tags = false },
+    .{ .name = "python", .dep = "tree_sitter_python", .scanner = true, .tags = true },
+};
+
+const TreeSitter = struct {
+    lib: *std.Build.Step.Compile,
+    /// `tree_sitter_queries`: `<name>_highlights` and `<name>_tags`, the grammars' query
+    /// sources.
+    queries: *std.Build.Module,
+
+    fn addTo(ts: TreeSitter, m: *std.Build.Module) void {
+        m.linkLibrary(ts.lib);
+        m.addImport("tree_sitter_queries", ts.queries);
+    }
+};
+
+/// tree-sitter and its grammars, built from the crates.io sources the Rust build compiles
+/// (the versions `build.zig.zon` pins), with the flags their `build.rs` files pass.
+fn treeSitter(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) TreeSitter {
+    const lib = b.addLibrary(.{
+        .name = "tree-sitter",
+        .linkage = .static,
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+    });
+    const m = lib.root_module;
+    const core = b.dependency("tree_sitter", .{});
+    m.addIncludePath(core.path("src"));
+    m.addIncludePath(core.path("include"));
+    m.addCMacro("_POSIX_C_SOURCE", "200112L");
+    m.addCMacro("_DEFAULT_SOURCE", "");
+    m.addCMacro("_DARWIN_C_SOURCE", "");
+    m.addCSourceFile(.{
+        .file = core.path("src/lib.c"),
+        .flags = &.{ "-std=c11", "-fvisibility=hidden", "-Wno-unused-parameter", "-Wno-incompatible-pointer-types" },
+    });
+
+    const queries = b.addWriteFiles();
+    var source: std.ArrayList(u8) = .empty;
+    for (grammars) |g| {
+        const dep = b.dependency(g.dep, .{});
+        m.addCSourceFiles(.{
+            .root = dep.path("src"),
+            .files = if (g.scanner) &.{ "parser.c", "scanner.c" } else &.{"parser.c"},
+            .flags = &.{"-std=c11"},
+        });
+        for ([_][]const u8{ "highlights", "tags" }) |kind| {
+            if (std.mem.eql(u8, kind, "tags") and !g.tags) continue;
+            const file = b.fmt("{s}/{s}.scm", .{ g.name, kind });
+            _ = queries.addCopyFile(dep.path(b.fmt("queries/{s}.scm", .{kind})), file);
+            source.appendSlice(b.allocator, b.fmt("pub const {s}_{s} = @embedFile(\"{s}\");\n", .{ g.name, kind, file })) catch @panic("OOM");
+        }
+    }
+    const root = queries.add("queries.zig", source.items);
+    return .{ .lib = lib, .queries = b.createModule(.{ .root_source_file = root }) };
+}
+
+/// Lua 5.4, from the sources the `lua-src` crate the Rust build's mlua vendors (Lua 5.4.8),
+/// with the definitions `lua-src`'s build script passes for the platform.
+fn lua(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    const lib = b.addLibrary(.{
+        .name = "lua",
+        .linkage = .static,
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+    });
+    const dep = b.dependency("lua_src", .{});
+    const m = lib.root_module;
+    m.addIncludePath(dep.path("lua-5.4.8"));
+    var flags: std.ArrayList([]const u8) = .empty;
+    flags.append(b.allocator, "-DLUA_COMPAT_5_3") catch @panic("OOM");
+    switch (target.result.os.tag) {
+        .macos, .ios, .tvos, .watchos, .visionos => flags.append(b.allocator, "-DLUA_USE_MACOSX") catch @panic("OOM"),
+        else => flags.append(b.allocator, "-DLUA_USE_LINUX") catch @panic("OOM"),
+    }
+    if (optimize == .debug) flags.append(b.allocator, "-DLUA_USE_APICHECK") catch @panic("OOM");
+    m.addCSourceFiles(.{
+        .root = dep.path("lua-5.4.8"),
+        .files = &lua_sources,
+        .flags = flags.items,
+    });
+    // The math and loadable-package helpers need libm and dl; the index never loads C
+    // modules, but the symbols are in the library all the same.
+    lib.root_module.linkSystemLibrary("m", .{});
+    if (target.result.os.tag == .linux) lib.root_module.linkSystemLibrary("dl", .{});
+    return lib;
+}
+
+/// Every Lua source except the standalone interpreter (`lua.c`) and compiler (`luac.c`),
+/// which the crate does not ship.
+const lua_sources = [_][]const u8{
+    "lapi.c",    "lauxlib.c",  "lbaselib.c", "lcode.c",    "lcorolib.c", "lctype.c",
+    "ldblib.c",  "ldebug.c",   "ldo.c",      "ldump.c",    "lfunc.c",    "lgc.c",
+    "linit.c",   "liolib.c",   "llex.c",     "lmathlib.c", "lmem.c",     "loadlib.c",
+    "lobject.c", "lopcodes.c", "loslib.c",   "lparser.c",  "lstate.c",   "lstring.c",
+    "lstrlib.c", "ltable.c",   "ltablib.c",  "ltm.c",      "lundump.c",  "lutf8lib.c",
+    "lvm.c",     "lzio.c",
+};
+
+/// SQLite, from the amalgamation `libsqlite3-sys` bundles (the version `build.zig.zon` pins), with
+/// the flags its `build.rs` passes for rusqlite's `bundled` feature, but without loadable
+/// extensions, which the index never loads.
+fn sqlite3(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    const lib = b.addLibrary(.{
+        .name = "sqlite3",
+        .linkage = .static,
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+    });
+    const dep = b.dependency("libsqlite3_sys", .{});
+    lib.root_module.addCSourceFile(.{
+        .file = dep.path("sqlite3/sqlite3.c"),
+        .flags = &.{
+            "-DSQLITE_CORE",
+            "-DSQLITE_DEFAULT_FOREIGN_KEYS=1",
+            "-DSQLITE_ENABLE_API_ARMOR",
+            "-DSQLITE_ENABLE_COLUMN_METADATA",
+            "-DSQLITE_ENABLE_DBSTAT_VTAB",
+            "-DSQLITE_ENABLE_FTS3",
+            "-DSQLITE_ENABLE_FTS3_PARENTHESIS",
+            "-DSQLITE_ENABLE_FTS5",
+            "-DSQLITE_ENABLE_JSON1",
+            "-DSQLITE_OMIT_LOAD_EXTENSION",
+            "-DSQLITE_ENABLE_MEMORY_MANAGEMENT",
+            "-DSQLITE_ENABLE_RTREE",
+            "-DSQLITE_ENABLE_STAT4",
+            "-DSQLITE_SOUNDEX",
+            "-DSQLITE_THREADSAFE=1",
+            "-DSQLITE_USE_URI",
+            "-DHAVE_USLEEP=1",
+            "-DHAVE_ISNAN",
+            "-DHAVE_LOCALTIME_R",
+            "-D_POSIX_THREAD_SAFE_FUNCTIONS",
+        },
+    });
+    return lib;
+}

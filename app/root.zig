@@ -1,0 +1,10 @@
+//! What the `pb` binary needs around the editor: finding the workspace and its server.
+
+pub const paths = @import("paths.zig");
+pub const query_cli = @import("query_cli.zig");
+pub const connect = @import("connect.zig");
+
+test {
+    @import("std").testing.refAllDecls(@This());
+    _ = @import("query_cli_test.zig");
+}

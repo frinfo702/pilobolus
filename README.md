@@ -1,0 +1,85 @@
+# Pilobolus
+
+A terminal text editor with a headless workspace server, written in Zig. The client and the
+server speak a framed protocol over a Unix socket: one server per workspace owns the
+documents, views, index, language servers and captured commands, and any number of clients
+attach to it.
+
+## Build and run
+
+The dev shell (`direnv`, or `nix develop`) provides Zig 0.17.1, the version `build.zig.zon`
+requires.
+
+```sh
+zig build                 # zig-out/bin/pb
+zig build run -- [file]   # attach to the workspace's server, starting it when needed
+```
+
+`pb` starts its own binary as `pb --server` when no server listens on the workspace's socket.
+`--socket` and `--config` choose another socket or `init.lua`; `PB_SERVER_EXE` or `--server-exe`
+chooses another server binary for tests.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `pb [file]` | The editor client. `Ctrl+S` saves, `Ctrl+Q` detaches. |
+| `pb --server [--socket <path>]` | The headless workspace server. |
+| `pb server stop\|status [--socket <path>]` | Stops or checks the server over its socket. |
+| `pb query [--json] <command> [args]` | Asks the server (or a read-only index) about the code. See [docs/pb-query.md](docs/pb-query.md). |
+| `pb run -- <cmd> [args]` | Runs one command under a pseudo-terminal and records it. |
+| `pb shell` | Runs `$SHELL` under a pseudo-terminal, recording each command. |
+| `pb --log-path` | Prints where a started server logs. |
+
+Captured commands go to the read-only `*capture*` buffer (`:output`); see
+[docs/capture.md](docs/capture.md). Configuration lives in `init.lua` (see
+[docs/themes](docs/themes) for complete examples): dialect, editor and syntax settings, the
+index, language servers, capture limits, theme, keymap and outside-write behavior.
+
+## Test
+
+```sh
+zig build test                       # all tests, including the fixtures in testdata/
+zig build test -Dtest-filter=<text>  # only tests whose names contain <text>
+PB_UPDATE_FIXTURES=1 zig build test  # rewrite the dialect, document and server fixtures
+zig fmt --check build.zig build.zig.zon *.zig app bench capture clock core diff index \
+    lsp lua protocol regex rope server shell sum_tree testdata text tools tui unicode
+```
+
+`testdata/` holds the protocol, CRDT, capture, TUI, server and index fixtures the tests
+replay. The `.snap` files under `testdata/snap/` are whole rendered terminals for the
+end-to-end client cases.
+
+## Benchmarks
+
+```sh
+zig build bench -Doptimize=ReleaseFast > zig-bench.json
+python3 bench/compare.py bench/baseline.json zig-bench.json
+```
+
+`bench/` times the rope, editor-core, server and socket paths. `bench/baseline.json` keeps the
+numbers the Rust implementation recorded before the cutover for comparison; it is data, not
+code. Build in release: the debug build is far slower.
+
+## Layout
+
+| Path | What lives there |
+| --- | --- |
+| `main.zig` | The `pb` binary: argument parsing, client and server dispatch. |
+| `app/` | Workspace and socket paths, the query CLI, starting the server. |
+| `protocol/` | Wire messages, serde, input events, layouts and widths. |
+| `tui/` | The client view state, rendering, input decoding and the terminal. |
+| `server/` | Documents, views, diffs, prompts, capture, IPC, index/LSP services, config. |
+| `core/` | The editing engine: commands, selections, dialects, syntax, undo. |
+| `rope/`, `text/`, `sum_tree/` | The CRDT text buffer and its trees (the vendored Zed design). |
+| `index/` | The SQLite workspace index and trigram search. |
+| `lsp/` | Language-server clients and supervision. |
+| `capture/` | OSC 133 command capture. |
+| `shell/` | `pb run` and `pb shell` under a pseudo-terminal. |
+| `lua/` | The sandboxed Lua 5.4 configuration VM. |
+| `regex/`, `unicode/` | The regex engine and character tables the editor needs. |
+| `testdata/`, `bench/`, `tools/` | Fixtures, benchmarks and table generators. |
+
+## License
+
+GPL-3.0-or-later; see [LICENSE](LICENSE) and [LICENSE-APACHE](LICENSE-APACHE).

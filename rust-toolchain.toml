@@ -1,6 +1,0 @@
-# Single source of truth for the dev/CI toolchain: rustup reads it directly and the Nix
-# dev shell builds from it. Matches the Zed commit the vendored crates come from.
-[toolchain]
-channel = "1.100.0"
-profile = "minimal"
-components = ["rustfmt", "clippy", "rust-analyzer", "rust-src"]

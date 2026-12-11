@@ -1,0 +1,36 @@
+{"key":"geo.shape","lang":"rust","module":"crate::geo::shape::{Circle, Square}"}
+{"key":"util","lang":"rust","module":"super::super::util::*"}
+{"key":"std.io.Write","lang":"rust","module":"std::io::Write as _"}
+{"key":"std.fmt","lang":"rust","module":"::std::fmt"}
+{"key":"a.b","lang":"rust","module":"self::a::b"}
+{"key":"x","lang":"rust","module":"  crate::x  "}
+{"key":"a","lang":"rust","module":"a::{b::{c, d}}"}
+{"key":"..pkg.mod","lang":"rust","module":"..pkg.mod"}
+{"key":".","lang":"rust","module":"."}
+{"key":"pb/util","lang":"rust","module":"pb/util"}
+{"key":"pb.util","lang":"rust","module":"pb.util"}
+{"key":"","lang":"rust","module":""}
+{"key":"crate::geo::shape::{Circle, Square}","lang":"python","module":"crate::geo::shape::{Circle, Square}"}
+{"key":"super::super::util::*","lang":"python","module":"super::super::util::*"}
+{"key":"std::io::Write as _","lang":"python","module":"std::io::Write as _"}
+{"key":"::std::fmt","lang":"python","module":"::std::fmt"}
+{"key":"self::a::b","lang":"python","module":"self::a::b"}
+{"key":"crate::x","lang":"python","module":"  crate::x  "}
+{"key":"a::{b::{c, d}}","lang":"python","module":"a::{b::{c, d}}"}
+{"key":"pkg.mod","lang":"python","module":"..pkg.mod"}
+{"key":"","lang":"python","module":"."}
+{"key":"pb/util","lang":"python","module":"pb/util"}
+{"key":"pb.util","lang":"python","module":"pb.util"}
+{"key":"","lang":"python","module":""}
+{"key":"crate::geo::shape::{Circle, Square}","lang":"lua","module":"crate::geo::shape::{Circle, Square}"}
+{"key":"super::super::util::*","lang":"lua","module":"super::super::util::*"}
+{"key":"std::io::Write as _","lang":"lua","module":"std::io::Write as _"}
+{"key":"::std::fmt","lang":"lua","module":"::std::fmt"}
+{"key":"self::a::b","lang":"lua","module":"self::a::b"}
+{"key":"crate::x","lang":"lua","module":"  crate::x  "}
+{"key":"a::{b::{c, d}}","lang":"lua","module":"a::{b::{c, d}}"}
+{"key":"..pkg.mod","lang":"lua","module":"..pkg.mod"}
+{"key":".","lang":"lua","module":"."}
+{"key":"pb.util","lang":"lua","module":"pb/util"}
+{"key":"pb.util","lang":"lua","module":"pb.util"}
+{"key":"","lang":"lua","module":""}

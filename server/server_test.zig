@@ -1,0 +1,577 @@
+//! Unit tests of the server core, ported from `crates/editor_server/src/server.rs`.
+
+const std = @import("std");
+const t = std.testing;
+const protocol = @import("../protocol/root.zig");
+const input = protocol.input;
+const server_ = @import("server.zig");
+const Server = server_.Server;
+const Outcome = server_.Outcome;
+
+fn attachScratch(s: *Server, text: []const u8) !protocol.view.ViewId {
+    _ = s.openScratchDocument(text);
+    var o = s.handle(.{ .attach_view = .{ .document = null, .size = .{ .width = 40, .height = 10 } } });
+    defer o.deinit();
+    return o.attached_view.?;
+}
+
+fn sendKeys(s: *Server, view_id: protocol.view.ViewId, keys: []const u8) !void {
+    const events = try input.parseKeyNotation(t.allocator, keys);
+    defer t.allocator.free(events);
+    for (events, 1..) |ev, seq| {
+        var o = s.handle(.{ .input = .{ .view_id = view_id, .seq = seq, .event = .{ .key = ev } } });
+        o.deinit();
+    }
+}
+
+fn expectText(s: *Server, view_id: protocol.view.ViewId, want: []const u8) !void {
+    const doc = s.document(s.viewDocument(view_id).?).?;
+    const text = doc.text(t.allocator);
+    defer t.allocator.free(text);
+    try t.expectEqualStrings(want, text);
+}
+
+test "attach, type and detach" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "hello");
+    try sendKeys(&s, v, "ihey <esc>");
+    try expectText(&s, v, "hey hello");
+    try t.expect(s.detachView(v));
+    try t.expectEqual(0, s.activeViewCount());
+}
+
+fn attach(s: *Server, path: ?[]const u8) !protocol.view.ViewId {
+    var o = s.handle(.{ .attach_view = .{ .document = path, .size = .{ .width = 30, .height = 8 } } });
+    defer o.deinit();
+    return o.attached_view orelse error.NotAttached;
+}
+
+fn mode(s: *Server, view_id: protocol.view.ViewId) input.Mode {
+    return s.views.get(view_id).?.ctx.mode;
+}
+
+fn docText(s: *Server, doc_id: protocol.view.DocumentId, want: []const u8) !void {
+    const text = s.document(doc_id).?.text(t.allocator);
+    defer t.allocator.free(text);
+    try t.expectEqualStrings(want, text);
+}
+
+test "detaching mid-insert commits the transaction and the next view starts in normal mode" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const doc = s.openScratchDocument("hello");
+    const v1 = try attach(&s, null);
+    try sendKeys(&s, v1, "iabc");
+    try docText(&s, doc, "abchello");
+    try t.expectEqual(.insert, mode(&s, v1));
+
+    var detach = s.handle(.{ .detach_view = .{ .view_id = v1 } });
+    defer detach.deinit();
+    try t.expectEqual(v1, detach.detached_view.?);
+    try t.expectEqual(0, s.activeViewCount());
+
+    const v2 = try attach(&s, null);
+    try t.expectEqual(.normal, mode(&s, v2));
+    try sendKeys(&s, v2, "A!<esc>");
+    try docText(&s, doc, "abchello!");
+    // The first `u` undoes only `!`: the abandoned insert was committed on detach.
+    try sendKeys(&s, v2, "u");
+    try docText(&s, doc, "abchello");
+    try sendKeys(&s, v2, "u");
+    try docText(&s, doc, "hello");
+}
+
+test "detaching in select mode with a pending prefix resets the mode" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    _ = s.openScratchDocument("alpha\nbeta");
+    const v1 = try attach(&s, null);
+    try sendKeys(&s, v1, "vlg");
+    try t.expectEqual(.select, mode(&s, v1));
+    try t.expect(s.detachView(v1));
+    const v2 = try attach(&s, null);
+    try t.expectEqual(.normal, mode(&s, v2));
+}
+
+/// A scratch directory under `.zig-cache/tmp`, by its real path.
+const Tmp = struct {
+    tmp: t.TmpDir,
+    root: [:0]u8,
+
+    fn init() !Tmp {
+        var tmp = t.tmpDir(.{});
+        errdefer tmp.cleanup();
+        return .{ .tmp = tmp, .root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator) };
+    }
+
+    fn deinit(d: *Tmp) void {
+        t.allocator.free(d.root);
+        d.tmp.cleanup();
+    }
+
+    fn path(d: *const Tmp, name: []const u8) ![]u8 {
+        return std.fs.path.join(t.allocator, &.{ d.root, name });
+    }
+};
+
+fn writeFile(path: []const u8, data: []const u8) !void {
+    try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = path, .data = data });
+}
+
+fn expectFile(path: []const u8, want: []const u8) !void {
+    const got = try std.Io.Dir.cwd().readFileAlloc(t.io, path, t.allocator, .unlimited);
+    defer t.allocator.free(got);
+    try t.expectEqualStrings(want, got);
+}
+
+/// What the watcher would do on a change to `path`: read it and merge it.
+fn ingest(s: *Server, path: []const u8) !Outcome {
+    const target = s.diskWatchTarget(path) orelse return error.NotWatched;
+    const text = s.readDiskText(path) orelse return error.Unreadable;
+    defer t.allocator.free(text);
+    var o: Outcome = .init(t.allocator);
+    s.ingestDiskChange(&o, target, text);
+    return o;
+}
+
+fn expectWatchChanges(s: *Server, want: []const server_.WatchChange) !void {
+    const got = s.takeWatchChanges();
+    defer {
+        for (got) |c| t.allocator.free(c.path());
+        t.allocator.free(got);
+    }
+    try t.expectEqual(want.len, got.len);
+    for (want, got) |w, g| {
+        try t.expectEqual(std.meta.activeTag(w), std.meta.activeTag(g));
+        try t.expectEqualStrings(w.path(), g.path());
+    }
+}
+
+test "an ingested disk write merges into unsaved edits" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const path = try d.path("a.txt");
+    defer t.allocator.free(path);
+    try writeFile(path, "one\ntwo\nthree\n");
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attach(&s, path);
+    const doc = s.viewDocument(v).?;
+
+    try sendKeys(&s, v, "2jA // mine<esc>");
+    try writeFile(path, "ONE\ntwo\nthree\n");
+    var o = try ingest(&s, path);
+    defer o.deinit();
+    try t.expectEqual(1, o.broadcasts.items.len);
+    try t.expect(o.broadcasts.items[0].msg.view_update.dirty);
+    try docText(&s, doc, "ONE\ntwo\nthree // mine\n");
+    // The human's undo leaves the agent's line alone.
+    try sendKeys(&s, v, "u");
+    try docText(&s, doc, "ONE\ntwo\nthree\n");
+}
+
+test "ingesting ignores our own save and reads a save overtook" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const path = try d.path("a.txt");
+    defer t.allocator.free(path);
+    try writeFile(path, "one\n");
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attach(&s, path);
+    const doc = s.viewDocument(v).?;
+
+    // The watcher sees our save come back and finds nothing to merge.
+    try sendKeys(&s, v, "A!<esc>");
+    var save = s.handle(.{ .save = .{ .view_id = v } });
+    save.deinit();
+    var o = try ingest(&s, path);
+    defer o.deinit();
+    try t.expectEqual(0, o.broadcasts.items.len);
+
+    // A read taken before a save is dropped rather than diffed backwards.
+    const stale = s.diskWatchTarget(path).?;
+    try sendKeys(&s, v, "A?<esc>");
+    var save2 = s.handle(.{ .save = .{ .view_id = v } });
+    save2.deinit();
+    var o2: Outcome = .init(t.allocator);
+    defer o2.deinit();
+    s.ingestDiskChange(&o2, stale, "one!\n");
+    try t.expectEqual(0, o2.broadcasts.items.len);
+    try docText(&s, doc, "one!?\n");
+}
+
+test "a save merges a write the watcher has not delivered" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const path = try d.path("a.txt");
+    defer t.allocator.free(path);
+    try writeFile(path, "one\ntwo\n");
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attach(&s, path);
+    const other = try attach(&s, path);
+
+    try sendKeys(&s, v, "jA // mine<esc>");
+    try writeFile(path, "agent\none\ntwo\n");
+    var o = s.handle(.{ .save = .{ .view_id = v } });
+    defer o.deinit();
+    try expectFile(path, "agent\none\ntwo // mine\n");
+    // The other pane on the document hears about the merge and the clean state.
+    for (o.broadcasts.items) |b| {
+        if (b.view_id != other) continue;
+        try t.expect(!b.msg.view_update.dirty);
+        try t.expect(b.msg.view_update.line_ops.len > 0);
+        break;
+    } else return error.NoBroadcast;
+}
+
+test "a failed save leaves the old file intact" {
+    if (std.c.getuid() == 0) return error.SkipZigTest;
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const path = try d.path("a.txt");
+    defer t.allocator.free(path);
+    try writeFile(path, "one\n");
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attach(&s, path);
+    try sendKeys(&s, v, "A!<esc>");
+
+    // No temporary file can be created here, so the save fails before touching the file.
+    try t.expectEqual(0, std.c.chmod(d.root, 0o500));
+    defer _ = std.c.chmod(d.root, 0o700);
+
+    var saved = s.handle(.{ .save = .{ .view_id = v } });
+    defer saved.deinit();
+    try t.expect(saved.direct_replies.items.len > 0);
+    try expectFile(path, "one\n");
+}
+
+test "save-as overwrites instead of merging" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const src = try d.path("a.txt");
+    defer t.allocator.free(src);
+    const dst = try d.path("b.txt");
+    defer t.allocator.free(dst);
+    try writeFile(src, "mine\n");
+    try writeFile(dst, "unrelated\n");
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attach(&s, src);
+    const keys = try std.fmt.allocPrint(t.allocator, ":w {s}<ret>", .{dst});
+    defer t.allocator.free(keys);
+    try sendKeys(&s, v, keys);
+    try expectFile(dst, "mine\n");
+}
+
+test "save-as refuses a file open in another buffer" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const a = try d.path("a.txt");
+    defer t.allocator.free(a);
+    const b = try d.path("b.txt");
+    defer t.allocator.free(b);
+    const c = try d.path("c.txt");
+    defer t.allocator.free(c);
+    try writeFile(a, "a\n");
+    try writeFile(b, "b\n");
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const va = try attach(&s, a);
+    const vb = try attach(&s, b);
+    const doc_a = s.viewDocument(va).?;
+
+    const save_as = try std.fmt.allocPrint(t.allocator, ":w {s}<ret>", .{a});
+    defer t.allocator.free(save_as);
+    try sendKeys(&s, vb, save_as);
+    try expectFile(a, "a\n");
+
+    // Dropping b's buffer leaves a.txt bound to its own document.
+    const edit = try std.fmt.allocPrint(t.allocator, ":e! {s}<ret>", .{c});
+    defer t.allocator.free(edit);
+    try sendKeys(&s, vb, edit);
+    try t.expectEqual(doc_a, s.diskWatchTarget(a).?.document_id);
+}
+
+test "a file created after opening it under a symlink is found by the watcher" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    try d.tmp.dir.createDir(t.io, "real", .default_dir);
+    try d.tmp.dir.symLink(t.io, "real", "link", .{ .is_directory = true });
+    const real = try d.path("real");
+    defer t.allocator.free(real);
+    const path = try d.path("link/new.txt");
+    defer t.allocator.free(path);
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attach(&s, path);
+    const doc = s.viewDocument(v).?;
+    // The real directory is watched, so event paths that start with it (inotify) match too.
+    try expectWatchChanges(&s, &.{.{ .watch = real }});
+
+    // The watcher reports the canonical path, through no symlink.
+    try writeFile(path, "agent\n");
+    const reported = try d.path("real/new.txt");
+    defer t.allocator.free(reported);
+    try t.expectEqual(doc, s.diskWatchTargetOfKey(reported).?.document_id);
+    // A path through the link finds it too.
+    try t.expectEqual(doc, s.diskWatchTarget(path).?.document_id);
+}
+
+test "a save asks again for a directory it creates" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const new_dir = try d.path("new");
+    defer t.allocator.free(new_dir);
+    const path = try d.path("new/a.txt");
+    defer t.allocator.free(path);
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attach(&s, path);
+    // The watcher cannot watch the directory yet; this request fails there.
+    try expectWatchChanges(&s, &.{.{ .watch = new_dir }});
+
+    try sendKeys(&s, v, "ihi<esc>:w<ret>");
+    try expectFile(path, "hi");
+    try expectWatchChanges(&s, &.{.{ .watch = new_dir }});
+
+    // Once the directory exists, saving asks for nothing.
+    try sendKeys(&s, v, ":w<ret>");
+    try expectWatchChanges(&s, &.{});
+}
+
+test "save-as its own path keeps the watch" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const path = try d.path("a.txt");
+    defer t.allocator.free(path);
+    try writeFile(path, "a\n");
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attach(&s, path);
+    try expectWatchChanges(&s, &.{.{ .watch = d.root }});
+
+    const keys = try std.fmt.allocPrint(t.allocator, ":w {s}<ret>", .{path});
+    defer t.allocator.free(keys);
+    try sendKeys(&s, v, keys);
+    try expectWatchChanges(&s, &.{});
+    try t.expect(s.diskWatchTarget(path) != null);
+}
+
+test "watch changes count the documents in each directory" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const a = try d.path("a.txt");
+    defer t.allocator.free(a);
+    const b = try d.path("b.txt");
+    defer t.allocator.free(b);
+    try writeFile(a, "a\n");
+    try writeFile(b, "b\n");
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const va = try attach(&s, a);
+    _ = try attach(&s, b);
+    try expectWatchChanges(&s, &.{.{ .watch = d.root }});
+
+    // Dropping one of two documents keeps the directory; dropping both releases it.
+    s.removeDocument(s.viewDocument(va).?);
+    try expectWatchChanges(&s, &.{});
+    s.removeDocument(s.diskWatchTarget(b).?.document_id);
+    try expectWatchChanges(&s, &.{.{ .unwatch = d.root }});
+    try t.expect(s.diskWatchTarget(b) == null);
+}
+
+test "diagnostics are anchored in the text and drawn in the view" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const path = try d.path("a.rs");
+    defer t.allocator.free(path);
+    try writeFile(path, "let bad = 1;\nlet fine = 2;\n");
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attach(&s, path);
+
+    var o: Outcome = .init(t.allocator);
+    defer o.deinit();
+    const event = s.setDiagnostics(&o, "rust", .{
+        .path = path,
+        .basis = null,
+        .items = &.{.{ .start = .{ .row = 0, .column = 4 }, .end = .{ .row = 0, .column = 7 }, .severity = .@"error", .message = "bad name" }},
+    });
+    // The views of the document get the marks, and subscribers the event.
+    try t.expectEqual(@as(usize, 1), o.broadcasts.items.len);
+    const diff = o.broadcasts.items[0].msg.view_update;
+    try t.expectEqual(@as(usize, 1), diff.line_ops[0].splice.insert[0].marks.len);
+    try t.expectEqual(@as(u32, 4), diff.line_ops[0].splice.insert[0].marks[0].start_byte);
+    try t.expectEqual(@as(u32, 7), diff.line_ops[0].splice.insert[0].marks[0].end_byte);
+    try t.expectEqual(protocol.events.Severity.@"error", diff.line_ops[0].splice.insert[0].gutter.?);
+    const diag_event = event.diagnostics;
+    try t.expectEqualStrings(path, diag_event.path);
+    try t.expectEqual(@as(usize, 1), diag_event.items.len);
+    try t.expectEqualStrings("bad name", diag_event.items[0].message);
+    try t.expectEqualStrings("rust", diag_event.items[0].source);
+
+    // An edit above the diagnostic moves it: line 0 becomes line 1.
+    try sendKeys(&s, v, "ggOnew line<esc>");
+    var fresh: Outcome = .init(t.allocator);
+    defer fresh.deinit();
+    const moved = s.fullViewDiff(fresh.arena(), v).?;
+    const lines = moved.line_ops[0].splice.insert;
+    try t.expectEqual(@as(usize, 0), lines[0].marks.len);
+    try t.expectEqual(@as(usize, 1), lines[1].marks.len);
+    try t.expectEqual(@as(u32, 4), lines[1].marks[0].start_byte);
+}
+
+test "keymap bindings run command lines and keep other keys typing" {
+    const config = @import("config.zig");
+    var why: []const u8 = "";
+    var cfg = try config.eval(t.allocator, "return { keymap = { helix = { normal = { ['<space>d'] = 'dialect vim' } } } }", &why);
+    defer cfg.deinit();
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.keymap = cfg.keymap;
+    cfg.keymap = .{};
+    const v = try attachScratch(&s, "hello");
+    try t.expectEqual(.helix, s.views.get(v).?.dialect_kind);
+
+    // `<space>` starts a binding: it waits for the next key.
+    var pending = s.handle(.{ .input = .{ .view_id = v, .seq = 1, .event = .{ .key = .{ .code = .{ .char = .of(' ') }, .modifiers = .{} } } } });
+    pending.deinit();
+    try t.expectEqual(@as(usize, 1), s.views.get(v).?.keys_pending.items.len);
+    try t.expectEqual(.helix, s.views.get(v).?.dialect_kind);
+
+    // `d` finishes it: the command line runs as if typed after `:`.
+    try sendKeys(&s, v, "d");
+    try t.expectEqual(.vim, s.views.get(v).?.dialect_kind);
+    try t.expectEqualStrings("dialect: vim", s.views.get(v).?.status_message.?);
+
+    // A key that starts nothing is handled by the editor as usual.
+    try sendKeys(&s, v, "ihey<esc>");
+    try expectText(&s, v, "heyhello");
+}
+
+test "the statusline indicators reach every view when they change" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v1 = try attach(&s, null);
+    const v2 = try attach(&s, null);
+
+    var o: Outcome = .init(t.allocator);
+    defer o.deinit();
+    s.setIndicators(&o, &.{.{ .text = "index 40%", .level = .busy }});
+    // Both views are told; the diff carries the indicators.
+    try t.expectEqual(@as(usize, 2), o.broadcasts.items.len);
+    try t.expectEqualStrings("index 40%", o.broadcasts.items[0].msg.view_update.indicators[0].text);
+    try t.expectEqualStrings("index 40%", viewOf(&s, v2).indicators[0].text);
+
+    // Nothing changes: no broadcast, and an equal set is a no-op.
+    var o2: Outcome = .init(t.allocator);
+    defer o2.deinit();
+    s.setIndicators(&o2, &.{.{ .text = "index 40%", .level = .busy }});
+    try t.expectEqual(@as(usize, 0), o2.broadcasts.items.len);
+
+    // Cleared once the index is idle again.
+    var o3: Outcome = .init(t.allocator);
+    defer o3.deinit();
+    s.setIndicators(&o3, &.{});
+    try t.expectEqual(@as(usize, 2), o3.broadcasts.items.len);
+    try t.expectEqual(@as(usize, 0), viewOf(&s, v1).indicators.len);
+}
+
+fn viewOf(s: *Server, view_id: protocol.view.ViewId) protocol.view.ViewDiff {
+    var o: Outcome = .init(t.allocator);
+    defer o.deinit();
+    const diff = s.fullViewDiff(o.arena(), view_id).?;
+    return diff;
+}
+
+fn expectStatus(s: *Server, view_id: protocol.view.ViewId, want: ?[]const u8) !void {
+    const got = s.views.get(view_id).?.status_message;
+    if (want == null or got == null) return t.expectEqual(want == null, got == null);
+    try t.expectEqualStrings(want.?, got.?);
+}
+
+test "gf says what it could not open" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    _ = s.openScratchDocument(" see nosuch.txt:3\n");
+    const v = try attach(&s, null);
+    try sendKeys(&s, v, "gf");
+    try expectStatus(&s, v, "no path under the cursor");
+    try sendKeys(&s, v, "wgf");
+    try expectStatus(&s, v, "no file see");
+    try sendKeys(&s, v, "wwgf");
+    try expectStatus(&s, v, "no file nosuch.txt");
+    // Any other key clears the status.
+    try sendKeys(&s, v, "h");
+    try expectStatus(&s, v, null);
+}
+
+test "gf looks in the workspace root after the document's directory" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const sub = try d.path("sub");
+    defer t.allocator.free(sub);
+    try std.Io.Dir.cwd().createDirPath(t.io, sub);
+    const notes = try d.path("sub/notes.txt");
+    defer t.allocator.free(notes);
+    try writeFile(notes, "see top.txt\n");
+    const top = try d.path("top.txt");
+    defer t.allocator.free(top);
+    try writeFile(top, "top\n");
+
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attach(&s, notes);
+    try sendKeys(&s, v, "wwgf");
+    try expectStatus(&s, v, "no file top.txt");
+    s.setWorkspaceRoot(d.root);
+    try sendKeys(&s, v, "gf");
+    // Now that the root is set, the file opens and the view jumps to it.
+    const top_doc = s.diskWatchTarget(top) orelse return error.NotOpened;
+    try t.expectEqual(top_doc.document_id, s.viewDocument(v).?);
+}
+
+test "a query leaves the server as a job with the open files' contents" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const saved = try d.path("saved.txt");
+    defer t.allocator.free(saved);
+    try writeFile(saved, "one\n");
+    const edited = try d.path("edited.txt");
+    defer t.allocator.free(edited);
+    try writeFile(edited, "two\n");
+
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    _ = try attach(&s, saved);
+    const v = try attach(&s, edited);
+    try sendKeys(&s, v, "ix<esc>");
+    _ = s.openScratchDocument("no path\n");
+    var o = s.handle(.{ .query = .{ .id = 7, .query = .{ .grep = .{ .pattern = "x", .limit = 3 } } } });
+    defer o.deinit();
+    try t.expectEqual(0, o.direct_replies.items.len);
+    try t.expectEqual(1, o.jobs.items.len);
+    const job = o.jobs.items[0].query;
+    try t.expectEqual(7, job.id);
+    try t.expectEqualStrings("x", job.query.grep.pattern);
+    // Documents without a path are left out; each keeps its text as of the query.
+    try t.expectEqual(2, job.ctx.docs.len);
+    try sendKeys(&s, v, "iy<esc>");
+    for (job.ctx.docs) |doc| {
+        const text = doc.rope.toOwnedSlice(t.allocator);
+        defer t.allocator.free(text);
+        if (std.mem.eql(u8, doc.path, edited)) {
+            try t.expectEqualStrings("xtwo\n", text);
+            try t.expect(doc.dirty);
+        } else {
+            try t.expectEqualStrings(saved, doc.path);
+            try t.expectEqualStrings("one\n", text);
+            try t.expect(!doc.dirty);
+        }
+        try t.expect(doc.version.eql(&s.document(doc.id).?.snapshot().version) == !doc.dirty);
+    }
+}

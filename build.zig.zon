@@ -1,0 +1,53 @@
+.{
+    .name = .pilobolus,
+    .version = "0.1.0",
+    .fingerprint = 0x3684abfc8c38971d, // Changing this has security and trust implications.
+    // Must match the Zig that flake.nix's dev shell provides (`pkgs.zig_0_17`).
+    .minimum_zig_version = "0.17.1",
+    // tree-sitter and its grammars, as the crates.io tarballs of the versions Cargo.lock pins
+    // (build.zig compiles their C sources): bump both together.
+    .dependencies = .{
+        .tree_sitter = .{
+            .url = "https://static.crates.io/crates/tree-sitter/tree-sitter-0.25.10.crate",
+            .hash = "N-V-__8AAPplDwDrQH0dzxPz1ELAawoUToClmXYzSJM2Ifk7",
+        },
+        .tree_sitter_json = .{
+            .url = "https://static.crates.io/crates/tree-sitter-json/tree-sitter-json-0.24.8.crate",
+            .hash = "N-V-__8AADISAQC2H92h3dfi29zwV3XLR-MrNbm7G0JWVtuh",
+        },
+        .tree_sitter_lua = .{
+            .url = "https://static.crates.io/crates/tree-sitter-lua/tree-sitter-lua-0.4.1.crate",
+            .hash = "N-V-__8AAP5yBwDmp4b01TLTg1xe4Oa140gypJbjt4jOn2kg",
+        },
+        .tree_sitter_python = .{
+            .url = "https://static.crates.io/crates/tree-sitter-python/tree-sitter-python-0.25.0.crate",
+            .hash = "N-V-__8AAJ7cOAAok_a6e-4S6nZwUDVdPMY2gZOZU_zZ5R93",
+        },
+        .tree_sitter_rust = .{
+            .url = "https://static.crates.io/crates/tree-sitter-rust/tree-sitter-rust-0.24.2.crate",
+            .hash = "N-V-__8AABOeaQDQKjFea_XSNb-Pkzh_aO_DLxvetrqRumKj",
+        },
+        .tree_sitter_toml_ng = .{
+            .url = "https://static.crates.io/crates/tree-sitter-toml-ng/tree-sitter-toml-ng-0.7.0.crate",
+            .hash = "N-V-__8AAJTuAgAjblMPkbuVCRoBso3TyvpQCRr6AtC67Lh8",
+        },
+        // SQLite: the amalgamation rusqlite's `bundled` feature compiles, from the same crate.
+        .libsqlite3_sys = .{
+            .url = "https://static.crates.io/crates/libsqlite3-sys/libsqlite3-sys-0.38.2.crate",
+            .hash = "N-V-__8AAIf1SQH0eH8btL6KKgSm6gqkpYAsYl4i9u9xrcjh",
+        },
+        .@"./build.zig.zon" = .{
+            .url = "https://static.crates.io/crates/lua-src/lua-src-550.0.0.crate",
+            .hash = "N-V-__8AACbeMwCWCNi2z0M-XdM5FhrfInNiW0ZXN-ThvDua",
+        },
+        .lua_src = .{
+            .url = "https://static.crates.io/crates/lua-src/lua-src-550.0.0.crate",
+            .hash = "N-V-__8AACbeMwCWCNi2z0M-XdM5FhrfInNiW0ZXN-ThvDua",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "zig",
+    },
+}

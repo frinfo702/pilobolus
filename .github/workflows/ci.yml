@@ -11,31 +11,14 @@ concurrency:
 
 jobs:
   check:
-    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: fmt
-            shell: default
-            run: cargo fmt --all --check
-          - name: lint
-            shell: default
-            run: cargo lint
-          - name: test
-            shell: default
-            run: cargo test --workspace --locked
-          # editor_server and pilobolus embed Wasmtime, which needs Rust 1.97; the crates
-          # checked here still declare and build with 1.91.
-          - name: msrv
-            shell: msrv
-            run: cargo check -p editor_protocol -p editor_core -p editor_index -p editor_lsp -p editor_capture -p editor_tui --all-targets --locked
     steps:
       - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v31
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.shell }}
       # Same dev shell as `direnv`/`nix develop` locally, so CI runs the local toolchain.
-      - run: nix develop .#${{ matrix.shell }} --command ${{ matrix.run }}
+      - name: format
+        run: nix develop --command zig fmt --check build.zig build.zig.zon $(git ls-files '*.zig')
+      - name: test
+        run: nix develop --command zig build test --summary all
+      - name: build
+        run: nix develop --command zig build
