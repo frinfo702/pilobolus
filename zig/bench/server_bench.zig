@@ -69,6 +69,8 @@ pub fn run(gpa: Allocator, io: Io, results: *harness.Results) !void {
         server.handleCapture(&outcome, .{ .output = .{ .id = 1, .text = chunk_text } });
         outcome.deinit();
     }
+    // One buffer grows across samples, unlike criterion's fresh setup per iteration; 50
+    // samples add 200 KB, small next to the 64 warm chunks but not the exact same workload.
     var capture_ctx = CaptureCtx{ .gpa = gpa, .server = &server, .chunk = chunk_text };
     try results.add("capture_output_append_4kb", try harness.time(gpa, io, &capture_ctx, capture, 10, 5));
 
@@ -130,6 +132,8 @@ fn inputKey(c: *InputCtx) void {
     };
 }
 
+/// The benches have one document, so `document: null` attaches it (the server picks the
+/// oldest).
 fn attachView(server: *Server) !ViewId {
     var outcome = server.handle(.{ .attach_view = .{
         .document = null,
