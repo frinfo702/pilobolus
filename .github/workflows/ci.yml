@@ -20,5 +20,17 @@ jobs:
         run: nix develop --command zig fmt --check build.zig build.zig.zon $(git ls-files '*.zig')
       - name: test
         run: nix develop --command zig build test --summary all
-      - name: build
-        run: nix develop --command zig build
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      - run: nix develop --command zig build
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      - run: nix develop --command zig build
