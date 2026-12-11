@@ -28,6 +28,7 @@
 - `0e56367` zig: run commands and the shell under a pty, recording them
 - `e1916d8` ui: say when a picker is loading or has no matches
 - `9e5e36b` ui: draw a scrollbar on long pickers
+- `856a3cd` ui: keep the cursor position when the statusline is narrow
 
 P5のサーバー側の穴はすべて埋まり、P6のうち capture・Lua 設定（テーマとキーマップの適用まで）・サンプルプラグインの追加まで進んだ。残りは Zig 側のプラグインランタイムとP7。
 
@@ -81,7 +82,7 @@ P5のサーバー側の穴はすべて埋まり、P6のうち capture・Lua 設�
 - **キーマップ**: `keymap` を読み込み時に前解析し、Rust と同じ検証（Shift 付き文字、insert の単一 Ctrl/Alt、prefix 衝突）。入力をエディタへ渡す前に照合し、外れたキーはそのまま入力として再生
 - **プラグイン**: `plugin-example` に `case`（upper/lower/snake/kebab/camel）、`sort`（asc/desc/unique）、`trim`（末尾空白の除去、保存時にも）を追加し、WASI 0.3 コンポーネントとしてビルド。`editor_plugin` のモックホストで動作をテスト
 - **server コマンド**: `pb-zig server stop|status` でソケット経由の停止と確認。pkill 不要に
-- **UI**: ピッカーとホバー箱を角丸ボーダーに、選択行に `▍` マーカー、ステータスラインの未保存マークを `●` に。空のピッカーには `loading…`/`no matches`、長いリストには右ボーダーのスクロールバーを追加。Rust と Zig の両クライアントを同じセルで描き、スナップショットとトランスクリプトを再生成
+- **UI**: ピッカーとホバー箱を角丸ボーダーに、選択行に `▍` マーカー、ステータスラインの未保存マークを `●` に。空のピッカーには `loading…`/`no matches`、長いリストには右ボーダーのスクロールバーを追加。ステータスラインは右端から詰めて配置し、狭い端末ではインディケータより先にタイトル・未保存マーク・カーソル位置を残す。Rust と Zig の両クライアントを同じセルで描き、スナップショットとトランスクリプトを再生成
 - **テーマプリセット**: `docs/themes/` に midnight と gruvbox の完全な `init.lua` 例。config のテストが両方を評価して壊れていないことを確認
 - **`pb-zig run` / `pb-zig shell`**: `pb run` と `pb shell` を `zig/shell/` に移植。擬似端末を開いて子をセッションリーダーにし、端末の入出力とリサイズをそのまま通す。`run` はコマンド行と整形済み出力を、`shell` は zsh/bash の OSC 133 統合スクリプト（ソケット隣の私有ディレクトリ、終了時に削除）を介して各コマンドを capture としてサーバーへ送る。`CaptureSink` と同じハンドシェイク（サーバーの自動起動、`capture.enabled` の尊重）を行い、フレームは呼び出しスレッドで書く
 
