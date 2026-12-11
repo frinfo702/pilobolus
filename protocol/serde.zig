@@ -189,6 +189,29 @@ fn writeUnion(w: *Writer, value: anytype) Writer.Error!void {
 /// `\b \f \n \r \t`, other C0 controls as lowercase `\u00xx`, nothing else.
 pub fn writeString(w: *Writer, s: []const u8) Writer.Error!void {
     try w.writeByte('"');
+    if (std.unicode.utf8ValidateSlice(s)) {
+        try writeStringBody(w, s);
+    } else {
+        // File names are bytes on Unix. JSON is UTF-8, so replace what cannot be encoded
+        // rather than writing a string the other side's parser rejects.
+        var i: usize = 0;
+        while (i < s.len) {
+            const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 0;
+            const n: usize = @intCast(len);
+            if (n > 0 and i + n <= s.len and std.unicode.utf8ValidateSlice(s[i..][0..n])) {
+                try writeStringBody(w, s[i..][0..n]);
+                i += n;
+            } else {
+                try w.writeAll("\\ufffd");
+                i += 1;
+            }
+        }
+    }
+    try w.writeByte('"');
+}
+
+/// Escapes valid UTF-8 `s`; the quotes are the caller's.
+fn writeStringBody(w: *Writer, s: []const u8) Writer.Error!void {
     var start: usize = 0;
     for (s, 0..) |c, i| {
         const esc: ?[]const u8 = switch (c) {
@@ -213,7 +236,6 @@ pub fn writeString(w: *Writer, s: []const u8) Writer.Error!void {
         }
     }
     try w.writeAll(s[start..]);
-    try w.writeByte('"');
 }
 
 /// Writes a dynamic value compactly, keys in the order they were parsed. Numbers parsed
@@ -424,4 +446,14 @@ test "strings escape like serde_json" {
     var w: Writer = .fixed(&buf);
     try writeString(&w, "q\"\\/\n\x01\x1b\x7f é");
     try std.testing.expectEqualStrings("\"q\\\"\\\\/\\n\\u0001\\u001b\x7f é\"", w.buffered());
+}
+
+test "invalid UTF-8 becomes the replacement character" {
+    var buf: [64]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try writeString(&w, "a\xff\xfeb");
+    try std.testing.expectEqualStrings("\"a\\ufffd\\ufffdb\"", w.buffered());
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, w.buffered(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("a\u{fffd}\u{fffd}b", parsed.value.string);
 }

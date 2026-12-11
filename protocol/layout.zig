@@ -246,18 +246,25 @@ pub const VisualPos = struct { row: u16, col: u16 };
 /// line it wraps onto, and the column within the text area.
 pub fn byteColToVisualPos(line: []const u8, byte_col: u32, text_width: u16, tab_size: u32) VisualPos {
     const clamped = @min(byte_col, @as(u32, @intCast(line.len)));
-    var row: u16 = 0;
+    // Count rows in u32: a very long line can wrap past 65,535 rows, and the wire's u16
+    // row saturates rather than panicking in safe builds.
+    var row: u32 = 0;
     var it = Wrapper.init(line, text_width, tab_size);
     while (it.next()) |e| switch (e) {
         .cell => |c| if (clamped >= c.byte_start and clamped < c.byte_end) {
-            return .{ .row = row, .col = c.col };
+            return .{ .row = saturateRow(row), .col = c.col };
         },
         .row => |r| {
-            if (r.has_eol_slot) return .{ .row = row, .col = r.eol_col };
+            if (r.has_eol_slot) return .{ .row = saturateRow(row), .col = r.eol_col };
             row += 1;
         },
     };
     unreachable; // the last row always has the end-of-line slot
+}
+
+/// The largest row `VisualPos` and the wire can carry.
+fn saturateRow(row: u32) u16 {
+    return @intCast(@min(row, std.math.maxInt(u16)));
 }
 
 const testing = std.testing;
@@ -346,4 +353,11 @@ test "a wrapped tab stays visible on rows 256 cells or wider" {
     const tab = wrapped.rows[1].cells[0];
     try testing.expectEqual(3, tab.width);
     try testing.expectEqualStrings("   ", tab.display);
+}
+
+test "a line taller than u16 rows saturates instead of overflowing" {
+    const line: [65_537]u8 = @splat('a');
+    const pos = byteColToVisualPos(&line, line.len, 1, 4);
+    try testing.expectEqual(std.math.maxInt(u16), pos.row);
+    try testing.expectEqual(std.math.maxInt(u16), byteColToVisualPos(&line, 65_536, 1, 4).row);
 }

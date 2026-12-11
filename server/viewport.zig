@@ -111,7 +111,7 @@ fn scrollIntoView(
 ) void {
     scroll.top_line = @min(scroll.top_line, total_lines -| 1);
     const top_vrows = layout.visualRowCount(readLine(gpa, rope, scroll.top_line, scratch), text_w, tab_size);
-    if (scroll.sub_line_row_offset >= top_vrows) scroll.sub_line_row_offset = @intCast(top_vrows -| 1);
+    if (scroll.sub_line_row_offset >= top_vrows) scroll.sub_line_row_offset = @intCast(@min(top_vrows -| 1, std.math.maxInt(u16)));
 
     const cursor_sub_row = layout.byteColToVisualPos(readLine(gpa, rope, cursor.line, scratch), cursor.column_byte, text_w, tab_size).row;
 
@@ -157,7 +157,7 @@ fn scrollIntoView(
         r -= 1;
         const n = layout.visualRowCount(readLine(gpa, rope, r, scratch), text_w, tab_size);
         if (n >= rem) {
-            scroll.* = .{ .top_line = r, .sub_line_row_offset = @intCast(n - rem) };
+            scroll.* = .{ .top_line = r, .sub_line_row_offset = @intCast(@min(n - rem, std.math.maxInt(u16))) };
             return;
         }
         rem -= n;
