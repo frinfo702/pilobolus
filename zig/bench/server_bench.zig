@@ -162,7 +162,7 @@ fn benchInputPath(gpa: Allocator, io: Io, results: *harness.Results, mb: usize) 
     }
     const view_id = try attachView(&server);
     startInsert(&server, view_id);
-    var ctx = InputCtx{ .server = &server, .view_id = view_id };
+    var ctx = InputCtx{ .server = &server, .view_id = view_id, .seq = 1 };
     const name = try std.fmt.allocPrint(gpa, "keystroke_input_path_{d}mb_rs", .{mb});
     defer gpa.free(name);
     try results.add(name, try harness.time(gpa, io, &ctx, inputKey, 10, 5));
@@ -195,7 +195,7 @@ fn benchAfterOutsideWrites(gpa: Allocator, io: Io, results: *harness.Results) !v
     }
     const view_id = try attachView(&server);
     startInsert(&server, view_id);
-    var ctx = InputCtx{ .server = &server, .view_id = view_id };
+    var ctx = InputCtx{ .server = &server, .view_id = view_id, .seq = 1 };
     try results.add("keystroke_after_200_outside_writes_1mb_rs", try harness.time(gpa, io, &ctx, inputKey, 10, 5));
     std.debug.assert(server.document(doc).?.isDirty());
 }
