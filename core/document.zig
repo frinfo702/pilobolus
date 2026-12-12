@@ -72,6 +72,10 @@ pub const RegisterBank = struct {
     registers: std.AutoHashMapUnmanaged(u21, RegisterValue) = .empty,
     /// The last search went backward (`?`, Vim `#`): `n` and `N` swap directions.
     search_backward: bool = false,
+    /// Bumped whenever `+` or `*` (the system clipboard's registers) is written, which
+    /// `clipboard_register` names.
+    clipboard_seq: u64 = 0,
+    clipboard_register: u21 = '+',
 
     pub fn deinit(b: *RegisterBank, gpa: Allocator) void {
         var it = b.registers.valueIterator();
@@ -97,9 +101,24 @@ pub const RegisterBank = struct {
     }
 
     fn put(b: *RegisterBank, gpa: Allocator, register: u21, value: RegisterValue) void {
+        if (isClipboard(register)) {
+            b.clipboard_seq += 1;
+            b.clipboard_register = register;
+        }
         const entry = b.registers.getOrPut(gpa, register) catch oom();
         if (entry.found_existing) entry.value_ptr.deinit(gpa);
         entry.value_ptr.* = value;
+    }
+
+    pub fn isClipboard(register: u21) bool {
+        return register == '+' or register == '*';
+    }
+
+    /// A register's values as one text, one value per line (from `gpa`), or null if empty.
+    pub fn joined(b: *const RegisterBank, gpa: Allocator, register: u21) ?[]u8 {
+        const vals = b.values(register) orelse return null;
+        if (vals.len == 0) return null;
+        return std.mem.join(gpa, "\n", vals) catch oom();
     }
 
     pub fn searchPattern(b: *const RegisterBank) ?[]const u8 {

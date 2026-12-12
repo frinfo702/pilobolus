@@ -723,6 +723,14 @@ pub const TuiClient = struct {
         try c.send(.{ .detach_view = .{ .view_id = c.viewId() orelse return } });
     }
 
+    /// OSC 52: asks the terminal to put `text` on the system clipboard. Terminals that do
+    /// not know it ignore it.
+    fn writeOsc52(out: *Writer, text: []const u8) !void {
+        try out.writeAll("\x1b]52;c;");
+        try std.base64.standard.Encoder.encodeWriter(out, text);
+        try out.writeByte(0x07);
+    }
+
     fn render(c: *TuiClient, force_full: bool, out: *Writer) !Action {
         var grid = try c.view_state.?.renderGrid(&c.theme);
         defer grid.deinit();
@@ -801,6 +809,11 @@ pub const TuiClient = struct {
             },
             // The terminal client asks no queries and subscribes to nothing.
             // requests; all it shows arrives in view diffs.
+            .set_clipboard => |m| {
+                try writeOsc52(out, m.text);
+                try out.flush();
+                return .@"continue";
+            },
             .query_result, .query_error, .event, .lsp_response => return .@"continue",
         }
     }
@@ -845,4 +858,11 @@ test "a diff that does not apply leaves the state as it was" {
     try s.applyDiff(diff);
     try testing.expectEqualStrings("a", s.visible_lines.items[1].text);
     try testing.expectEqualStrings("t", s.title);
+}
+
+test "set_clipboard is written to the terminal as OSC 52" {
+    var buf: [64]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try TuiClient.writeOsc52(&w, "hi ✓");
+    try testing.expectEqualStrings("\x1b]52;c;aGkg4pyT\x07", w.buffered());
 }

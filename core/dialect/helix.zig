@@ -413,6 +413,12 @@ pub const HelixDialect = struct {
                 d.clearPrefixes();
                 switch (plainChar(key) orelse return) {
                     'b' => e.push(.{ .navigate = .buffers }),
+                    // The system clipboard.
+                    'y' => {
+                        e.push(.{ .edit = .{ .yank = .{ .register = '+' } } });
+                        d.leaveSelect(e);
+                    },
+                    'p', 'P' => e.push(.{ .edit = .{ .paste = .{ .direction = if (plainChar(key) == 'p') .forward else .backward, .register = '+', .count = 1 } } }),
                     'f' => e.push(.{ .navigate = .files }),
                     's' => e.push(.{ .navigate = .document_symbols }),
                     'S' => e.push(.{ .navigate = .workspace_symbols }),

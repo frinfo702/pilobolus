@@ -39,6 +39,7 @@ const line_ops = @import("line_ops.zig");
 const rope_types = @import("../rope/types.zig");
 const rope_mod = @import("../rope/rope.zig");
 const nav = @import("nav.zig");
+const clipboard = @import("clipboard.zig");
 const substitute = @import("substitute.zig");
 const core_search = @import("../core/search.zig");
 const fuzzyScore = @import("../index/names.zig").fuzzyScore;
@@ -58,6 +59,10 @@ pub const Config = struct {
     insert_spaces: bool = true,
     /// Enter and `o`/`O` keep the indentation (`editor.auto_indent`).
     auto_indent: bool = true,
+    /// How `+` and `*` reach the system clipboard (`editor.clipboard`).
+    clipboard: clipboard.Mode = .auto,
+    /// The clipboard command found on the server's machine, for `.auto`.
+    clipboard_provider: ?clipboard.Provider = null,
     syntax: syntax.SyntaxOptions = .{},
     line_numbers: bool = true,
     relative_line_numbers: bool = false,
@@ -1144,7 +1149,10 @@ pub const Server = struct {
                         kept += 1;
                     },
                 };
+                s.fillClipboardRegisters(v, cmds.items[0..kept]);
+                const clip_seq = s.registers.clipboard_seq;
                 m.doc.executeAllFor(&v.ctx, &s.registers, cmds.items[0..kept]);
+                if (s.registers.clipboard_seq != clip_seq) s.publishClipboard(o);
             },
             .paste => |text| if (m.read_only) {
                 s.setStatus(v, "{s} is read-only", .{m.title});
@@ -1167,6 +1175,41 @@ pub const Server = struct {
         const diff = s.buildViewDiff(o, view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
         o.reply(.{ .view_update = diff });
         if (doc_changed) s.broadcastsForOtherViews(o, doc_id, view_id);
+    }
+
+    /// Before a paste from `+` or `*`, takes the system clipboard into that register, unless
+    /// it still holds what the register does (which keeps a multi-cursor yank's parts).
+    fn fillClipboardRegisters(s: *Server, v: *const ViewSession, cmds: []const Command) void {
+        if (s.config.clipboard != .auto) return;
+        const provider = s.config.clipboard_provider orelse return;
+        const gpa = s.gpa;
+        for (cmds) |c| {
+            if (c != .edit or c.edit != .paste) continue;
+            const reg = c.edit.paste.register;
+            if (!RegisterBank.isClipboard(reg)) continue;
+            const text = clipboard.read(gpa, s.io, provider) orelse return;
+            const current = s.registers.joined(gpa, reg);
+            defer if (current) |cur| gpa.free(cur);
+            if (text.len == 0 or (current != null and std.mem.eql(u8, current.?, text))) {
+                gpa.free(text);
+                return;
+            }
+            const vals = gpa.alloc([]u8, 1) catch oom();
+            vals[0] = text;
+            // Vim pastes a copied line as a line; Helix pastes text as it is.
+            const linewise = v.dialect_kind == .vim and std.mem.endsWith(u8, text, "\n");
+            s.registers.set(gpa, reg, vals, linewise);
+            return;
+        }
+    }
+
+    /// After a yank into `+` or `*`: the client puts it on the clipboard with OSC 52, and so
+    /// does the clipboard command when there is one.
+    fn publishClipboard(s: *Server, o: *Outcome) void {
+        if (s.config.clipboard == .none) return;
+        const text = s.registers.joined(o.arena(), s.registers.clipboard_register) orelse return;
+        o.reply(.{ .set_clipboard = .{ .text = text } });
+        if (s.config.clipboard == .auto) if (s.config.clipboard_provider) |p| clipboard.write(s.gpa, s.io, p, text);
     }
 
     /// Carries out a navigation command, queuing what needs the index to run off the lock.

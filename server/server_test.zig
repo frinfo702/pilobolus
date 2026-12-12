@@ -759,3 +759,55 @@ test ":e! reverts, undoably; :bd closes a buffer; :wa and :qa" {
     try command(&s, v, "qa", .{});
     try t.expectEqual(0, s.activeViewCount());
 }
+
+/// Types `keys` and returns the text of every `set_clipboard` the server replied with,
+/// joined by `|`.
+fn clipboardReplies(s: *Server, view_id: protocol.view.ViewId, keys: []const u8) ![]u8 {
+    const events = try input.parseKeyNotation(t.allocator, keys);
+    defer t.allocator.free(events);
+    var out: std.ArrayList(u8) = .empty;
+    for (events, 1..) |ev, seq| {
+        var o = s.handle(.{ .input = .{ .view_id = view_id, .seq = seq, .event = .{ .key = ev } } });
+        defer o.deinit();
+        for (o.direct_replies.items) |r| if (r == .set_clipboard) {
+            if (out.items.len > 0) try out.append(t.allocator, '|');
+            try out.appendSlice(t.allocator, r.set_clipboard.text);
+        };
+    }
+    return out.toOwnedSlice(t.allocator);
+}
+
+test "a yank into + or * is sent to the client for the system clipboard" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "one two\nthree");
+    // An ordinary yank stays in the editor.
+    const plain = try clipboardReplies(&s, v, "wy");
+    defer t.allocator.free(plain);
+    try t.expectEqualStrings("", plain);
+    const plus = try clipboardReplies(&s, v, "\"+y");
+    defer t.allocator.free(plus);
+    try t.expectEqualStrings("one ", plus);
+    // Helix `space y`, with two selections: one per line.
+    const both = try clipboardReplies(&s, v, "%s[a-z]+e<ret><space>y");
+    defer t.allocator.free(both);
+    try t.expectEqualStrings("one\nthree", both);
+
+    s.config.clipboard = .none;
+    const none = try clipboardReplies(&s, v, "\"+y");
+    defer t.allocator.free(none);
+    try t.expectEqualStrings("", none);
+}
+
+test "a paste from + takes the system clipboard when there is a clipboard command" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.clipboard_provider = .{ .name = "fake", .copy = &.{"true"}, .paste = &.{ "printf", "%s", "from system" } };
+    const v = try attachScratch(&s, "x\n");
+    try sendKeys(&s, v, "<space>p");
+    try expectText(&s, v, "xfrom system\n");
+    // A failing command leaves the register as it was.
+    s.config.clipboard_provider = .{ .name = "broken", .copy = &.{"true"}, .paste = &.{"false"} };
+    try sendKeys(&s, v, "\"+P");
+    try expectText(&s, v, "xfrom systemfrom system\n");
+}

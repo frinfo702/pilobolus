@@ -105,8 +105,9 @@ test "protocol fixtures parse and cover every message variant" {
         "LspRequest",
     });
     try expectAllTagged(server_messages, &.{
-        "Welcome",     "ClientConfig", "ViewAttached", "ViewDetached",
-        "ViewUpdate",  "Saved",        "Error",        "ShutdownAck",
-        "QueryResult", "QueryError",   "Event",        "LspResponse",
+        "Welcome",      "ClientConfig", "ViewAttached", "ViewDetached",
+        "ViewUpdate",   "Saved",        "Error",        "ShutdownAck",
+        "QueryResult",  "QueryError",   "Event",        "LspResponse",
+        "SetClipboard",
     });
 }

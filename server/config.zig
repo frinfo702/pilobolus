@@ -270,6 +270,7 @@ pub const Config = struct {
     tab_width: u8 = 4,
     insert_spaces: bool = true,
     auto_indent: bool = true,
+    clipboard: @import("clipboard.zig").Mode = .auto,
     syntax_enabled: bool = true,
     syntax_highlight: bool = true,
     syntax_selection: bool = true,
@@ -600,10 +601,15 @@ fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
 
     if (try p.table(root, "editor")) {
         defer vm.pop(1);
-        try p.checkKeys(-1, &.{ "tab_width", "insert_spaces", "auto_indent" });
+        try p.checkKeys(-1, &.{ "tab_width", "insert_spaces", "auto_indent", "clipboard" });
         try p.int(-1, "tab_width", 1, 16, &c.tab_width);
         try p.boolean(-1, "insert_spaces", &c.insert_spaces);
         try p.boolean(-1, "auto_indent", &c.auto_indent);
+        if (try p.string(-1, "clipboard")) |mode| {
+            defer p.gpa().free(mode);
+            c.clipboard = std.meta.stringToEnum(@TypeOf(c.clipboard), mode) orelse
+                return p.fail("`editor.clipboard` must be \"auto\", \"osc52\" or \"none\", got \"{s}\"", .{mode});
+        }
     }
     if (try p.table(root, "syntax")) {
         defer vm.pop(1);
@@ -983,12 +989,13 @@ test "defaults, a dialect, and the editor, syntax and ui sections" {
     try t.expect(d.statusline);
 
     d.deinit();
-    d = try evalOk("return { dialect = 'vim', editor = { tab_width = 8, insert_spaces = false, auto_indent = false }, syntax = { highlight = false }, ui = { line_numbers = false, relative_line_numbers = true, statusline = false } }");
+    d = try evalOk("return { dialect = 'vim', editor = { tab_width = 8, insert_spaces = false, auto_indent = false, clipboard = 'osc52' }, syntax = { highlight = false }, ui = { line_numbers = false, relative_line_numbers = true, statusline = false } }");
     defer d.deinit();
     try t.expectEqual(Dialect.vim, d.dialect);
     try t.expectEqual(@as(u8, 8), d.tab_width);
     try t.expect(!d.insert_spaces);
     try t.expect(!d.auto_indent);
+    try t.expectEqual(.osc52, d.clipboard);
     try t.expect(d.syntax_enabled);
     try t.expect(!d.syntax_highlight);
     try t.expect(!d.line_numbers);
@@ -997,6 +1004,7 @@ test "defaults, a dialect, and the editor, syntax and ui sections" {
 
     try expectRejected("return { editor = { tab_width = 99 } }", "1..=16");
     try expectRejected("return { editor = { tab_width = 0 } }", "1..=16");
+    try expectRejected("return { editor = { clipboard = 'x11' } }", "`editor.clipboard` must be");
     try expectRejected("return { dialect = 'kakoune' }", "helix");
     try expectRejected("return { ui = { color = true } }", "unknown field");
 }

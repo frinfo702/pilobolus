@@ -6,6 +6,7 @@ const std = @import("std");
 pub const line_ops = @import("line_ops.zig");
 pub const viewport = @import("viewport.zig");
 pub const server = @import("server.zig");
+pub const clipboard = @import("clipboard.zig");
 pub const ipc = @import("ipc.zig");
 pub const watcher = @import("watcher.zig");
 pub const services = @import("services.zig");
@@ -24,6 +25,7 @@ test {
     _ = @import("ipc_test.zig");
     _ = @import("watcher.zig");
     _ = @import("substitute.zig");
+    _ = @import("clipboard.zig");
     _ = @import("snap_test.zig");
     _ = @import("services_test.zig");
 }
