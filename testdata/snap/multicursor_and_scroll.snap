@@ -14,7 +14,7 @@ size=24x6 cursor=Some((0, 3)) shape=Block
 |3 _baz                  |
 |4                       |
 |~                       |
-| NOR  [scratch]   ● 1:2 |
+| NOR  [scratch] ●   1:2 |
 +------------------------+
 === end ===
 
@@ -74,7 +74,7 @@ size=24x6 cursor=Some((2, 4)) shape=Block
 |3 OKcc                  |
 |~                       |
 |~                       |
-| NOR  [scratch]   ● 3:3 |
+| NOR  [scratch] ●   3:3 |
 +------------------------+
 === end ===
 

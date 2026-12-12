@@ -8,12 +8,18 @@ const VisibleLine = view.VisibleLine;
 const LinePatchOp = view.LinePatchOp;
 const diff = @import("../diff/diff.zig");
 
-/// Whether two lines would be sent the same: text, spans, marks and gutter.
+/// Whether two lines would be sent the same: text, spans, marks, gutter and diagnostic.
 pub fn lineEql(a: VisibleLine, b: VisibleLine) bool {
     return std.mem.eql(u8, a.text, b.text) and
         sliceEql(view.SemanticSpan, a.spans, b.spans) and
         sliceEql(view.MarkSpan, a.marks, b.marks) and
-        a.gutter == b.gutter;
+        a.gutter == b.gutter and
+        diagnosticEql(a.diagnostic, b.diagnostic);
+}
+
+fn diagnosticEql(a: ?view.LineDiagnostic, b: ?view.LineDiagnostic) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return a.?.severity == b.?.severity and std.mem.eql(u8, a.?.message, b.?.message);
 }
 
 fn sliceEql(comptime T: type, a: []const T, b: []const T) bool {

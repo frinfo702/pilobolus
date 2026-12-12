@@ -202,67 +202,25 @@ fn keysEql(a: []const input.KeyEvent, b: []const input.KeyEvent) bool {
     return true;
 }
 
-/// `theme`: cell style overrides for the client, already as the wire takes them.
+/// `theme`: the preset and the cell style overrides for the client, already as the wire
+/// takes them.
 pub const Theme = struct {
     syntax_colors: bool = true,
-    styles: Styles = .{},
-
-    pub const Styles = struct {
-        text: ?WireCellStyle = null,
-        gutter: ?WireCellStyle = null,
-        gutter_active: ?WireCellStyle = null,
-        eof_tilde: ?WireCellStyle = null,
-        selection_primary: ?WireCellStyle = null,
-        selection_secondary: ?WireCellStyle = null,
-        cursor_secondary: ?WireCellStyle = null,
-        statusline: ?WireCellStyle = null,
-        statusline_normal: ?WireCellStyle = null,
-        statusline_select: ?WireCellStyle = null,
-        statusline_insert: ?WireCellStyle = null,
-        statusline_error: ?WireCellStyle = null,
-        keyword: ?WireCellStyle = null,
-        function: ?WireCellStyle = null,
-        type_name: ?WireCellStyle = null,
-        string: ?WireCellStyle = null,
-        number: ?WireCellStyle = null,
-        comment: ?WireCellStyle = null,
-        constant: ?WireCellStyle = null,
-        operator: ?WireCellStyle = null,
-        variable: ?WireCellStyle = null,
-        property: ?WireCellStyle = null,
-        attribute: ?WireCellStyle = null,
-        punctuation: ?WireCellStyle = null,
-
-        pub fn wire(s: Styles) view.ThemeWireSpec {
-            return .{
-                .text = s.text,
-                .gutter = s.gutter,
-                .gutter_active = s.gutter_active,
-                .eof_tilde = s.eof_tilde,
-                .selection_primary = s.selection_primary,
-                .selection_secondary = s.selection_secondary,
-                .cursor_secondary = s.cursor_secondary,
-                .statusline = s.statusline,
-                .statusline_normal = s.statusline_normal,
-                .statusline_select = s.statusline_select,
-                .statusline_insert = s.statusline_insert,
-                .statusline_error = s.statusline_error,
-                .keyword = s.keyword,
-                .function = s.function,
-                .type_name = s.type_name,
-                .string = s.string,
-                .number = s.number,
-                .comment = s.comment,
-                .constant = s.constant,
-                .operator = s.operator,
-                .variable = s.variable,
-                .property = s.property,
-                .attribute = s.attribute,
-                .punctuation = s.punctuation,
-            };
-        }
-    };
+    styles: view.ThemeWireSpec = .{},
 };
+
+/// The styles `theme` may set: every style field of the wire spec, by name.
+const theme_style_names = blk: {
+    var names: []const []const u8 = &.{};
+    const info = @typeInfo(view.ThemeWireSpec).@"struct";
+    for (info.field_names, info.field_types) |name, T| {
+        if (T == ?WireCellStyle) names = names ++ .{name};
+    }
+    break :blk names;
+};
+
+/// The palette may give at most this many colors names.
+const max_palette = 64;
 
 pub const Config = struct {
     gpa: Allocator,
@@ -369,6 +327,18 @@ const Parser = struct {
     c: *Config,
     vm: *lua.Vm,
     why: *[]const u8,
+    /// `theme.palette`: names a theme's colors may use, overriding the built-in names.
+    palette: [max_palette]PaletteColor = undefined,
+    palette_len: usize = 0,
+
+    const PaletteColor = struct { name: [32]u8, len: u8, color: WireColor };
+
+    fn paletteColor(p: *const Parser, name: []const u8) ?WireColor {
+        for (p.palette[0..p.palette_len]) |*e| {
+            if (std.mem.eql(u8, e.name[0..e.len], name)) return e.color;
+        }
+        return null;
+    }
 
     fn fail(p: *Parser, comptime fmt: []const u8, args: anytype) error{Config} {
         return failMsg(p.c.gpa, p.why, fmt, args);
@@ -489,9 +459,11 @@ const Parser = struct {
     }
 };
 
-/// `parse_color`: `"default"`, a named ANSI color, `"ansi:N"`, `"ansi256:N"` or `"#rrggbb"`.
+/// `parse_color`: a `theme.palette` name, `"default"`, a named ANSI color, `"ansi:N"`,
+/// `"ansi256:N"` or `"#rrggbb"`.
 fn parseColor(p: *Parser, raw: []const u8, field: []const u8, sub: ?[]const u8) error{Config}!WireColor {
     const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (p.paletteColor(s)) |c| return c;
     const at = if (sub) |x| std.fmt.allocPrint(p.gpa(), "theme.{s}.{s}", .{ field, x }) catch oom() else std.fmt.allocPrint(p.gpa(), "theme.{s}", .{field}) catch oom();
     defer p.gpa().free(at);
     if (std.ascii.eqlIgnoreCase(s, "default")) return .default;
@@ -576,6 +548,37 @@ fn style(p: *Parser, idx: c_int, name: []const u8) error{Config}!?WireCellStyle 
     try p.optBoolean(abs, "underline", &st.underline);
     try p.optBoolean(abs, "reverse", &st.reverse);
     return st;
+}
+
+/// `theme.palette` (on top of the stack): color names for the theme's styles.
+fn readPalette(p: *Parser) error{Config}!void {
+    const abs = lua.lua_absindex(p.vm.L, -1);
+    lua.lua_pushnil(p.vm.L);
+    while (lua.lua_next(p.vm.L, abs) != 0) {
+        defer p.vm.pop(1);
+        if (lua.lua_type(p.vm.L, -2) != lua.tstring)
+            return p.fail("`theme.palette` keys must be color names", .{});
+        var len: usize = 0;
+        const name = p.vm.string(-2, &len).?;
+        if (lua.lua_type(p.vm.L, -1) != lua.tstring)
+            return p.fail("`theme.palette.{s}` must be a color string, got {s}", .{ name, p.typeNameAt(-1) });
+        if (name.len == 0 or name.len > 32)
+            return p.fail("`theme.palette` names must be 1 to 32 bytes, got \"{s}\"", .{name});
+        if (p.palette_len == max_palette)
+            return p.fail("`theme.palette` may name at most {d} colors", .{max_palette});
+        var vlen: usize = 0;
+        const value = p.vm.string(-1, &vlen).?;
+        // A palette entry is a plain color: it cannot name another entry, whose order
+        // Lua does not keep.
+        const saved = p.palette_len;
+        p.palette_len = 0;
+        const color = parseColor(p, value, "palette", name);
+        p.palette_len = saved;
+        var e: Parser.PaletteColor = .{ .name = undefined, .len = @intCast(name.len), .color = try color };
+        @memcpy(e.name[0..name.len], name);
+        p.palette[p.palette_len] = e;
+        p.palette_len += 1;
+    }
 }
 
 fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
@@ -709,41 +712,24 @@ fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
     }
     if (try p.table(root, "theme")) {
         defer vm.pop(1);
-        try p.checkKeys(-1, &.{
-            "syntax_colors",    "text",              "gutter",              "gutter_active",
-            "eof_tilde",        "selection_primary", "selection_secondary", "cursor_secondary",
-            "statusline",       "statusline_normal", "statusline_select",   "statusline_insert",
-            "statusline_error", "keyword",           "function",            "type_name",
-            "string",           "number",            "comment",             "constant",
-            "operator",         "variable",          "property",            "attribute",
-            "punctuation",
-        });
+        try p.checkKeys(-1, &(.{ "syntax_colors", "preset", "diagnostic_text", "palette" } ++ theme_style_names[0..].*));
         try p.boolean(-1, "syntax_colors", &c.theme.syntax_colors);
         const styles = &c.theme.styles;
-        styles.text = try style(&p, -1, "text");
-        styles.gutter = try style(&p, -1, "gutter");
-        styles.gutter_active = try style(&p, -1, "gutter_active");
-        styles.eof_tilde = try style(&p, -1, "eof_tilde");
-        styles.selection_primary = try style(&p, -1, "selection_primary");
-        styles.selection_secondary = try style(&p, -1, "selection_secondary");
-        styles.cursor_secondary = try style(&p, -1, "cursor_secondary");
-        styles.statusline = try style(&p, -1, "statusline");
-        styles.statusline_normal = try style(&p, -1, "statusline_normal");
-        styles.statusline_select = try style(&p, -1, "statusline_select");
-        styles.statusline_insert = try style(&p, -1, "statusline_insert");
-        styles.statusline_error = try style(&p, -1, "statusline_error");
-        styles.keyword = try style(&p, -1, "keyword");
-        styles.function = try style(&p, -1, "function");
-        styles.type_name = try style(&p, -1, "type_name");
-        styles.string = try style(&p, -1, "string");
-        styles.number = try style(&p, -1, "number");
-        styles.comment = try style(&p, -1, "comment");
-        styles.constant = try style(&p, -1, "constant");
-        styles.operator = try style(&p, -1, "operator");
-        styles.variable = try style(&p, -1, "variable");
-        styles.property = try style(&p, -1, "property");
-        styles.attribute = try style(&p, -1, "attribute");
-        styles.punctuation = try style(&p, -1, "punctuation");
+        try p.optBoolean(-1, "diagnostic_text", &styles.diagnostic_text);
+        vm.getfield(-1, "preset");
+        if (!vm.isNil(-1)) {
+            var len: usize = 0;
+            const name = vm.string(-1, &len) orelse
+                return p.fail("`theme.preset` must be \"quiet\" or \"bare\", got {s}", .{p.typeNameAt(-1)});
+            styles.preset = std.meta.stringToEnum(view.ThemePreset, name) orelse
+                return p.fail("`theme.preset` must be \"quiet\" or \"bare\", got \"{s}\"", .{name});
+        }
+        vm.pop(1);
+        if (try p.table(-1, "palette")) {
+            defer vm.pop(1);
+            try readPalette(&p);
+        }
+        inline for (theme_style_names) |name| @field(styles, name) = try style(&p, -1, name);
     }
     if (try p.table(root, "keymap")) {
         defer vm.pop(1);
@@ -1104,9 +1090,37 @@ test "the theme section becomes wire styles" {
     try t.expectEqual(WireColor{ .ansi = 4 }, st.fg.?);
     try t.expectEqual(@as(?bool, true), st.reverse);
     try t.expectEqual(null, c.theme.styles.keyword.?.underline);
-    // The wire form carries the same styles.
-    const wire = c.theme.styles.wire();
-    try t.expectEqual(c.theme.styles.keyword.?, wire.keyword.?);
+}
+
+test "a theme starts from a preset and names its colors in a palette" {
+    var c = try evalOk(
+        \\return { theme = {
+        \\    preset = "bare",
+        \\    diagnostic_text = true,
+        \\    palette = { accent = "#89b4fa", red = "#f38ba8", surface = "ansi256:236" },
+        \\    prompt = "accent",
+        \\    picker_match = { fg = "accent", bold = true },
+        \\    diagnostic_error = { fg = "red", underline = true },
+        \\    cursorline = { bg = "surface" },
+        \\    gutter = "blue",
+        \\} }
+    );
+    defer c.deinit();
+    const s = c.theme.styles;
+    try t.expectEqual(view.ThemePreset.bare, s.preset.?);
+    try t.expectEqual(@as(?bool, true), s.diagnostic_text);
+    try t.expectEqual(WireColor{ .rgb = .{ 0x89, 0xb4, 0xfa } }, s.prompt.?.fg.?);
+    try t.expectEqual(WireColor{ .rgb = .{ 0x89, 0xb4, 0xfa } }, s.picker_match.?.fg.?);
+    // A palette name shadows the built-in color of that name.
+    try t.expectEqual(WireColor{ .rgb = .{ 0xf3, 0x8b, 0xa8 } }, s.diagnostic_error.?.fg.?);
+    try t.expectEqual(WireColor{ .ansi256 = 236 }, s.cursorline.?.bg.?);
+    try t.expectEqual(WireColor{ .ansi = 4 }, s.gutter.?.fg.?);
+
+    try expectRejected("return { theme = { preset = 'loud' } }", "`theme.preset` must be");
+    try expectRejected("return { theme = { palette = { a = 'nope' } } }", "invalid theme.palette.a color");
+    try expectRejected("return { theme = { palette = { a = 'red', b = 'a' } } }", "invalid theme.palette.b color");
+    try expectRejected("return { theme = { palette = { a = 3 } } }", "must be a color string");
+    try expectRejected("return { theme = { prompt = 'accent' } }", "invalid theme.prompt color");
 }
 
 test "theme colors follow parse_color and its errors" {
@@ -1234,7 +1248,7 @@ test "a config file is read, evaluated and validated" {
 }
 
 test "the theme presets under docs/ are valid configs" {
-    for ([_][]const u8{ "docs/themes/midnight.lua", "docs/themes/gruvbox.lua" }) |path| {
+    for ([_][]const u8{ "docs/themes/quiet.lua", "docs/themes/bare.lua", "docs/themes/midnight.lua", "docs/themes/gruvbox.lua" }) |path| {
         const source = std.Io.Dir.cwd().readFileAlloc(t.io, path, t.allocator, .unlimited) catch continue;
         defer t.allocator.free(source);
         var why: []const u8 = "";
@@ -1245,7 +1259,23 @@ test "the theme presets under docs/ are valid configs" {
         };
         defer c.deinit();
         try t.expect(c.theme.syntax_colors);
-        try t.expect(c.theme.styles.keyword != null);
+        try t.expect(c.theme.styles.keyword != null or c.theme.styles.preset != null);
+    }
+}
+
+test "docs/themes/quiet.lua spells out the default theme and bare.lua the bare preset" {
+    const ClientTheme = @import("../tui/style.zig").Theme;
+    const cases = [_]struct { path: []const u8, want: ClientTheme }{
+        .{ .path = "docs/themes/quiet.lua", .want = .{} },
+        .{ .path = "docs/themes/bare.lua", .want = ClientTheme.bare },
+    };
+    for (cases) |case| {
+        const source = std.Io.Dir.cwd().readFileAlloc(t.io, case.path, t.allocator, .unlimited) catch continue;
+        defer t.allocator.free(source);
+        var why: []const u8 = "";
+        var c = try eval(t.allocator, source, &why);
+        defer c.deinit();
+        try t.expectEqualDeep(case.want, ClientTheme.fromWire(c.theme.styles));
     }
 }
 

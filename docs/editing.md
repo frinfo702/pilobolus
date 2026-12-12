@@ -3,6 +3,9 @@
 The editing features both dialects share, with their keys in each. Ex commands work in both
 dialects; `keymap` in `init.lua` can bind any of them to keys.
 
+While you type a command name after `:`, a list above the prompt shows the commands it
+could be. `Tab` puts the next one in the prompt and `Shift-Tab` the previous one.
+
 ## Files and buffers
 
 | What | Helix | Vim / any |
