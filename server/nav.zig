@@ -156,10 +156,16 @@ pub const Picker = struct {
         } else {
             var scored: std.ArrayList(struct { score: i64, index: usize }) = .empty;
             defer scored.deinit(p.gpa);
+            var hay: std.ArrayList(u8) = .empty;
+            defer hay.deinit(p.gpa);
             for (p.entries.items, 0..) |e, i| {
-                const hay = std.fmt.allocPrint(p.gpa, "{s} {s}", .{ e.label, e.detail }) catch oom();
-                defer p.gpa.free(hay);
-                if (names.fuzzyScore(hay, q[0..n])) |s| scored.append(p.gpa, .{ .score = s, .index = i }) catch oom();
+                // The file picker's entries have no detail: no copy per entry and key.
+                const text = if (e.detail.len == 0) e.label else blk: {
+                    hay.clearRetainingCapacity();
+                    hay.print(p.gpa, "{s} {s}", .{ e.label, e.detail }) catch oom();
+                    break :blk hay.items;
+                };
+                if (names.fuzzyScore(text, q[0..n])) |s| scored.append(p.gpa, .{ .score = s, .index = i }) catch oom();
             }
             std.mem.sort(@TypeOf(scored.items[0]), scored.items, {}, struct {
                 fn lessThan(_: void, a: @TypeOf(scored.items[0]), b: @TypeOf(scored.items[0])) bool {
@@ -215,6 +221,7 @@ pub const Picker = struct {
 pub const PendingNav = union(enum) {
     goto: NavCommand,
     document_symbols,
+    files,
     hover: TextPoint,
 };
 

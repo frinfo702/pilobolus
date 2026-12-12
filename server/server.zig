@@ -1191,6 +1191,7 @@ pub const Server = struct {
             .workspace_symbols => v.nav.picker = nav.Picker.init(gpa, "workspace symbols", .symbols, &.{}),
             .grep => v.nav.picker = nav.Picker.init(gpa, "grep", .grep, &.{}),
             .buffers => s.openBufferPicker(o, v),
+            .files => s.requestFiles(o, v),
             .document_symbols => {
                 const path = m.path orelse return s.setStatus(v, "the buffer has no file", .{});
                 const token = s.nextToken(o, v, .document_symbols);
@@ -1236,6 +1237,7 @@ pub const Server = struct {
         const a = job.arena_state.allocator();
         switch (request) {
             .query => |q| job.request = .{ .query = clone.clone(query_.Query, a, q) catch oom() },
+            .files => job.request = .files,
             .hover => |h| job.request = .{ .hover = .{
                 .path = a.dupe(u8, h.path) catch oom(),
                 .line = h.line,
@@ -1348,6 +1350,28 @@ pub const Server = struct {
     /// What the buffer picker and `:b` call a buffer.
     fn bufferName(s: *const Server, arena: Allocator, m: *const ManagedDocument) []const u8 {
         return if (m.path) |p| s.displayPath(arena, p) else m.title;
+    }
+
+    /// Asks for the workspace's files; the picker opens when they arrive.
+    fn requestFiles(s: *Server, o: *Outcome, v: *ViewSession) void {
+        if (s.workspace_root == null) return s.setStatus(v, "no workspace root", .{});
+        const token = s.nextToken(o, v, .files);
+        const job = s.viewJob(token, v.id, .files);
+        o.jobs.append(o.arena(), .{ .view = job }) catch oom();
+    }
+
+    /// The file picker over `paths` (relative to the root). Files already open switch to
+    /// their buffer, where the view left it.
+    fn openFilePicker(s: *Server, o: *Outcome, v: *ViewSession, paths: []const []const u8) void {
+        const arena = o.arena();
+        const root = s.workspace_root.?;
+        const entries = arena.alloc(nav.PickerEntry, paths.len) catch oom();
+        for (entries, paths) |*e, rel| {
+            const abs = std.fs.path.join(arena, &.{ root, rel }) catch oom();
+            e.* = .{ .label = rel, .detail = "", .loc = .{ .path = abs, .line = 0, .col = 0 }, .doc = s.path_index.get(abs) };
+        }
+        if (v.nav.picker) |*old| old.deinit();
+        v.nav.picker = nav.Picker.init(s.gpa, "files", null, entries);
     }
 
     fn openBufferPicker(s: *Server, o: *Outcome, v: *ViewSession) void {
@@ -1573,6 +1597,13 @@ pub const Server = struct {
                             for (owned, lines) |*o2, l| o2.* = gpa.dupe(u8, l) catch oom();
                             v.nav.popup = .{ .anchor = at, .lines = owned };
                         },
+                        .err => |e| s.setStatus(v, "{s}", .{e}),
+                    },
+                    else => {},
+                },
+                .files => switch (answer) {
+                    .files => |f| switch (f) {
+                        .paths => |paths| if (paths.len == 0) s.setStatus(v, "no files", .{}) else s.openFilePicker(o, v, paths),
                         .err => |e| s.setStatus(v, "{s}", .{e}),
                     },
                     else => {},
@@ -2320,6 +2351,11 @@ pub const Server = struct {
                 return s.replyViewDiff(o, view_id);
             };
             s.openBufferPicker(o, v);
+            return s.replyViewDiff(o, view_id);
+        }
+        if (std.mem.eql(u8, cmd, "files")) {
+            const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+            s.requestFiles(o, v);
             return s.replyViewDiff(o, view_id);
         }
         if (eqlAny(cmd, &.{ "bn", "bnext", "bp", "bprev", "bprevious", "bN", "bNext" })) {

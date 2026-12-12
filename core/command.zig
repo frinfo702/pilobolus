@@ -186,6 +186,8 @@ pub const NavCommand = enum {
     grep,
     /// The open buffers, in a picker.
     buffers,
+    /// The workspace's files, in a picker.
+    files,
     hover,
     jump_back,
     jump_forward,

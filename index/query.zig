@@ -451,6 +451,13 @@ pub fn hashOf(h: Handle, arena: Allocator, rel: []const u8, overlay: *const Over
     return currentHash(&rd.r, arena, rel, overlay);
 }
 
+/// Every file the index holds, relative to the root and sorted, in `arena`.
+pub fn filePaths(h: Handle, arena: Allocator) ![]const []const u8 {
+    const rd = try Reading.get(h);
+    defer rd.release();
+    return rd.r.filePaths(arena);
+}
+
 /// `pattern` with the regex syntax characters escaped (`regex::escape`).
 pub fn escape(arena: Allocator, pattern: []const u8) []const u8 {
     return regex.escape(arena, pattern);

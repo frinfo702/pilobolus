@@ -198,6 +198,8 @@ pub const NavKind = enum { definition, type_definition, implementation, referenc
 pub const ViewRequest = union(enum) {
     query: Q.Query,
     hover: struct { path: []const u8, line: u32, col: u32 },
+    /// The workspace's files, for the file picker.
+    files,
 };
 
 /// The answer to a `ViewRequest`. A query's reply or a hover's lines, or why there is none;
@@ -207,9 +209,16 @@ pub const HoverAnswer = union(enum) {
     err: []const u8,
 };
 
+/// The workspace's files relative to its root, sorted; or why there are none.
+pub const FilesAnswer = union(enum) {
+    paths: []const []const u8,
+    err: []const u8,
+};
+
 pub const ViewAnswer = union(enum) {
     reply: Answer,
     hover: HoverAnswer,
+    files: FilesAnswer,
 };
 
 /// The index and the message log, shared by every thread of the server.
@@ -406,6 +415,10 @@ pub const Services = struct {
                 const lines = c.hover(h.path, h.line, h.col) catch return .{ .hover = .{ .err = c.why } };
                 return .{ .hover = .{ .lines = lines } };
             },
+            .files => {
+                const paths = c.files() catch return .{ .files = .{ .err = c.why } };
+                return .{ .files = .{ .paths = paths } };
+            },
         }
     }
 
@@ -581,6 +594,21 @@ const Call = struct {
         if (s.index_error) |e| return c.fail("{s}", .{e});
         if (s.index_enabled) return c.fail("the index is still opening", .{});
         return c.fail("the index is disabled (index.enabled = false)", .{});
+    }
+
+    /// The workspace's files: the index's list when there is an index, else a walk of the
+    /// root that honors the same ignore files.
+    fn files(c: *Call) Error![]const []const u8 {
+        const s = c.s;
+        const root = s.root orelse return c.fail("no workspace root", .{});
+        if (c.index != null or s.index_enabled) if (c.needIndex()) |index| {
+            if (iq.filePaths(index, c.a)) |paths| return paths else |_| {}
+        } else |_| {};
+        const found = scan.walk(s.gpa, s.io, root, &.{}, s.global_gitignore) catch |e| return c.fail("cannot list {s}: {t}", .{ root, e });
+        defer scan.freeFound(s.gpa, found);
+        const out = c.a.alloc([]const u8, found.len) catch oom();
+        for (out, found) |*o, f| o.* = c.a.dupe(u8, f.rel) catch oom();
+        return out;
     }
 
     /// An index error as the answer's failure.

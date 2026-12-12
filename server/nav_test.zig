@@ -280,3 +280,65 @@ test "an answer the view moved on from is dropped" {
     try t.expect(v_session.nav.pending != null);
     try t.expect(v_session.nav.picker == null);
 }
+
+fn pickerLabels(ws: *Ws, view_id: protocol.view.ViewId, arena: Allocator) ![]const []const u8 {
+    const p = &(ws.server.views.get(view_id).?.nav.picker orelse return error.NoPicker);
+    const out = try arena.alloc([]const u8, p.visible.items.len);
+    for (out, p.visible.items) |*o, i| o.* = p.entries.items[i].label;
+    return out;
+}
+
+test "the file picker lists the workspace and returns to an open file where it was" {
+    const ws = try Ws.create();
+    defer ws.destroy();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const v = try attach(ws, "src/lib.rs");
+    var pre = try sendKeys(ws, v, "jj");
+    pre.deinit();
+
+    var o = try sendKeys(ws, v, "<space>f");
+    defer o.deinit();
+    try t.expectEqual(@as(usize, 1), o.jobs.items.len);
+    var done = try answer(ws, o.jobs.items[0]);
+    done.deinit();
+    const all = try pickerLabels(ws, v, arena_state.allocator());
+    try t.expectEqual(@as(usize, 2), all.len);
+    try t.expectEqualStrings("src/geo.rs", all[0]);
+    try t.expectEqualStrings("src/lib.rs", all[1]);
+
+    var typed = try sendKeys(ws, v, "geo<ret>");
+    typed.deinit();
+    const geo = ws.server.diskWatchTarget(ws.path("src/geo.rs")).?.document_id;
+    try t.expectEqual(geo, ws.server.viewDocument(v).?);
+
+    // lib.rs is open: picking it goes back to line 2.
+    var again = try sendKeys(ws, v, ":files<ret>");
+    defer again.deinit();
+    var done2 = try answer(ws, again.jobs.items[0]);
+    done2.deinit();
+    var pick = try sendKeys(ws, v, "lib<ret>");
+    pick.deinit();
+    const lib = ws.server.diskWatchTarget(ws.path("src/lib.rs")).?.document_id;
+    try t.expectEqual(lib, ws.server.viewDocument(v).?);
+    try t.expectEqual(@as(u32, 2), cursorOf(ws, v).line);
+}
+
+test "the file picker walks the workspace without an index" {
+    const ws = try Ws.create();
+    defer ws.destroy();
+    ws.write(".gitignore", "target/\n");
+    ws.write("target/out.bin", "x");
+    ws.write("README.md", "# hi\n");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var bare: services.Services = .init(gpa, t.io, ws.root, &ws.registry);
+    defer bare.deinit();
+    const res = bare.runViewRequest(arena_state.allocator(), &.files, &.{});
+    const files = res.files.paths;
+    // Ignored and hidden files are left out.
+    try t.expectEqual(@as(usize, 3), files.len);
+    try t.expectEqualStrings("README.md", files[0]);
+    try t.expectEqualStrings("src/geo.rs", files[1]);
+    try t.expectEqualStrings("src/lib.rs", files[2]);
+}
