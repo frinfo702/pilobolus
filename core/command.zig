@@ -184,6 +184,8 @@ pub const NavCommand = enum {
     workspace_symbols,
     /// Text search over the workspace, in a picker that queries as you type.
     grep,
+    /// The open buffers, in a picker.
+    buffers,
     hover,
     jump_back,
     jump_forward,

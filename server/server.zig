@@ -193,6 +193,10 @@ const ViewSession = struct {
     /// The first and last row of the last visual selection a command line was opened on
     /// (`'<` and `'>`).
     last_visual: ?[2]u32 = null,
+    /// Where the cursor was in each buffer this view left, to come back there.
+    last_points: std.AutoHashMapUnmanaged(DocumentId, rope_types.Point) = .empty,
+    /// The buffers this view showed, least recently first (the current one not included).
+    mru: std.ArrayList(DocumentId) = .empty,
 };
 
 pub const Broadcast = struct { view_id: ViewId, msg: ServerMessage };
@@ -453,6 +457,8 @@ pub const Server = struct {
         v.nav.deinit();
         v.keys_pending.deinit(gpa);
         if (v.status_message) |m| gpa.free(m);
+        v.last_points.deinit(gpa);
+        v.mru.deinit(gpa);
         gpa.destroy(v);
     }
 
@@ -1184,6 +1190,7 @@ pub const Server = struct {
             .prev_prompt, .next_prompt => s.moveToPrompt(o, v, m, point, cmd == .next_prompt),
             .workspace_symbols => v.nav.picker = nav.Picker.init(gpa, "workspace symbols", .symbols, &.{}),
             .grep => v.nav.picker = nav.Picker.init(gpa, "grep", .grep, &.{}),
+            .buffers => s.openBufferPicker(o, v),
             .document_symbols => {
                 const path = m.path orelse return s.setStatus(v, "the buffer has no file", .{});
                 const token = s.nextToken(o, v, .document_symbols);
@@ -1314,6 +1321,167 @@ pub const Server = struct {
         return event;
     }
 
+    /// Shows buffer `doc` in `v` where the view last left it (its start the first time),
+    /// recording the jump.
+    fn switchToDocument(s: *Server, o: *Outcome, v: *ViewSession, doc: DocumentId) void {
+        const point = v.last_points.get(doc) orelse rope_types.Point{ .row = 0, .column = 0 };
+        s.jumpInView(o, v, doc, point, true);
+    }
+
+    /// The open buffers for `v`, most recently shown first and the current one last.
+    fn bufferOrder(s: *const Server, arena: Allocator, v: *const ViewSession) []DocumentId {
+        var out: std.ArrayList(DocumentId) = .empty;
+        var i = v.mru.items.len;
+        while (i > 0) {
+            i -= 1;
+            const id = v.mru.items[i];
+            if (id != v.document_id and s.documents.contains(id)) out.append(arena, id) catch oom();
+        }
+        for (s.documents.keys()) |id| {
+            if (id == v.document_id or std.mem.indexOfScalar(DocumentId, out.items, id) != null) continue;
+            out.append(arena, id) catch oom();
+        }
+        out.append(arena, v.document_id) catch oom();
+        return out.items;
+    }
+
+    /// What the buffer picker and `:b` call a buffer.
+    fn bufferName(s: *const Server, arena: Allocator, m: *const ManagedDocument) []const u8 {
+        return if (m.path) |p| s.displayPath(arena, p) else m.title;
+    }
+
+    fn openBufferPicker(s: *Server, o: *Outcome, v: *ViewSession) void {
+        const arena = o.arena();
+        const order = s.bufferOrder(arena, v);
+        const entries = arena.alloc(nav.PickerEntry, order.len) catch oom();
+        for (entries, order) |*e, id| {
+            const m = s.documents.get(id).?;
+            e.* = .{
+                .label = s.bufferName(arena, m),
+                .detail = std.fmt.allocPrint(arena, "{d}{s}{s}{s}", .{
+                    @backingInt(id),
+                    if (m.doc.isDirty()) " [+]" else "",
+                    if (m.read_only) " [RO]" else "",
+                    if (id == v.document_id) " (current)" else "",
+                }) catch oom(),
+                .loc = .{ .path = "", .line = 0, .col = 0 },
+                .doc = id,
+            };
+        }
+        if (v.nav.picker) |*old| old.deinit();
+        v.nav.picker = nav.Picker.init(s.gpa, "buffers", null, entries);
+    }
+
+    /// `:b <arg>`: a buffer number, or the one buffer whose name contains `arg`.
+    fn findBuffer(s: *const Server, o: *Outcome, arg: []const u8, why: *[]const u8) ?DocumentId {
+        if (std.fmt.parseInt(u64, arg, 10)) |n| {
+            for (s.documents.keys()) |id| if (@backingInt(id) == n) return id;
+            why.* = std.fmt.allocPrint(o.arena(), "no buffer {d}", .{n}) catch oom();
+            return null;
+        } else |_| {}
+        var found: ?DocumentId = null;
+        var count: usize = 0;
+        for (s.documents.values()) |m| {
+            if (std.ascii.findIgnoreCase(s.bufferName(o.arena(), m), arg) == null) continue;
+            found = m.id;
+            count += 1;
+        }
+        if (count == 1) return found;
+        why.* = if (count == 0)
+            std.fmt.allocPrint(o.arena(), "no buffer matches {s}", .{arg}) catch oom()
+        else
+            std.fmt.allocPrint(o.arena(), "{d} buffers match {s}", .{ count, arg }) catch oom();
+        return null;
+    }
+
+    /// `:bn` / `:bp`: the next or previous buffer by number, wrapping around.
+    fn cycleBuffer(s: *Server, o: *Outcome, v: *ViewSession, forward: bool) void {
+        const ids = o.arena().dupe(DocumentId, s.documents.keys()) catch oom();
+        std.mem.sortUnstable(DocumentId, ids, {}, struct {
+            fn lessThan(_: void, a: DocumentId, b: DocumentId) bool {
+                return @backingInt(a) < @backingInt(b);
+            }
+        }.lessThan);
+        const at = std.mem.indexOfScalar(DocumentId, ids, v.document_id) orelse 0;
+        const next = if (forward) (at + 1) % ids.len else (at + ids.len - 1) % ids.len;
+        if (ids[next] != v.document_id) s.switchToDocument(o, v, ids[next]);
+    }
+
+    /// `:bd[!]`: closes the view's buffer. Every view showing it moves to the buffer it
+    /// showed before (another open one, or a new scratch buffer).
+    fn deleteBuffer(s: *Server, o: *Outcome, view_id: ViewId, force: bool) void {
+        const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+        const doc = v.document_id;
+        const m = s.documents.get(doc) orelse return o.fail(view_id, "unknown document {f}", .{dfmt(doc)});
+        if (s.isCaptureDoc(doc)) return o.fail(view_id, "the capture buffer stays open", .{});
+        if (m.doc.isDirty() and !force) return o.fail(view_id, "unsaved changes (add ! to override)", .{});
+        var scratch: ?DocumentId = null;
+        for (s.views.values()) |other| {
+            if (other.document_id != doc) continue;
+            const order = s.bufferOrder(o.arena(), other);
+            // The current buffer is last; the first is the most recent other one.
+            const target = if (order.len >= 2) order[0] else scratch orelse blk: {
+                scratch = s.openScratchDocument("");
+                break :blk scratch.?;
+            };
+            // Not recorded: the jump list would lead back to a closed buffer.
+            s.jumpInView(o, other, target, other.last_points.get(target) orelse .{ .row = 0, .column = 0 }, false);
+            if (other.id != view_id) if (s.buildViewDiff(o, other.id)) |diff| o.broadcast(other.id, .{ .view_update = diff });
+        }
+        for (s.views.values()) |other| {
+            _ = other.last_points.remove(doc);
+            removeId(&other.mru, doc);
+        }
+        s.removeDocument(doc);
+        s.replyViewDiff(o, view_id);
+    }
+
+    /// `:e!`: the view's buffer becomes its file again (undoably).
+    fn revertBuffer(s: *Server, o: *Outcome, view_id: ViewId) void {
+        const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+        const m = s.documents.get(v.document_id) orelse return o.fail(view_id, "unknown document {f}", .{dfmt(v.document_id)});
+        const path = m.path orelse return o.fail(view_id, "the buffer has no file", .{});
+        if (m.read_only) return o.fail(view_id, "{s} is read-only", .{m.title});
+        const disk = s.readDiskText(path) orelse return o.fail(view_id, "cannot read {s}", .{path});
+        defer s.gpa.free(disk);
+        m.doc.revertFor(&v.ctx, disk);
+        m.disk_generation += 1;
+        m.disk_synced = true;
+        s.setStatus(v, "reverted {s}", .{m.title});
+        s.replyViewDiff(o, view_id);
+        s.broadcastsForOtherViews(o, m.id, view_id);
+    }
+
+    /// `:wa`: saves every buffer with a file and unsaved changes. Returns whether all saves
+    /// succeeded; the first failure is reported on `view_id`.
+    fn saveAll(s: *Server, o: *Outcome, view_id: ViewId) bool {
+        var why: []const u8 = "";
+        var saved: usize = 0;
+        const ids = o.arena().dupe(DocumentId, s.documents.keys()) catch oom();
+        for (ids) |id| {
+            const m = s.documents.get(id) orelse continue;
+            if (m.path == null or m.read_only or !m.doc.isDirty()) continue;
+            s.saveDocument(o, id, &why) catch {
+                o.fail(view_id, "{s}", .{why});
+                return false;
+            };
+            saved += 1;
+            o.reply(.{ .saved = .{ .document_id = id } });
+            for (s.views.values()) |other| {
+                if (other.document_id != id or other.id == view_id) continue;
+                if (s.buildViewDiff(o, other.id)) |diff| o.broadcast(other.id, .{ .view_update = diff });
+            }
+        }
+        if (s.views.get(view_id)) |v| s.setStatus(v, "written {d} buffer{s}", .{ saved, if (saved == 1) "" else "s" });
+        return true;
+    }
+
+    /// The first buffer with a file and unsaved changes, for `:qa`.
+    fn firstUnsaved(s: *const Server) ?*ManagedDocument {
+        for (s.documents.values()) |m| if (m.path != null and m.doc.isDirty()) return m;
+        return null;
+    }
+
     /// Opens `loc` (a file path; opening it if needed) and jumps there.
     fn jumpToLocation(s: *Server, o: *Outcome, v: *ViewSession, loc: nav.Location) void {
         var why: []const u8 = "";
@@ -1333,6 +1501,10 @@ pub const Server = struct {
         const cur_point = cur.doc.rope().offsetToPoint(sel.primary().cursor(cur.doc.rope()));
         if (record) v.nav.jumps.push(.{ .doc = cur.id, .point = cur_point });
         if (doc != v.document_id) {
+            v.last_points.put(gpa, cur.id, cur_point) catch oom();
+            removeId(&v.mru, cur.id);
+            removeId(&v.mru, doc);
+            v.mru.append(gpa, cur.id) catch oom();
             const new_m = s.documents.get(doc) orelse return s.setStatus(v, "that buffer is closed", .{});
             if (s.documents.get(v.document_id)) |old| old.doc.closeViewContext(&v.ctx);
             v.ctx.deinit(gpa);
@@ -1470,6 +1642,7 @@ pub const Server = struct {
             .label = gpa.dupe(u8, e.label) catch oom(),
             .detail = gpa.dupe(u8, e.detail) catch oom(),
             .loc = .{ .path = gpa.dupe(u8, e.loc.path) catch oom(), .line = e.loc.line, .col = e.loc.col },
+            .doc = e.doc,
         };
     }
 
@@ -1524,7 +1697,10 @@ pub const Server = struct {
                     }
                 },
                 .enter => if (p.current()) |e| {
-                    action = .{ .accept = .{ .path = gpa.dupe(u8, e.loc.path) catch oom(), .line = e.loc.line, .col = e.loc.col } };
+                    action = if (e.doc) |id|
+                        .{ .switch_doc = id }
+                    else
+                        .{ .accept = .{ .path = gpa.dupe(u8, e.loc.path) catch oom(), .line = e.loc.line, .col = e.loc.col } };
                 },
                 .up => p.moveSelection(-1),
                 .down, .tab => p.moveSelection(1),
@@ -1567,6 +1743,14 @@ pub const Server = struct {
             picker.deinit();
             s.jumpToLocation(o, v, loc);
             gpa.free(loc.path);
+        }
+        if (action == .switch_doc) {
+            var picker = v.nav.picker.?;
+            v.nav.picker = null;
+            picker.deinit();
+            if (s.documents.contains(action.switch_doc)) {
+                if (action.switch_doc != v.document_id) s.switchToDocument(o, v, action.switch_doc);
+            } else s.setStatus(v, "that buffer is closed", .{});
         }
         if (action == .requery) {
             if (s.requeryPicker(o, v)) |job| o.jobs.append(o.arena(), .{ .view = job }) catch oom();
@@ -2098,38 +2282,52 @@ pub const Server = struct {
             if (arg) |target| s.bindDocumentPath(o, v.document_id, target, &why) catch return o.fail(view_id, "{s}", .{why});
             return s.finishSaveForView(o, view_id, v.document_id, eqlAny(cmd, &.{ "wq", "x" }));
         }
+        const bang = std.mem.endsWith(u8, cmd, "!");
+        const name = if (bang) cmd[0 .. cmd.len - 1] else cmd;
         if (eqlAny(cmd, &.{ "q", "quit", "q!", "quit!" })) {
-            if (!std.mem.endsWith(u8, cmd, "!") and s.abandonsUnsavedChanges(view_id))
+            if (!bang and s.abandonsUnsavedChanges(view_id))
                 return o.fail(view_id, "unsaved changes (add ! to override)", .{});
-            _ = s.detachView(view_id);
-            o.reply(.{ .view_detached = .{ .view_id = view_id } });
-            o.detached_view = view_id;
-            return;
+            return s.detachForQuit(o, view_id);
         }
-        if (eqlAny(cmd, &.{ "e", "edit", "e!", "edit!" })) {
-            const path = arg orelse return o.fail(view_id, "usage: :e <path>", .{});
-            const discard_old = s.abandonsUnsavedChanges(view_id);
-            if (discard_old and !std.mem.endsWith(u8, cmd, "!"))
-                return o.fail(view_id, "unsaved changes (add ! to override)", .{});
-            const new_doc_id = s.openFile(o, path, &why) catch return o.fail(view_id, "{s}", .{why});
-            const new_doc = s.documents.get(new_doc_id) orelse return o.fail(view_id, "failed to open document", .{});
-            if (s.views.get(view_id)) |v| {
-                const old_doc_id = v.document_id;
-                if (old_doc_id != new_doc_id) {
-                    if (s.documents.get(old_doc_id)) |old| old.doc.closeViewContext(&v.ctx);
-                }
-                v.ctx.deinit(s.gpa);
-                v.ctx = new_doc.doc.newViewContext();
-                v.document_id = new_doc_id;
-                v.dialect.reset();
-                v.scroll = .{};
-                if (v.sent) |sent| freeSent(s.gpa, sent);
-                v.sent = null;
-                // `:e!` throws the unsaved changes away; the next `:e` rereads the file.
-                if (discard_old and old_doc_id != new_doc_id) s.removeDocument(old_doc_id);
-            }
+        if (eqlAny(name, &.{ "qa", "qall", "quitall" })) {
+            if (!bang) if (s.firstUnsaved()) |m| return o.fail(view_id, "{s} has unsaved changes (add ! to override)", .{m.title});
+            return s.detachForQuit(o, view_id);
+        }
+        if (eqlAny(cmd, &.{ "wa", "wall" })) {
+            _ = s.saveAll(o, view_id);
             return s.replyViewDiff(o, view_id);
         }
+        if (eqlAny(cmd, &.{ "wqa", "wqall", "xa", "xall" })) {
+            if (!s.saveAll(o, view_id)) return;
+            return s.detachForQuit(o, view_id);
+        }
+        if (eqlAny(name, &.{ "e", "edit" })) {
+            // Buffers stay open when the view leaves them, saved or not (hidden buffers).
+            const path = arg orelse {
+                if (bang) return s.revertBuffer(o, view_id);
+                return o.fail(view_id, "usage: :e <path>, or :e! to revert", .{});
+            };
+            const new_doc_id = s.openFile(o, path, &why) catch return o.fail(view_id, "{s}", .{why});
+            const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+            if (new_doc_id != v.document_id) s.switchToDocument(o, v, new_doc_id);
+            return s.replyViewDiff(o, view_id);
+        }
+        if (eqlAny(cmd, &.{ "b", "buffer", "ls", "buffers" })) {
+            const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+            if (arg) |a| if (cmd[0] == 'b') {
+                const id = s.findBuffer(o, a, &why) orelse return o.fail(view_id, "{s}", .{why});
+                if (id != v.document_id) s.switchToDocument(o, v, id);
+                return s.replyViewDiff(o, view_id);
+            };
+            s.openBufferPicker(o, v);
+            return s.replyViewDiff(o, view_id);
+        }
+        if (eqlAny(cmd, &.{ "bn", "bnext", "bp", "bprev", "bprevious", "bN", "bNext" })) {
+            const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+            s.cycleBuffer(o, v, cmd[1] == 'n');
+            return s.replyViewDiff(o, view_id);
+        }
+        if (eqlAny(name, &.{ "bd", "bdelete" })) return s.deleteBuffer(o, view_id, bang);
         if (std.mem.eql(u8, cmd, "dialect")) {
             const kind: DialectKind = if (arg != null and std.mem.eql(u8, arg.?, "helix"))
                 .helix
@@ -2150,6 +2348,12 @@ pub const Server = struct {
         if (eqlAny(cmd, &.{ "output", "capture" })) return s.showCapture(o, view_id);
         if (std.mem.eql(u8, cmd, "ext")) return s.handleExternalHistory(o, view_id, arg);
         o.fail(view_id, "unknown command: {s}", .{cmd});
+    }
+
+    fn detachForQuit(s: *Server, o: *Outcome, view_id: ViewId) void {
+        _ = s.detachView(view_id);
+        o.reply(.{ .view_detached = .{ .view_id = view_id } });
+        o.detached_view = view_id;
     }
 
     /// `:ext undo` / `:ext redo`: steps through the writes other programs made to the
@@ -2398,6 +2602,10 @@ fn minId(ids: []const DocumentId) DocumentId {
         if (@backingInt(id) < @backingInt(min)) min = id;
     }
     return min;
+}
+
+fn removeId(list: *std.ArrayList(DocumentId), id: DocumentId) void {
+    if (std.mem.indexOfScalar(DocumentId, list.items, id)) |i| _ = list.orderedRemove(i);
 }
 
 fn eqlAny(s: []const u8, options: []const []const u8) bool {

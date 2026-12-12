@@ -669,3 +669,93 @@ test "vim * and # search the word under the cursor" {
     try sendKeys(&s, v, "N");
     try t.expectEqual(@as(usize, 11), primaryRange(&s, v)[0]);
 }
+
+fn command(s: *Server, view_id: protocol.view.ViewId, comptime fmt: []const u8, args: anytype) !void {
+    const line = try std.fmt.allocPrint(t.allocator, ":" ++ fmt ++ "<ret>", args);
+    defer t.allocator.free(line);
+    try sendKeys(s, view_id, line);
+}
+
+test "hidden buffers: :e leaves an unsaved buffer open, :b and the picker come back to it" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const a = try d.path("a.txt");
+    defer t.allocator.free(a);
+    const b = try d.path("b.txt");
+    defer t.allocator.free(b);
+    try writeFile(a, "alpha\nbeta\n");
+    try writeFile(b, "bravo\n");
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attach(&s, a);
+    const doc_a = s.viewDocument(v).?;
+    try sendKeys(&s, v, "jiX<esc>");
+    try command(&s, v, "e {s}", .{b});
+    const doc_b = s.viewDocument(v).?;
+    try t.expect(doc_a != doc_b);
+    try docText(&s, doc_a, "alpha\nXbeta\n");
+
+    // Back by name: the cursor is where it was.
+    try command(&s, v, "b a.t", .{});
+    try t.expectEqual(doc_a, s.viewDocument(v).?);
+    try t.expectEqual(@as(usize, 7), primaryRange(&s, v)[0]);
+    try command(&s, v, "bn", .{});
+    try t.expectEqual(doc_b, s.viewDocument(v).?);
+    try command(&s, v, "bp", .{});
+    try t.expectEqual(doc_a, s.viewDocument(v).?);
+
+    // The picker lists the other buffer first.
+    try sendKeys(&s, v, "<space>b");
+    const p = &s.views.get(v).?.nav.picker.?;
+    try t.expectEqualStrings("buffers", p.title);
+    try t.expectEqual(doc_b, p.current().?.doc.?);
+    try sendKeys(&s, v, "<ret>");
+    try t.expectEqual(doc_b, s.viewDocument(v).?);
+
+    try command(&s, v, "b nope", .{});
+    try t.expectEqual(doc_b, s.viewDocument(v).?);
+    try command(&s, v, "b 9999", .{});
+    try t.expectEqual(doc_b, s.viewDocument(v).?);
+}
+
+test ":e! reverts, undoably; :bd closes a buffer; :wa and :qa" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const a = try d.path("a.txt");
+    defer t.allocator.free(a);
+    const b = try d.path("b.txt");
+    defer t.allocator.free(b);
+    try writeFile(a, "one\ntwo\n");
+    try writeFile(b, "bee\n");
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attach(&s, a);
+    const doc_a = s.viewDocument(v).?;
+    try sendKeys(&s, v, "jA!<esc>");
+    try command(&s, v, "e!", .{});
+    try docText(&s, doc_a, "one\ntwo\n");
+    try t.expect(!s.document(doc_a).?.isDirty());
+    try sendKeys(&s, v, "u");
+    try docText(&s, doc_a, "one\ntwo!\n");
+
+    // :bd refuses unsaved changes, then closes and shows the other buffer.
+    try command(&s, v, "e {s}", .{b});
+    const doc_b = s.viewDocument(v).?;
+    try command(&s, v, "b a.txt", .{});
+    try command(&s, v, "bd", .{});
+    try t.expectEqual(doc_a, s.viewDocument(v).?);
+    // :qa refuses while a.txt is unsaved; :wa writes it.
+    try command(&s, v, "qa", .{});
+    try t.expectEqual(1, s.activeViewCount());
+    try command(&s, v, "wa", .{});
+    try expectFile(a, "one\ntwo!\n");
+    try command(&s, v, "bd", .{});
+    try t.expectEqual(doc_b, s.viewDocument(v).?);
+    try t.expect(s.document(doc_a) == null);
+    // The last buffer gives way to a scratch buffer.
+    try command(&s, v, "bd", .{});
+    try t.expect(s.document(doc_b) == null);
+    try t.expect(s.document(s.viewDocument(v).?) != null);
+    try command(&s, v, "qa", .{});
+    try t.expectEqual(0, s.activeViewCount());
+}

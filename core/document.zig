@@ -385,6 +385,17 @@ pub const Document = struct {
         d.disk_buffer = d.buffer.branch(d.gpa);
     }
 
+    /// `:e!`: makes the buffer `disk_text` again (the file's content) as one human edit, so
+    /// that `u` brings the changes back, and marks it clean. Only the changed lines are
+    /// replaced, so cursors elsewhere stay put.
+    pub fn revertFor(d: *Document, ctx: *ViewContext, disk_text: []const u8) void {
+        var arena_state: std.heap.ArenaAllocator = .init(d.gpa);
+        defer arena_state.deinit();
+        const hunks = computeLineDiffHunks(arena_state.allocator(), &d.buffer.snapshot, disk_text);
+        d.commitHumanEditsPreserveAnchorsFor(ctx, hunks);
+        d.resetDiskSnapshotToBuffer();
+    }
+
     /// A fresh view starting at the document's last active cursor, in normal mode.
     pub fn newViewContext(d: *const Document) ViewContext {
         var ctx: ViewContext = .{

@@ -412,6 +412,7 @@ pub const HelixDialect = struct {
             .space => {
                 d.clearPrefixes();
                 switch (plainChar(key) orelse return) {
+                    'b' => e.push(.{ .navigate = .buffers }),
                     's' => e.push(.{ .navigate = .document_symbols }),
                     'S' => e.push(.{ .navigate = .workspace_symbols }),
                     '/' => e.push(.{ .navigate = .grep }),

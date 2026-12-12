@@ -85,6 +85,8 @@ pub const PickerEntry = struct {
     /// Owned by the picker.
     detail: []const u8,
     loc: Location,
+    /// An open buffer to switch to (the buffer picker) instead of `loc`.
+    doc: ?DocumentId = null,
 };
 
 /// What a goto command is called in a picker's title and the "no … found" status.
@@ -125,6 +127,7 @@ pub const Picker = struct {
                 .label = gpa.dupe(u8, e.label) catch oom(),
                 .detail = gpa.dupe(u8, e.detail) catch oom(),
                 .loc = .{ .path = gpa.dupe(u8, e.loc.path) catch oom(), .line = e.loc.line, .col = e.loc.col },
+                .doc = e.doc,
             }) catch oom();
         }
         p.refilter();
@@ -247,6 +250,8 @@ pub const PickerAction = union(enum) {
     edited,
     close,
     accept: Location,
+    /// The buffer picker's choice.
+    switch_doc: DocumentId,
     /// A live picker's query changed and it needs a new job.
     requery,
 };
