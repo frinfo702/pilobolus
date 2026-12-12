@@ -23,12 +23,17 @@ const usage =
     \\    pb query [--json] <command> [args] (see pb query --help)
     \\    pb run [--socket <path>] [--config <path>] -- <cmd> [args]
     \\    pb shell [--socket <path>] [--config <path>]
+    \\    pb update [--check] [<tag>]   (see pb update --help)
+    \\    pb --version
     \\
     \\Attaches to the workspace's server, starting `pb --server` when none is running.
     \\--server-exe names the server to start (default: this binary, or $PB_SERVER_EXE).
     \\
     \\`run` runs one command under a pseudo-terminal and records it in the editor's
     \\*capture* buffer (see :output); `shell` runs your shell the same way.
+    \\
+    \\`update` replaces this binary with the latest release. Running servers keep their
+    \\version until they restart: `pb server stop`, then `pb`.
     \\
     \\The server reads init.lua (--config, or the file under
     \\XDG_CONFIG_HOME), applying its theme, keymap and settings. It logs to stderr.
@@ -110,6 +115,12 @@ pub fn main(init: std.process.Init) !u8 {
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "server")) return serverMain(init, argv[2..]);
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "run")) return captureMain(init, argv[2..], .run);
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "shell")) return captureMain(init, argv[2..], .shell);
+    if (argv.len > 1 and std.mem.eql(u8, argv[1], "update")) return updateMain(init, argv[2..]);
+    if (argv.len == 2 and (std.mem.eql(u8, argv[1], "--version") or std.mem.eql(u8, argv[1], "-V"))) {
+        var out = Io.File.stdout().writerStreaming(io, &.{});
+        try out.interface.print("pb {s}\n", .{pb.app.update.current_version});
+        return 0;
+    }
     var why: ArgError = undefined;
     const parsed = parseArgs(argv, &why) catch {
         std.log.err("{s}: {s}", .{ why.message, why.arg });
@@ -159,7 +170,12 @@ pub fn main(init: std.process.Init) !u8 {
     const result = client_session.run(file);
     raw.leave();
     result catch |err| {
-        if (client_session.client.fatal_message) |m| std.log.err("server error: {s}", .{m});
+        if (client_session.client.fatal_message) |m| {
+            std.log.err("server error: {s}", .{m});
+            // After `pb update`, the server started before it is the old version.
+            if (std.mem.startsWith(u8, m, "protocol version mismatch"))
+                std.log.err("the running server is another version of pb; restart it with `pb server stop`, then run pb again", .{});
+        }
         return err;
     };
     return 0;
@@ -180,6 +196,30 @@ fn queryMain(init: std.process.Init, args: []const [:0]const u8) !u8 {
         .cache_base = cache_base,
         .xdg_runtime_dir = init.environ_map.get("XDG_RUNTIME_DIR"),
     }, &out.interface, &err.interface);
+}
+
+/// `pb update [--check] [<tag>]`: replaces this binary with a release; servers already
+/// running keep theirs until they restart.
+fn updateMain(init: std.process.Init, args: []const [:0]const u8) !u8 {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const plain = try arena.alloc([]const u8, args.len);
+    for (plain, args) |*p, a| p.* = a;
+    var out_buf: [4096]u8 = undefined;
+    var out = Io.File.stdout().writerStreaming(io, &out_buf);
+    defer out.interface.flush() catch {};
+    var err = Io.File.stderr().writerStreaming(io, &.{});
+    var why: []const u8 = "";
+    var opts = pb.app.update.parseArgs(plain, &why) catch {
+        try err.interface.print("pb update: unexpected argument {s}\n{s}", .{ why, pb.app.update.usage });
+        return 2;
+    } orelse {
+        try out.interface.writeAll(pb.app.update.usage);
+        return 0;
+    };
+    if (init.environ_map.get("PB_REPO")) |repo| opts.repo = repo;
+    const exe = try std.process.executablePathAlloc(io, arena);
+    return pb.app.update.exec(arena, io, exe, opts, &out.interface, &err.interface);
 }
 
 /// `pb server stop|status`: shuts the workspace's server down through the socket, or

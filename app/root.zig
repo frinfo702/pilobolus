@@ -1,8 +1,10 @@
-//! What the `pb` binary needs around the editor: finding the workspace and its server.
+//! What the `pb` binary needs around the editor: finding the workspace and its server, and
+//! updating itself.
 
 pub const paths = @import("paths.zig");
 pub const query_cli = @import("query_cli.zig");
 pub const connect = @import("connect.zig");
+pub const update = @import("update.zig");
 
 test {
     @import("std").testing.refAllDecls(@This());

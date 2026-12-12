@@ -14,6 +14,12 @@ curl -fsSL https://raw.githubusercontent.com/frinfo702/pilobolus/main/install.sh
 The script downloads the `pb` release binary for Linux x86_64, Linux aarch64 or macOS aarch64
 and puts it in `~/.local/bin`. `PB_INSTALL_DIR` and `PB_VERSION` (a tag such as `v0.1.0`)
 override the install directory and the release, and `PB_REPO` points the script at a fork.
+
+`pb update` replaces the installed binary with the latest release (`pb update v0.1.0` installs
+that one instead; `pb update --check` only looks). It leaves running servers alone: each keeps
+its version until it restarts, so run `pb server stop`, then `pb`, to switch to the new one.
+`pb --version` prints the binary's version.
+
 Pushing a `v*` tag runs the `Release` workflow, which builds the three binaries and attaches
 them to the release.
 
@@ -41,6 +47,8 @@ chooses another server binary for tests.
 | `pb query [--json] <command> [args]` | Asks the server (or a read-only index) about the code. See [docs/pb-query.md](docs/pb-query.md). |
 | `pb run -- <cmd> [args]` | Runs one command under a pseudo-terminal and records it. |
 | `pb shell` | Runs `$SHELL` under a pseudo-terminal, recording each command. |
+| `pb update [--check] [<tag>]` | Replaces this binary with a release; servers switch when they restart. |
+| `pb --version` | Prints the version. |
 | `pb --log-path` | Prints where a started server logs. |
 
 Files, buffers, search and replace, indentation and the system clipboard are described in
