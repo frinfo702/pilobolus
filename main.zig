@@ -300,6 +300,7 @@ fn runServer(gpa: Allocator, io: Io, socket: []const u8, root: []const u8, confi
         .dialect = if (c.dialect == .vim) .vim else .helix,
         .tab_width = c.tab_width,
         .insert_spaces = c.insert_spaces,
+        .auto_indent = c.auto_indent,
         .syntax = .{ .enabled = c.syntax_enabled, .highlight = c.syntax_highlight, .selection = c.syntax_selection },
         .line_numbers = c.line_numbers,
         .relative_line_numbers = c.relative_line_numbers,

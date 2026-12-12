@@ -192,6 +192,10 @@ pub const Document = struct {
     syntax_sub: Subscription(usize),
     tab_width: u8 = tab_width_default,
     insert_spaces: bool = true,
+    /// Enter and `o`/`O` keep the line's indentation (one unit more after an opening
+    /// bracket), and a closing bracket typed on a blank line takes one unit back. Off by
+    /// default so that the editing engine on its own inserts exactly what it is told.
+    auto_indent: bool = false,
 
     // Human modal transaction tracking.
     human_undo_selections: std.AutoHashMapUnmanaged(TransactionId, UndoCheckpoints) = .empty,
@@ -325,6 +329,15 @@ pub const Document = struct {
     pub fn setTabConfig(d: *Document, tab_width: u8, insert_spaces: bool) void {
         d.tab_width = std.math.clamp(tab_width, 1, 16);
         d.insert_spaces = insert_spaces;
+    }
+
+    pub fn setAutoIndent(d: *Document, on: bool) void {
+        d.auto_indent = on;
+    }
+
+    /// One level of indentation.
+    fn indentUnit(d: *const Document, arena: Allocator) []const u8 {
+        return if (d.insert_spaces) repeat(arena, " ", @max(d.tab_width, 1)) else "\t";
     }
 
     /// The text; the caller frees it.
@@ -856,17 +869,36 @@ pub const Document = struct {
                     .insert_char => |ch| utf8[0 .. std.unicode.utf8Encode(ch, &utf8) catch unreachable],
                     else => unreachable,
                 };
+                const closer = edit == .insert_char and d.auto_indent and isCloseBracket(edit.insert_char);
+                const edits = arena.alloc(EditSpec, ranges.len) catch oom();
+                const post = arena.alloc(SelectionRange, ranges.len) catch oom();
+                var delta: isize = 0;
+                var prev_end: usize = 0;
+                for (ranges, edits, post) |r, *e, *p| {
+                    // A closing bracket typed on a blank line takes one indentation unit back,
+                    // never reaching into the previous cursor's edit.
+                    const start = if (closer and r.isEmpty()) @max(r.from() - d.dedentBefore(r_, r.from()), prev_end) else r.from();
+                    prev_end = r.to();
+                    e.* = .{ .start = start, .end = r.to(), .text = t };
+                    p.* = .point(shift(start, delta + signed(t.len)));
+                    delta += signed(t.len) - signed(r.to() - start);
+                }
+                d.commitHumanEditsFor(ctx, edits, .init(gpa, post, current.primary_index));
+            },
+            .insert_newline => {
+                if (!d.auto_indent) return d.applyEditCommandFor(ctx, registers, .{ .insert_text = "\n" });
+                const unit = d.indentUnit(arena);
                 const edits = arena.alloc(EditSpec, ranges.len) catch oom();
                 const post = arena.alloc(SelectionRange, ranges.len) catch oom();
                 var delta: isize = 0;
                 for (ranges, edits, post) |r, *e, *p| {
-                    e.* = .{ .start = r.from(), .end = r.to(), .text = t };
-                    p.* = .point(shift(r.from(), delta + signed(t.len)));
-                    delta += signed(t.len) - signed(r.len());
+                    const nl = newlineWithIndent(arena, r_, r.from(), r.to(), unit);
+                    e.* = .{ .start = r.from(), .end = r.to(), .text = nl.text };
+                    p.* = .point(shift(r.from(), delta + signed(nl.cursor)));
+                    delta += signed(nl.text.len) - signed(r.len());
                 }
                 d.commitHumanEditsFor(ctx, edits, .init(gpa, post, current.primary_index));
             },
-            .insert_newline => d.applyEditCommandFor(ctx, registers, .{ .insert_text = "\n" }),
             .insert_tab => {
                 const tab_size: u32 = @max(d.tab_width, 1);
                 const edits = arena.alloc(EditSpec, ranges.len) catch oom();
@@ -1027,6 +1059,7 @@ pub const Document = struct {
                 d.commitHumanEditsFor(ctx, edits, .init(gpa, post, current.primary_index));
             },
             .open_line => |m| {
+                if (d.auto_indent) return d.openLineIndented(ctx, &current, m.direction, arena);
                 const max_row = r_.maxPoint().row;
                 const per_cursor = arena.alloc([2]usize, ranges.len) catch oom();
                 for (ranges, per_cursor) |r, *pc| {
@@ -1150,6 +1183,78 @@ pub const Document = struct {
                 d.commitHumanEditsPreserveAnchorsFor(ctx, edits.items);
             },
         }
+    }
+
+    /// `o` / `O` with `auto_indent`: the new line takes the cursor line's indentation, one
+    /// unit more below a line ending in an opening bracket. Several cursors on one line open
+    /// one line.
+    fn openLineIndented(d: *Document, ctx: *ViewContext, current: *const SelectionSet, dir: Direction, arena: Allocator) void {
+        const r_ = d.rope();
+        const ranges = current.items();
+        const max_row = r_.maxPoint().row;
+        const unit = d.indentUnit(arena);
+        const Open = struct { at: usize, text: []const u8, cursor: usize };
+        const opens = arena.alloc(Open, ranges.len) catch oom();
+        for (ranges, opens) |r, *op| {
+            const row = r_.offsetToPoint(r.cursor(r_)).row;
+            const line = g.lineContentRange(r_, row);
+            const ws = ropeText(arena, r_, line.start, skipBlanks(r_, line.start, line.end));
+            switch (dir) {
+                .forward => {
+                    const ws_below = if (lastNonBlankChar(r_, line.start, line.end)) |c|
+                        (if (isOpenBracket(c)) std.mem.concat(arena, u8, &.{ ws, unit }) catch oom() else ws)
+                    else
+                        ws;
+                    op.* = if (row < max_row) .{
+                        .at = r_.pointToOffset(.{ .row = row + 1, .column = 0 }),
+                        .text = std.mem.concat(arena, u8, &.{ ws_below, "\n" }) catch oom(),
+                        .cursor = ws_below.len,
+                    } else .{
+                        .at = r_.len(),
+                        .text = std.mem.concat(arena, u8, &.{ "\n", ws_below }) catch oom(),
+                        .cursor = 1 + ws_below.len,
+                    };
+                },
+                .backward => op.* = .{
+                    .at = line.start,
+                    .text = std.mem.concat(arena, u8, &.{ ws, "\n" }) catch oom(),
+                    .cursor = ws.len,
+                },
+            }
+        }
+        // Ranges are sorted, so the insertion points are too; one edit per point.
+        var edits: std.ArrayList(EditSpec) = .empty;
+        for (opens) |op| {
+            if (edits.items.len > 0 and edits.items[edits.items.len - 1].start == op.at) continue;
+            edits.append(arena, .{ .start = op.at, .end = op.at, .text = op.text }) catch oom();
+        }
+        const post = arena.alloc(SelectionRange, opens.len) catch oom();
+        var before: usize = 0; // bytes inserted before the current insertion point
+        var next: usize = 0;
+        for (opens, post) |op, *p| {
+            while (next < edits.items.len and edits.items[next].start < op.at) : (next += 1) before += edits.items[next].text.len;
+            p.* = .point(op.at + before + op.cursor);
+        }
+        d.commitHumanEditsFor(ctx, edits.items, .init(d.gpa, post, current.primary_index));
+    }
+
+    /// How many bytes of indentation a closing bracket typed at `pos` takes back: one unit
+    /// (a tab, or up to `tab_width` spaces to the previous stop) when everything before `pos`
+    /// on its line is blank, otherwise none.
+    fn dedentBefore(d: *const Document, r_: *const Rope, pos: usize) usize {
+        const row = r_.offsetToPoint(pos).row;
+        const line_start = r_.pointToOffset(.{ .row = row, .column = 0 });
+        if (pos == line_start or skipBlanks(r_, line_start, pos) != pos) return 0;
+        if (prevCharIs(r_, pos, '\t')) return 1;
+        const width: usize = @max(d.tab_width, 1);
+        var spaces: usize = 0;
+        var it = r_.reversedCharsAt(pos);
+        while (spaces < pos - line_start) : (spaces += 1) {
+            if ((it.next() orelse break) != ' ') break;
+        }
+        if (spaces == 0) return 0;
+        const to_stop = spaces % width;
+        return if (to_stop == 0) width else to_stop;
     }
 
     /// Deletes the selected whole lines, yanking them linewise into `register`.
@@ -1615,6 +1720,60 @@ fn skipBlanks(r_: *const Rope, start: usize, end: usize) usize {
         if (chars.isWhitespace(c) and !g.charIsLineEnding(c)) pos += cpLen(c) else break;
     }
     return pos;
+}
+
+fn isOpenBracket(c: u21) bool {
+    return c == '{' or c == '[' or c == '(';
+}
+
+fn isCloseBracket(c: u21) bool {
+    return c == '}' or c == ']' or c == ')';
+}
+
+fn closerOf(c: u21) u21 {
+    return switch (c) {
+        '{' => '}',
+        '[' => ']',
+        else => ')',
+    };
+}
+
+fn isBlank(c: u21) bool {
+    return chars.isWhitespace(c) and !g.charIsLineEnding(c);
+}
+
+/// The last character in `start..end` (one line) that is not blank.
+fn lastNonBlankChar(r_: *const Rope, start: usize, end: usize) ?u21 {
+    var it = r_.reversedCharsAt(end);
+    var pos = end;
+    while (pos > start) {
+        const c = it.next() orelse return null;
+        if (!isBlank(c)) return c;
+        pos -= cpLen(c);
+    }
+    return null;
+}
+
+/// What Enter inserts in place of `from..to` with auto-indent, and where the cursor lands
+/// in it: a line break and the line's indentation, one unit more after an opening bracket;
+/// between a bracket pair, the closing bracket goes to a line of its own.
+fn newlineWithIndent(arena: Allocator, r_: *const Rope, from: usize, to: usize, unit: []const u8) struct { text: []const u8, cursor: usize } {
+    const row = r_.offsetToPoint(from).row;
+    const line = g.lineContentRange(r_, row);
+    const ws = ropeText(arena, r_, line.start, skipBlanks(r_, line.start, from));
+    const opener = lastNonBlankChar(r_, line.start, from) orelse 0;
+    if (!isOpenBracket(opener)) {
+        const text = std.mem.concat(arena, u8, &.{ "\n", ws }) catch oom();
+        return .{ .text = text, .cursor = text.len };
+    }
+    const inner = std.mem.concat(arena, u8, &.{ "\n", ws, unit }) catch oom();
+    const after_end = g.lineContentRange(r_, r_.offsetToPoint(to).row).end;
+    var it = r_.charsAt(skipBlanks(r_, to, after_end));
+    if (it.next()) |next| if (next == closerOf(opener)) {
+        const text = std.mem.concat(arena, u8, &.{ inner, "\n", ws }) catch oom();
+        return .{ .text = text, .cursor = inner.len };
+    };
+    return .{ .text = inner, .cursor = inner.len };
 }
 
 /// Whether the character before `offset` is `c`.

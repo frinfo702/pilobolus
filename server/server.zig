@@ -54,6 +54,8 @@ pub const Config = struct {
     dialect: DialectKind = .helix,
     tab_width: u8 = 4,
     insert_spaces: bool = true,
+    /// Enter and `o`/`O` keep the indentation (`editor.auto_indent`).
+    auto_indent: bool = true,
     syntax: syntax.SyntaxOptions = .{},
     line_numbers: bool = true,
     relative_line_numbers: bool = false,
@@ -456,6 +458,7 @@ pub const Server = struct {
         m.* = .{ .id = id, .path = path, .title = title, .doc = .init(gpa, text), .disk_synced = path != null };
         m.doc.setSyntaxOptions(s.config.syntax);
         m.doc.setTabConfig(s.config.tab_width, s.config.insert_spaces);
+        m.doc.setAutoIndent(s.config.auto_indent);
         s.documents.put(gpa, id, m) catch oom();
         return m;
     }
