@@ -102,8 +102,48 @@ pub const ThemeWireSpec = struct {
     property: ?WireCellStyle = null,
     attribute: ?WireCellStyle = null,
     punctuation: ?WireCellStyle = null,
+    /// The theme the styles above are laid over (`quiet` when null).
+    preset: ?ThemePreset = null,
+    /// Whether a line shows its diagnostic's message after its text.
+    diagnostic_text: ?bool = null,
+    cursorline: ?WireCellStyle = null,
+    statusline_path: ?WireCellStyle = null,
+    statusline_title: ?WireCellStyle = null,
+    statusline_dirty: ?WireCellStyle = null,
+    statusline_info: ?WireCellStyle = null,
+    statusline_position: ?WireCellStyle = null,
+    prompt: ?WireCellStyle = null,
+    diagnostic_error: ?WireCellStyle = null,
+    diagnostic_warning: ?WireCellStyle = null,
+    diagnostic_info: ?WireCellStyle = null,
+    diagnostic_hint: ?WireCellStyle = null,
+    diagnostic_text_error: ?WireCellStyle = null,
+    diagnostic_text_warning: ?WireCellStyle = null,
+    diagnostic_text_info: ?WireCellStyle = null,
+    diagnostic_text_hint: ?WireCellStyle = null,
+    picker: ?WireCellStyle = null,
+    picker_border: ?WireCellStyle = null,
+    picker_title: ?WireCellStyle = null,
+    picker_selected: ?WireCellStyle = null,
+    picker_match: ?WireCellStyle = null,
+    picker_dir: ?WireCellStyle = null,
+    picker_detail: ?WireCellStyle = null,
+    popup: ?WireCellStyle = null,
+    popup_border: ?WireCellStyle = null,
+    indicator_busy: ?WireCellStyle = null,
+    indicator_error: ?WireCellStyle = null,
 
     pub const serde: wire.Options = .{ .skip_all_empty = true };
+};
+
+/// A built-in theme to start from.
+pub const ThemePreset = enum {
+    /// Filled statusline, pill-shaped mode, cursorline, tinted floats.
+    quiet,
+    /// The same layout with no filled surfaces: text on the terminal's background.
+    bare,
+
+    pub const serde: wire.Options = .{ .case = .lower };
 };
 
 pub const ClientConfigSpec = struct {
@@ -123,6 +163,12 @@ pub const PromptView = struct {
     prefix: []const u8,
     input: []const u8,
     cursor_byte: u32,
+    /// What the input could complete to (command names after `:`), best first.
+    completions: []const PickerItem = &.{},
+    /// The completion `Tab` last put in the input, while cycling through them.
+    completion_selected: ?u32 = null,
+
+    pub const serde: wire.Options = .{ .skip_if_empty = &.{ "completions", "completion_selected" } };
 };
 
 pub const SemanticSpan = struct {
@@ -143,13 +189,28 @@ pub const MarkSpan = struct {
     kind: MarkKind,
 };
 
+/// The diagnostic a line shows after its text: the most severe one that starts on it.
+pub const LineDiagnostic = struct {
+    severity: events.Severity,
+    message: []const u8,
+};
+
 pub const VisibleLine = struct {
     text: []const u8,
     spans: []const SemanticSpan,
     marks: []const MarkSpan = &.{},
     gutter: ?events.Severity = null,
+    diagnostic: ?LineDiagnostic = null,
 
-    pub const serde: wire.Options = .{ .skip_if_empty = &.{ "marks", "gutter" } };
+    pub const serde: wire.Options = .{ .skip_if_empty = &.{ "marks", "gutter", "diagnostic" } };
+};
+
+/// How many diagnostics of each severity the whole document has.
+pub const DiagnosticCounts = struct {
+    errors: u32 = 0,
+    warnings: u32 = 0,
+    info: u32 = 0,
+    hints: u32 = 0,
 };
 
 pub const PickerItem = struct {
@@ -219,9 +280,11 @@ pub const ViewDiff = struct {
     popup: ?PopupView = null,
     indicators: []const StatusIndicator = &.{},
     read_only: bool = false,
+    /// The document's diagnostic counts; null when it has none.
+    diagnostics: ?DiagnosticCounts = null,
 
     pub const serde: wire.Options = .{
-        .skip_if_empty = &.{ "prompt", "status_message", "picker", "popup", "indicators" },
+        .skip_if_empty = &.{ "prompt", "status_message", "picker", "popup", "indicators", "diagnostics" },
     };
 };
 

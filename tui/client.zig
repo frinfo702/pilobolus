@@ -24,8 +24,9 @@ const Theme = style_mod.Theme;
 const AnsiRenderer = @import("renderer.zig").AnsiRenderer;
 const InputDecoder = @import("input_decoder.zig").InputDecoder;
 
-const StatusSegment = struct { start: usize, end: usize };
+const StatusSegment = struct { start: usize, end: usize, style: CellStyle };
 const PlacedSegment = struct { x: u16, seg: StatusSegment };
+const over = Theme.over;
 
 /// What the caller should do after the client handled input or a server message.
 pub const Action = enum { @"continue", rendered, quit };
@@ -60,6 +61,7 @@ pub const ClientViewState = struct {
     /// The last error the server reported, until the next diff or save.
     status_error: ?[]const u8 = null,
     read_only: bool = false,
+    diagnostics: ?view.DiagnosticCounts = null,
 
     pub fn initEmpty(gpa: Allocator, view_id: view.ViewId, document_id: view.DocumentId, size: view.ViewportSize) ClientViewState {
         return .{
@@ -155,6 +157,7 @@ pub const ClientViewState = struct {
         s.overlay = overlay;
         s.setStatusError(null) catch unreachable;
         s.read_only = diff.read_only;
+        s.diagnostics = diff.diagnostics;
     }
 
     fn primarySelection(s: *const ClientViewState) ?ViewSelection {
@@ -182,6 +185,8 @@ pub const ClientViewState = struct {
         else
             false;
 
+        const cursorline_on = !theme.cursorline.eql(.{});
+
         var screen_row: u16 = 0;
         for (s.visible_lines.items, 0..) |*line, vis_idx| {
             if (screen_row >= ed_rows) break;
@@ -190,15 +195,20 @@ pub const ClientViewState = struct {
             defer wrapped.deinit(s.gpa);
             const skip_rows: usize = if (vis_idx == 0) s.viewport.sub_line_row_offset else 0;
             const line_len: u32 = @truncate(line.text.len);
+            const on_cursorline = cursorline_on and primary_line == logical_line;
+            // What the line's cells start from: the text, over the cursorline on its line.
+            const base = if (on_cursorline) over(theme.cursorline, theme.text) else theme.text;
 
             for (wrapped.rows, 0..) |row, sub_row| {
                 if (sub_row < skip_rows) continue;
                 if (screen_row >= ed_rows) break;
+                if (on_cursorline) grid.fillRect(screen_row, gutter_w, text_w, 1, base);
 
-                // 1. The line number gutter.
+                // 1. The line number gutter, colored by the line's worst diagnostic.
                 if (gutter_w > 0) {
                     var g_style = if (primary_line == logical_line) theme.gutter_active else theme.gutter;
                     if (line.gutter) |sev| g_style.fg = theme.diagnostic(sev).fg;
+                    if (on_cursorline) g_style = over(theme.cursorline, g_style);
                     if (sub_row == 0) {
                         const display_num = if (s.layout.relative_line_numbers and primary_line != null and primary_line.? != logical_line)
                             @max(logical_line, primary_line.?) - @min(logical_line, primary_line.?)
@@ -214,17 +224,26 @@ pub const ClientViewState = struct {
 
                 // 2. Text, colored by syntax spans, diagnostics and selections.
                 for (row.cells) |cell| {
-                    const st = s.cellStyleAt(logical_line, cell.byte_start, cell.byte_end, line, highlight_primary, theme);
-                    try grid.putGrapheme(screen_row, gutter_w + cell.col, cell.display, cell.width, st);
+                    const st = s.cellStyleAt(logical_line, cell.byte_start, cell.byte_end, line, base, highlight_primary, theme);
+                    if (cell.width > 1 and cell.display.len == cell.width and cell.display[0] == ' ') {
+                        // A tab: one space per cell, so each redraws on its own.
+                        var k: u16 = 0;
+                        while (k < cell.width) : (k += 1) try grid.putGrapheme(screen_row, gutter_w + cell.col + k, " ", 1, st);
+                    } else try grid.putGrapheme(screen_row, gutter_w + cell.col, cell.display, cell.width, st);
                 }
 
-                // 3. A selection or secondary cursor at the end of the line.
+                // 3. A selection or secondary cursor at the end of the line, then the line's
+                // diagnostic after it.
                 if (row.has_eol_slot) {
                     const eol_col = gutter_w + row.eol_col;
                     if (eol_col < w) {
-                        const st = s.eolStyleAt(logical_line, line_len, highlight_primary, theme);
-                        if (!st.eql(theme.text)) try grid.putGrapheme(screen_row, eol_col, " ", 1, st);
+                        const st = s.selectionStyle(base, .{ .line = logical_line, .column_byte = line_len }, highlight_primary, theme);
+                        if (!st.eql(base)) try grid.putGrapheme(screen_row, eol_col, " ", 1, st);
                     }
+                    if (theme.diagnostic_text) if (line.diagnostic) |d| {
+                        const at = eol_col +| 3;
+                        if (at +| 4 < w) _ = try writeTruncatedText(&grid, screen_row, at, w - at, d.message, over(base, theme.diagnosticText(d.severity)));
+                    };
                 }
 
                 // 4. The terminal cursor, at the primary selection's cursor.
@@ -244,33 +263,23 @@ pub const ClientViewState = struct {
 
         grid.cursor_shape = if (s.mode == .insert) .bar else .block;
 
-        // A command (`:`), search (`/`, `?`) or regex selection (`select:`) prompt replaces
-        // the statusline.
-        if (s.overlay.prompt != null and h >= 2) {
-            const prompt = s.overlay.prompt.?;
-            const row = h - 1;
-            grid.fillRect(row, 0, w, 1, theme.statusline);
-            var full: std.ArrayList(u8) = .empty;
-            defer full.deinit(s.gpa);
-            try full.appendSlice(s.gpa, prompt.prefix);
-            try full.appendSlice(s.gpa, prompt.input);
-            _ = try writeClippedText(&grid, row, 0, w, full.items, theme.statusline);
-            const end = floorCharBoundary(prompt.input, prompt.cursor_byte);
-            const prefix_disp: u16 = @truncate(width.strWidth(prompt.prefix, tab_size) + width.strWidth(prompt.input[0..end], tab_size));
-            grid.cursor_pos = .{ .row = row, .col = @min(prefix_disp, w - 1) };
-            grid.cursor_shape = .bar;
-        } else if (layout.hasStatuslineFor(h, s.layout.statusline)) {
-            try s.renderStatusline(&grid, h - 1, primary, theme);
+        // The bottom row: the mode, then the file, a message or a prompt (`:`, `/`, `?`,
+        // `select:`), and the status on the right. A prompt shows even without a
+        // statusline, on the editor's last row.
+        const prompt_active = s.overlay.prompt != null and h >= 2;
+        if (prompt_active or layout.hasStatuslineFor(h, s.layout.statusline)) {
+            const input_col = try s.renderStatusline(&grid, h - 1, primary, theme);
+            if (prompt_active) try renderCompletions(&grid, s.overlay.prompt.?, input_col, h - 1, theme);
         }
 
-        if (s.overlay.popup) |popup| try s.renderPopup(&grid, popup, ed_rows, gutter_w, theme);
+        if (s.overlay.popup) |popup| try s.renderPopup(&grid, popup, ed_rows, gutter_w, text_w, theme);
         if (s.overlay.picker) |picker| try renderPicker(&grid, picker, ed_rows, theme);
         return grid;
     }
 
-    /// A hover box below the anchor line, or above it when there is no room below, in a
-    /// rounded border.
-    fn renderPopup(s: *const ClientViewState, grid: *ScreenGrid, popup: view.PopupView, ed_rows: u16, gutter_w: u16, theme: *const Theme) Allocator.Error!void {
+    /// A hover box under the anchor, or over it when there is no room below, in a thin
+    /// border starting at the anchor's column.
+    fn renderPopup(s: *const ClientViewState, grid: *ScreenGrid, popup: view.PopupView, ed_rows: u16, gutter_w: u16, text_w: u16, theme: *const Theme) Allocator.Error!void {
         const w = grid.width;
         if (popup.lines.len == 0 or w < 6 or ed_rows < 4) return;
         const rows: u16 = @min(@as(u16, @truncate(popup.lines.len)), ed_rows -| 3, 12);
@@ -279,27 +288,23 @@ pub const ClientViewState = struct {
         const box_w = @min(widest +| 4, @max(w -| gutter_w, 6), 84);
         const anchor_row: u16 = @truncate(popup.anchor.line -| s.viewport.top_line);
         const top = if (@as(u32, anchor_row) + 1 + rows + 2 <= ed_rows) anchor_row + 1 else anchor_row -| (rows + 1);
-        const left = @min(gutter_w, w -| box_w);
-        const st = theme.popup;
-
-        // Top edge.
-        grid.fillRect(top, left, box_w, 1, st);
-        try grid.putGrapheme(top, left, "╭", 1, st);
-        try grid.putGrapheme(top, left + box_w - 1, "╮", 1, st);
-        for (popup.lines[0..rows], 0..) |line, i| {
-            const row = top + 1 + @as(u16, @intCast(i));
-            grid.fillRect(row, left + 1, box_w -| 2, 1, st);
-            try grid.putGrapheme(row, left, "│", 1, st);
-            try grid.putGrapheme(row, left + box_w - 1, "│", 1, st);
-            _ = try writeTruncatedText(grid, row, left + 2, box_w -| 4, line, st);
+        // The anchor's column, when its line is on screen (the box starts one cell left of
+        // it, so the text lines up with the anchor).
+        var anchor_col: u16 = 0;
+        if (popup.anchor.line >= s.viewport.top_line) {
+            const i = popup.anchor.line - s.viewport.top_line;
+            if (i < s.visible_lines.items.len) {
+                const pos = layout.byteColToVisualPos(s.visible_lines.items[i].text, popup.anchor.column_byte, text_w, @max(s.layout.tab_width, 1));
+                anchor_col = pos.col;
+            }
         }
-        // Bottom edge.
-        const brow = top + 1 + rows;
-        grid.fillRect(brow, left, box_w, 1, st);
-        try grid.putGrapheme(brow, left, "╰", 1, st);
-        try grid.putGrapheme(brow, left + box_w - 1, "╯", 1, st);
+        const left = @min((gutter_w + anchor_col) -| 2, w -| box_w);
+        const st = theme.popup;
+        try drawBox(grid, top, left, box_w, rows + 2, st, over(st, theme.popup_border));
+        for (popup.lines[0..rows], 0..) |line, i| {
+            _ = try writeTruncatedText(grid, top + 1 + @as(u16, @intCast(i)), left + 2, box_w -| 4, line, st);
+        }
     }
-
     /// Whether `sel` covers more than one cluster of its line (a one-cluster selection is
     /// just the cursor).
     fn selectionSpansMultipleCells(s: *const ClientViewState, sel: ViewSelection) bool {
@@ -329,11 +334,12 @@ pub const ClientViewState = struct {
         return st;
     }
 
-    fn cellStyleAt(s: *const ClientViewState, line: u32, byte_start: u32, byte_end: u32, vl: *const view.VisibleLine, highlight_primary: bool, theme: *const Theme) CellStyle {
-        var st = theme.text;
+    /// The style of the cell covering `byte_start..byte_end` of `vl`, starting from `base`.
+    fn cellStyleAt(s: *const ClientViewState, line: u32, byte_start: u32, byte_end: u32, vl: *const view.VisibleLine, base: CellStyle, highlight_primary: bool, theme: *const Theme) CellStyle {
+        var st = base;
         for (vl.spans) |span| {
             if (span.end_byte > byte_start and span.start_byte < byte_end) {
-                if (theme.styleForSpan(span.kind, s.syntax_colors)) |x| st = x;
+                if (theme.styleForSpan(span.kind, s.syntax_colors)) |x| st = over(base, x);
             }
         }
         // Marks come most severe last; the last one touching the cell wins.
@@ -351,54 +357,51 @@ pub const ClientViewState = struct {
         return s.selectionStyle(st, .{ .line = line, .column_byte = byte_start }, highlight_primary, theme);
     }
 
-    fn eolStyleAt(s: *const ClientViewState, line: u32, line_len: u32, highlight_primary: bool, theme: *const Theme) CellStyle {
-        return s.selectionStyle(theme.text, .{ .line = line, .column_byte = line_len }, highlight_primary, theme);
-    }
-
-    fn renderStatusline(s: *const ClientViewState, grid: *ScreenGrid, row: u16, primary: ?ViewSelection, theme: *const Theme) Allocator.Error!void {
+    /// The bottom row: the mode, what the left shows (a prompt, an error, a message or the
+    /// file) and the right segments, dropped from the left when the row is too narrow.
+    /// Returns the column where a prompt's input starts.
+    fn renderStatusline(s: *const ClientViewState, grid: *ScreenGrid, row: u16, primary: ?ViewSelection, theme: *const Theme) Allocator.Error!u16 {
         const w = grid.width;
-        grid.fillRect(row, 0, w, 1, theme.statusline);
+        const bar = theme.statusline;
+        grid.fillRect(row, 0, w, 1, bar);
+        const tab_size: u32 = @max(s.layout.tab_width, 1);
 
         const mode_label, const mode_style = switch (s.mode) {
             .normal => .{ " NOR ", theme.statusline_normal },
             .select => .{ " SEL ", theme.statusline_select },
             .insert => .{ " INS ", theme.statusline_insert },
         };
-        const col = try writeClippedText(grid, row, 0, w, mode_label, mode_style);
+        const col = @min(try writeClippedText(grid, row, 0, w, mode_label, over(bar, mode_style)) +| 1, w);
 
         var text: Writer.Allocating = .init(s.gpa);
         defer text.deinit();
         const tw = &text.writer;
-
-        if (s.status_error) |err| {
-            const rem = w -| col;
-            if (rem > 0) {
-                grid.fillRect(row, col, rem, 1, theme.statusline_error);
-                tw.print(" error: {s}", .{err}) catch return error.OutOfMemory;
-                _ = try writeClippedText(grid, row, col, rem, text.written(), theme.statusline_error);
-            }
-            return;
-        }
-
-        const title = if (s.overlay.status_message) |m| m else if (s.title.len == 0) "[scratch]" else s.title;
-
-        const tab_size: u32 = @max(s.layout.tab_width, 1);
         var segs: std.ArrayList(StatusSegment) = .empty;
         defer segs.deinit(s.gpa);
-        s.appendRight(tw, primary, tab_size, &segs) catch return error.OutOfMemory;
+        s.appendRight(tw, primary, tab_size, theme, &segs) catch return error.OutOfMemory;
         const right = text.written();
 
-        // Place the right side from the right edge, leaving the title a share of the line.
-        // A part that does not fit is dropped; the cursor position is kept anyway, so it
-        // survives the narrowest terminal.
+        // What the left needs. A prompt keeps all of it, pushing the right side out; the
+        // file or a message keeps a share of the row.
+        const prompt = s.overlay.prompt;
+        const left_w: u16 = if (prompt) |p|
+            @truncate(width.strWidth(p.prefix, tab_size) + width.strWidth(p.input, tab_size) + 1)
+        else if (s.status_error) |err|
+            @truncate(width.strWidth(err, tab_size) + "error: ".len)
+        else if (s.overlay.status_message) |m|
+            @truncate(width.strWidth(m, tab_size))
+        else
+            @truncate(width.strWidth(s.displayTitle(), tab_size) + 2);
         const rem = w -| col;
-        const title_w: u16 = @truncate(width.strWidth(title, tab_size));
-        const right_limit = rem -| @min(@min(title_w, 10), rem / 2);
+        const right_limit = if (prompt != null) rem -| @min(left_w +| 1, rem) else rem -| @min(@min(left_w, 12), rem / 2);
+
+        // Place the right side from the right edge. The cursor position is kept anyway
+        // (except for a prompt), so it survives the narrowest terminal.
         const pos_index: ?usize = if (primary != null and segs.items.len > 0) segs.items.len - 1 else null;
         var edge = w;
         var placed: std.ArrayList(PlacedSegment) = .empty;
         defer placed.deinit(s.gpa);
-        if (pos_index) |pi| {
+        if (pos_index) |pi| if (prompt == null) {
             const seg = segs.items[pi];
             const seg_w: u16 = @truncate(width.strWidth(right[seg.start..seg.end], tab_size));
             if (seg_w <= rem) {
@@ -408,11 +411,11 @@ pub const ClientViewState = struct {
                 try placed.append(s.gpa, .{ .x = col, .seg = seg });
                 edge = col;
             }
-        }
+        };
         var i = segs.items.len;
         while (i > 0) {
             i -= 1;
-            if (pos_index != null and i == pos_index.?) continue;
+            if (prompt == null and pos_index != null and i == pos_index.?) continue;
             const seg = segs.items[i];
             const seg_w: u16 = @truncate(width.strWidth(right[seg.start..seg.end], tab_size));
             if (seg_w == 0) continue;
@@ -420,45 +423,105 @@ pub const ClientViewState = struct {
             if (seg_w <= room) {
                 edge -= seg_w;
                 try placed.append(s.gpa, .{ .x = edge, .seg = seg });
-            }
+            } else break;
         }
-        i = placed.items.len;
-        while (i > 0) {
-            i -= 1;
-            const p = placed.items[i];
-            _ = try writeClippedText(grid, row, p.x, w - p.x, right[p.seg.start..p.seg.end], theme.statusline);
+        for (placed.items) |p| {
+            _ = try writeClippedText(grid, row, p.x, w - p.x, right[p.seg.start..p.seg.end], over(bar, p.seg.style));
         }
 
-        const right_w = w - edge;
-        const title_col = @min(col +| 1, w);
-        const avail_title = (w -| title_col) -| right_w;
-        if (avail_title > 0) _ = try writeTruncatedText(grid, row, title_col, avail_title, title, theme.statusline);
+        const avail = edge -| col -| @intFromBool(edge < w);
+        if (prompt) |p| return s.renderPromptInput(grid, row, col, avail, p, theme);
+        if (avail == 0) return col;
+        if (s.status_error) |err| {
+            text.clearRetainingCapacity();
+            tw.print("error: {s}", .{err}) catch return error.OutOfMemory;
+            _ = try writeTruncatedText(grid, row, col, avail, text.written(), over(bar, theme.statusline_error));
+        } else if (s.overlay.status_message) |m| {
+            _ = try writeTruncatedText(grid, row, col, avail, m, bar);
+        } else {
+            // `dir/` dim, the name bold, then the dirty and read-only marks.
+            var marks_w: u16 = 0;
+            if (s.dirty) marks_w += 2;
+            if (s.read_only) marks_w += 5;
+            const name_w = avail -| marks_w;
+            const title = s.displayTitle();
+            const split = pathSplit(title);
+            const used = if (split == 0)
+                try writeTruncatedText(grid, row, col, name_w, title, over(bar, theme.statusline_title))
+            else
+                try writePath(grid, row, col, name_w, title, split, over(bar, theme.statusline_path), over(bar, theme.statusline_title), &.{}, bar);
+            var x = col + used;
+            if (s.dirty and x + 2 <= w) {
+                x += try writeClippedText(grid, row, x + 1, 1, "●", over(bar, theme.statusline_dirty)) + 1;
+            }
+            if (s.read_only and x + 5 <= w) _ = try writeClippedText(grid, row, x + 1, 4, "[RO]", over(bar, theme.statusline_info));
+        }
+        return col;
     }
 
-    /// The right side of the statusline, in display order: indicators, flags, selection
-    /// count and position. Each part is recorded so the caller can drop the least important
-    /// ones on a narrow line.
-    fn appendRight(s: *const ClientViewState, tw: *Writer, primary: ?ViewSelection, tab_size: u32, segs: *std.ArrayList(StatusSegment)) (Writer.Error || Allocator.Error)!void {
+    fn displayTitle(s: *const ClientViewState) []const u8 {
+        return if (s.title.len == 0) "[scratch]" else s.title;
+    }
+
+    /// The prompt's prefix and input in `avail` cells from `col`, scrolled to keep the
+    /// cursor in view, with the terminal cursor on it. Returns where the input starts.
+    fn renderPromptInput(s: *const ClientViewState, grid: *ScreenGrid, row: u16, col: u16, avail: u16, p: view.PromptView, theme: *const Theme) Allocator.Error!u16 {
+        const tab_size: u32 = @max(s.layout.tab_width, 1);
+        const bar = theme.statusline;
+        const prefix_w = try writeClippedText(grid, row, col, avail, p.prefix, over(bar, theme.prompt));
+        const input_col = col + prefix_w;
+        const room = avail -| prefix_w;
+        const end = floorCharBoundary(p.input, p.cursor_byte);
+        const cursor_w: u32 = width.strWidth(p.input[0..end], tab_size);
+        // Skip whole clusters from the start until the cursor fits.
+        var start: usize = 0;
+        var skipped: u32 = 0;
+        if (room > 0 and cursor_w + 1 > room) {
+            const need = cursor_w + 1 - room;
+            var it = grapheme.iterate(p.input);
+            while (skipped < need) {
+                const g = it.next() orelse break;
+                skipped += width.strWidth(g, tab_size);
+                start += g.len;
+            }
+        }
+        _ = try writeClippedText(grid, row, input_col, room, p.input[start..], bar);
+        grid.cursor_pos = .{ .row = row, .col = @min(input_col +| @as(u16, @truncate(cursor_w -| skipped)), grid.width -| 1) };
+        grid.cursor_shape = .bar;
+        return input_col;
+    }
+
+    /// The right side of the statusline, in display order: indicators, diagnostic counts,
+    /// selection count and position. Each part is recorded with its style so the caller can
+    /// drop the least important ones on a narrow line.
+    fn appendRight(s: *const ClientViewState, tw: *Writer, primary: ?ViewSelection, tab_size: u32, theme: *const Theme, segs: *std.ArrayList(StatusSegment)) (Writer.Error || Allocator.Error)!void {
         for (s.overlay.indicators) |ind| {
             const start = tw.buffered().len;
-            try tw.print(" {s}", .{ind.text});
-            if (ind.level == .@"error") try tw.writeByte('!');
-            try segs.append(s.gpa, .{ .start = start, .end = tw.buffered().len });
+            try tw.print("{s}  ", .{ind.text});
+            const st = switch (ind.level) {
+                .normal => theme.statusline_info,
+                .busy => theme.indicator_busy,
+                .@"error" => theme.indicator_error,
+            };
+            try segs.append(s.gpa, .{ .start = start, .end = tw.buffered().len, .style = st });
         }
-        if (s.read_only) {
-            const start = tw.buffered().len;
-            try tw.writeAll(" [RO]");
-            try segs.append(s.gpa, .{ .start = start, .end = tw.buffered().len });
-        }
-        if (s.dirty) {
-            const start = tw.buffered().len;
-            try tw.writeAll(" ●");
-            try segs.append(s.gpa, .{ .start = start, .end = tw.buffered().len });
+        if (s.diagnostics) |d| {
+            const counts = [_]struct { n: u32, sev: protocol.events.Severity }{
+                .{ .n = d.errors, .sev = .@"error" },
+                .{ .n = d.warnings, .sev = .warning },
+                .{ .n = d.info, .sev = .info },
+                .{ .n = d.hints, .sev = .hint },
+            };
+            for (counts) |c| if (c.n > 0) {
+                const start = tw.buffered().len;
+                try tw.print("● {d}  ", .{c.n});
+                try segs.append(s.gpa, .{ .start = start, .end = tw.buffered().len, .style = .{ .fg = theme.diagnostic(c.sev).fg } });
+            };
         }
         if (s.overlay.selections.len > 1) {
             const start = tw.buffered().len;
-            try tw.print(" ({d} sel)", .{s.overlay.selections.len});
-            try segs.append(s.gpa, .{ .start = start, .end = tw.buffered().len });
+            try tw.print("{d} sel  ", .{s.overlay.selections.len});
+            try segs.append(s.gpa, .{ .start = start, .end = tw.buffered().len, .style = theme.statusline_info });
         }
         if (primary) |sel| {
             const disp_col: u32 = col: {
@@ -472,60 +535,190 @@ pub const ClientViewState = struct {
                 break :col sel.cursor.column_byte +% 1;
             };
             const start = tw.buffered().len;
-            try tw.print(" {d}:{d} ", .{ sel.cursor.line +% 1, disp_col });
-            try segs.append(s.gpa, .{ .start = start, .end = tw.buffered().len });
+            try tw.print("{d}:{d} ", .{ sel.cursor.line +% 1, disp_col });
+            try segs.append(s.gpa, .{ .start = start, .end = tw.buffered().len, .style = theme.statusline_position });
         }
     }
 };
 
-/// The floating picker: a rounded box with the title and count on its top edge, the query
-/// line, and the rows around the selection.
+/// What the `:` prompt could complete to, in a box standing on the prompt row with its
+/// labels under the input.
+fn renderCompletions(grid: *ScreenGrid, p: view.PromptView, input_col: u16, prompt_row: u16, theme: *const Theme) Allocator.Error!void {
+    const w = grid.width;
+    if (p.completions.len == 0 or prompt_row < 3 or w < 12) return;
+    const rows: u16 = @min(@as(u16, @truncate(p.completions.len)), 8, prompt_row - 2);
+    var label_w: u16 = 0;
+    var detail_w: u16 = 0;
+    for (p.completions) |it| {
+        label_w = @max(label_w, @as(u16, @truncate(width.strWidth(it.label, width.tab_width))));
+        detail_w = @max(detail_w, @as(u16, @truncate(width.strWidth(it.detail, width.tab_width))));
+    }
+    const box_w = @min(label_w + detail_w + 7, w);
+    const left = @min(input_col -| 3, w - box_w);
+    const top = prompt_row - rows - 2;
+    const st = theme.picker;
+    try drawBox(grid, top, left, box_w, rows + 2, st, over(st, theme.picker_border));
+    const selected = p.completion_selected;
+    const first: u32 = if (selected) |sel| (if (sel >= rows) sel + 1 - rows else 0) else 0;
+    var i: u16 = 0;
+    while (i < rows) : (i += 1) {
+        const ix = first + i;
+        if (ix >= p.completions.len) break;
+        const item = p.completions[ix];
+        const row = top + 1 + i;
+        const is_sel = selected != null and selected.? == ix;
+        const row_st = if (is_sel) over(st, theme.picker_selected) else st;
+        grid.fillRect(row, left + 1, box_w -| 2, 1, row_st);
+        if (is_sel) _ = try writeClippedText(grid, row, left + 1, 1, "›", over(row_st, theme.picker_match));
+        const lw = try writeTruncatedText(grid, row, left + 3, box_w -| 5, item.label, row_st);
+        const dcol = left + 3 + @max(lw, label_w) + 2;
+        if (dcol + 1 < left + box_w - 1) _ = try writeTruncatedText(grid, row, dcol, (left + box_w - 1) - dcol - 1, item.detail, over(row_st, theme.picker_detail));
+    }
+}
+
+/// A `box_w × box_h` box at `(top, left)`: its inside filled with `fill`, its thin rounded
+/// border in `border`.
+fn drawBox(grid: *ScreenGrid, top: u16, left: u16, box_w: u16, box_h: u16, fill: CellStyle, border: CellStyle) Allocator.Error!void {
+    if (box_w < 2 or box_h < 2) return;
+    grid.fillRect(top, left, box_w, box_h, fill);
+    const right = left + box_w - 1;
+    const bottom = top + box_h - 1;
+    var x = left + 1;
+    while (x < right) : (x += 1) {
+        try grid.putGrapheme(top, x, "─", 1, border);
+        try grid.putGrapheme(bottom, x, "─", 1, border);
+    }
+    var y = top + 1;
+    while (y < bottom) : (y += 1) {
+        try grid.putGrapheme(y, left, "│", 1, border);
+        try grid.putGrapheme(y, right, "│", 1, border);
+    }
+    try grid.putGrapheme(top, left, "╭", 1, border);
+    try grid.putGrapheme(top, right, "╮", 1, border);
+    try grid.putGrapheme(bottom, left, "╰", 1, border);
+    try grid.putGrapheme(bottom, right, "╯", 1, border);
+}
+
+/// Where the file name starts in a path-like label: after the last `/` before the first
+/// `:` or space (so `dir/a.zig:12: x/y` splits at `dir/`). 0 when there is no directory.
+fn pathSplit(label: []const u8) usize {
+    const stop = std.mem.indexOfAny(u8, label, ": ") orelse label.len;
+    const slash = std.mem.lastIndexOfScalar(u8, label[0..stop], '/') orelse return 0;
+    return slash + 1;
+}
+
+/// The bytes of `label` that the query's terms match, for highlighting: each term as a
+/// substring (preferring one in the file name), else as a subsequence, ignoring ASCII
+/// case. Set bits in `out`, one per byte of `label` (up to its length).
+fn matchQuery(label: []const u8, query: []const u8, name_start: usize, out: *std.DynamicBitSetUnmanaged) void {
+    var terms = std.mem.tokenizeScalar(u8, query, ' ');
+    while (terms.next()) |term| {
+        if (findIgnoreCase(label, term, name_start) orelse findIgnoreCase(label, term, 0)) |at| {
+            out.setRangeValue(.{ .start = at, .end = at + term.len }, true);
+            continue;
+        }
+        // A subsequence, from the left.
+        var i: usize = 0;
+        var marks: [64]usize = undefined;
+        var n: usize = 0;
+        for (term) |q| {
+            while (i < label.len and std.ascii.toLower(label[i]) != std.ascii.toLower(q)) i += 1;
+            if (i == label.len or n == marks.len) break;
+            marks[n] = i;
+            n += 1;
+            i += 1;
+        } else for (marks[0..n]) |m| out.set(m);
+    }
+}
+
+fn findIgnoreCase(hay: []const u8, needle: []const u8, from: usize) ?usize {
+    if (needle.len == 0 or from > hay.len) return null;
+    return std.ascii.findIgnoreCasePos(hay, from, needle);
+}
+
+/// Writes a path-like `label` in at most `max_w` cells: its directory part (`label[0..split]`)
+/// in `dir_st`, the rest in `name_st`, and the bytes set in `matched` in `match_st` laid
+/// over them. Too long, it loses clusters from the left behind a `…`. Returns the cells used.
+fn writePath(grid: *ScreenGrid, row: u16, col: u16, max_w: u16, label: []const u8, split: usize, dir_st: CellStyle, name_st: CellStyle, matched: []const bool, match_st: CellStyle) Allocator.Error!u16 {
+    if (max_w == 0) return 0;
+    const total: u32 = width.strWidth(label, width.tab_width);
+    var dx: u16 = 0;
+    var skip: u32 = 0;
+    if (total > max_w) {
+        try grid.putGrapheme(row, col, "…", 1, dir_st);
+        dx = 1;
+        skip = total - (max_w - 1);
+    }
+    var skipped: u32 = 0;
+    var at: usize = 0;
+    var it = grapheme.iterate(label);
+    while (it.next()) |g| : (at += g.len) {
+        const d = width.sanitize(g, dx, width.tab_width);
+        if (d.width == 0) continue;
+        if (skipped < skip) {
+            skipped += d.width;
+            continue;
+        }
+        if (dx + d.width > max_w) break;
+        var st = if (at < split) dir_st else name_st;
+        if (at < matched.len and matched[at]) st = over(st, match_st);
+        try grid.putGrapheme(row, col + dx, d.text, d.width, st);
+        dx += d.width;
+    }
+    return dx;
+}
+
+/// The floating picker: a thin box with the title and count on its top edge, the query
+/// line over a rule, and the rows around the selection, their matches highlighted.
 fn renderPicker(grid: *ScreenGrid, picker: view.PickerView, ed_rows: u16, theme: *const Theme) Allocator.Error!void {
     const w = grid.width;
     if (w < 12 or ed_rows < 5) return;
-    const box_w = std.math.clamp(w -| 4, 12, 110);
+    const box_w = std.math.clamp(w -| 4, 12, 100);
     const left = (w - box_w) / 2;
-    const item_rows = @min(@max(@as(u16, @truncate(picker.items.len)), 1), ed_rows -| 3);
-    const height = item_rows + 3;
+    const item_rows = @min(@max(@as(u16, @truncate(picker.items.len)), 1), ed_rows -| 4);
+    const height = item_rows + 4;
     const top = (ed_rows -| height) / 3;
     const inner = box_w -| 2;
-    const border = theme.picker_border;
+    const fill = theme.picker;
+    const border = over(fill, theme.picker_border);
+    try drawBox(grid, top, left, box_w, height, fill, border);
 
     var buf: Writer.Allocating = .init(grid.gpa);
     defer buf.deinit();
 
-    // Top edge: `╭ title      3/120 ╮`.
-    grid.fillRect(top, left, box_w, 1, border);
-    try grid.putGrapheme(top, left, "╭", 1, border);
-    try grid.putGrapheme(top, left + box_w - 1, "╮", 1, border);
+    // Top edge: `╭ title ──── 3/120 ╮`.
     if (picker.loading) {
         if (picker.total == 0) {
-            buf.writer.writeAll("…") catch return error.OutOfMemory;
+            buf.writer.writeAll(" … ") catch return error.OutOfMemory;
         } else {
-            buf.writer.print("… {d}", .{picker.total}) catch return error.OutOfMemory;
+            buf.writer.print(" … {d} ", .{picker.total}) catch return error.OutOfMemory;
         }
     } else {
-        buf.writer.print("{d}/{d}", .{ @min(picker.selected +% 1, picker.total), picker.total }) catch return error.OutOfMemory;
+        buf.writer.print(" {d}/{d} ", .{ @min(picker.selected +% 1, picker.total), picker.total }) catch return error.OutOfMemory;
     }
     const count = buf.written();
     const count_w: u16 = @truncate(width.strWidth(count, width.tab_width));
     const count_col = (left + box_w - 1) -| (count_w + 1);
-    _ = try writeTruncatedText(grid, top, count_col, count_w, count, border);
+    _ = try writeTruncatedText(grid, top, count_col, count_w, count, over(border, theme.picker_detail));
     const title_w = count_col -| (left + 2);
-    if (title_w > 0) _ = try writeTruncatedText(grid, top, left + 2, title_w, picker.title, border);
+    if (title_w > 2) {
+        try grid.putGrapheme(top, left + 1, " ", 1, border);
+        const tw = try writeTruncatedText(grid, top, left + 2, title_w - 2, picker.title, over(fill, theme.picker_title));
+        try grid.putGrapheme(top, left + 2 + tw, " ", 1, border);
+    }
 
-    // Query line.
+    // Query line, then the rule under it.
     const qrow = top + 1;
-    grid.fillRect(qrow, left + 1, inner, 1, theme.picker);
-    try grid.putGrapheme(qrow, left, "│", 1, border);
-    try grid.putGrapheme(qrow, left + box_w - 1, "│", 1, border);
-    buf.clearRetainingCapacity();
-    buf.writer.print("> {s}", .{picker.query}) catch return error.OutOfMemory;
-    _ = try writeClippedText(grid, qrow, left + 2, inner -| 1, buf.written(), theme.picker);
+    _ = try writeClippedText(grid, qrow, left + 2, 1, "›", over(fill, theme.prompt));
+    _ = try writeClippedText(grid, qrow, left + 4, inner -| 3, picker.query, fill);
     const end = floorCharBoundary(picker.query, picker.cursor_byte);
     const cursor_col = (left + 4) +| @as(u16, @truncate(width.strWidth(picker.query[0..end], width.tab_width)));
     grid.cursor_pos = .{ .row = qrow, .col = @min(cursor_col, left + box_w - 2) };
     grid.cursor_shape = .bar;
+    var sx = left + 1;
+    while (sx < left + box_w - 1) : (sx += 1) try grid.putGrapheme(qrow + 1, sx, "─", 1, border);
+    try grid.putGrapheme(qrow + 1, left, "├", 1, border);
+    try grid.putGrapheme(qrow + 1, left + box_w - 1, "┤", 1, border);
 
     // A scrollbar on the right border when the list is longer than the box.
     const scroll = item_rows >= 3 and picker.total > @as(u32, item_rows);
@@ -537,43 +730,45 @@ fn renderPicker(grid: *ScreenGrid, picker: view.PickerView, ed_rows: u16, theme:
         thumb_start = @min(thumb_start, item_rows - thumb_len);
     }
 
+    var matched: std.ArrayList(bool) = .empty;
+    defer matched.deinit(grid.gpa);
+    var bits: std.DynamicBitSetUnmanaged = .{};
+    defer bits.deinit(grid.gpa);
+
     // Items, with a marker on the selected one.
+    const first_row = qrow + 2;
     var i: u16 = 0;
     while (i < item_rows) : (i += 1) {
-        const row = qrow + 1 + i;
-        const in_thumb = scroll and i >= thumb_start and i < thumb_start + thumb_len;
-        const right_border: []const u8 = if (in_thumb) "┃" else "│";
+        const row = first_row + i;
+        if (scroll and i >= thumb_start and i < thumb_start + thumb_len)
+            try grid.putGrapheme(row, left + box_w - 1, "┃", 1, border);
         if (i >= picker.items.len) {
-            grid.fillRect(row, left + 1, inner, 1, theme.picker);
-            try grid.putGrapheme(row, left, "│", 1, border);
-            try grid.putGrapheme(row, left + box_w - 1, right_border, 1, border);
             if (i == 0 and picker.items.len == 0) {
                 const msg = if (picker.loading) "loading…" else "no matches";
-                _ = try writeTruncatedText(grid, row, left + 3, inner -| 2, msg, theme.picker_detail);
+                _ = try writeTruncatedText(grid, row, left + 4, inner -| 4, msg, over(fill, theme.picker_detail));
             }
             continue;
         }
         const item = picker.items[i];
         const selected = picker.offset +% i == picker.selected;
-        const st = if (selected) theme.picker_selected else theme.picker;
-        const detail_st = if (selected) theme.picker_selected else theme.picker_detail;
+        const st = if (selected) over(fill, theme.picker_selected) else fill;
         grid.fillRect(row, left + 1, inner, 1, st);
-        try grid.putGrapheme(row, left, "│", 1, border);
-        try grid.putGrapheme(row, left + box_w - 1, right_border, 1, border);
-        if (selected) try grid.putGrapheme(row, left + 1, "▍", 1, st);
-        const text_left = left + 3;
-        const text_w = inner -| 2;
+        if (selected) _ = try writeClippedText(grid, row, left + 2, 1, "›", over(st, theme.picker_match));
+        const text_left = left + 4;
+        const text_w = inner -| 4;
         const detail_w = @min(@as(u16, @truncate(width.strWidth(item.detail, width.tab_width))), text_w / 2);
-        const label_w = (text_w -| detail_w) -| 1;
-        _ = try writeTruncatedText(grid, row, text_left, label_w, item.label, st);
-        if (detail_w > 0) _ = try writeTruncatedText(grid, row, left + box_w - 1 - detail_w - 1, detail_w, item.detail, detail_st);
-    }
+        const label_w = (text_w -| detail_w) -| @intFromBool(detail_w > 0);
 
-    // Bottom edge.
-    const brow = qrow + 1 + item_rows;
-    grid.fillRect(brow, left, box_w, 1, border);
-    try grid.putGrapheme(brow, left, "╰", 1, border);
-    try grid.putGrapheme(brow, left + box_w - 1, "╯", 1, border);
+        // Which bytes of the label the query matches.
+        try bits.resize(grid.gpa, item.label.len, false);
+        bits.unsetAll();
+        const split = pathSplit(item.label);
+        matchQuery(item.label, picker.query, split, &bits);
+        try matched.resize(grid.gpa, item.label.len);
+        for (matched.items, 0..) |*m, b| m.* = bits.isSet(b);
+        _ = try writePath(grid, row, text_left, label_w, item.label, split, over(st, theme.picker_dir), st, matched.items, theme.picker_match);
+        if (detail_w > 0) _ = try writeTruncatedText(grid, row, left + box_w - 2 - detail_w, detail_w, item.detail, over(st, theme.picker_detail));
+    }
 }
 
 /// `writeClippedText`, ending in `…` when `text` does not fit in `max_w`.

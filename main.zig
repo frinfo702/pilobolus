@@ -348,7 +348,7 @@ fn runServer(gpa: Allocator, io: Io, socket: []const u8, root: []const u8, confi
         .relative_line_numbers = c.relative_line_numbers,
         .statusline = c.statusline,
         .syntax_colors = c.theme.syntax_colors,
-        .theme = c.theme.styles.wire(),
+        .theme = c.theme.styles,
         .watch = c.watch,
         .debounce_ms = c.debounce_ms,
         .index_enabled = c.index_enabled,

@@ -13,7 +13,7 @@ size=28x5 cursor=Some((0, 3)) shape=Block
 |~                           |
 |~                           |
 |~                           |
-| NOR  [scratch]       ● 1:2 |
+| NOR  [scratch] ●       1:2 |
 +----------------------------+
 === end ===
 
@@ -33,7 +33,7 @@ size=28x6 cursor=Some((1, 5)) shape=Block
 |~                           |
 |~                           |
 |~                           |
-| NOR  [scratch]       ● 2:4 |
+| NOR  [scratch] ●       2:4 |
 +----------------------------+
 === end ===
 
@@ -53,7 +53,7 @@ size=28x6 cursor=Some((1, 6)) shape=Block
 |~                           |
 |~                           |
 |~                           |
-| NOR  [scratch]       ● 2:5 |
+| NOR  [scratch] ●       2:5 |
 +----------------------------+
 === end ===
 
@@ -73,7 +73,7 @@ size=28x6 cursor=Some((0, 4)) shape=Block
 |~                           |
 |~                           |
 |~                           |
-| NOR  [scratch] (2 sel) 1:3 |
+| NOR  [scratch]  2 sel  1:3 |
 +----------------------------+
 === end ===
 
@@ -151,7 +151,7 @@ size=32x7 cursor=Some((3, 17)) shape=Block
 |4 line 4 // human               |
 |5                               |
 |~                               |
-| NOR  [scratch]          ● 4:16 |
+| NOR  [scratch] ●          4:16 |
 +--------------------------------+
 === end ===
 
@@ -175,7 +175,7 @@ size=32x7 cursor=Some((3, 17)) shape=Block
 |4 line 4 // human               |
 |5                               |
 |~                               |
-| NOR  [scratch]          ● 4:16 |
+| NOR  [scratch] ●          4:16 |
 +--------------------------------+
 === end ===
 
@@ -198,7 +198,7 @@ size=32x7 cursor=Some((3, 17)) shape=Block
 |4 line 4 // human               |
 |5                               |
 |~                               |
-| NOR  [scratch]          ● 4:16 |
+| NOR  [scratch] ●          4:16 |
 +--------------------------------+
 === end ===
 
@@ -222,7 +222,7 @@ size=32x7 cursor=Some((3, 17)) shape=Block
 |4 line 4 // human               |
 |5                               |
 |~                               |
-| NOR  [scratch]          ● 4:16 |
+| NOR  [scratch] ●          4:16 |
 +--------------------------------+
 === end ===
 
@@ -241,6 +241,6 @@ size=40x5 cursor=Some((0, 2)) shape=Block
 |2 world                                 |
 |~                                       |
 |~                                       |
-| NOR  error: scratch buffer doc-1 has no|
+| NOR  error: scratch buffer doc-1 … 1:1 |
 +----------------------------------------+
 === end ===

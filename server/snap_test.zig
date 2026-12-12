@@ -43,6 +43,7 @@ test "the .snap scenarios pass against the server at full size" {
         }
     }.lessThan);
 
+    const update = if (std.c.getenv("PB_UPDATE_FIXTURES")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
     var cases: usize = 0;
     var failed: usize = 0;
     for (names.items) |name| {
@@ -50,13 +51,17 @@ test "the .snap scenarios pass against the server at full size" {
         defer gpa.free(src);
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
-        for (try parseSnapFile(arena.allocator(), src)) |case| {
+        const parsed = try parseSnapFile(arena.allocator(), src);
+        const got = try arena.allocator().alloc(?[]const u8, parsed.len);
+        for (parsed, got) |case, *g| {
             cases += 1;
-            runCase(gpa, case) catch |e| {
+            g.* = null;
+            runCase(gpa, arena.allocator(), case, update, g) catch |e| {
                 failed += 1;
                 std.debug.print("{s}: case {s} failed: {t}\n", .{ name, case.name, e });
             };
         }
+        if (update) try dir.writeFile(t.io, .{ .sub_path = name, .data = try rewriteSnapshots(arena.allocator(), src, got) });
     }
     try t.expectEqual(0, failed);
     try t.expect(cases >= 50);
@@ -331,7 +336,34 @@ fn expectFullRedrawEquivalenceImpl(h: *Harness) !void {
     try t.expectEqual(h.vt.cursor_shape, fresh_vt.cursor_shape);
 }
 
-fn runCase(gpa: Allocator, case: Case) !void {
+/// `src` with the `--- expect snapshot ---` block of case `i` replaced by `got[i]` where
+/// that is set (`PB_UPDATE_FIXTURES=1`).
+fn rewriteSnapshots(arena: Allocator, src: []const u8, got: []const ?[]const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var it = std.mem.splitScalar(u8, src, '\n');
+    var case_ix: usize = 0;
+    var replacing = false;
+    var first = true;
+    while (it.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (replacing) {
+            if (!std.mem.eql(u8, trimmed, "=== end ===")) continue;
+            replacing = false;
+        }
+        if (!first) try out.append(arena, '\n');
+        first = false;
+        try out.appendSlice(arena, line);
+        if (std.mem.eql(u8, trimmed, "=== end ===")) case_ix += 1;
+        if (std.mem.eql(u8, trimmed, "--- expect snapshot ---") and case_ix < got.len) if (got[case_ix]) |snap| {
+            try out.append(arena, '\n');
+            try out.appendSlice(arena, snap);
+            replacing = true;
+        };
+    }
+    return out.items;
+}
+
+fn runCase(gpa: Allocator, arena: Allocator, case: Case, update: bool, got: *?[]const u8) !void {
     var h: Harness = undefined;
     try h.init(gpa, case);
     defer h.deinit();
@@ -347,6 +379,10 @@ fn runCase(gpa: Allocator, case: Case) !void {
     defer snap.deinit();
     try h.vt.grid.writeFramedSnapshot(&snap.writer);
     const got_snap = std.mem.trimEnd(u8, snap.written(), "\n");
+    if (update and std.mem.eql(u8, text, case.expect_buffer)) {
+        got.* = try arena.dupe(u8, got_snap);
+        return;
+    }
     if (!std.mem.eql(u8, text, case.expect_buffer) or !std.mem.eql(u8, got_snap, case.expect_snapshot)) {
         std.debug.print("buffer {f}\nwant   {f}\n{s}\nwant\n{s}\n", .{
             std.json.fmt(text, .{}),
