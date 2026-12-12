@@ -596,13 +596,15 @@ const Call = struct {
         return c.fail("the index is disabled (index.enabled = false)", .{});
     }
 
-    /// The workspace's files: the index's list when there is an index, else a walk of the
-    /// root that honors the same ignore files.
+    /// The workspace's files: the index's list when there is an index that has some, else
+    /// a walk of the root that honors the same ignore files (also while a first index is
+    /// still being built).
     fn files(c: *Call) Error![]const []const u8 {
         const s = c.s;
         const root = s.root orelse return c.fail("no workspace root", .{});
         if (c.index != null or s.index_enabled) if (c.needIndex()) |index| {
-            if (iq.filePaths(index, c.a)) |paths| return paths else |_| {}
+            const paths = iq.filePaths(index, c.a) catch &.{};
+            if (paths.len > 0) return paths;
         } else |_| {};
         const found = scan.walk(s.gpa, s.io, root, &.{}, s.global_gitignore) catch |e| return c.fail("cannot list {s}: {t}", .{ root, e });
         defer scan.freeFound(s.gpa, found);

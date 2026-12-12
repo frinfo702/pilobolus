@@ -80,19 +80,28 @@ pub fn read(gpa: Allocator, io: Io, p: Provider) ?[]u8 {
     return res.stdout;
 }
 
+/// The latest `write`, and one command at a time: a write that a later one overtook is
+/// dropped, so the clipboard always ends with the last copy.
+var latest_write: std.atomic.Value(u64) = .init(0);
+var write_lock: Io.Mutex = .init;
+
 /// Puts `text` on the clipboard in the background, so that a slow command never holds up
 /// the server.
 pub fn write(gpa: Allocator, io: Io, p: Provider, text: []const u8) void {
     const owned = gpa.dupe(u8, text) catch oom();
-    const thread = std.Thread.spawn(.{}, writeNow, .{ gpa, io, p, owned }) catch {
+    const seq = latest_write.fetchAdd(1, .monotonic) + 1;
+    const thread = std.Thread.spawn(.{}, writeNow, .{ gpa, io, p, owned, seq }) catch {
         gpa.free(owned);
         return;
     };
     thread.detach();
 }
 
-fn writeNow(gpa: Allocator, io: Io, p: Provider, text: []u8) void {
+fn writeNow(gpa: Allocator, io: Io, p: Provider, text: []u8, seq: u64) void {
     defer gpa.free(text);
+    write_lock.lockUncancelable(io);
+    defer write_lock.unlock(io);
+    if (latest_write.load(.monotonic) != seq) return;
     var child = std.process.spawn(io, .{ .argv = p.copy, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore }) catch return;
     var buf: [4096]u8 = undefined;
     var w = child.stdin.?.writerStreaming(io, &buf);

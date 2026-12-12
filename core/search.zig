@@ -44,31 +44,52 @@ pub fn expand(gpa: Allocator, pieces: []const Piece, text: []const u8, m: ByteRa
     };
 }
 
-/// The `count`th match of `pattern` from `cursor` in `dir`, wrapping around the ends. A
-/// forward search starts past the cursor's character, so repeating it moves on. Null when
-/// nothing matches or the pattern does not compile.
-pub fn next(gpa: Allocator, rope: *const Rope, cursor: usize, pattern: []const u8, dir: Direction, count_: usize) ?ByteRange {
-    if (pattern.len == 0 or rope.isEmpty()) return null;
-    var re = compile(gpa, pattern) catch return null;
-    defer re.deinit();
-    var scratch: regex.Scratch = .init(gpa);
-    defer scratch.deinit();
-    const text = rope.toOwnedSlice(gpa);
-    defer gpa.free(text);
-    var pos = @min(cursor, text.len);
-    var found: ?ByteRange = null;
-    for (0..@max(count_, 1)) |_| {
-        const m = switch (dir) {
-            .forward => blk: {
-                const start = if (pos < text.len) pos + charLen(text, pos) else text.len;
-                break :blk firstFrom(&re, &scratch, text, start) orelse firstFrom(&re, &scratch, text, 0);
-            },
-            .backward => lastBefore(&re, &scratch, text, pos) orelse lastBefore(&re, &scratch, text, text.len + 1),
-        } orelse return null;
-        found = m;
-        pos = m.start;
+/// One pattern over one text, for searching from several cursors: compiled and copied once.
+pub const Searcher = struct {
+    gpa: Allocator,
+    re: Regex,
+    scratch: Scratch,
+    text: []u8,
+
+    /// Null when the text is empty or the pattern is empty or does not compile.
+    pub fn init(gpa: Allocator, rope: *const Rope, pattern: []const u8) ?Searcher {
+        if (pattern.len == 0 or rope.isEmpty()) return null;
+        const re = compile(gpa, pattern) catch return null;
+        return .{ .gpa = gpa, .re = re, .scratch = .init(gpa), .text = rope.toOwnedSlice(gpa) };
     }
-    return found;
+
+    pub fn deinit(s: *Searcher) void {
+        s.re.deinit();
+        s.scratch.deinit();
+        s.gpa.free(s.text);
+    }
+
+    /// The `count`th match from `cursor` in `dir`, wrapping around the ends. A forward
+    /// search starts past the cursor's character, so repeating it moves on.
+    pub fn next(s: *Searcher, cursor: usize, dir: Direction, count_: usize) ?ByteRange {
+        const text = s.text;
+        var pos = @min(cursor, text.len);
+        var found: ?ByteRange = null;
+        for (0..@max(count_, 1)) |_| {
+            const m = switch (dir) {
+                .forward => blk: {
+                    const start = if (pos < text.len) pos + charLen(text, pos) else text.len;
+                    break :blk firstFrom(&s.re, &s.scratch, text, start) orelse firstFrom(&s.re, &s.scratch, text, 0);
+                },
+                .backward => lastBefore(&s.re, &s.scratch, text, pos) orelse lastBefore(&s.re, &s.scratch, text, text.len + 1),
+            } orelse return null;
+            found = m;
+            pos = m.start;
+        }
+        return found;
+    }
+};
+
+/// `Searcher.next` for one cursor. Null when nothing matches or the pattern does not compile.
+pub fn next(gpa: Allocator, rope: *const Rope, cursor: usize, pattern: []const u8, dir: Direction, count_: usize) ?ByteRange {
+    var s = Searcher.init(gpa, rope, pattern) orelse return null;
+    defer s.deinit();
+    return s.next(cursor, dir, count_);
 }
 
 /// The first match starting at or after `start`.
@@ -90,13 +111,13 @@ fn lastBefore(re: *const Regex, scratch: *regex.Scratch, text: []const u8, limit
 }
 
 /// Every non-overlapping match inside `from..to` of `text`, appended to `out` (from `gpa`).
-/// The text around the range still counts for `^`, `$` and `\b`. Empty matches are kept
-/// only when `keep_empty` is set.
+/// The text before the range still counts for `^` and `\b`; the range ends the text, so a
+/// match never runs past it (`\w+` in a selection ending mid-word stops at its end, as
+/// Helix does). Empty matches are kept only when `keep_empty` is set.
 pub fn matchesIn(gpa: Allocator, re: *const Regex, scratch: *regex.Scratch, text: []const u8, from: usize, to: usize, keep_empty: bool, out: *std.ArrayList(ByteRange)) void {
-    var it = re.findIter(scratch, text);
+    var it = re.findIter(scratch, text[0..@min(to, text.len)]);
     it.start = from;
     while (it.next()) |m| {
-        if (m.start > to or m.end > to) break;
         if (m.isEmpty() and !keep_empty) continue;
         out.append(gpa, .{ .start = m.start, .end = m.end }) catch oom();
     }
@@ -147,4 +168,21 @@ test "matches inside a range see the text around it" {
     matchesIn(t.allocator, &re, &scratch, text, 1, text.len, false, &out);
     try t.expectEqual(@as(usize, 1), out.items.len);
     try t.expectEqual(@as(usize, 11), out.items[0].start);
+}
+
+test "a match inside a range stops at its end" {
+    // `\w+` over "foob" of "foobar", and `\s+$` on the first of two lines.
+    var word = try compile(t.allocator, "\\w+");
+    defer word.deinit();
+    var trailing = try compile(t.allocator, "\\s+$");
+    defer trailing.deinit();
+    var scratch: regex.Scratch = .init(t.allocator);
+    defer scratch.deinit();
+    var out: std.ArrayList(ByteRange) = .empty;
+    defer out.deinit(t.allocator);
+    matchesIn(t.allocator, &word, &scratch, "foobar", 0, 4, false, &out);
+    try t.expectEqualSlices(ByteRange, &.{.{ .start = 0, .end = 4 }}, out.items);
+    out.clearRetainingCapacity();
+    matchesIn(t.allocator, &trailing, &scratch, "a  \n\nb", 0, 3, false, &out);
+    try t.expectEqualSlices(ByteRange, &.{.{ .start = 1, .end = 3 }}, out.items);
 }

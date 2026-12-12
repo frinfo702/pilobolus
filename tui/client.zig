@@ -807,13 +807,13 @@ pub const TuiClient = struct {
                 c.fatal_message = try c.gpa.dupe(u8, m.message);
                 return error.ServerError;
             },
-            // The terminal client asks no queries and subscribes to nothing.
-            // requests; all it shows arrives in view diffs.
             .set_clipboard => |m| {
                 try writeOsc52(out, m.text);
                 try out.flush();
                 return .@"continue";
             },
+            // The terminal client asks no queries and subscribes to nothing.
+            // requests; all it shows arrives in view diffs.
             .query_result, .query_error, .event, .lsp_response => return .@"continue",
         }
     }

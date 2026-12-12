@@ -40,7 +40,8 @@ boundaries.
 | Replace | | `:[range]s/pattern/replacement/[flags]` |
 
 `:s` replaces on the cursor's line, or on `range`: `%` (every line), `.`, `$`, a line
-number, `'<` and `'>` (the last visual selection), or `a,b` of any two. In Vim's visual
+number, `'<` and `'>` (the first and last line of the visual selection `:` was last
+opened on), or `a,b` of any two. In Vim's visual
 mode `:` starts the line with `'<,'>`. Any punctuation can delimit the parts (`s#a/b#c#`).
 In the replacement, `&` and `\0` stand for the whole match; `\n`, `\t`, `\\` and `\&` are
 literal. Flags: `g` replaces every match on a line instead of the first, `i` and `I` force

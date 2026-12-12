@@ -848,11 +848,16 @@ pub const Document = struct {
                 };
                 const extend = m.behavior == .extend;
                 const dir: Direction = if (!registers.search_backward) m.dir else if (m.dir == .forward) .backward else .forward;
+                var searcher = search.Searcher.init(gpa, r_, query) orelse {
+                    next.deinit(gpa);
+                    return;
+                };
+                defer searcher.deinit();
                 for (rs) |*r| {
                     const cur = r.cursor(r_);
                     // Backward, a match must start before the selection, not the cursor.
                     const from = if (dir == .backward) r.from() else cur;
-                    const found = search.next(gpa, r_, from, query, dir, m.count) orelse continue;
+                    const found = searcher.next(from, dir, m.count) orelse continue;
                     r.* = if (extend and insert_mode and r.isEmpty())
                         .init(cur, found.start)
                     else if (extend)
