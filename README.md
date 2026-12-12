@@ -11,10 +11,11 @@ attach to it.
 curl -fsSL https://raw.githubusercontent.com/frinfo702/pilobolus/main/install.sh | sh
 ```
 
-The script clones the source, builds it with Zig 0.17.1, and puts `pb` in `~/.local/bin`,
-downloading that Zig when it is not already on `PATH`. `PB_INSTALL_DIR`, `PB_VERSION` (a tag
-or branch) and `PB_REPO` override the install directory, the ref and the repository. There are
-no prebuilt binaries yet, so every install compiles the source.
+The script downloads the `pb` release binary for Linux x86_64, Linux aarch64 or macOS aarch64
+and puts it in `~/.local/bin`. `PB_INSTALL_DIR` and `PB_VERSION` (a tag such as `v0.1.0`)
+override the install directory and the release, and `PB_REPO` points the script at a fork.
+Pushing a `v*` tag runs the `Release` workflow, which builds the three binaries and attaches
+them to the release.
 
 ## Build and run
 
