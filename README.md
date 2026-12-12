@@ -5,6 +5,17 @@ server speak a framed protocol over a Unix socket: one server per workspace owns
 documents, views, index, language servers and captured commands, and any number of clients
 attach to it.
 
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/frinfo702/pilobolus/main/install.sh | sh
+```
+
+The script clones the source, builds it with Zig 0.17.1, and puts `pb` in `~/.local/bin`,
+downloading that Zig when it is not already on `PATH`. `PB_INSTALL_DIR`, `PB_VERSION` (a tag
+or branch) and `PB_REPO` override the install directory, the ref and the repository. There are
+no prebuilt binaries yet, so every install compiles the source.
+
 ## Build and run
 
 The dev shell (`direnv`, or `nix develop`) provides Zig 0.17.1, the version `build.zig.zon`
