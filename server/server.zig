@@ -39,6 +39,8 @@ const line_ops = @import("line_ops.zig");
 const rope_types = @import("../rope/types.zig");
 const rope_mod = @import("../rope/rope.zig");
 const nav = @import("nav.zig");
+const substitute = @import("substitute.zig");
+const core_search = @import("../core/search.zig");
 const fuzzyScore = @import("../index/names.zig").fuzzyScore;
 const lsp_sync = @import("lsp_sync.zig");
 const server_config = @import("config.zig");
@@ -143,12 +145,18 @@ pub const DiskWatchTarget = struct {
 
 const PromptKind = enum {
     command,
-    search,
+    search_forward,
+    search_backward,
+    select_regex,
+    split_regex,
 
-    fn prefix(k: PromptKind) u21 {
+    fn prefix(k: PromptKind) []const u8 {
         return switch (k) {
-            .command => ':',
-            .search => '/',
+            .command => ":",
+            .search_forward => "/",
+            .search_backward => "?",
+            .select_regex => "select:",
+            .split_regex => "split:",
         };
     }
 };
@@ -182,6 +190,9 @@ const ViewSession = struct {
     keys_pending: std.ArrayList(input.KeyEvent) = .empty,
     /// Owned.
     status_message: ?[]u8 = null,
+    /// The first and last row of the last visual selection a command line was opened on
+    /// (`'<` and `'>`).
+    last_visual: ?[2]u32 = null,
 };
 
 pub const Broadcast = struct { view_id: ViewId, msg: ServerMessage };
@@ -1073,7 +1084,7 @@ pub const Server = struct {
             if (!key.modifiers.ctrl and !key.modifiers.alt and key.code == .char) {
                 const kind: ?PromptKind = switch (key.code.char.cp) {
                     ':' => .command,
-                    '/' => .search,
+                    '/' => .search_forward,
                     else => null,
                 };
                 if (kind) |k| {
@@ -1091,6 +1102,7 @@ pub const Server = struct {
 
         var navs: std.ArrayList(command.NavCommand) = .empty;
         defer navs.deinit(gpa);
+        var prompt_request: ?command.PromptRequest = null;
         switch (event) {
             .key => |key| {
                 var cmds: std.ArrayList(Command) = .empty;
@@ -1120,6 +1132,7 @@ pub const Server = struct {
                 var kept: usize = 0;
                 for (cmds.items) |c| switch (c) {
                     .navigate => |n| navs.append(gpa, n) catch oom(),
+                    .prompt => |r| prompt_request = r,
                     else => {
                         cmds.items[kept] = c;
                         kept += 1;
@@ -1143,6 +1156,7 @@ pub const Server = struct {
         }
         const doc_changed = !m.doc.snapshot().version.eql(&before_version) or m.doc.isDirty() != before_dirty;
         for (navs.items) |n| s.runNav(o, v, m, n);
+        if (prompt_request) |r| s.openPrompt(v, m, r);
 
         const diff = s.buildViewDiff(o, view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
         o.reply(.{ .view_update = diff });
@@ -1890,6 +1904,37 @@ pub const Server = struct {
         s.replyViewDiff(o, view_id);
     }
 
+    /// Opens the prompt a dialect asked for. A command line on a visual selection records
+    /// the selection's rows for `'<,'>` and leaves visual mode at once.
+    fn openPrompt(s: *Server, v: *ViewSession, m: *ManagedDocument, request: command.PromptRequest) void {
+        const gpa = s.gpa;
+        if (v.prompt) |*old| old.input.deinit(gpa);
+        v.prompt = .{ .kind = switch (request) {
+            .command, .command_on_selection => .command,
+            .search_forward => .search_forward,
+            .search_backward => .search_backward,
+            .select_regex => .select_regex,
+            .split_regex => .split_regex,
+        } };
+        if (request != .command_on_selection) return;
+        const rope = m.doc.rope();
+        var sel = m.doc.selectionsFor(&v.ctx);
+        defer sel.deinit(gpa);
+        var first: u32 = std.math.maxInt(u32);
+        var last: u32 = 0;
+        for (sel.items()) |r| {
+            first = @min(first, rope.offsetToPoint(r.from()).row);
+            // A selection ending at a line start does not take that line.
+            const end = if (r.to() > r.from()) r.to() - 1 else r.to();
+            last = @max(last, rope.offsetToPoint(end).row);
+        }
+        v.last_visual = .{ first, @max(first, last) };
+        m.doc.executeAllFor(&v.ctx, &s.registers, &.{ .{ .set_mode = .normal }, .{ .select = .collapse_to_cursor } });
+        const p = &v.prompt.?;
+        p.input.appendSlice(gpa, "'<,'>") catch oom();
+        p.cursor_byte = p.input.items.len;
+    }
+
     fn handlePromptInput(s: *Server, o: *Outcome, v: *ViewSession, event: input.InputEvent) void {
         const gpa = s.gpa;
         const p = &(v.prompt.?);
@@ -1947,20 +1992,88 @@ pub const Server = struct {
         if (!submit) return s.replyViewDiff(o, v.id);
         const text = o.arena().dupe(u8, p.input.items) catch oom();
         switch (p.kind) {
-            .search => s.executeSearchPrompt(o, v.id, text),
+            .search_forward => s.executeSearchPrompt(o, v.id, text, false),
+            .search_backward => s.executeSearchPrompt(o, v.id, text, true),
+            .select_regex => s.executeRegexSelection(o, v.id, text, false),
+            .split_regex => s.executeRegexSelection(o, v.id, text, true),
             .command => s.executeCommandPrompt(o, v.id, text),
         }
     }
 
-    fn executeSearchPrompt(s: *Server, o: *Outcome, view_id: ViewId, query: []const u8) void {
-        if (query.len > 0) {
+    /// Whether `pattern` compiles; if not, says why on `v`'s status line.
+    fn checkPattern(s: *Server, v: *ViewSession, pattern: []const u8) bool {
+        var re = core_search.compile(s.gpa, pattern) catch |e| {
+            s.setStatus(v, "invalid regex {s}: {t}", .{ pattern, e });
+            return false;
+        };
+        re.deinit();
+        return true;
+    }
+
+    fn executeSearchPrompt(s: *Server, o: *Outcome, view_id: ViewId, query: []const u8, backward: bool) void {
+        if (query.len > 0) if (s.views.get(view_id)) |v| if (s.checkPattern(v, query)) {
             s.registers.setSearchPattern(s.gpa, query);
-            if (s.views.get(view_id)) |v| if (s.documents.get(v.document_id)) |m| {
+            s.registers.search_backward = backward;
+            if (s.documents.get(v.document_id)) |m| {
                 m.doc.executeFor(&v.ctx, &s.registers, .{ .select = .{ .search_next = .{ .dir = .forward, .count = 1, .behavior = .move } } });
                 if (v.dialect_kind == .vim) m.doc.executeFor(&v.ctx, &s.registers, .{ .select = .place_point_at_start });
-            };
+            }
+        };
+        s.replyViewDiff(o, view_id);
+    }
+
+    /// Helix `s` / `S`: selects (or splits the selections at) the matches of `pattern`.
+    fn executeRegexSelection(s: *Server, o: *Outcome, view_id: ViewId, pattern: []const u8, split: bool) void {
+        if (pattern.len > 0) if (s.views.get(view_id)) |v| if (s.checkPattern(v, pattern)) {
+            if (s.documents.get(v.document_id)) |m| {
+                m.doc.executeFor(&v.ctx, &s.registers, .{ .select = if (split) .{ .split_regex = pattern } else .{ .select_regex = pattern } });
+            }
+        };
+        s.replyViewDiff(o, view_id);
+    }
+
+    /// `:[range]s/pattern/replacement/[flags]` on `v`'s document.
+    fn runSubstitute(s: *Server, o: *Outcome, view_id: ViewId, sub: substitute.Substitute) void {
+        const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+        const m = s.documents.get(v.document_id) orelse return o.fail(view_id, "unknown document {f}", .{dfmt(v.document_id)});
+        if (m.read_only) return o.fail(view_id, "{s} is read-only", .{m.title});
+        const rope = m.doc.rope();
+        var sel = m.doc.selectionsFor(&v.ctx);
+        const cursor_row = rope.offsetToPoint(sel.primary().cursor(rope)).row;
+        sel.deinit(s.gpa);
+        // A final line break ends the last line; it does not start another.
+        const max = rope.maxPoint();
+        const last_row = if (max.row > 0 and max.column == 0) max.row - 1 else max.row;
+        const row_of = struct {
+            fn f(a: substitute.Address, cur: u32, last: u32, visual: ?[2]u32) ?u32 {
+                return switch (a) {
+                    .current => cur,
+                    .last => last,
+                    .line => |n| n,
+                    .visual_start => if (visual) |vis| vis[0] else null,
+                    .visual_end => if (visual) |vis| vis[1] else null,
+                };
+            }
+        }.f;
+        const rows: [2]u32 = switch (sub.range) {
+            .none => .{ cursor_row, cursor_row },
+            .all => .{ 0, last_row },
+            .span => |sp| .{
+                row_of(sp.from, cursor_row, last_row, v.last_visual) orelse return o.fail(view_id, "no visual selection", .{}),
+                row_of(sp.to, cursor_row, last_row, v.last_visual) orelse return o.fail(view_id, "no visual selection", .{}),
+            },
+        };
+        var re = core_search.compileWith(s.gpa, sub.pattern, sub.case_insensitive) catch |e|
+            return o.fail(view_id, "invalid regex {s}: {t}", .{ sub.pattern, e });
+        defer re.deinit();
+        const n = m.doc.substituteFor(&v.ctx, &re, @min(rows[0], rows[1]), @max(rows[0], rows[1]), sub.global, sub.replacement);
+        if (n == 0) {
+            s.setStatus(v, "pattern not found: {s}", .{sub.pattern});
+        } else {
+            s.setStatus(v, "{d} substitution{s}", .{ n, if (n == 1) "" else "s" });
         }
         s.replyViewDiff(o, view_id);
+        if (n > 0) s.broadcastsForOtherViews(o, m.id, view_id);
     }
 
     fn executeCommandPrompt(s: *Server, o: *Outcome, view_id: ViewId, raw: []const u8) void {
@@ -1973,6 +2086,12 @@ pub const Server = struct {
             break :blk if (a.len > 0) a else null;
         } else null;
         var why: []const u8 = "";
+
+        switch (substitute.parse(o.arena(), trimmed)) {
+            .not_substitute => {},
+            .ok => |sub| return s.runSubstitute(o, view_id, sub),
+            .invalid => |msg| return o.fail(view_id, "{s}", .{msg}),
+        }
 
         if (eqlAny(cmd, &.{ "w", "write", "wq", "x" })) {
             const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
@@ -2189,7 +2308,7 @@ pub const Server = struct {
             .line_ops = ops,
             .selections = snap.selections,
             .prompt = if (v.prompt) |p| .{
-                .prefix = .of(p.kind.prefix()),
+                .prefix = p.kind.prefix(),
                 .input = arena.dupe(u8, p.input.items) catch oom(),
                 .cursor_byte = @intCast(p.cursor_byte),
             } else null,

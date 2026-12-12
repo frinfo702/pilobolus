@@ -336,6 +336,30 @@ const ThreadList = struct {
     }
 };
 
+/// `pattern` with the regex syntax characters escaped (`regex::escape`), from `gpa`.
+pub fn escape(gpa: Allocator, pattern: []const u8) []u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (pattern) |c| {
+        if (std.mem.indexOfScalar(u8, "\\.+*?()|[]{}^$#&-~", c) != null) out.append(gpa, '\\') catch oom();
+        out.append(gpa, c) catch oom();
+    }
+    return out.toOwnedSlice(gpa) catch oom();
+}
+
+/// Smart case: whether `pattern` has no upper-case letter of its own, so a search for it
+/// should ignore case. A letter after a backslash (`\S`, `\W`, `\P{…}`) is syntax, not text.
+pub fn wantsCaseInsensitive(pattern: []const u8) bool {
+    var i: usize = 0;
+    while (i < pattern.len) : (i += 1) {
+        if (pattern[i] == '\\') {
+            i += 1;
+            continue;
+        }
+        if (std.ascii.isUpper(pattern[i])) return false;
+    }
+    return true;
+}
+
 /// The character at the start of `bytes` and its length; `invalid` and 1 when it is not
 /// UTF-8.
 pub fn decode(bytes: []const u8) struct { u21, usize } {

@@ -225,6 +225,19 @@ pub const HelixDialect = struct {
                 d.register = null;
                 return e.push(.{ .select = .{ .search_next = .{ .dir = if (ch == 'n') .forward else .backward, .count = count, .behavior = behavior } } });
             },
+            // Searching and regex selections.
+            '?', 's', 'S' => {
+                d.clearPrefixes();
+                return e.push(.{ .prompt = switch (ch.?) {
+                    '?' => .search_backward,
+                    's' => .select_regex,
+                    else => .split_regex,
+                } });
+            },
+            '*' => {
+                d.clearPrefixes();
+                return e.push(.{ .search_from_selection = .{ .word = false, .dir = .forward } });
+            },
             // Word motions.
             'w', 'W', 'b', 'B' => {
                 const count = d.takeCount();

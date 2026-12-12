@@ -124,6 +124,11 @@ pub const SelectionTransform = union(enum) {
     ensure_linewise_selection,
     move_paragraph: struct { dir: Direction, count: u32, behavior: MoveBehavior },
     search_next: struct { dir: Direction, count: u32, behavior: MoveBehavior },
+    /// Helix `s`: the matches of a regex inside the selections become the selections.
+    /// Borrowed, as `EditCommand.insert_text`.
+    select_regex: []const u8,
+    /// Helix `S`: the selections split at the matches of a regex. Borrowed.
+    split_regex: []const u8,
 };
 
 /// Edits applied at every range of the active selection set.
@@ -189,6 +194,22 @@ pub const NavCommand = enum {
     next_prompt,
 };
 
+/// A line of input the server asks for; what it does with the line depends on the kind.
+pub const PromptRequest = enum {
+    /// `:`.
+    command,
+    /// Vim `:` in visual mode: a command line starting with the selection's line range.
+    command_on_selection,
+    /// `/`.
+    search_forward,
+    /// `?`.
+    search_backward,
+    /// Helix `s`.
+    select_regex,
+    /// Helix `S`.
+    split_regex,
+};
+
 /// What dialects emit and documents execute.
 pub const Command = union(enum) {
     select: SelectionTransform,
@@ -196,6 +217,11 @@ pub const Command = union(enum) {
     history: HistoryCommand,
     set_mode: Mode,
     navigate: NavCommand,
+    /// Opens a prompt; the server handles it, as `navigate`.
+    prompt: PromptRequest,
+    /// Helix `*`, Vim `*` / `#`: the search register becomes the primary selection's text
+    /// (`word`: the word under the cursor, matched as a whole word), searched in `dir`.
+    search_from_selection: struct { word: bool, dir: Direction },
 
     pub fn eql(a: Command, b: Command) bool {
         return deepEql(a, b);
@@ -300,6 +326,12 @@ fn debugValue(w: *Writer, value: anytype) Writer.Error!void {
         .@"enum" => try writeCamel(w, @tagName(value)),
         .bool => try w.writeAll(if (value) "true" else "false"),
         .int => try w.print("{d}", .{value}),
+        .pointer => {
+            try w.writeByte('"');
+            var it = std.unicode.Utf8View.initUnchecked(value).iterator();
+            while (it.nextCodepoint()) |cp| try escapeChar(w, cp, '"');
+            try w.writeByte('"');
+        },
         .optional => if (value) |v| {
             try w.writeAll("Some(");
             try debugValue(w, v);
@@ -365,6 +397,9 @@ test "formats as Rust's Debug" {
     try expectDebug("Select(VimWordMotion { motion: NextStart, kind: Word, count: 2, op_scope: Some(Delete), behavior: Move })", .{ .select = .{ .vim_word_motion = .{ .motion = .next_start, .kind = .word, .count = 2, .op_scope = .delete, .behavior = .move } } });
     try expectDebug("Select(FindChar { ch: '\\'', dir: Backward, inclusive: true, count: 1, behavior: Move })", .{ .select = .{ .find_char = .{ .ch = '\'', .dir = .backward, .inclusive = true, .count = 1, .behavior = .move } } });
     try expectDebug("Select(SelectAll)", .{ .select = .select_all });
+    try expectDebug("Select(SelectRegex(\"a+\"))", .{ .select = .{ .select_regex = "a+" } });
+    try expectDebug("Prompt(SearchBackward)", .{ .prompt = .search_backward });
+    try expectDebug("SearchFromSelection { word: true, dir: Backward }", .{ .search_from_selection = .{ .word = true, .dir = .backward } });
     try expectDebug("Edit(InsertText(\"\\\"é\\n\"))", .{ .edit = .{ .insert_text = "\"é\n" } });
     try expectDebug("Edit(InsertText(\"x\"))", .{ .edit = .{ .insert_char = 'x' } });
     try expectDebug("Edit(DeleteSelection { register: Some('\"') })", .{ .edit = .{ .delete_selection = .{ .register = '"' } } });

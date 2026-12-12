@@ -575,3 +575,97 @@ test "a query leaves the server as a job with the open files' contents" {
         try t.expect(doc.version.eql(&s.document(doc.id).?.snapshot().version) == !doc.dirty);
     }
 }
+
+fn primaryRange(s: *Server, view_id: protocol.view.ViewId) [2]usize {
+    const v = s.views.get(view_id).?;
+    var sel = s.document(v.document_id).?.selectionsFor(&v.ctx);
+    defer sel.deinit(t.allocator);
+    return .{ sel.primary().from(), sel.primary().to() };
+}
+
+fn statusIs(s: *Server, view_id: protocol.view.ViewId, want: []const u8) !void {
+    const msg = s.views.get(view_id).?.status_message orelse return error.NoStatus;
+    try t.expectEqualStrings(want, msg);
+}
+
+test "helix s and S select and split on a regex" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "aa b a,b,c");
+    try sendKeys(&s, v, "%sa+<ret>cX<esc>");
+    try expectText(&s, v, "X b X,b,c");
+    try sendKeys(&s, v, "%S[ ,]<ret>cY<esc>");
+    try expectText(&s, v, "Y Y Y,Y,Y");
+}
+
+test "regex search, backward search and smart case" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "Foo1 foo22 foo3");
+    try sendKeys(&s, v, "/foo\\d\\d<ret>");
+    try t.expectEqual([2]usize{ 5, 10 }, primaryRange(&s, v));
+    // All lower case ignores case, so backward from `foo22` finds `Foo1`.
+    try sendKeys(&s, v, "?foo<ret>");
+    try t.expectEqual([2]usize{ 0, 3 }, primaryRange(&s, v));
+    // After `?`, `n` keeps going backward (wrapping to the end).
+    try sendKeys(&s, v, "n");
+    try t.expectEqual([2]usize{ 11, 14 }, primaryRange(&s, v));
+    // An upper-case letter makes the search exact.
+    try sendKeys(&s, v, "/Foo<ret>");
+    try t.expectEqual([2]usize{ 0, 3 }, primaryRange(&s, v));
+    try sendKeys(&s, v, "/a(<ret>");
+    try t.expect(std.mem.startsWith(u8, s.views.get(v).?.status_message.?, "invalid regex a("));
+}
+
+test ":s replaces on the cursor line, :%s everywhere, in one undo step" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "foo foo\nfoo\n");
+    try sendKeys(&s, v, ":s/o+/0<ret>");
+    try expectText(&s, v, "f0 foo\nfoo\n");
+    try statusIs(&s, v, "1 substitution");
+    try sendKeys(&s, v, ":%s/o+/[&]/g<ret>");
+    try expectText(&s, v, "f0 f[oo]\nf[oo]\n");
+    try statusIs(&s, v, "2 substitutions");
+    try sendKeys(&s, v, "u");
+    try expectText(&s, v, "f0 foo\nfoo\n");
+    try sendKeys(&s, v, ":%s/^/> /<ret>");
+    try expectText(&s, v, "> f0 foo\n> foo\n");
+    try sendKeys(&s, v, ":%s/zzz/y<ret>");
+    try statusIs(&s, v, "pattern not found: zzz");
+    try sendKeys(&s, v, ":s/a/\\1<ret>");
+    try expectText(&s, v, "> f0 foo\n> foo\n");
+}
+
+test "vim: : in visual mode substitutes on the selected lines and leaves visual mode" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.dialect = .vim;
+    const v = try attachScratch(&s, "a\na\na\na");
+    try sendKeys(&s, v, "jVj:");
+    try t.expectEqualStrings("'<,'>", s.views.get(v).?.prompt.?.input.items);
+    try t.expectEqual(.normal, mode(&s, v));
+    try sendKeys(&s, v, "s/a/b/<ret>");
+    try expectText(&s, v, "a\nb\nb\na");
+    // `'<,'>` stays the last visual selection.
+    try sendKeys(&s, v, "gg:'<,'>s/b/c<ret>");
+    try expectText(&s, v, "a\nc\nc\na");
+}
+
+test "vim * and # search the word under the cursor" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.dialect = .vim;
+    const v = try attachScratch(&s, "foo foobar foo x");
+    try sendKeys(&s, v, "*");
+    try t.expectEqual(@as(usize, 11), primaryRange(&s, v)[0]);
+    try sendKeys(&s, v, "n");
+    try t.expectEqual(@as(usize, 0), primaryRange(&s, v)[0]);
+    try sendKeys(&s, v, "#");
+    try t.expectEqual(@as(usize, 11), primaryRange(&s, v)[0]);
+    // `#` searches backward: `n` goes on backward, `N` forward.
+    try sendKeys(&s, v, "n");
+    try t.expectEqual(@as(usize, 0), primaryRange(&s, v)[0]);
+    try sendKeys(&s, v, "N");
+    try t.expectEqual(@as(usize, 11), primaryRange(&s, v)[0]);
+}

@@ -45,6 +45,8 @@ const g = @import("grapheme.zig");
 const selection = @import("selection.zig");
 const SelectionRange = selection.SelectionRange;
 const SelectionSet = selection.SelectionSet;
+const search = @import("search.zig");
+const regex_mod = @import("../regex/regex.zig");
 const AnchoredSelection = selection.AnchoredSelection;
 const syntax = @import("syntax/syntax.zig");
 const DocumentSyntax = syntax.DocumentSyntax;
@@ -68,6 +70,8 @@ pub const RegisterValue = struct {
 /// Workspace-wide register bank shared across views (including the `'/'` search register).
 pub const RegisterBank = struct {
     registers: std.AutoHashMapUnmanaged(u21, RegisterValue) = .empty,
+    /// The last search went backward (`?`, Vim `#`): `n` and `N` swap directions.
+    search_backward: bool = false,
 
     pub fn deinit(b: *RegisterBank, gpa: Allocator) void {
         var it = b.registers.valueIterator();
@@ -441,8 +445,9 @@ pub const Document = struct {
             .select => |t| d.applySelectionTransformFor(ctx, registers, t),
             .edit => |e| d.applyEditCommandFor(ctx, registers, e),
             .history => |h| d.applyHistoryCommandFor(ctx, h),
-            // The server handles navigation before commands reach the document.
-            .navigate => {},
+            // The server handles navigation and prompts before commands reach the document.
+            .navigate, .prompt => {},
+            .search_from_selection => |m| d.searchFromSelectionFor(ctx, registers, m.word, m.dir),
         }
     }
 
@@ -717,6 +722,19 @@ pub const Document = struct {
                 next = copySelectionVertical(gpa, r_, &current, m.dir, m.count, tab_size);
             },
             .split_selection_on_newlines => next.transformMany(gpa, r_, splitOnNewlines),
+            .select_regex, .split_regex => |pattern| {
+                var re = search.compile(gpa, pattern) catch {
+                    next.deinit(gpa);
+                    return;
+                };
+                defer re.deinit();
+                var scratch: search.Scratch = .init(gpa);
+                defer scratch.deinit();
+                const bytes = r_.toOwnedSlice(gpa);
+                defer gpa.free(bytes);
+                const c: RegexRanges = .{ .re = &re, .scratch = &scratch, .text = bytes, .split = transform == .split_regex };
+                next.transformMany(gpa, &c, RegexRanges.apply);
+            },
             .move_grapheme_on_line => |m| {
                 const extend = m.behavior == .extend;
                 for (rs) |*r| {
@@ -799,9 +817,12 @@ pub const Document = struct {
                     return;
                 };
                 const extend = m.behavior == .extend;
+                const dir: Direction = if (!registers.search_backward) m.dir else if (m.dir == .forward) .backward else .forward;
                 for (rs) |*r| {
                     const cur = r.cursor(r_);
-                    const found = g.searchLiteralNext(gpa, r_, cur, query, m.dir, m.count) orelse continue;
+                    // Backward, a match must start before the selection, not the cursor.
+                    const from = if (dir == .backward) r.from() else cur;
+                    const found = search.next(gpa, r_, from, query, dir, m.count) orelse continue;
                     r.* = if (extend and insert_mode and r.isEmpty())
                         .init(cur, found.start)
                     else if (extend)
@@ -1183,6 +1204,63 @@ pub const Document = struct {
                 d.commitHumanEditsPreserveAnchorsFor(ctx, edits.items);
             },
         }
+    }
+
+    /// `*` / `#`: puts the primary selection's text (`word`: the word at or after the
+    /// cursor on its line, as a whole word) in the search register, escaped, searching in
+    /// `dir` from now on.
+    fn searchFromSelectionFor(d: *Document, ctx: *ViewContext, registers: *RegisterBank, word: bool, dir: Direction) void {
+        const gpa = d.gpa;
+        const r_ = d.rope();
+        var set = d.selectionsFor(ctx);
+        defer set.deinit(gpa);
+        const p = set.primary();
+        const span: ByteRange = if (word) wordAt(r_, p.cursor(r_)) orelse return else .{ .start = p.from(), .end = p.to() };
+        if (span.start == span.end) return;
+        const raw = ropeText(gpa, r_, span.start, span.end);
+        defer gpa.free(raw);
+        const escaped = regex_mod.escape(gpa, raw);
+        defer gpa.free(escaped);
+        const pattern = if (word) std.mem.concat(gpa, u8, &.{ "\\b", escaped, "\\b" }) catch oom() else gpa.dupe(u8, escaped) catch oom();
+        defer gpa.free(pattern);
+        registers.setSearchPattern(gpa, pattern);
+        registers.search_backward = dir == .backward;
+    }
+
+    /// `:s`: replaces the matches of `re` on rows `first_row..=last_row` (all of them with
+    /// `global`, else the first on each line) with `pieces`, as one human edit. The
+    /// selections move with the text. Returns how many matches it replaced.
+    pub fn substituteFor(d: *Document, ctx: *ViewContext, re: *const search.Regex, first_row: u32, last_row: u32, global: bool, pieces: []const search.Piece) usize {
+        const gpa = d.gpa;
+        const r_ = d.rope();
+        const max_row = r_.maxPoint().row;
+        const lo = @min(first_row, max_row);
+        const hi = @min(@max(last_row, lo), max_row);
+        const from = r_.pointToOffset(.{ .row = lo, .column = 0 });
+        const to = g.lineContentRange(r_, hi).end;
+        const bytes = r_.toOwnedSlice(gpa);
+        defer gpa.free(bytes);
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var scratch: search.Scratch = .init(gpa);
+        defer scratch.deinit();
+        var found: std.ArrayList(ByteRange) = .empty;
+        search.matchesIn(arena, re, &scratch, bytes, from, to, true, &found);
+        var edits: std.ArrayList(EditSpec) = .empty;
+        var row_done: ?u32 = null;
+        for (found.items) |m| {
+            if (!global) {
+                const row = r_.offsetToPoint(m.start).row;
+                if (row_done == row) continue;
+                row_done = row;
+            }
+            var replacement: std.ArrayList(u8) = .empty;
+            search.expand(arena, pieces, bytes, m, &replacement);
+            edits.append(arena, .{ .start = m.start, .end = m.end, .text = replacement.items }) catch oom();
+        }
+        d.commitHumanEditsPreserveAnchorsFor(ctx, edits.items);
+        return edits.items.len;
     }
 
     /// `o` / `O` with `auto_indent`: the new line takes the cursor line's indentation, one
@@ -1721,6 +1799,56 @@ fn skipBlanks(r_: *const Rope, start: usize, end: usize) usize {
     }
     return pos;
 }
+
+/// The word at `pos`, or the first one after it on its line (Vim's `*`).
+fn wordAt(r_: *const Rope, pos: usize) ?ByteRange {
+    const line = g.lineContentRange(r_, r_.offsetToPoint(pos).row);
+    var start = pos;
+    var it = r_.charsAt(pos);
+    while (start < line.end) {
+        const c = it.next() orelse return null;
+        if (g.categorizeChar(c) == .word) break;
+        start += cpLen(c);
+    } else return null;
+    var back = r_.reversedCharsAt(start);
+    while (start > line.start) {
+        const c = back.next() orelse break;
+        if (g.categorizeChar(c) != .word) break;
+        start -= cpLen(c);
+    }
+    var end = start;
+    var fwd = r_.charsAt(start);
+    while (end < line.end) {
+        const c = fwd.next() orelse break;
+        if (g.categorizeChar(c) != .word) break;
+        end += cpLen(c);
+    }
+    return .{ .start = start, .end = end };
+}
+
+/// Helix `s` and `S` on one selection: its regex matches, or the text between them.
+const RegexRanges = struct {
+    re: *const search.Regex,
+    scratch: *search.Scratch,
+    text: []const u8,
+    split: bool,
+
+    fn apply(c: *const RegexRanges, gpa: Allocator, r: SelectionRange, out: *std.ArrayList(SelectionRange)) void {
+        var found: std.ArrayList(ByteRange) = .empty;
+        defer found.deinit(gpa);
+        search.matchesIn(gpa, c.re, c.scratch, c.text, r.from(), r.to(), false, &found);
+        if (!c.split) {
+            for (found.items) |m| out.append(gpa, .init(m.start, m.end)) catch oom();
+            return;
+        }
+        var pos = r.from();
+        for (found.items) |m| {
+            if (m.start > pos) out.append(gpa, .init(pos, m.start)) catch oom();
+            pos = m.end;
+        }
+        if (r.to() > pos) out.append(gpa, .init(pos, r.to())) catch oom();
+    }
+};
 
 fn isOpenBracket(c: u21) bool {
     return c == '{' or c == '[' or c == '(';

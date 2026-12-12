@@ -351,6 +351,14 @@ pub const VimDialect = struct {
             return e.pushAll(&.{ .{ .set_mode = .normal }, .{ .select = .collapse_to_cursor } });
         }
         if (ch) |c| switch (c) {
+            // A command line over the selected lines (`:'<,'>`). The server leaves visual
+            // mode once the line is run or dismissed, so the range still sees the selection.
+            ':' => {
+                d.clearPrefixes();
+                d.mode = .normal;
+                d.visual_line = false;
+                return e.push(.{ .prompt = .command_on_selection });
+            },
             'v' => {
                 d.clearPrefixes();
                 if (d.visual_line) {
@@ -803,6 +811,21 @@ pub const VimDialect = struct {
                 const count = d.takeCount();
                 d.register = null;
                 return e.push(.{ .history = .{ .undo = .{ .actor = .human, .count = count } } });
+            },
+            '?' => {
+                d.clearPrefixes();
+                return e.push(.{ .prompt = .search_backward });
+            },
+            // The word under the cursor, as a whole word: `*` forward, `#` backward.
+            '*', '#' => {
+                const count = d.takeCount();
+                d.clearPrefixes();
+                return e.pushAll(&.{
+                    .{ .search_from_selection = .{ .word = true, .dir = if (ch == '*') .forward else .backward } },
+                    // `n` now searches in the word's direction.
+                    .{ .select = .{ .search_next = .{ .dir = .forward, .count = count, .behavior = .move } } },
+                    .{ .select = .place_point_at_start },
+                });
             },
             else => {},
         };

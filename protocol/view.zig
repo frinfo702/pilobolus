@@ -119,7 +119,8 @@ pub const ClientConfigSpec = struct {
 };
 
 pub const PromptView = struct {
-    prefix: input.Char,
+    /// What the prompt is for: `:`, `/`, `?`, `select:`, `split:`.
+    prefix: []const u8,
     input: []const u8,
     cursor_byte: u32,
 };
