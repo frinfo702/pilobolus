@@ -851,6 +851,15 @@ pub const Reader = struct {
         return out.items;
     }
 
+    /// Every indexed file's path (relative to the root), sorted.
+    pub fn filePaths(r: *const Reader, gpa: Allocator) Error![]const []const u8 {
+        return collect([]const u8, r.conn, gpa, "SELECT path FROM files ORDER BY path", &.{}, struct {
+            fn read(st: sqlite.Stmt, a: Allocator) []const u8 {
+                return a.dupe(u8, st.text(0)) catch oom();
+            }
+        }.read);
+    }
+
     /// Every file id.
     pub fn fileIds(r: *const Reader, gpa: Allocator) Error![]u32 {
         return collect(u32, r.conn, gpa, "SELECT id FROM files", &.{}, struct {

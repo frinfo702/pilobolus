@@ -8,7 +8,7 @@ const input = @import("input.zig");
 const query = @import("query.zig");
 const LayoutOptions = @import("layout.zig").LayoutOptions;
 
-pub const protocol_version: u32 = 4;
+pub const protocol_version: u32 = 5;
 
 pub const ViewId = enum(u64) { _ };
 pub const DocumentId = enum(u64) { _ };
@@ -119,7 +119,8 @@ pub const ClientConfigSpec = struct {
 };
 
 pub const PromptView = struct {
-    prefix: input.Char,
+    /// What the prompt is for: `:`, `/`, `?`, `select:`, `split:`.
+    prefix: []const u8,
     input: []const u8,
     cursor_byte: u32,
 };
@@ -252,6 +253,8 @@ pub const ServerMessage = union(enum) {
     query_result: struct { id: u64, reply: query.QueryReply },
     query_error: struct { id: u64, message: []const u8 },
     event: events.Event,
+    /// Put `text` on the system clipboard (the client writes OSC 52 to its terminal).
+    set_clipboard: struct { text: []const u8 },
     lsp_response: struct {
         id: u64,
         result: ?std.json.Value = null,

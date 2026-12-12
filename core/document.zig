@@ -45,6 +45,8 @@ const g = @import("grapheme.zig");
 const selection = @import("selection.zig");
 const SelectionRange = selection.SelectionRange;
 const SelectionSet = selection.SelectionSet;
+const search = @import("search.zig");
+const regex_mod = @import("../regex/regex.zig");
 const AnchoredSelection = selection.AnchoredSelection;
 const syntax = @import("syntax/syntax.zig");
 const DocumentSyntax = syntax.DocumentSyntax;
@@ -68,6 +70,12 @@ pub const RegisterValue = struct {
 /// Workspace-wide register bank shared across views (including the `'/'` search register).
 pub const RegisterBank = struct {
     registers: std.AutoHashMapUnmanaged(u21, RegisterValue) = .empty,
+    /// The last search went backward (`?`, Vim `#`): `n` and `N` swap directions.
+    search_backward: bool = false,
+    /// Bumped whenever `+` or `*` (the system clipboard's registers) is written, which
+    /// `clipboard_register` names.
+    clipboard_seq: u64 = 0,
+    clipboard_register: u21 = '+',
 
     pub fn deinit(b: *RegisterBank, gpa: Allocator) void {
         var it = b.registers.valueIterator();
@@ -93,9 +101,24 @@ pub const RegisterBank = struct {
     }
 
     fn put(b: *RegisterBank, gpa: Allocator, register: u21, value: RegisterValue) void {
+        if (isClipboard(register)) {
+            b.clipboard_seq += 1;
+            b.clipboard_register = register;
+        }
         const entry = b.registers.getOrPut(gpa, register) catch oom();
         if (entry.found_existing) entry.value_ptr.deinit(gpa);
         entry.value_ptr.* = value;
+    }
+
+    pub fn isClipboard(register: u21) bool {
+        return register == '+' or register == '*';
+    }
+
+    /// A register's values as one text, one value per line (from `gpa`), or null if empty.
+    pub fn joined(b: *const RegisterBank, gpa: Allocator, register: u21) ?[]u8 {
+        const vals = b.values(register) orelse return null;
+        if (vals.len == 0) return null;
+        return std.mem.join(gpa, "\n", vals) catch oom();
     }
 
     pub fn searchPattern(b: *const RegisterBank) ?[]const u8 {
@@ -192,6 +215,10 @@ pub const Document = struct {
     syntax_sub: Subscription(usize),
     tab_width: u8 = tab_width_default,
     insert_spaces: bool = true,
+    /// Enter and `o`/`O` keep the line's indentation (one unit more after an opening
+    /// bracket), and a closing bracket typed on a blank line takes one unit back. Off by
+    /// default so that the editing engine on its own inserts exactly what it is told.
+    auto_indent: bool = false,
 
     // Human modal transaction tracking.
     human_undo_selections: std.AutoHashMapUnmanaged(TransactionId, UndoCheckpoints) = .empty,
@@ -327,6 +354,15 @@ pub const Document = struct {
         d.insert_spaces = insert_spaces;
     }
 
+    pub fn setAutoIndent(d: *Document, on: bool) void {
+        d.auto_indent = on;
+    }
+
+    /// One level of indentation.
+    fn indentUnit(d: *const Document, arena: Allocator) []const u8 {
+        return if (d.insert_spaces) repeat(arena, " ", @max(d.tab_width, 1)) else "\t";
+    }
+
     /// The text; the caller frees it.
     pub fn text(d: *const Document, gpa: Allocator) []u8 {
         return d.buffer.snapshot.text(gpa);
@@ -366,6 +402,17 @@ pub const Document = struct {
     pub fn resetDiskSnapshotToBuffer(d: *Document) void {
         d.disk_buffer.deinit(d.gpa);
         d.disk_buffer = d.buffer.branch(d.gpa);
+    }
+
+    /// `:e!`: makes the buffer `disk_text` again (the file's content) as one human edit, so
+    /// that `u` brings the changes back, and marks it clean. Only the changed lines are
+    /// replaced, so cursors elsewhere stay put.
+    pub fn revertFor(d: *Document, ctx: *ViewContext, disk_text: []const u8) void {
+        var arena_state: std.heap.ArenaAllocator = .init(d.gpa);
+        defer arena_state.deinit();
+        const hunks = computeLineDiffHunks(arena_state.allocator(), &d.buffer.snapshot, disk_text);
+        d.commitHumanEditsPreserveAnchorsFor(ctx, hunks);
+        d.resetDiskSnapshotToBuffer();
     }
 
     /// A fresh view starting at the document's last active cursor, in normal mode.
@@ -428,8 +475,9 @@ pub const Document = struct {
             .select => |t| d.applySelectionTransformFor(ctx, registers, t),
             .edit => |e| d.applyEditCommandFor(ctx, registers, e),
             .history => |h| d.applyHistoryCommandFor(ctx, h),
-            // The server handles navigation before commands reach the document.
-            .navigate => {},
+            // The server handles navigation and prompts before commands reach the document.
+            .navigate, .prompt => {},
+            .search_from_selection => |m| d.searchFromSelectionFor(ctx, registers, m.word, m.dir),
         }
     }
 
@@ -704,6 +752,19 @@ pub const Document = struct {
                 next = copySelectionVertical(gpa, r_, &current, m.dir, m.count, tab_size);
             },
             .split_selection_on_newlines => next.transformMany(gpa, r_, splitOnNewlines),
+            .select_regex, .split_regex => |pattern| {
+                var re = search.compile(gpa, pattern) catch {
+                    next.deinit(gpa);
+                    return;
+                };
+                defer re.deinit();
+                var scratch: search.Scratch = .init(gpa);
+                defer scratch.deinit();
+                const bytes = r_.toOwnedSlice(gpa);
+                defer gpa.free(bytes);
+                const c: RegexRanges = .{ .re = &re, .scratch = &scratch, .text = bytes, .split = transform == .split_regex };
+                next.transformMany(gpa, &c, RegexRanges.apply);
+            },
             .move_grapheme_on_line => |m| {
                 const extend = m.behavior == .extend;
                 for (rs) |*r| {
@@ -786,9 +847,17 @@ pub const Document = struct {
                     return;
                 };
                 const extend = m.behavior == .extend;
+                const dir: Direction = if (!registers.search_backward) m.dir else if (m.dir == .forward) .backward else .forward;
+                var searcher = search.Searcher.init(gpa, r_, query) orelse {
+                    next.deinit(gpa);
+                    return;
+                };
+                defer searcher.deinit();
                 for (rs) |*r| {
                     const cur = r.cursor(r_);
-                    const found = g.searchLiteralNext(gpa, r_, cur, query, m.dir, m.count) orelse continue;
+                    // Backward, a match must start before the selection, not the cursor.
+                    const from = if (dir == .backward) r.from() else cur;
+                    const found = searcher.next(from, dir, m.count) orelse continue;
                     r.* = if (extend and insert_mode and r.isEmpty())
                         .init(cur, found.start)
                     else if (extend)
@@ -856,17 +925,36 @@ pub const Document = struct {
                     .insert_char => |ch| utf8[0 .. std.unicode.utf8Encode(ch, &utf8) catch unreachable],
                     else => unreachable,
                 };
+                const closer = edit == .insert_char and d.auto_indent and isCloseBracket(edit.insert_char);
+                const edits = arena.alloc(EditSpec, ranges.len) catch oom();
+                const post = arena.alloc(SelectionRange, ranges.len) catch oom();
+                var delta: isize = 0;
+                var prev_end: usize = 0;
+                for (ranges, edits, post) |r, *e, *p| {
+                    // A closing bracket typed on a blank line takes one indentation unit back,
+                    // never reaching into the previous cursor's edit.
+                    const start = if (closer and r.isEmpty()) @max(r.from() - d.dedentBefore(r_, r.from()), prev_end) else r.from();
+                    prev_end = r.to();
+                    e.* = .{ .start = start, .end = r.to(), .text = t };
+                    p.* = .point(shift(start, delta + signed(t.len)));
+                    delta += signed(t.len) - signed(r.to() - start);
+                }
+                d.commitHumanEditsFor(ctx, edits, .init(gpa, post, current.primary_index));
+            },
+            .insert_newline => {
+                if (!d.auto_indent) return d.applyEditCommandFor(ctx, registers, .{ .insert_text = "\n" });
+                const unit = d.indentUnit(arena);
                 const edits = arena.alloc(EditSpec, ranges.len) catch oom();
                 const post = arena.alloc(SelectionRange, ranges.len) catch oom();
                 var delta: isize = 0;
                 for (ranges, edits, post) |r, *e, *p| {
-                    e.* = .{ .start = r.from(), .end = r.to(), .text = t };
-                    p.* = .point(shift(r.from(), delta + signed(t.len)));
-                    delta += signed(t.len) - signed(r.len());
+                    const nl = newlineWithIndent(arena, r_, r.from(), r.to(), unit);
+                    e.* = .{ .start = r.from(), .end = r.to(), .text = nl.text };
+                    p.* = .point(shift(r.from(), delta + signed(nl.cursor)));
+                    delta += signed(nl.text.len) - signed(r.len());
                 }
                 d.commitHumanEditsFor(ctx, edits, .init(gpa, post, current.primary_index));
             },
-            .insert_newline => d.applyEditCommandFor(ctx, registers, .{ .insert_text = "\n" }),
             .insert_tab => {
                 const tab_size: u32 = @max(d.tab_width, 1);
                 const edits = arena.alloc(EditSpec, ranges.len) catch oom();
@@ -1027,6 +1115,7 @@ pub const Document = struct {
                 d.commitHumanEditsFor(ctx, edits, .init(gpa, post, current.primary_index));
             },
             .open_line => |m| {
+                if (d.auto_indent) return d.openLineIndented(ctx, &current, m.direction, arena);
                 const max_row = r_.maxPoint().row;
                 const per_cursor = arena.alloc([2]usize, ranges.len) catch oom();
                 for (ranges, per_cursor) |r, *pc| {
@@ -1150,6 +1239,135 @@ pub const Document = struct {
                 d.commitHumanEditsPreserveAnchorsFor(ctx, edits.items);
             },
         }
+    }
+
+    /// `*` / `#`: puts the primary selection's text (`word`: the word at or after the
+    /// cursor on its line, as a whole word) in the search register, escaped, searching in
+    /// `dir` from now on.
+    fn searchFromSelectionFor(d: *Document, ctx: *ViewContext, registers: *RegisterBank, word: bool, dir: Direction) void {
+        const gpa = d.gpa;
+        const r_ = d.rope();
+        var set = d.selectionsFor(ctx);
+        defer set.deinit(gpa);
+        const p = set.primary();
+        const span: ByteRange = if (word) wordAt(r_, p.cursor(r_)) orelse return else .{ .start = p.from(), .end = p.to() };
+        if (span.start == span.end) return;
+        const raw = ropeText(gpa, r_, span.start, span.end);
+        defer gpa.free(raw);
+        const escaped = regex_mod.escape(gpa, raw);
+        defer gpa.free(escaped);
+        const pattern = if (word) std.mem.concat(gpa, u8, &.{ "\\b", escaped, "\\b" }) catch oom() else gpa.dupe(u8, escaped) catch oom();
+        defer gpa.free(pattern);
+        registers.setSearchPattern(gpa, pattern);
+        registers.search_backward = dir == .backward;
+    }
+
+    /// `:s`: replaces the matches of `re` on rows `first_row..=last_row` (all of them with
+    /// `global`, else the first on each line) with `pieces`, as one human edit. The
+    /// selections move with the text. Returns how many matches it replaced.
+    pub fn substituteFor(d: *Document, ctx: *ViewContext, re: *const search.Regex, first_row: u32, last_row: u32, global: bool, pieces: []const search.Piece) usize {
+        const gpa = d.gpa;
+        const r_ = d.rope();
+        const max_row = r_.maxPoint().row;
+        const lo = @min(first_row, max_row);
+        const hi = @min(@max(last_row, lo), max_row);
+        const from = r_.pointToOffset(.{ .row = lo, .column = 0 });
+        const to = g.lineContentRange(r_, hi).end;
+        const bytes = r_.toOwnedSlice(gpa);
+        defer gpa.free(bytes);
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var scratch: search.Scratch = .init(gpa);
+        defer scratch.deinit();
+        var found: std.ArrayList(ByteRange) = .empty;
+        search.matchesIn(arena, re, &scratch, bytes, from, to, true, &found);
+        var edits: std.ArrayList(EditSpec) = .empty;
+        var row_done: ?u32 = null;
+        for (found.items) |m| {
+            if (!global) {
+                const row = r_.offsetToPoint(m.start).row;
+                if (row_done == row) continue;
+                row_done = row;
+            }
+            var replacement: std.ArrayList(u8) = .empty;
+            search.expand(arena, pieces, bytes, m, &replacement);
+            edits.append(arena, .{ .start = m.start, .end = m.end, .text = replacement.items }) catch oom();
+        }
+        d.commitHumanEditsPreserveAnchorsFor(ctx, edits.items);
+        return edits.items.len;
+    }
+
+    /// `o` / `O` with `auto_indent`: the new line takes the cursor line's indentation, one
+    /// unit more below a line ending in an opening bracket. Several cursors on one line open
+    /// one line.
+    fn openLineIndented(d: *Document, ctx: *ViewContext, current: *const SelectionSet, dir: Direction, arena: Allocator) void {
+        const r_ = d.rope();
+        const ranges = current.items();
+        const max_row = r_.maxPoint().row;
+        const unit = d.indentUnit(arena);
+        const Open = struct { at: usize, text: []const u8, cursor: usize };
+        const opens = arena.alloc(Open, ranges.len) catch oom();
+        for (ranges, opens) |r, *op| {
+            const row = r_.offsetToPoint(r.cursor(r_)).row;
+            const line = g.lineContentRange(r_, row);
+            const ws = ropeText(arena, r_, line.start, skipBlanks(r_, line.start, line.end));
+            switch (dir) {
+                .forward => {
+                    const ws_below = if (lastNonBlankChar(r_, line.start, line.end)) |c|
+                        (if (isOpenBracket(c)) std.mem.concat(arena, u8, &.{ ws, unit }) catch oom() else ws)
+                    else
+                        ws;
+                    op.* = if (row < max_row) .{
+                        .at = r_.pointToOffset(.{ .row = row + 1, .column = 0 }),
+                        .text = std.mem.concat(arena, u8, &.{ ws_below, "\n" }) catch oom(),
+                        .cursor = ws_below.len,
+                    } else .{
+                        .at = r_.len(),
+                        .text = std.mem.concat(arena, u8, &.{ "\n", ws_below }) catch oom(),
+                        .cursor = 1 + ws_below.len,
+                    };
+                },
+                .backward => op.* = .{
+                    .at = line.start,
+                    .text = std.mem.concat(arena, u8, &.{ ws, "\n" }) catch oom(),
+                    .cursor = ws.len,
+                },
+            }
+        }
+        // Ranges are sorted, so the insertion points are too; one edit per point.
+        var edits: std.ArrayList(EditSpec) = .empty;
+        for (opens) |op| {
+            if (edits.items.len > 0 and edits.items[edits.items.len - 1].start == op.at) continue;
+            edits.append(arena, .{ .start = op.at, .end = op.at, .text = op.text }) catch oom();
+        }
+        const post = arena.alloc(SelectionRange, opens.len) catch oom();
+        var before: usize = 0; // bytes inserted before the current insertion point
+        var next: usize = 0;
+        for (opens, post) |op, *p| {
+            while (next < edits.items.len and edits.items[next].start < op.at) : (next += 1) before += edits.items[next].text.len;
+            p.* = .point(op.at + before + op.cursor);
+        }
+        d.commitHumanEditsFor(ctx, edits.items, .init(d.gpa, post, current.primary_index));
+    }
+
+    /// How many bytes of indentation a closing bracket typed at `pos` takes back: one unit
+    /// (a tab, or up to `tab_width` spaces to the previous stop) when everything before `pos`
+    /// on its line is blank, otherwise none.
+    fn dedentBefore(d: *const Document, r_: *const Rope, pos: usize) usize {
+        const row = r_.offsetToPoint(pos).row;
+        const line_start = r_.pointToOffset(.{ .row = row, .column = 0 });
+        if (pos == line_start or skipBlanks(r_, line_start, pos) != pos) return 0;
+        if (prevCharIs(r_, pos, '\t')) return 1;
+        const width: usize = @max(d.tab_width, 1);
+        var spaces: usize = 0;
+        var it = r_.reversedCharsAt(pos);
+        while (spaces < pos - line_start) : (spaces += 1) {
+            if ((it.next() orelse break) != ' ') break;
+        }
+        if (spaces == 0) return 0;
+        const to_stop = spaces % width;
+        return if (to_stop == 0) width else to_stop;
     }
 
     /// Deletes the selected whole lines, yanking them linewise into `register`.
@@ -1615,6 +1833,110 @@ fn skipBlanks(r_: *const Rope, start: usize, end: usize) usize {
         if (chars.isWhitespace(c) and !g.charIsLineEnding(c)) pos += cpLen(c) else break;
     }
     return pos;
+}
+
+/// The word at `pos`, or the first one after it on its line (Vim's `*`).
+fn wordAt(r_: *const Rope, pos: usize) ?ByteRange {
+    const line = g.lineContentRange(r_, r_.offsetToPoint(pos).row);
+    var start = pos;
+    var it = r_.charsAt(pos);
+    while (start < line.end) {
+        const c = it.next() orelse return null;
+        if (g.categorizeChar(c) == .word) break;
+        start += cpLen(c);
+    } else return null;
+    var back = r_.reversedCharsAt(start);
+    while (start > line.start) {
+        const c = back.next() orelse break;
+        if (g.categorizeChar(c) != .word) break;
+        start -= cpLen(c);
+    }
+    var end = start;
+    var fwd = r_.charsAt(start);
+    while (end < line.end) {
+        const c = fwd.next() orelse break;
+        if (g.categorizeChar(c) != .word) break;
+        end += cpLen(c);
+    }
+    return .{ .start = start, .end = end };
+}
+
+/// Helix `s` and `S` on one selection: its regex matches, or the text between them.
+const RegexRanges = struct {
+    re: *const search.Regex,
+    scratch: *search.Scratch,
+    text: []const u8,
+    split: bool,
+
+    fn apply(c: *const RegexRanges, gpa: Allocator, r: SelectionRange, out: *std.ArrayList(SelectionRange)) void {
+        var found: std.ArrayList(ByteRange) = .empty;
+        defer found.deinit(gpa);
+        search.matchesIn(gpa, c.re, c.scratch, c.text, r.from(), r.to(), false, &found);
+        if (!c.split) {
+            for (found.items) |m| out.append(gpa, .init(m.start, m.end)) catch oom();
+            return;
+        }
+        var pos = r.from();
+        for (found.items) |m| {
+            if (m.start > pos) out.append(gpa, .init(pos, m.start)) catch oom();
+            pos = m.end;
+        }
+        if (r.to() > pos) out.append(gpa, .init(pos, r.to())) catch oom();
+    }
+};
+
+fn isOpenBracket(c: u21) bool {
+    return c == '{' or c == '[' or c == '(';
+}
+
+fn isCloseBracket(c: u21) bool {
+    return c == '}' or c == ']' or c == ')';
+}
+
+fn closerOf(c: u21) u21 {
+    return switch (c) {
+        '{' => '}',
+        '[' => ']',
+        else => ')',
+    };
+}
+
+fn isBlank(c: u21) bool {
+    return chars.isWhitespace(c) and !g.charIsLineEnding(c);
+}
+
+/// The last character in `start..end` (one line) that is not blank.
+fn lastNonBlankChar(r_: *const Rope, start: usize, end: usize) ?u21 {
+    var it = r_.reversedCharsAt(end);
+    var pos = end;
+    while (pos > start) {
+        const c = it.next() orelse return null;
+        if (!isBlank(c)) return c;
+        pos -= cpLen(c);
+    }
+    return null;
+}
+
+/// What Enter inserts in place of `from..to` with auto-indent, and where the cursor lands
+/// in it: a line break and the line's indentation, one unit more after an opening bracket;
+/// between a bracket pair, the closing bracket goes to a line of its own.
+fn newlineWithIndent(arena: Allocator, r_: *const Rope, from: usize, to: usize, unit: []const u8) struct { text: []const u8, cursor: usize } {
+    const row = r_.offsetToPoint(from).row;
+    const line = g.lineContentRange(r_, row);
+    const ws = ropeText(arena, r_, line.start, skipBlanks(r_, line.start, from));
+    const opener = lastNonBlankChar(r_, line.start, from) orelse 0;
+    if (!isOpenBracket(opener)) {
+        const text = std.mem.concat(arena, u8, &.{ "\n", ws }) catch oom();
+        return .{ .text = text, .cursor = text.len };
+    }
+    const inner = std.mem.concat(arena, u8, &.{ "\n", ws, unit }) catch oom();
+    const after_end = g.lineContentRange(r_, r_.offsetToPoint(to).row).end;
+    var it = r_.charsAt(skipBlanks(r_, to, after_end));
+    if (it.next()) |next| if (next == closerOf(opener)) {
+        const text = std.mem.concat(arena, u8, &.{ inner, "\n", ws }) catch oom();
+        return .{ .text = text, .cursor = inner.len };
+    };
+    return .{ .text = inner, .cursor = inner.len };
 }
 
 /// Whether the character before `offset` is `c`.

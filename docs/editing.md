@@ -1,0 +1,77 @@
+# Editing
+
+The editing features both dialects share, with their keys in each. Ex commands work in both
+dialects; `keymap` in `init.lua` can bind any of them to keys.
+
+## Files and buffers
+
+| What | Helix | Vim / any |
+| --- | --- | --- |
+| Pick a file of the workspace | `space f` | `:files` |
+| Pick an open buffer | `space b` | `:b`, `:ls` |
+| Switch to a buffer by number, by name, or by a part of its name only it has | | `:b <n>`, `:b <name>` |
+| Next / previous buffer | | `:bn`, `:bp` |
+| Close the buffer (`!` drops unsaved changes) | | `:bd`, `:bd!` |
+| Open a file | | `:e <path>` |
+| Revert the buffer to its file, undoably | | `:e!` |
+| Save every buffer / quit / both | | `:wa`, `:qa[!]`, `:wqa` (`:xa`) |
+
+Buffers stay open when a view leaves them, saved or not, and each view comes back to a
+buffer where it left it. `:q` still refuses to leave the last view on unsaved changes, and
+`:qa` refuses while any buffer with a file has them.
+
+The file picker lists what the index holds, or, with `index.enabled = false`, walks the
+workspace with the same ignore rules (`.gitignore`, `.ignore`, hidden files). A file that is
+already open switches to its buffer.
+
+## Search and replace
+
+Patterns are regular expressions (the `regex/` engine, Rust `regex` syntax) with smart
+case: they ignore case unless they contain an upper-case letter. `^` and `$` match at line
+boundaries.
+
+| What | Helix | Vim |
+| --- | --- | --- |
+| Search forward / backward | `/`, `?` | `/`, `?` |
+| Next / previous match (in the last search's direction) | `n`, `N` | `n`, `N` |
+| Search the selection / the word under the cursor | `*` | `*`, `#` |
+| Select the matches inside the selections | `s` | |
+| Split the selections at the matches | `S` | |
+| Replace | | `:[range]s/pattern/replacement/[flags]` |
+
+`:s` replaces on the cursor's line, or on `range`: `%` (every line), `.`, `$`, a line
+number, `'<` and `'>` (the first and last line of the visual selection `:` was last
+opened on), or `a,b` of any two. In Vim's visual
+mode `:` starts the line with `'<,'>`. Any punctuation can delimit the parts (`s#a/b#c#`).
+In the replacement, `&` and `\0` stand for the whole match; `\n`, `\t`, `\\` and `\&` are
+literal. Flags: `g` replaces every match on a line instead of the first, `i` and `I` force
+ignoring or respecting case. One `:s` is one undo step. Capture groups (`\1`) are not
+supported yet.
+
+## Indentation
+
+With `editor.auto_indent` (on by default), Enter, `o` and `O` keep the line's indentation,
+one level more after an opening bracket (`{`, `[`, `(`); Enter between a pair of brackets
+puts the closing one on its own line. A closing bracket typed on a blank line takes one
+level back. A level is `tab_width` spaces, or a tab with `insert_spaces = false`.
+
+## System clipboard
+
+The `+` and `*` registers are the system clipboard: `"+y` and `"+p` in either dialect, and
+`space y`, `space p` and `space P` in Helix.
+
+A yank into them goes to the client that typed it, which writes an OSC 52 sequence to its
+terminal; this works over SSH in terminals that support OSC 52 (in tmux, with
+`set -g set-clipboard on`). When the server's machine has a clipboard command (`pbcopy` on
+macOS, `wl-copy` under Wayland, `xclip` or `xsel` under X), the server runs it too, and a
+paste from `+` or `*` reads the clipboard with it. Without one, those registers keep what
+was last copied in the editor.
+
+```lua
+editor = {
+  auto_indent = true,
+  -- "auto": OSC 52 and the clipboard command; "osc52": OSC 52 only;
+  -- "none": `+` and `*` are ordinary registers.
+  clipboard = "auto",
+}
+```

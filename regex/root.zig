@@ -11,6 +11,8 @@ pub const Regex = regex.Regex;
 pub const Scratch = regex.Scratch;
 pub const Match = regex.Match;
 pub const Options = regex.Options;
+pub const escape = regex.escape;
+pub const wantsCaseInsensitive = regex.wantsCaseInsensitive;
 
 test {
     std.testing.refAllDecls(@This());

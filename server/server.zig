@@ -39,6 +39,9 @@ const line_ops = @import("line_ops.zig");
 const rope_types = @import("../rope/types.zig");
 const rope_mod = @import("../rope/rope.zig");
 const nav = @import("nav.zig");
+const clipboard = @import("clipboard.zig");
+const substitute = @import("substitute.zig");
+const core_search = @import("../core/search.zig");
 const fuzzyScore = @import("../index/names.zig").fuzzyScore;
 const lsp_sync = @import("lsp_sync.zig");
 const server_config = @import("config.zig");
@@ -54,6 +57,12 @@ pub const Config = struct {
     dialect: DialectKind = .helix,
     tab_width: u8 = 4,
     insert_spaces: bool = true,
+    /// Enter and `o`/`O` keep the indentation (`editor.auto_indent`).
+    auto_indent: bool = true,
+    /// How `+` and `*` reach the system clipboard (`editor.clipboard`).
+    clipboard: clipboard.Mode = .auto,
+    /// The clipboard command found on the server's machine, for `.auto`.
+    clipboard_provider: ?clipboard.Provider = null,
     syntax: syntax.SyntaxOptions = .{},
     line_numbers: bool = true,
     relative_line_numbers: bool = false,
@@ -141,12 +150,18 @@ pub const DiskWatchTarget = struct {
 
 const PromptKind = enum {
     command,
-    search,
+    search_forward,
+    search_backward,
+    select_regex,
+    split_regex,
 
-    fn prefix(k: PromptKind) u21 {
+    fn prefix(k: PromptKind) []const u8 {
         return switch (k) {
-            .command => ':',
-            .search => '/',
+            .command => ":",
+            .search_forward => "/",
+            .search_backward => "?",
+            .select_regex => "select:",
+            .split_regex => "split:",
         };
     }
 };
@@ -180,6 +195,13 @@ const ViewSession = struct {
     keys_pending: std.ArrayList(input.KeyEvent) = .empty,
     /// Owned.
     status_message: ?[]u8 = null,
+    /// The first and last row of the last visual selection a command line was opened on
+    /// (`'<` and `'>`).
+    last_visual: ?[2]u32 = null,
+    /// Where the cursor was in each buffer this view left, to come back there.
+    last_points: std.AutoHashMapUnmanaged(DocumentId, rope_types.Point) = .empty,
+    /// The buffers this view showed, least recently first (the current one not included).
+    mru: std.ArrayList(DocumentId) = .empty,
 };
 
 pub const Broadcast = struct { view_id: ViewId, msg: ServerMessage };
@@ -440,6 +462,8 @@ pub const Server = struct {
         v.nav.deinit();
         v.keys_pending.deinit(gpa);
         if (v.status_message) |m| gpa.free(m);
+        v.last_points.deinit(gpa);
+        v.mru.deinit(gpa);
         gpa.destroy(v);
     }
 
@@ -456,6 +480,7 @@ pub const Server = struct {
         m.* = .{ .id = id, .path = path, .title = title, .doc = .init(gpa, text), .disk_synced = path != null };
         m.doc.setSyntaxOptions(s.config.syntax);
         m.doc.setTabConfig(s.config.tab_width, s.config.insert_spaces);
+        m.doc.setAutoIndent(s.config.auto_indent);
         s.documents.put(gpa, id, m) catch oom();
         return m;
     }
@@ -1070,7 +1095,7 @@ pub const Server = struct {
             if (!key.modifiers.ctrl and !key.modifiers.alt and key.code == .char) {
                 const kind: ?PromptKind = switch (key.code.char.cp) {
                     ':' => .command,
-                    '/' => .search,
+                    '/' => .search_forward,
                     else => null,
                 };
                 if (kind) |k| {
@@ -1088,6 +1113,7 @@ pub const Server = struct {
 
         var navs: std.ArrayList(command.NavCommand) = .empty;
         defer navs.deinit(gpa);
+        var prompt_request: ?command.PromptRequest = null;
         switch (event) {
             .key => |key| {
                 var cmds: std.ArrayList(Command) = .empty;
@@ -1117,12 +1143,16 @@ pub const Server = struct {
                 var kept: usize = 0;
                 for (cmds.items) |c| switch (c) {
                     .navigate => |n| navs.append(gpa, n) catch oom(),
+                    .prompt => |r| prompt_request = r,
                     else => {
                         cmds.items[kept] = c;
                         kept += 1;
                     },
                 };
+                s.fillClipboardRegisters(v, cmds.items[0..kept]);
+                const clip_seq = s.registers.clipboard_seq;
                 m.doc.executeAllFor(&v.ctx, &s.registers, cmds.items[0..kept]);
+                if (s.registers.clipboard_seq != clip_seq) s.publishClipboard(o);
             },
             .paste => |text| if (m.read_only) {
                 s.setStatus(v, "{s} is read-only", .{m.title});
@@ -1140,10 +1170,46 @@ pub const Server = struct {
         }
         const doc_changed = !m.doc.snapshot().version.eql(&before_version) or m.doc.isDirty() != before_dirty;
         for (navs.items) |n| s.runNav(o, v, m, n);
+        if (prompt_request) |r| s.openPrompt(v, m, r);
 
         const diff = s.buildViewDiff(o, view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
         o.reply(.{ .view_update = diff });
         if (doc_changed) s.broadcastsForOtherViews(o, doc_id, view_id);
+    }
+
+    /// Before a paste from `+` or `*`, takes the system clipboard into that register, unless
+    /// it still holds what the register does (which keeps a multi-cursor yank's parts).
+    fn fillClipboardRegisters(s: *Server, v: *const ViewSession, cmds: []const Command) void {
+        if (s.config.clipboard != .auto) return;
+        const provider = s.config.clipboard_provider orelse return;
+        const gpa = s.gpa;
+        for (cmds) |c| {
+            if (c != .edit or c.edit != .paste) continue;
+            const reg = c.edit.paste.register;
+            if (!RegisterBank.isClipboard(reg)) continue;
+            const text = clipboard.read(gpa, s.io, provider) orelse return;
+            const current = s.registers.joined(gpa, reg);
+            defer if (current) |cur| gpa.free(cur);
+            if (text.len == 0 or (current != null and std.mem.eql(u8, current.?, text))) {
+                gpa.free(text);
+                return;
+            }
+            const vals = gpa.alloc([]u8, 1) catch oom();
+            vals[0] = text;
+            // Vim pastes a copied line as a line; Helix pastes text as it is.
+            const linewise = v.dialect_kind == .vim and std.mem.endsWith(u8, text, "\n");
+            s.registers.set(gpa, reg, vals, linewise);
+            return;
+        }
+    }
+
+    /// After a yank into `+` or `*`: the client puts it on the clipboard with OSC 52, and so
+    /// does the clipboard command when there is one.
+    fn publishClipboard(s: *Server, o: *Outcome) void {
+        if (s.config.clipboard == .none) return;
+        const text = s.registers.joined(o.arena(), s.registers.clipboard_register) orelse return;
+        o.reply(.{ .set_clipboard = .{ .text = text } });
+        if (s.config.clipboard == .auto) if (s.config.clipboard_provider) |p| clipboard.write(s.gpa, s.io, p, text);
     }
 
     /// Carries out a navigation command, queuing what needs the index to run off the lock.
@@ -1167,6 +1233,8 @@ pub const Server = struct {
             .prev_prompt, .next_prompt => s.moveToPrompt(o, v, m, point, cmd == .next_prompt),
             .workspace_symbols => v.nav.picker = nav.Picker.init(gpa, "workspace symbols", .symbols, &.{}),
             .grep => v.nav.picker = nav.Picker.init(gpa, "grep", .grep, &.{}),
+            .buffers => s.openBufferPicker(o, v),
+            .files => s.requestFiles(o, v),
             .document_symbols => {
                 const path = m.path orelse return s.setStatus(v, "the buffer has no file", .{});
                 const token = s.nextToken(o, v, .document_symbols);
@@ -1212,6 +1280,7 @@ pub const Server = struct {
         const a = job.arena_state.allocator();
         switch (request) {
             .query => |q| job.request = .{ .query = clone.clone(query_.Query, a, q) catch oom() },
+            .files => job.request = .files,
             .hover => |h| job.request = .{ .hover = .{
                 .path = a.dupe(u8, h.path) catch oom(),
                 .line = h.line,
@@ -1297,6 +1366,195 @@ pub const Server = struct {
         return event;
     }
 
+    /// Shows buffer `doc` in `v` where the view last left it (its start the first time),
+    /// recording the jump.
+    fn switchToDocument(s: *Server, o: *Outcome, v: *ViewSession, doc: DocumentId) void {
+        const point = v.last_points.get(doc) orelse rope_types.Point{ .row = 0, .column = 0 };
+        s.jumpInView(o, v, doc, point, true);
+    }
+
+    /// The open buffers for `v`, most recently shown first and the current one last.
+    fn bufferOrder(s: *const Server, arena: Allocator, v: *const ViewSession) []DocumentId {
+        var out: std.ArrayList(DocumentId) = .empty;
+        var i = v.mru.items.len;
+        while (i > 0) {
+            i -= 1;
+            const id = v.mru.items[i];
+            if (id != v.document_id and s.documents.contains(id)) out.append(arena, id) catch oom();
+        }
+        for (s.documents.keys()) |id| {
+            if (id == v.document_id or std.mem.indexOfScalar(DocumentId, out.items, id) != null) continue;
+            out.append(arena, id) catch oom();
+        }
+        out.append(arena, v.document_id) catch oom();
+        return out.items;
+    }
+
+    /// What the buffer picker and `:b` call a buffer.
+    fn bufferName(s: *const Server, arena: Allocator, m: *const ManagedDocument) []const u8 {
+        return if (m.path) |p| s.displayPath(arena, p) else m.title;
+    }
+
+    /// Asks for the workspace's files; the picker opens when they arrive.
+    fn requestFiles(s: *Server, o: *Outcome, v: *ViewSession) void {
+        if (s.workspace_root == null) return s.setStatus(v, "no workspace root", .{});
+        const token = s.nextToken(o, v, .files);
+        const job = s.viewJob(token, v.id, .files);
+        o.jobs.append(o.arena(), .{ .view = job }) catch oom();
+    }
+
+    /// The file picker over `paths` (relative to the root). Files already open switch to
+    /// their buffer, where the view left it.
+    fn openFilePicker(s: *Server, o: *Outcome, v: *ViewSession, paths: []const []const u8) void {
+        const arena = o.arena();
+        const root = s.workspace_root.?;
+        const entries = arena.alloc(nav.PickerEntry, paths.len) catch oom();
+        for (entries, paths) |*e, rel| {
+            const abs = std.fs.path.join(arena, &.{ root, rel }) catch oom();
+            e.* = .{ .label = rel, .detail = "", .loc = .{ .path = abs, .line = 0, .col = 0 }, .doc = s.path_index.get(abs) };
+        }
+        if (v.nav.picker) |*old| old.deinit();
+        v.nav.picker = nav.Picker.init(s.gpa, "files", null, entries);
+    }
+
+    fn openBufferPicker(s: *Server, o: *Outcome, v: *ViewSession) void {
+        const arena = o.arena();
+        const order = s.bufferOrder(arena, v);
+        const entries = arena.alloc(nav.PickerEntry, order.len) catch oom();
+        for (entries, order) |*e, id| {
+            const m = s.documents.get(id).?;
+            e.* = .{
+                .label = s.bufferName(arena, m),
+                .detail = std.fmt.allocPrint(arena, "{d}{s}{s}{s}", .{
+                    @backingInt(id),
+                    if (m.doc.isDirty()) " [+]" else "",
+                    if (m.read_only) " [RO]" else "",
+                    if (id == v.document_id) " (current)" else "",
+                }) catch oom(),
+                .loc = .{ .path = "", .line = 0, .col = 0 },
+                .doc = id,
+            };
+        }
+        if (v.nav.picker) |*old| old.deinit();
+        v.nav.picker = nav.Picker.init(s.gpa, "buffers", null, entries);
+    }
+
+    /// `:b <arg>`: a buffer number, the buffer named `arg`, or the one buffer whose name
+    /// contains `arg`.
+    fn findBuffer(s: *const Server, o: *Outcome, arg: []const u8, why: *[]const u8) ?DocumentId {
+        if (std.fmt.parseInt(u64, arg, 10)) |n| {
+            for (s.documents.keys()) |id| if (@backingInt(id) == n) return id;
+            why.* = std.fmt.allocPrint(o.arena(), "no buffer {d}", .{n}) catch oom();
+            return null;
+        } else |_| {}
+        // A name or file name that is exactly `arg` wins over names that merely contain it.
+        for (s.documents.values()) |m| {
+            const name = s.bufferName(o.arena(), m);
+            if (std.mem.eql(u8, name, arg) or std.mem.eql(u8, std.fs.path.basename(name), arg)) return m.id;
+        }
+        var found: ?DocumentId = null;
+        var count: usize = 0;
+        for (s.documents.values()) |m| {
+            if (std.ascii.findIgnoreCase(s.bufferName(o.arena(), m), arg) == null) continue;
+            found = m.id;
+            count += 1;
+        }
+        if (count == 1) return found;
+        why.* = if (count == 0)
+            std.fmt.allocPrint(o.arena(), "no buffer matches {s}", .{arg}) catch oom()
+        else
+            std.fmt.allocPrint(o.arena(), "{d} buffers match {s}", .{ count, arg }) catch oom();
+        return null;
+    }
+
+    /// `:bn` / `:bp`: the next or previous buffer by number, wrapping around.
+    fn cycleBuffer(s: *Server, o: *Outcome, v: *ViewSession, forward: bool) void {
+        const ids = o.arena().dupe(DocumentId, s.documents.keys()) catch oom();
+        std.mem.sortUnstable(DocumentId, ids, {}, struct {
+            fn lessThan(_: void, a: DocumentId, b: DocumentId) bool {
+                return @backingInt(a) < @backingInt(b);
+            }
+        }.lessThan);
+        const at = std.mem.indexOfScalar(DocumentId, ids, v.document_id) orelse 0;
+        const next = if (forward) (at + 1) % ids.len else (at + ids.len - 1) % ids.len;
+        if (ids[next] != v.document_id) s.switchToDocument(o, v, ids[next]);
+    }
+
+    /// `:bd[!]`: closes the view's buffer. Every view showing it moves to the buffer it
+    /// showed before (another open one, or a new scratch buffer).
+    fn deleteBuffer(s: *Server, o: *Outcome, view_id: ViewId, force: bool) void {
+        const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+        const doc = v.document_id;
+        const m = s.documents.get(doc) orelse return o.fail(view_id, "unknown document {f}", .{dfmt(doc)});
+        if (s.isCaptureDoc(doc)) return o.fail(view_id, "the capture buffer stays open", .{});
+        if (m.doc.isDirty() and !force) return o.fail(view_id, "unsaved changes (add ! to override)", .{});
+        var scratch: ?DocumentId = null;
+        for (s.views.values()) |other| {
+            if (other.document_id != doc) continue;
+            const order = s.bufferOrder(o.arena(), other);
+            // The current buffer is last; the first is the most recent other one.
+            const target = if (order.len >= 2) order[0] else scratch orelse blk: {
+                scratch = s.openScratchDocument("");
+                break :blk scratch.?;
+            };
+            // Not recorded: the jump list would lead back to a closed buffer.
+            s.jumpInView(o, other, target, other.last_points.get(target) orelse .{ .row = 0, .column = 0 }, false);
+            if (other.id != view_id) if (s.buildViewDiff(o, other.id)) |diff| o.broadcast(other.id, .{ .view_update = diff });
+        }
+        for (s.views.values()) |other| {
+            _ = other.last_points.remove(doc);
+            removeId(&other.mru, doc);
+        }
+        s.removeDocument(doc);
+        s.replyViewDiff(o, view_id);
+    }
+
+    /// `:e!`: the view's buffer becomes its file again (undoably).
+    fn revertBuffer(s: *Server, o: *Outcome, view_id: ViewId) void {
+        const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+        const m = s.documents.get(v.document_id) orelse return o.fail(view_id, "unknown document {f}", .{dfmt(v.document_id)});
+        const path = m.path orelse return o.fail(view_id, "the buffer has no file", .{});
+        if (m.read_only) return o.fail(view_id, "{s} is read-only", .{m.title});
+        const disk = s.readDiskText(path) orelse return o.fail(view_id, "cannot read {s}", .{path});
+        defer s.gpa.free(disk);
+        m.doc.revertFor(&v.ctx, disk);
+        m.disk_generation += 1;
+        m.disk_synced = true;
+        s.setStatus(v, "reverted {s}", .{m.title});
+        s.replyViewDiff(o, view_id);
+        s.broadcastsForOtherViews(o, m.id, view_id);
+    }
+
+    /// `:wa`: saves every buffer with a file and unsaved changes. Returns whether all saves
+    /// succeeded; the first failure is reported on `view_id`.
+    fn saveAll(s: *Server, o: *Outcome, view_id: ViewId) bool {
+        var why: []const u8 = "";
+        var saved: usize = 0;
+        const ids = o.arena().dupe(DocumentId, s.documents.keys()) catch oom();
+        for (ids) |id| {
+            const m = s.documents.get(id) orelse continue;
+            if (m.path == null or m.read_only or !m.doc.isDirty()) continue;
+            s.saveDocument(o, id, &why) catch {
+                o.fail(view_id, "{s}", .{why});
+                return false;
+            };
+            saved += 1;
+            o.reply(.{ .saved = .{ .document_id = id } });
+            for (s.views.values()) |other| {
+                if (other.document_id != id or other.id == view_id) continue;
+                if (s.buildViewDiff(o, other.id)) |diff| o.broadcast(other.id, .{ .view_update = diff });
+            }
+        }
+        if (s.views.get(view_id)) |v| s.setStatus(v, "written {d} buffer{s}", .{ saved, if (saved == 1) "" else "s" });
+        return true;
+    }
+
+    /// The first buffer with a file and unsaved changes, for `:qa`.
+    fn firstUnsaved(s: *const Server) ?*ManagedDocument {
+        for (s.documents.values()) |m| if (m.path != null and m.doc.isDirty()) return m;
+        return null;
+    }
+
     /// Opens `loc` (a file path; opening it if needed) and jumps there.
     fn jumpToLocation(s: *Server, o: *Outcome, v: *ViewSession, loc: nav.Location) void {
         var why: []const u8 = "";
@@ -1316,6 +1574,10 @@ pub const Server = struct {
         const cur_point = cur.doc.rope().offsetToPoint(sel.primary().cursor(cur.doc.rope()));
         if (record) v.nav.jumps.push(.{ .doc = cur.id, .point = cur_point });
         if (doc != v.document_id) {
+            v.last_points.put(gpa, cur.id, cur_point) catch oom();
+            removeId(&v.mru, cur.id);
+            removeId(&v.mru, doc);
+            v.mru.append(gpa, cur.id) catch oom();
             const new_m = s.documents.get(doc) orelse return s.setStatus(v, "that buffer is closed", .{});
             if (s.documents.get(v.document_id)) |old| old.doc.closeViewContext(&v.ctx);
             v.ctx.deinit(gpa);
@@ -1388,6 +1650,13 @@ pub const Server = struct {
                     },
                     else => {},
                 },
+                .files => switch (answer) {
+                    .files => |f| switch (f) {
+                        .paths => |paths| if (paths.len == 0) s.setStatus(v, "no files", .{}) else s.openFilePicker(o, v, paths),
+                        .err => |e| s.setStatus(v, "{s}", .{e}),
+                    },
+                    else => {},
+                },
                 .document_symbols => switch (answer) {
                     .reply => |r| switch (r) {
                         .reply => |qr| {
@@ -1453,6 +1722,7 @@ pub const Server = struct {
             .label = gpa.dupe(u8, e.label) catch oom(),
             .detail = gpa.dupe(u8, e.detail) catch oom(),
             .loc = .{ .path = gpa.dupe(u8, e.loc.path) catch oom(), .line = e.loc.line, .col = e.loc.col },
+            .doc = e.doc,
         };
     }
 
@@ -1507,7 +1777,10 @@ pub const Server = struct {
                     }
                 },
                 .enter => if (p.current()) |e| {
-                    action = .{ .accept = .{ .path = gpa.dupe(u8, e.loc.path) catch oom(), .line = e.loc.line, .col = e.loc.col } };
+                    action = if (e.doc) |id|
+                        .{ .switch_doc = id }
+                    else
+                        .{ .accept = .{ .path = gpa.dupe(u8, e.loc.path) catch oom(), .line = e.loc.line, .col = e.loc.col } };
                 },
                 .up => p.moveSelection(-1),
                 .down, .tab => p.moveSelection(1),
@@ -1550,6 +1823,14 @@ pub const Server = struct {
             picker.deinit();
             s.jumpToLocation(o, v, loc);
             gpa.free(loc.path);
+        }
+        if (action == .switch_doc) {
+            var picker = v.nav.picker.?;
+            v.nav.picker = null;
+            picker.deinit();
+            if (s.documents.contains(action.switch_doc)) {
+                if (action.switch_doc != v.document_id) s.switchToDocument(o, v, action.switch_doc);
+            } else s.setStatus(v, "that buffer is closed", .{});
         }
         if (action == .requery) {
             if (s.requeryPicker(o, v)) |job| o.jobs.append(o.arena(), .{ .view = job }) catch oom();
@@ -1887,6 +2168,37 @@ pub const Server = struct {
         s.replyViewDiff(o, view_id);
     }
 
+    /// Opens the prompt a dialect asked for. A command line on a visual selection records
+    /// the selection's rows for `'<,'>` and leaves visual mode at once.
+    fn openPrompt(s: *Server, v: *ViewSession, m: *ManagedDocument, request: command.PromptRequest) void {
+        const gpa = s.gpa;
+        if (v.prompt) |*old| old.input.deinit(gpa);
+        v.prompt = .{ .kind = switch (request) {
+            .command, .command_on_selection => .command,
+            .search_forward => .search_forward,
+            .search_backward => .search_backward,
+            .select_regex => .select_regex,
+            .split_regex => .split_regex,
+        } };
+        if (request != .command_on_selection) return;
+        const rope = m.doc.rope();
+        var sel = m.doc.selectionsFor(&v.ctx);
+        defer sel.deinit(gpa);
+        var first: u32 = std.math.maxInt(u32);
+        var last: u32 = 0;
+        for (sel.items()) |r| {
+            first = @min(first, rope.offsetToPoint(r.from()).row);
+            // A selection ending at a line start does not take that line.
+            const end = if (r.to() > r.from()) r.to() - 1 else r.to();
+            last = @max(last, rope.offsetToPoint(end).row);
+        }
+        v.last_visual = .{ first, @max(first, last) };
+        m.doc.executeAllFor(&v.ctx, &s.registers, &.{ .{ .set_mode = .normal }, .{ .select = .collapse_to_cursor } });
+        const p = &v.prompt.?;
+        p.input.appendSlice(gpa, "'<,'>") catch oom();
+        p.cursor_byte = p.input.items.len;
+    }
+
     fn handlePromptInput(s: *Server, o: *Outcome, v: *ViewSession, event: input.InputEvent) void {
         const gpa = s.gpa;
         const p = &(v.prompt.?);
@@ -1944,20 +2256,88 @@ pub const Server = struct {
         if (!submit) return s.replyViewDiff(o, v.id);
         const text = o.arena().dupe(u8, p.input.items) catch oom();
         switch (p.kind) {
-            .search => s.executeSearchPrompt(o, v.id, text),
+            .search_forward => s.executeSearchPrompt(o, v.id, text, false),
+            .search_backward => s.executeSearchPrompt(o, v.id, text, true),
+            .select_regex => s.executeRegexSelection(o, v.id, text, false),
+            .split_regex => s.executeRegexSelection(o, v.id, text, true),
             .command => s.executeCommandPrompt(o, v.id, text),
         }
     }
 
-    fn executeSearchPrompt(s: *Server, o: *Outcome, view_id: ViewId, query: []const u8) void {
-        if (query.len > 0) {
+    /// Whether `pattern` compiles; if not, says why on `v`'s status line.
+    fn checkPattern(s: *Server, v: *ViewSession, pattern: []const u8) bool {
+        var re = core_search.compile(s.gpa, pattern) catch |e| {
+            s.setStatus(v, "invalid regex {s}: {t}", .{ pattern, e });
+            return false;
+        };
+        re.deinit();
+        return true;
+    }
+
+    fn executeSearchPrompt(s: *Server, o: *Outcome, view_id: ViewId, query: []const u8, backward: bool) void {
+        if (query.len > 0) if (s.views.get(view_id)) |v| if (s.checkPattern(v, query)) {
             s.registers.setSearchPattern(s.gpa, query);
-            if (s.views.get(view_id)) |v| if (s.documents.get(v.document_id)) |m| {
+            s.registers.search_backward = backward;
+            if (s.documents.get(v.document_id)) |m| {
                 m.doc.executeFor(&v.ctx, &s.registers, .{ .select = .{ .search_next = .{ .dir = .forward, .count = 1, .behavior = .move } } });
                 if (v.dialect_kind == .vim) m.doc.executeFor(&v.ctx, &s.registers, .{ .select = .place_point_at_start });
-            };
+            }
+        };
+        s.replyViewDiff(o, view_id);
+    }
+
+    /// Helix `s` / `S`: selects (or splits the selections at) the matches of `pattern`.
+    fn executeRegexSelection(s: *Server, o: *Outcome, view_id: ViewId, pattern: []const u8, split: bool) void {
+        if (pattern.len > 0) if (s.views.get(view_id)) |v| if (s.checkPattern(v, pattern)) {
+            if (s.documents.get(v.document_id)) |m| {
+                m.doc.executeFor(&v.ctx, &s.registers, .{ .select = if (split) .{ .split_regex = pattern } else .{ .select_regex = pattern } });
+            }
+        };
+        s.replyViewDiff(o, view_id);
+    }
+
+    /// `:[range]s/pattern/replacement/[flags]` on `v`'s document.
+    fn runSubstitute(s: *Server, o: *Outcome, view_id: ViewId, sub: substitute.Substitute) void {
+        const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+        const m = s.documents.get(v.document_id) orelse return o.fail(view_id, "unknown document {f}", .{dfmt(v.document_id)});
+        if (m.read_only) return o.fail(view_id, "{s} is read-only", .{m.title});
+        const rope = m.doc.rope();
+        var sel = m.doc.selectionsFor(&v.ctx);
+        const cursor_row = rope.offsetToPoint(sel.primary().cursor(rope)).row;
+        sel.deinit(s.gpa);
+        // A final line break ends the last line; it does not start another.
+        const max = rope.maxPoint();
+        const last_row = if (max.row > 0 and max.column == 0) max.row - 1 else max.row;
+        const row_of = struct {
+            fn f(a: substitute.Address, cur: u32, last: u32, visual: ?[2]u32) ?u32 {
+                return switch (a) {
+                    .current => cur,
+                    .last => last,
+                    .line => |n| n,
+                    .visual_start => if (visual) |vis| vis[0] else null,
+                    .visual_end => if (visual) |vis| vis[1] else null,
+                };
+            }
+        }.f;
+        const rows: [2]u32 = switch (sub.range) {
+            .none => .{ cursor_row, cursor_row },
+            .all => .{ 0, last_row },
+            .span => |sp| .{
+                row_of(sp.from, cursor_row, last_row, v.last_visual) orelse return o.fail(view_id, "no visual selection", .{}),
+                row_of(sp.to, cursor_row, last_row, v.last_visual) orelse return o.fail(view_id, "no visual selection", .{}),
+            },
+        };
+        var re = core_search.compileWith(s.gpa, sub.pattern, sub.case_insensitive) catch |e|
+            return o.fail(view_id, "invalid regex {s}: {t}", .{ sub.pattern, e });
+        defer re.deinit();
+        const n = m.doc.substituteFor(&v.ctx, &re, @min(rows[0], rows[1]), @max(rows[0], rows[1]), sub.global, sub.replacement);
+        if (n == 0) {
+            s.setStatus(v, "pattern not found: {s}", .{sub.pattern});
+        } else {
+            s.setStatus(v, "{d} substitution{s}", .{ n, if (n == 1) "" else "s" });
         }
         s.replyViewDiff(o, view_id);
+        if (n > 0) s.broadcastsForOtherViews(o, m.id, view_id);
     }
 
     fn executeCommandPrompt(s: *Server, o: *Outcome, view_id: ViewId, raw: []const u8) void {
@@ -1971,43 +2351,68 @@ pub const Server = struct {
         } else null;
         var why: []const u8 = "";
 
+        switch (substitute.parse(o.arena(), trimmed)) {
+            .not_substitute => {},
+            .ok => |sub| return s.runSubstitute(o, view_id, sub),
+            .invalid => |msg| return o.fail(view_id, "{s}", .{msg}),
+        }
+
         if (eqlAny(cmd, &.{ "w", "write", "wq", "x" })) {
             const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
             if (arg) |target| s.bindDocumentPath(o, v.document_id, target, &why) catch return o.fail(view_id, "{s}", .{why});
             return s.finishSaveForView(o, view_id, v.document_id, eqlAny(cmd, &.{ "wq", "x" }));
         }
+        const bang = std.mem.endsWith(u8, cmd, "!");
+        const name = if (bang) cmd[0 .. cmd.len - 1] else cmd;
         if (eqlAny(cmd, &.{ "q", "quit", "q!", "quit!" })) {
-            if (!std.mem.endsWith(u8, cmd, "!") and s.abandonsUnsavedChanges(view_id))
+            if (!bang and s.abandonsUnsavedChanges(view_id))
                 return o.fail(view_id, "unsaved changes (add ! to override)", .{});
-            _ = s.detachView(view_id);
-            o.reply(.{ .view_detached = .{ .view_id = view_id } });
-            o.detached_view = view_id;
-            return;
+            return s.detachForQuit(o, view_id);
         }
-        if (eqlAny(cmd, &.{ "e", "edit", "e!", "edit!" })) {
-            const path = arg orelse return o.fail(view_id, "usage: :e <path>", .{});
-            const discard_old = s.abandonsUnsavedChanges(view_id);
-            if (discard_old and !std.mem.endsWith(u8, cmd, "!"))
-                return o.fail(view_id, "unsaved changes (add ! to override)", .{});
-            const new_doc_id = s.openFile(o, path, &why) catch return o.fail(view_id, "{s}", .{why});
-            const new_doc = s.documents.get(new_doc_id) orelse return o.fail(view_id, "failed to open document", .{});
-            if (s.views.get(view_id)) |v| {
-                const old_doc_id = v.document_id;
-                if (old_doc_id != new_doc_id) {
-                    if (s.documents.get(old_doc_id)) |old| old.doc.closeViewContext(&v.ctx);
-                }
-                v.ctx.deinit(s.gpa);
-                v.ctx = new_doc.doc.newViewContext();
-                v.document_id = new_doc_id;
-                v.dialect.reset();
-                v.scroll = .{};
-                if (v.sent) |sent| freeSent(s.gpa, sent);
-                v.sent = null;
-                // `:e!` throws the unsaved changes away; the next `:e` rereads the file.
-                if (discard_old and old_doc_id != new_doc_id) s.removeDocument(old_doc_id);
-            }
+        if (eqlAny(name, &.{ "qa", "qall", "quitall" })) {
+            if (!bang) if (s.firstUnsaved()) |m| return o.fail(view_id, "{s} has unsaved changes (add ! to override)", .{m.title});
+            return s.detachForQuit(o, view_id);
+        }
+        if (eqlAny(cmd, &.{ "wa", "wall" })) {
+            _ = s.saveAll(o, view_id);
             return s.replyViewDiff(o, view_id);
         }
+        if (eqlAny(cmd, &.{ "wqa", "wqall", "xa", "xall" })) {
+            if (!s.saveAll(o, view_id)) return;
+            return s.detachForQuit(o, view_id);
+        }
+        if (eqlAny(name, &.{ "e", "edit" })) {
+            // Buffers stay open when the view leaves them, saved or not (hidden buffers).
+            const path = arg orelse {
+                if (bang) return s.revertBuffer(o, view_id);
+                return o.fail(view_id, "usage: :e <path>, or :e! to revert", .{});
+            };
+            const new_doc_id = s.openFile(o, path, &why) catch return o.fail(view_id, "{s}", .{why});
+            const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+            if (new_doc_id != v.document_id) s.switchToDocument(o, v, new_doc_id);
+            return s.replyViewDiff(o, view_id);
+        }
+        if (eqlAny(cmd, &.{ "b", "buffer", "ls", "buffers" })) {
+            const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+            if (arg) |a| if (cmd[0] == 'b') {
+                const id = s.findBuffer(o, a, &why) orelse return o.fail(view_id, "{s}", .{why});
+                if (id != v.document_id) s.switchToDocument(o, v, id);
+                return s.replyViewDiff(o, view_id);
+            };
+            s.openBufferPicker(o, v);
+            return s.replyViewDiff(o, view_id);
+        }
+        if (std.mem.eql(u8, cmd, "files")) {
+            const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+            s.requestFiles(o, v);
+            return s.replyViewDiff(o, view_id);
+        }
+        if (eqlAny(cmd, &.{ "bn", "bnext", "bp", "bprev", "bprevious", "bN", "bNext" })) {
+            const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+            s.cycleBuffer(o, v, cmd[1] == 'n');
+            return s.replyViewDiff(o, view_id);
+        }
+        if (eqlAny(name, &.{ "bd", "bdelete" })) return s.deleteBuffer(o, view_id, bang);
         if (std.mem.eql(u8, cmd, "dialect")) {
             const kind: DialectKind = if (arg != null and std.mem.eql(u8, arg.?, "helix"))
                 .helix
@@ -2028,6 +2433,12 @@ pub const Server = struct {
         if (eqlAny(cmd, &.{ "output", "capture" })) return s.showCapture(o, view_id);
         if (std.mem.eql(u8, cmd, "ext")) return s.handleExternalHistory(o, view_id, arg);
         o.fail(view_id, "unknown command: {s}", .{cmd});
+    }
+
+    fn detachForQuit(s: *Server, o: *Outcome, view_id: ViewId) void {
+        _ = s.detachView(view_id);
+        o.reply(.{ .view_detached = .{ .view_id = view_id } });
+        o.detached_view = view_id;
     }
 
     /// `:ext undo` / `:ext redo`: steps through the writes other programs made to the
@@ -2186,7 +2597,7 @@ pub const Server = struct {
             .line_ops = ops,
             .selections = snap.selections,
             .prompt = if (v.prompt) |p| .{
-                .prefix = .of(p.kind.prefix()),
+                .prefix = p.kind.prefix(),
                 .input = arena.dupe(u8, p.input.items) catch oom(),
                 .cursor_byte = @intCast(p.cursor_byte),
             } else null,
@@ -2276,6 +2687,10 @@ fn minId(ids: []const DocumentId) DocumentId {
         if (@backingInt(id) < @backingInt(min)) min = id;
     }
     return min;
+}
+
+fn removeId(list: *std.ArrayList(DocumentId), id: DocumentId) void {
+    if (std.mem.indexOfScalar(DocumentId, list.items, id)) |i| _ = list.orderedRemove(i);
 }
 
 fn eqlAny(s: []const u8, options: []const []const u8) bool {

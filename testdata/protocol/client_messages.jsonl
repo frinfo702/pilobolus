@@ -1,4 +1,4 @@
-{"Hello":{"protocol_version":4,"client_name":"pb-tui"}}
+{"Hello":{"protocol_version":5,"client_name":"pb-tui"}}
 {"Hello":{"protocol_version":0,"client_name":"q\"b\\s/ \n\r\t\b\f\u0000\u001b[1m é 漢字 🦀 👩‍💻"}}
 {"AttachView":{"document":null,"size":{"width":80,"height":24}}}
 {"AttachView":{"document":"/tmp/a file/漢字.rs","size":{"width":65535,"height":1}}}

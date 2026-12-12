@@ -43,8 +43,9 @@ chooses another server binary for tests.
 | `pb shell` | Runs `$SHELL` under a pseudo-terminal, recording each command. |
 | `pb --log-path` | Prints where a started server logs. |
 
-Captured commands go to the read-only `*capture*` buffer (`:output`); see
-[docs/capture.md](docs/capture.md). Configuration lives in `init.lua` (see
+Files, buffers, search and replace, indentation and the system clipboard are described in
+[docs/editing.md](docs/editing.md). Captured commands go to the read-only `*capture*` buffer
+(`:output`); see [docs/capture.md](docs/capture.md). Configuration lives in `init.lua` (see
 [docs/themes](docs/themes) for complete examples): dialect, editor and syntax settings, the
 index, language servers, capture limits, theme, keymap and outside-write behavior.
 

@@ -44,6 +44,8 @@ fn replayCase(gpa: Allocator, line: []const u8, update: bool, file: *std.ArrayLi
 
     var s: Server = .init(gpa, t.io);
     defer s.deinit();
+    // The Rust server had no auto-indent.
+    s.config.auto_indent = false;
     const doc = s.openScratchDocument(root.object.get("text").?.string);
     if (root.object.get("rust").?.bool) s.setDocumentLanguage(doc, .rust);
     {

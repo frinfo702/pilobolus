@@ -1,4 +1,4 @@
-{"Welcome":{"protocol_version":4}}
+{"Welcome":{"protocol_version":5}}
 {"ClientConfig":{"layout":{"line_numbers":true,"relative_line_numbers":false,"statusline":true,"tab_width":4},"syntax_colors":true,"theme":{}}}
 {"ClientConfig":{"layout":{"line_numbers":false,"relative_line_numbers":true,"statusline":false,"tab_width":16},"syntax_colors":false,"theme":{"text":{"fg":{"Rgb":[255,0,128]},"bg":{"Ansi256":236},"bold":true,"dim":false,"italic":true,"underline":false,"reverse":true},"gutter":{"fg":"Default"},"gutter_active":{"fg":{"Ansi":3}},"eof_tilde":{"fg":{"Ansi256":0}},"selection_primary":{"fg":{"Rgb":[0,0,0]}},"selection_secondary":{},"cursor_secondary":{"fg":{"Ansi":15}},"statusline":{"fg":{"Ansi":1}},"statusline_normal":{"fg":{"Ansi":2}},"statusline_select":{"fg":{"Ansi":4}},"statusline_insert":{"fg":{"Ansi":5}},"statusline_error":{"fg":{"Ansi":9}},"keyword":{"fg":{"Ansi256":1}},"function":{"fg":{"Ansi256":2}},"type_name":{"fg":{"Ansi256":3}},"string":{"fg":{"Ansi256":4}},"number":{"fg":{"Ansi256":5}},"comment":{"fg":{"Ansi256":6}},"constant":{"fg":{"Ansi256":7}},"operator":{"fg":{"Ansi256":8}},"variable":{"fg":{"Ansi256":9}},"property":{"fg":{"Ansi256":10}},"attribute":{"fg":{"Ansi256":11}},"punctuation":{"fg":{"Ansi256":255}}}}}
 {"ViewAttached":{"view_id":1,"document_id":7}}
@@ -27,3 +27,5 @@
 {"LspResponse":{"id":8}}
 {"LspResponse":{"id":9,"result":{"contents":{"kind":"markdown","value":"q\"b\\s/ \n\r\t\b\f\u0000\u001b[1m é 漢字 🦀 👩‍💻"}}}}
 {"LspResponse":{"id":10,"error":"request timed out"}}
+{"SetClipboard":{"text":"line one\nq\"b\\s é 漢字 🦀"}}
+{"ViewUpdate":{"view_id":1,"document_id":1,"revision":1,"ack_seq":1,"is_full":false,"viewport":{"top_line":0,"sub_line_row_offset":0,"total_lines":1,"size":{"width":10,"height":2}},"mode":"Normal","dirty":false,"title":null,"line_ops":[],"selections":[],"prompt":{"prefix":"select:","input":"a+","cursor_byte":2},"read_only":false}}

@@ -575,3 +575,250 @@ test "a query leaves the server as a job with the open files' contents" {
         try t.expect(doc.version.eql(&s.document(doc.id).?.snapshot().version) == !doc.dirty);
     }
 }
+
+fn primaryRange(s: *Server, view_id: protocol.view.ViewId) [2]usize {
+    const v = s.views.get(view_id).?;
+    var sel = s.document(v.document_id).?.selectionsFor(&v.ctx);
+    defer sel.deinit(t.allocator);
+    return .{ sel.primary().from(), sel.primary().to() };
+}
+
+fn statusIs(s: *Server, view_id: protocol.view.ViewId, want: []const u8) !void {
+    const msg = s.views.get(view_id).?.status_message orelse return error.NoStatus;
+    try t.expectEqualStrings(want, msg);
+}
+
+test "helix s and S select and split on a regex" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "aa b a,b,c");
+    try sendKeys(&s, v, "%sa+<ret>cX<esc>");
+    try expectText(&s, v, "X b X,b,c");
+    try sendKeys(&s, v, "%S[ ,]<ret>cY<esc>");
+    try expectText(&s, v, "Y Y Y,Y,Y");
+}
+
+test "regex search, backward search and smart case" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "Foo1 foo22 foo3");
+    try sendKeys(&s, v, "/foo\\d\\d<ret>");
+    try t.expectEqual([2]usize{ 5, 10 }, primaryRange(&s, v));
+    // All lower case ignores case, so backward from `foo22` finds `Foo1`.
+    try sendKeys(&s, v, "?foo<ret>");
+    try t.expectEqual([2]usize{ 0, 3 }, primaryRange(&s, v));
+    // After `?`, `n` keeps going backward (wrapping to the end).
+    try sendKeys(&s, v, "n");
+    try t.expectEqual([2]usize{ 11, 14 }, primaryRange(&s, v));
+    // An upper-case letter makes the search exact.
+    try sendKeys(&s, v, "/Foo<ret>");
+    try t.expectEqual([2]usize{ 0, 3 }, primaryRange(&s, v));
+    try sendKeys(&s, v, "/a(<ret>");
+    try t.expect(std.mem.startsWith(u8, s.views.get(v).?.status_message.?, "invalid regex a("));
+}
+
+test ":s replaces on the cursor line, :%s everywhere, in one undo step" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "foo foo\nfoo\n");
+    try sendKeys(&s, v, ":s/o+/0<ret>");
+    try expectText(&s, v, "f0 foo\nfoo\n");
+    try statusIs(&s, v, "1 substitution");
+    try sendKeys(&s, v, ":%s/o+/[&]/g<ret>");
+    try expectText(&s, v, "f0 f[oo]\nf[oo]\n");
+    try statusIs(&s, v, "2 substitutions");
+    try sendKeys(&s, v, "u");
+    try expectText(&s, v, "f0 foo\nfoo\n");
+    try sendKeys(&s, v, ":%s/^/> /<ret>");
+    try expectText(&s, v, "> f0 foo\n> foo\n");
+    try sendKeys(&s, v, ":%s/zzz/y<ret>");
+    try statusIs(&s, v, "pattern not found: zzz");
+    try sendKeys(&s, v, ":s/a/\\1<ret>");
+    try expectText(&s, v, "> f0 foo\n> foo\n");
+}
+
+test "vim: : in visual mode substitutes on the selected lines and leaves visual mode" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.dialect = .vim;
+    const v = try attachScratch(&s, "a\na\na\na");
+    try sendKeys(&s, v, "jVj:");
+    try t.expectEqualStrings("'<,'>", s.views.get(v).?.prompt.?.input.items);
+    try t.expectEqual(.normal, mode(&s, v));
+    try sendKeys(&s, v, "s/a/b/<ret>");
+    try expectText(&s, v, "a\nb\nb\na");
+    // `'<,'>` stays the last visual selection.
+    try sendKeys(&s, v, "gg:'<,'>s/b/c<ret>");
+    try expectText(&s, v, "a\nc\nc\na");
+}
+
+test "vim * and # search the word under the cursor" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.dialect = .vim;
+    const v = try attachScratch(&s, "foo foobar foo x");
+    try sendKeys(&s, v, "*");
+    try t.expectEqual(@as(usize, 11), primaryRange(&s, v)[0]);
+    try sendKeys(&s, v, "n");
+    try t.expectEqual(@as(usize, 0), primaryRange(&s, v)[0]);
+    try sendKeys(&s, v, "#");
+    try t.expectEqual(@as(usize, 11), primaryRange(&s, v)[0]);
+    // `#` searches backward: `n` goes on backward, `N` forward.
+    try sendKeys(&s, v, "n");
+    try t.expectEqual(@as(usize, 0), primaryRange(&s, v)[0]);
+    try sendKeys(&s, v, "N");
+    try t.expectEqual(@as(usize, 11), primaryRange(&s, v)[0]);
+}
+
+fn command(s: *Server, view_id: protocol.view.ViewId, comptime fmt: []const u8, args: anytype) !void {
+    const line = try std.fmt.allocPrint(t.allocator, ":" ++ fmt ++ "<ret>", args);
+    defer t.allocator.free(line);
+    try sendKeys(s, view_id, line);
+}
+
+test "hidden buffers: :e leaves an unsaved buffer open, :b and the picker come back to it" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const a = try d.path("a.txt");
+    defer t.allocator.free(a);
+    const b = try d.path("b.txt");
+    defer t.allocator.free(b);
+    try writeFile(a, "alpha\nbeta\n");
+    try writeFile(b, "bravo\n");
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attach(&s, a);
+    const doc_a = s.viewDocument(v).?;
+    try sendKeys(&s, v, "jiX<esc>");
+    try command(&s, v, "e {s}", .{b});
+    const doc_b = s.viewDocument(v).?;
+    try t.expect(doc_a != doc_b);
+    try docText(&s, doc_a, "alpha\nXbeta\n");
+
+    // Back by name: the cursor is where it was.
+    try command(&s, v, "b a.t", .{});
+    try t.expectEqual(doc_a, s.viewDocument(v).?);
+    try t.expectEqual(@as(usize, 7), primaryRange(&s, v)[0]);
+    try command(&s, v, "bn", .{});
+    try t.expectEqual(doc_b, s.viewDocument(v).?);
+    try command(&s, v, "bp", .{});
+    try t.expectEqual(doc_a, s.viewDocument(v).?);
+
+    // The picker lists the other buffer first.
+    try sendKeys(&s, v, "<space>b");
+    const p = &s.views.get(v).?.nav.picker.?;
+    try t.expectEqualStrings("buffers", p.title);
+    try t.expectEqual(doc_b, p.current().?.doc.?);
+    try sendKeys(&s, v, "<ret>");
+    try t.expectEqual(doc_b, s.viewDocument(v).?);
+
+    // `a.txt` is also part of `ba.txt`'s name, but names it exactly.
+    const ba = try d.path("ba.txt");
+    defer t.allocator.free(ba);
+    try writeFile(ba, "");
+    try command(&s, v, "e {s}", .{ba});
+    try command(&s, v, "b a.txt", .{});
+    try t.expectEqual(doc_a, s.viewDocument(v).?);
+    try command(&s, v, "b .txt", .{});
+    try t.expectEqual(doc_a, s.viewDocument(v).?);
+    try command(&s, v, "b {s}", .{b});
+    try t.expectEqual(doc_b, s.viewDocument(v).?);
+    try command(&s, v, "b nope", .{});
+    try t.expectEqual(doc_b, s.viewDocument(v).?);
+    try command(&s, v, "b 9999", .{});
+    try t.expectEqual(doc_b, s.viewDocument(v).?);
+}
+
+test ":e! reverts, undoably; :bd closes a buffer; :wa and :qa" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const a = try d.path("a.txt");
+    defer t.allocator.free(a);
+    const b = try d.path("b.txt");
+    defer t.allocator.free(b);
+    try writeFile(a, "one\ntwo\n");
+    try writeFile(b, "bee\n");
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attach(&s, a);
+    const doc_a = s.viewDocument(v).?;
+    try sendKeys(&s, v, "jA!<esc>");
+    try command(&s, v, "e!", .{});
+    try docText(&s, doc_a, "one\ntwo\n");
+    try t.expect(!s.document(doc_a).?.isDirty());
+    try sendKeys(&s, v, "u");
+    try docText(&s, doc_a, "one\ntwo!\n");
+
+    // :bd refuses unsaved changes, then closes and shows the other buffer.
+    try command(&s, v, "e {s}", .{b});
+    const doc_b = s.viewDocument(v).?;
+    try command(&s, v, "b a.txt", .{});
+    try command(&s, v, "bd", .{});
+    try t.expectEqual(doc_a, s.viewDocument(v).?);
+    // :qa refuses while a.txt is unsaved; :wa writes it.
+    try command(&s, v, "qa", .{});
+    try t.expectEqual(1, s.activeViewCount());
+    try command(&s, v, "wa", .{});
+    try expectFile(a, "one\ntwo!\n");
+    try command(&s, v, "bd", .{});
+    try t.expectEqual(doc_b, s.viewDocument(v).?);
+    try t.expect(s.document(doc_a) == null);
+    // The last buffer gives way to a scratch buffer.
+    try command(&s, v, "bd", .{});
+    try t.expect(s.document(doc_b) == null);
+    try t.expect(s.document(s.viewDocument(v).?) != null);
+    try command(&s, v, "qa", .{});
+    try t.expectEqual(0, s.activeViewCount());
+}
+
+/// Types `keys` and returns the text of every `set_clipboard` the server replied with,
+/// joined by `|`.
+fn clipboardReplies(s: *Server, view_id: protocol.view.ViewId, keys: []const u8) ![]u8 {
+    const events = try input.parseKeyNotation(t.allocator, keys);
+    defer t.allocator.free(events);
+    var out: std.ArrayList(u8) = .empty;
+    for (events, 1..) |ev, seq| {
+        var o = s.handle(.{ .input = .{ .view_id = view_id, .seq = seq, .event = .{ .key = ev } } });
+        defer o.deinit();
+        for (o.direct_replies.items) |r| if (r == .set_clipboard) {
+            if (out.items.len > 0) try out.append(t.allocator, '|');
+            try out.appendSlice(t.allocator, r.set_clipboard.text);
+        };
+    }
+    return out.toOwnedSlice(t.allocator);
+}
+
+test "a yank into + or * is sent to the client for the system clipboard" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "one two\nthree");
+    // An ordinary yank stays in the editor.
+    const plain = try clipboardReplies(&s, v, "wy");
+    defer t.allocator.free(plain);
+    try t.expectEqualStrings("", plain);
+    const plus = try clipboardReplies(&s, v, "\"+y");
+    defer t.allocator.free(plus);
+    try t.expectEqualStrings("one ", plus);
+    // Helix `space y`, with two selections: one per line.
+    const both = try clipboardReplies(&s, v, "%s[a-z]+e<ret><space>y");
+    defer t.allocator.free(both);
+    try t.expectEqualStrings("one\nthree", both);
+
+    s.config.clipboard = .none;
+    const none = try clipboardReplies(&s, v, "\"+y");
+    defer t.allocator.free(none);
+    try t.expectEqualStrings("", none);
+}
+
+test "a paste from + takes the system clipboard when there is a clipboard command" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.clipboard_provider = .{ .name = "fake", .copy = &.{"true"}, .paste = &.{ "printf", "%s", "from system" } };
+    const v = try attachScratch(&s, "x\n");
+    try sendKeys(&s, v, "<space>p");
+    try expectText(&s, v, "xfrom system\n");
+    // A failing command leaves the register as it was.
+    s.config.clipboard_provider = .{ .name = "broken", .copy = &.{"true"}, .paste = &.{"false"} };
+    try sendKeys(&s, v, "\"+P");
+    try expectText(&s, v, "xfrom systemfrom system\n");
+}

@@ -244,20 +244,19 @@ pub const ClientViewState = struct {
 
         grid.cursor_shape = if (s.mode == .insert) .bar else .block;
 
-        // A command (`:`) or search (`/`) prompt replaces the statusline.
+        // A command (`:`), search (`/`, `?`) or regex selection (`select:`) prompt replaces
+        // the statusline.
         if (s.overlay.prompt != null and h >= 2) {
             const prompt = s.overlay.prompt.?;
             const row = h - 1;
             grid.fillRect(row, 0, w, 1, theme.statusline);
             var full: std.ArrayList(u8) = .empty;
             defer full.deinit(s.gpa);
-            var cbuf: [4]u8 = undefined;
-            const n = std.unicode.utf8Encode(prompt.prefix.cp, &cbuf) catch unreachable;
-            try full.appendSlice(s.gpa, cbuf[0..n]);
+            try full.appendSlice(s.gpa, prompt.prefix);
             try full.appendSlice(s.gpa, prompt.input);
             _ = try writeClippedText(&grid, row, 0, w, full.items, theme.statusline);
             const end = floorCharBoundary(prompt.input, prompt.cursor_byte);
-            const prefix_disp: u16 = @as(u16, @truncate(width.strWidth(prompt.input[0..end], tab_size))) +% 1;
+            const prefix_disp: u16 = @truncate(width.strWidth(prompt.prefix, tab_size) + width.strWidth(prompt.input[0..end], tab_size));
             grid.cursor_pos = .{ .row = row, .col = @min(prefix_disp, w - 1) };
             grid.cursor_shape = .bar;
         } else if (layout.hasStatuslineFor(h, s.layout.statusline)) {
@@ -724,6 +723,14 @@ pub const TuiClient = struct {
         try c.send(.{ .detach_view = .{ .view_id = c.viewId() orelse return } });
     }
 
+    /// OSC 52: asks the terminal to put `text` on the system clipboard. Terminals that do
+    /// not know it ignore it.
+    fn writeOsc52(out: *Writer, text: []const u8) !void {
+        try out.writeAll("\x1b]52;c;");
+        try std.base64.standard.Encoder.encodeWriter(out, text);
+        try out.writeByte(0x07);
+    }
+
     fn render(c: *TuiClient, force_full: bool, out: *Writer) !Action {
         var grid = try c.view_state.?.renderGrid(&c.theme);
         defer grid.deinit();
@@ -800,6 +807,11 @@ pub const TuiClient = struct {
                 c.fatal_message = try c.gpa.dupe(u8, m.message);
                 return error.ServerError;
             },
+            .set_clipboard => |m| {
+                try writeOsc52(out, m.text);
+                try out.flush();
+                return .@"continue";
+            },
             // The terminal client asks no queries and subscribes to nothing.
             // requests; all it shows arrives in view diffs.
             .query_result, .query_error, .event, .lsp_response => return .@"continue",
@@ -846,4 +858,11 @@ test "a diff that does not apply leaves the state as it was" {
     try s.applyDiff(diff);
     try testing.expectEqualStrings("a", s.visible_lines.items[1].text);
     try testing.expectEqualStrings("t", s.title);
+}
+
+test "set_clipboard is written to the terminal as OSC 52" {
+    var buf: [64]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try TuiClient.writeOsc52(&w, "hi ✓");
+    try testing.expectEqualStrings("\x1b]52;c;aGkg4pyT\x07", w.buffered());
 }

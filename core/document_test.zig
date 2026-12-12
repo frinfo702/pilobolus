@@ -644,3 +644,57 @@ test "a linewise paste gives each cursor its own value" {
     });
     try expectText(&doc, "a\na\nb\nb\nc\n");
 }
+
+test "auto-indent: Enter keeps the indentation and opens bracket pairs" {
+    var doc: Document = .init(t.allocator, "    foo(\n");
+    defer doc.deinit();
+    doc.setAutoIndent(true);
+    var helix: Dialect = .init(.helix);
+    // After an opening bracket: one unit more.
+    try runKeys(&doc, &helix, "A<ret>bar<esc>");
+    try expectText(&doc, "    foo(\n        bar\n");
+    // A plain line keeps its indentation.
+    try runKeys(&doc, &helix, "A<ret>baz<esc>");
+    try expectText(&doc, "    foo(\n        bar\n        baz\n");
+    // A closing bracket on a blank line takes one unit back.
+    try runKeys(&doc, &helix, "A<ret>)<esc>");
+    try expectText(&doc, "    foo(\n        bar\n        baz\n    )\n");
+}
+
+test "auto-indent: Enter between a bracket pair" {
+    var doc: Document = .init(t.allocator, "  if x {}");
+    defer doc.deinit();
+    doc.setAutoIndent(true);
+    doc.setTabConfig(2, true);
+    var helix: Dialect = .init(.helix);
+    try runKeys(&doc, &helix, "f}i<ret>y<esc>");
+    try expectText(&doc, "  if x {\n    y\n  }");
+}
+
+test "auto-indent: o and O" {
+    var doc: Document = .init(t.allocator, "\tfn f() {\n\t}\n");
+    defer doc.deinit();
+    doc.setAutoIndent(true);
+    doc.setTabConfig(4, false);
+    var helix: Dialect = .init(.helix);
+    try runKeys(&doc, &helix, "ob<esc>");
+    try expectText(&doc, "\tfn f() {\n\t\tb\n\t}\n");
+    try runKeys(&doc, &helix, "Oa<esc>");
+    try expectText(&doc, "\tfn f() {\n\t\ta\n\t\tb\n\t}\n");
+    // The last line, which has no line break after it.
+    var vim_doc: Document = .init(t.allocator, "  x");
+    defer vim_doc.deinit();
+    vim_doc.setAutoIndent(true);
+    var vim: Dialect = .init(.vim);
+    defer vim.deinit(t.allocator);
+    try runKeys(&vim_doc, &vim, "oy<esc>");
+    try expectText(&vim_doc, "  x\n  y");
+}
+
+test "auto-indent off inserts a bare line break" {
+    var doc: Document = .init(t.allocator, "    foo(");
+    defer doc.deinit();
+    var helix: Dialect = .init(.helix);
+    try runKeys(&doc, &helix, "A<ret>)<esc>");
+    try expectText(&doc, "    foo(\n)");
+}
