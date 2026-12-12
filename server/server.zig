@@ -68,6 +68,8 @@ pub const Config = struct {
     line_numbers: bool = true,
     relative_line_numbers: bool = false,
     statusline: bool = true,
+    /// Pickers show what the selected item points at (`ui.picker_preview`).
+    picker_preview: bool = true,
     syntax_colors: bool = true,
     /// Merge what other programs write into open files (`external.watch`).
     watch: bool = true,
@@ -2579,6 +2581,7 @@ pub const Server = struct {
         const m = s.documents.get(v.document_id) orelse return null;
         const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, s.config.layoutOptions(), &v.scroll);
         applyDiagnostics(arena, m, v.scroll.top_line, snap);
+        if (v.nav.picker) |*p| s.refreshPickerPreview(p, v.size.height);
 
         v.revision += 1;
         var is_full = false;
@@ -2601,6 +2604,67 @@ pub const Server = struct {
         };
 
         return s.viewDiffOf(arena, v, m, v.scroll, snap, is_full, title, ops);
+    }
+
+    /// Brings the picker's preview to its selected entry: the lines around the place it
+    /// names, from the open buffer when there is one, else from the start of the file on
+    /// disk (read again only when the selection moves to another entry).
+    fn refreshPickerPreview(s: *Server, p: *nav.Picker, view_rows: u16) void {
+        if (!s.config.picker_preview or p.loading) return p.setPreview(null);
+        const e = p.current() orelse return p.setPreview(null);
+        if (p.preview) |*pv| if (pv.isDiskPreviewOf(e)) return;
+        const gpa = s.gpa;
+        const rows: u32 = @max(@min(view_rows, layout.picker_preview_rows), 1);
+        var pv: nav.Picker.Preview = .{ .key_path = gpa.dupe(u8, e.loc.path) catch oom(), .key_line = e.loc.line };
+        const open = if (e.doc orelse s.path_index.get(e.loc.path)) |id| s.documents.get(id) else null;
+        if (open) |m| {
+            nav.previewRope(&pv, gpa, m.doc.rope(), e.loc.line, rows);
+        } else if (e.loc.path.len > 0) {
+            pv.from_disk = true;
+            s.readFilePreview(&pv, e.loc.line, rows);
+        }
+        p.setPreview(pv);
+    }
+
+    /// At most this much of a file that is not open is read for its preview.
+    const preview_file_bytes = 256 * 1024;
+
+    /// Fills `pv` from the start of the file at `pv.key_path` (relative paths are under the
+    /// workspace root), reading only until the lines it shows are in.
+    fn readFilePreview(s: *Server, pv: *nav.Picker.Preview, line: u32, rows: u32) void {
+        const gpa = s.gpa;
+        const path = if (std.fs.path.isAbsolute(pv.key_path) or s.workspace_root == null)
+            gpa.dupe(u8, pv.key_path) catch oom()
+        else
+            std.fs.path.join(gpa, &.{ s.workspace_root.?, pv.key_path }) catch oom();
+        defer gpa.free(path);
+        const file = Io.Dir.cwd().openFile(s.io, path, .{}) catch {
+            pv.message = "cannot read the file";
+            return;
+        };
+        defer file.close(s.io);
+        const buf = gpa.alloc(u8, preview_file_bytes) catch oom();
+        defer gpa.free(buf);
+        // Lines up to the last one shown, plus the one that ends it.
+        const want_newlines = @as(usize, line) + rows + 1;
+        var n: usize = 0;
+        var newlines: usize = 0;
+        var eof = false;
+        while (n < buf.len and newlines < want_newlines) {
+            const start = n;
+            const end = @min(start + 16 * 1024, buf.len);
+            const got = file.readPositionalAll(s.io, buf[start..end], start) catch {
+                pv.message = "cannot read the file";
+                return;
+            };
+            newlines += std.mem.count(u8, buf[start .. start + got], "\n");
+            n = start + got;
+            if (got < end - start) {
+                eof = true;
+                break;
+            }
+        }
+        nav.previewText(pv, gpa, buf[0..n], !eof, line, rows);
     }
 
     /// Puts the diagnostics' marks on the lines `snap` shows of `m`, anchored in the

@@ -115,6 +115,38 @@ pub const Picker = struct {
     scroll: usize = 0,
     loading: bool = false,
     token: u64 = 0,
+    /// The selected entry's preview, kept while the selection stays on it.
+    preview: ?Preview = null,
+
+    /// Lines of what an entry points at. Owns its lines and `key_path`.
+    pub const Preview = struct {
+        key_path: []const u8,
+        key_line: u32,
+        /// Read from disk: kept while the selection stays on the entry. A preview of an
+        /// open buffer is built afresh, so it follows the buffer's edits.
+        from_disk: bool = false,
+        first_line: u32 = 0,
+        lines: []const []const u8 = &.{},
+        focus: ?u32 = null,
+        /// A string literal.
+        message: ?[]const u8 = null,
+
+        /// Whether this is a disk preview of `e`, still good to show.
+        pub fn isDiskPreviewOf(pv: *const Preview, e: *const PickerEntry) bool {
+            return pv.from_disk and e.doc == null and pv.key_line == e.loc.line and std.mem.eql(u8, pv.key_path, e.loc.path);
+        }
+
+        pub fn deinit(pv: *Preview, gpa: Allocator) void {
+            for (pv.lines) |l| gpa.free(l);
+            gpa.free(pv.lines);
+            gpa.free(pv.key_path);
+        }
+    };
+
+    pub fn setPreview(p: *Picker, pv: ?Preview) void {
+        if (p.preview) |*old| old.deinit(p.gpa);
+        p.preview = pv;
+    }
 
     pub fn init(gpa: Allocator, title: []const u8, live: ?LiveKind, entries: []const PickerEntry) Picker {
         var p: Picker = .{
@@ -144,6 +176,7 @@ pub const Picker = struct {
         }
         p.entries.deinit(p.gpa);
         p.visible.deinit(p.gpa);
+        p.setPreview(null);
     }
 
     pub fn refilter(p: *Picker) void {
@@ -213,9 +246,88 @@ pub const Picker = struct {
             .selected = @intCast(p.selected),
             .total = @intCast(p.visible.items.len),
             .loading = p.loading,
+            .preview = if (p.preview) |pv| .{
+                .first_line = pv.first_line,
+                .lines = pv.lines,
+                .focus = pv.focus,
+                .message = pv.message,
+            } else null,
         };
     }
 };
+
+/// At most this much of a preview line is sent.
+pub const preview_line_bytes = 512;
+
+/// The first line of a preview of `rows` lines that shows `focus` a third of the way down.
+fn previewStart(focus: u32, rows: u32) u32 {
+    return focus -| rows / 3;
+}
+
+/// `line` without a trailing `\r`, cut to `preview_line_bytes` at a char boundary (owned).
+fn previewLine(gpa: Allocator, line_in: []const u8) []const u8 {
+    var line = std.mem.trimEnd(u8, line_in, "\r");
+    if (line.len > preview_line_bytes) {
+        var end: usize = preview_line_bytes;
+        while (end > 0 and line[end] & 0xC0 == 0x80) end -= 1;
+        line = line[0..end];
+    }
+    return gpa.dupe(u8, line) catch oom();
+}
+
+/// Fills `pv` with up to `rows` lines of `rope` around `line` (clamped to the last line).
+pub fn previewRope(pv: *Picker.Preview, gpa: Allocator, rope: *const Rope, line: u32, rows: u32) void {
+    const total = rope.maxPoint().row + 1;
+    const focus = @min(line, total - 1);
+    pv.first_line = previewStart(focus, rows);
+    pv.focus = focus - pv.first_line;
+    var lines: std.ArrayList([]const u8) = .empty;
+    var scratch: std.ArrayList(u8) = .empty;
+    defer scratch.deinit(gpa);
+    var row = pv.first_line;
+    while (row < total and row - pv.first_line < rows) : (row += 1) {
+        scratch.clearRetainingCapacity();
+        const start = rope.pointToOffset(.{ .row = row, .column = 0 });
+        // A few bytes past the cut, so that `previewLine` can end it on a char boundary.
+        var chunks = rope.chunksInRange(start, start + @min(rope.lineLen(row), preview_line_bytes + 4));
+        while (chunks.next()) |chunk| scratch.appendSlice(gpa, chunk) catch oom();
+        lines.append(gpa, previewLine(gpa, scratch.items)) catch oom();
+    }
+    pv.lines = lines.toOwnedSlice(gpa) catch oom();
+}
+
+/// Fills `pv` from `text`, the start of a file: up to `rows` lines around `line`. `cut` says
+/// `text` stops before the file's end, so its last line may be partial and is left out.
+pub fn previewText(pv: *Picker.Preview, gpa: Allocator, text_in: []const u8, cut: bool, line: u32, rows: u32) void {
+    if (text_in.len == 0) {
+        pv.message = "empty file";
+        return;
+    }
+    const text = if (cut) text_in[0..(std.mem.lastIndexOfScalar(u8, text_in, '\n') orelse 0)] else text_in;
+    if (std.mem.indexOfScalar(u8, text, 0) != null or !std.unicode.utf8ValidateSlice(text)) {
+        pv.message = "binary file";
+        return;
+    }
+    if (text.len == 0) {
+        pv.message = "the first line is too long to preview";
+        return;
+    }
+    const total: u32 = @intCast(std.mem.count(u8, text, "\n") + @intFromBool(text[text.len - 1] != '\n'));
+    if (line >= total) {
+        pv.message = "the line is too far into the file to preview";
+        return;
+    }
+    pv.first_line = previewStart(line, rows);
+    pv.focus = line - pv.first_line;
+    var lines: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    var row: u32 = 0;
+    while (it.next()) |l| : (row += 1) {
+        if (row >= total or row >= pv.first_line + rows) break;
+        if (row >= pv.first_line) lines.append(gpa, previewLine(gpa, l)) catch oom();
+    }
+    pv.lines = lines.toOwnedSlice(gpa) catch oom();
+}
 
 /// What a view is waiting for.
 pub const PendingNav = union(enum) {
@@ -308,4 +420,52 @@ test "the picker filters and moves" {
     const view_ = p.toView(arena_state.allocator());
     try t.expectEqualStrings("main", view_.query);
     try t.expectEqual(@as(u32, 2), view_.total);
+}
+
+const testing = std.testing;
+
+fn testPreview() Picker.Preview {
+    return .{ .key_path = testing.allocator.dupe(u8, "a") catch unreachable, .key_line = 0 };
+}
+
+test "a file preview centers a third of the way down and stops at the file's end" {
+    var pv = testPreview();
+    defer pv.deinit(testing.allocator);
+    previewText(&pv, testing.allocator, "0\n1\n2\n3\n4\n5\n6\n", false, 5, 6);
+    try testing.expectEqual(@as(u32, 3), pv.first_line);
+    try testing.expectEqual(@as(?u32, 2), pv.focus);
+    try testing.expectEqual(@as(usize, 4), pv.lines.len);
+    try testing.expectEqualStrings("6", pv.lines[3]);
+}
+
+test "a cut-off file drops its partial last line and says why it shows none" {
+    var pv = testPreview();
+    defer pv.deinit(testing.allocator);
+    previewText(&pv, testing.allocator, "one\r\ntwo\nthr", true, 0, 8);
+    try testing.expectEqual(@as(usize, 2), pv.lines.len);
+    try testing.expectEqualStrings("one", pv.lines[0]);
+
+    const cases = [_]struct { text: []const u8, cut: bool, line: u32, want: []const u8 }{
+        .{ .text = "", .cut = false, .line = 0, .want = "empty file" },
+        .{ .text = "a\x00b\n", .cut = false, .line = 0, .want = "binary file" },
+        .{ .text = "\xff\xfe\n", .cut = false, .line = 0, .want = "binary file" },
+        .{ .text = "a very long first line", .cut = true, .line = 0, .want = "the first line is too long to preview" },
+        .{ .text = "a\nb\n", .cut = true, .line = 7, .want = "the line is too far into the file to preview" },
+    };
+    for (cases) |c| {
+        var m = testPreview();
+        defer m.deinit(testing.allocator);
+        previewText(&m, testing.allocator, c.text, c.cut, c.line, 8);
+        try testing.expectEqualStrings(c.want, m.message.?);
+        try testing.expectEqual(@as(usize, 0), m.lines.len);
+    }
+}
+
+test "a preview line is cut at a char boundary" {
+    var long: [600]u8 = undefined;
+    for (0..300) |i| @memcpy(long[i * 2 ..][0..2], "\u{e9}");
+    const line = previewLine(testing.allocator, &long);
+    defer testing.allocator.free(line);
+    try testing.expectEqual(@as(usize, preview_line_bytes), line.len);
+    try testing.expect(std.unicode.utf8ValidateSlice(line));
 }

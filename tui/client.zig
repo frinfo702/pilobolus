@@ -225,11 +225,7 @@ pub const ClientViewState = struct {
                 // 2. Text, colored by syntax spans, diagnostics and selections.
                 for (row.cells) |cell| {
                     const st = s.cellStyleAt(logical_line, cell.byte_start, cell.byte_end, line, base, highlight_primary, theme);
-                    if (cell.width > 1 and cell.display.len == cell.width and cell.display[0] == ' ') {
-                        // A tab: one space per cell, so each redraws on its own.
-                        var k: u16 = 0;
-                        while (k < cell.width) : (k += 1) try grid.putGrapheme(screen_row, gutter_w + cell.col + k, " ", 1, st);
-                    } else try grid.putGrapheme(screen_row, gutter_w + cell.col, cell.display, cell.width, st);
+                    try putDisplay(&grid, screen_row, gutter_w + cell.col, cell.display, cell.width, st);
                 }
 
                 // 3. A selection or secondary cursor at the end of the line, then the line's
@@ -662,23 +658,29 @@ fn writePath(grid: *ScreenGrid, row: u16, col: u16, max_w: u16, label: []const u
         if (dx + d.width > max_w) break;
         var st = if (at < split) dir_st else name_st;
         if (at < matched.len and matched[at]) st = over(st, match_st);
-        try grid.putGrapheme(row, col + dx, d.text, d.width, st);
+        try putDisplay(grid, row, col + dx, d.text, d.width, st);
         dx += d.width;
     }
     return dx;
 }
 
 /// The floating picker: a thin box with the title and count on its top edge, the query
-/// line over a rule, and the rows around the selection, their matches highlighted.
+/// line over a rule, and the rows around the selection, their matches highlighted. On a
+/// wide enough screen, what the selected item points at shows on the right.
 fn renderPicker(grid: *ScreenGrid, picker: view.PickerView, ed_rows: u16, theme: *const Theme) Allocator.Error!void {
     const w = grid.width;
     if (w < 12 or ed_rows < 5) return;
-    const box_w = std.math.clamp(w -| 4, 12, 100);
+    const preview = if (w >= 70) picker.preview else null;
+    const box_w = std.math.clamp(w -| 4, 12, @as(u16, if (preview != null) 160 else 100));
     const left = (w - box_w) / 2;
     const item_rows = @min(@max(@as(u16, @truncate(picker.items.len)), 1), ed_rows -| 4);
-    const height = item_rows + 4;
+    // A preview keeps the box tall enough to read, whatever the list's length.
+    const height = if (preview != null) @max(item_rows + 4, @min(ed_rows, layout.picker_preview_rows + 2)) else item_rows + 4;
     const top = (ed_rows -| height) / 3;
-    const inner = box_w -| 2;
+    const bottom = top + height - 1;
+    // The list's right edge: the box's, or the rule before the preview.
+    const list_right = if (preview != null) left + @max(box_w * 2 / 5, 30) else left + box_w - 1;
+    const inner = list_right - left - 1;
     const fill = theme.picker;
     const border = over(fill, theme.picker_border);
     try drawBox(grid, top, left, box_w, height, fill, border);
@@ -698,7 +700,7 @@ fn renderPicker(grid: *ScreenGrid, picker: view.PickerView, ed_rows: u16, theme:
     }
     const count = buf.written();
     const count_w: u16 = @truncate(width.strWidth(count, width.tab_width));
-    const count_col = (left + box_w - 1) -| (count_w + 1);
+    const count_col = list_right -| (count_w + 1);
     _ = try writeTruncatedText(grid, top, count_col, count_w, count, over(border, theme.picker_detail));
     const title_w = count_col -| (left + 2);
     if (title_w > 2) {
@@ -713,14 +715,14 @@ fn renderPicker(grid: *ScreenGrid, picker: view.PickerView, ed_rows: u16, theme:
     _ = try writeClippedText(grid, qrow, left + 4, inner -| 3, picker.query, fill);
     const end = floorCharBoundary(picker.query, picker.cursor_byte);
     const cursor_col = (left + 4) +| @as(u16, @truncate(width.strWidth(picker.query[0..end], width.tab_width)));
-    grid.cursor_pos = .{ .row = qrow, .col = @min(cursor_col, left + box_w - 2) };
+    grid.cursor_pos = .{ .row = qrow, .col = @min(cursor_col, list_right - 1) };
     grid.cursor_shape = .bar;
     var sx = left + 1;
-    while (sx < left + box_w - 1) : (sx += 1) try grid.putGrapheme(qrow + 1, sx, "─", 1, border);
+    while (sx < list_right) : (sx += 1) try grid.putGrapheme(qrow + 1, sx, "─", 1, border);
     try grid.putGrapheme(qrow + 1, left, "├", 1, border);
-    try grid.putGrapheme(qrow + 1, left + box_w - 1, "┤", 1, border);
+    try grid.putGrapheme(qrow + 1, list_right, "┤", 1, border);
 
-    // A scrollbar on the right border when the list is longer than the box.
+    // A scrollbar on the list's right edge when the list is longer than the box.
     const scroll = item_rows >= 3 and picker.total > @as(u32, item_rows);
     var thumb_start: u16 = 0;
     var thumb_len: u16 = 0;
@@ -728,6 +730,14 @@ fn renderPicker(grid: *ScreenGrid, picker: view.PickerView, ed_rows: u16, theme:
         thumb_len = @intCast(@max((@as(u64, item_rows) * @as(u64, item_rows)) / @as(u64, picker.total), 1));
         thumb_start = @intCast((@as(u64, picker.offset) * @as(u64, item_rows)) / @as(u64, picker.total));
         thumb_start = @min(thumb_start, item_rows - thumb_len);
+    }
+
+    // The rule between the list and the preview.
+    if (preview != null) {
+        var y = top + 1;
+        while (y < bottom) : (y += 1) if (y != qrow + 1) try grid.putGrapheme(y, list_right, "│", 1, border);
+        try grid.putGrapheme(top, list_right, "┬", 1, border);
+        try grid.putGrapheme(bottom, list_right, "┴", 1, border);
     }
 
     var matched: std.ArrayList(bool) = .empty;
@@ -741,7 +751,7 @@ fn renderPicker(grid: *ScreenGrid, picker: view.PickerView, ed_rows: u16, theme:
     while (i < item_rows) : (i += 1) {
         const row = first_row + i;
         if (scroll and i >= thumb_start and i < thumb_start + thumb_len)
-            try grid.putGrapheme(row, left + box_w - 1, "┃", 1, border);
+            try grid.putGrapheme(row, list_right, "┃", 1, border);
         if (i >= picker.items.len) {
             if (i == 0 and picker.items.len == 0) {
                 const msg = if (picker.loading) "loading…" else "no matches";
@@ -767,7 +777,40 @@ fn renderPicker(grid: *ScreenGrid, picker: view.PickerView, ed_rows: u16, theme:
         try matched.resize(grid.gpa, item.label.len);
         for (matched.items, 0..) |*m, b| m.* = bits.isSet(b);
         _ = try writePath(grid, row, text_left, label_w, item.label, split, over(st, theme.picker_dir), st, matched.items, theme.picker_match);
-        if (detail_w > 0) _ = try writeTruncatedText(grid, row, left + box_w - 2 - detail_w, detail_w, item.detail, over(st, theme.picker_detail));
+        if (detail_w > 0) _ = try writeTruncatedText(grid, row, list_right - 1 - detail_w, detail_w, item.detail, over(st, theme.picker_detail));
+    }
+
+    if (preview) |pv| try renderPreview(grid, pv, top + 1, list_right + 1, (left + box_w - 1) - (list_right + 1), height - 2, theme);
+}
+
+/// The picker's preview in the `pw × rows` area at `(top, x0)`: line numbers, then the
+/// lines, the one the item points at marked.
+fn renderPreview(grid: *ScreenGrid, pv: view.PickerPreview, top: u16, x0: u16, pw: u16, rows: u16, theme: *const Theme) Allocator.Error!void {
+    if (pw < 8) return;
+    const fill = theme.picker;
+    if (pv.message) |m| {
+        _ = try writeTruncatedText(grid, top, x0 + 2, pw -| 3, m, over(fill, theme.picker_detail));
+        return;
+    }
+    // The lines from `skip` on, so that the focus line shows however few rows there are.
+    const skip: u32 = if (pv.focus) |f| (if (f >= rows) f + 1 - rows else 0) else 0;
+    const lines = pv.lines[@min(skip, pv.lines.len)..];
+    const first_line = pv.first_line +| skip;
+    const shown: u16 = @min(@as(u16, @truncate(lines.len)), rows);
+    var digits: u16 = 1;
+    var n = first_line +| shown;
+    while (n >= 10) : (n /= 10) digits += 1;
+    const num_w = digits + 2;
+    const focus_st: CellStyle = .{ .bg = theme.picker_selected.bg };
+    var nbuf: [16]u8 = undefined;
+    for (lines[0..shown], 0..) |line, k| {
+        const row = top + @as(u16, @intCast(k));
+        const is_focus = pv.focus != null and pv.focus.? == skip + k;
+        const st = if (is_focus) over(fill, focus_st) else fill;
+        if (is_focus) grid.fillRect(row, x0, pw, 1, st);
+        const num = std.fmt.bufPrint(&nbuf, "{d: >[1]} ", .{ first_line + k + 1, digits + 1 }) catch unreachable;
+        _ = try writeClippedText(grid, row, x0, num_w, num, over(st, if (is_focus) theme.gutter_active else theme.gutter));
+        _ = try writeClippedText(grid, row, x0 + num_w, pw -| (num_w + 1), line, over(st, theme.text));
     }
 }
 
@@ -792,10 +835,19 @@ fn writeClippedText(grid: *ScreenGrid, row: u16, start_col: u16, max_w: u16, tex
         const d = width.sanitize(g, dx, width.tab_width);
         if (d.width == 0) continue;
         if (dx + d.width > max_w) break;
-        try grid.putGrapheme(row, start_col + dx, d.text, d.width, st);
+        try putDisplay(grid, row, start_col + dx, d.text, d.width, st);
         dx += d.width;
     }
     return dx;
+}
+
+/// Puts a sanitized cluster at `(row, col)`. A tab (spaces wider than a cell) takes one
+/// space per cell, so each redraws on its own.
+fn putDisplay(grid: *ScreenGrid, row: u16, col: u16, text: []const u8, w: u8, st: CellStyle) Allocator.Error!void {
+    if (w > 1 and text.len == w and text[0] == ' ') {
+        var k: u16 = 0;
+        while (k < w) : (k += 1) try grid.putGrapheme(row, col + k, " ", 1, st);
+    } else try grid.putGrapheme(row, col, text, w, st);
 }
 
 /// The largest char boundary of `s` at or before `byte` (clamped to its length).

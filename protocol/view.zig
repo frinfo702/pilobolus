@@ -227,6 +227,23 @@ pub const PickerView = struct {
     selected: u32,
     total: u32,
     loading: bool,
+    /// What the selected item points at.
+    preview: ?PickerPreview = null,
+
+    pub const serde: wire.Options = .{ .skip_if_empty = &.{"preview"} };
+};
+
+/// Lines of the file (or buffer) a picker item points at, around the place it names.
+pub const PickerPreview = struct {
+    /// The 0-based line number of `lines[0]`.
+    first_line: u32 = 0,
+    lines: []const []const u8 = &.{},
+    /// The index in `lines` of the line the item points at.
+    focus: ?u32 = null,
+    /// Said instead of lines when there are none to show (a binary file, an unreadable one).
+    message: ?[]const u8 = null,
+
+    pub const serde: wire.Options = .{ .skip_if_empty = &.{ "focus", "message" } };
 };
 
 pub const PopupView = struct {

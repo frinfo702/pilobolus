@@ -342,3 +342,58 @@ test "the file picker walks the workspace without an index" {
     try t.expectEqualStrings("src/geo.rs", files[1]);
     try t.expectEqualStrings("src/lib.rs", files[2]);
 }
+
+test "the picker previews the selected file: an open buffer as edited, others from disk" {
+    const ws = try Ws.create();
+    defer ws.destroy();
+    const v = try attach(ws, "src/lib.rs");
+    var edit = try sendKeys(ws, v, "ihey <esc>");
+    edit.deinit();
+
+    var o = try sendKeys(ws, v, "<space>f");
+    defer o.deinit();
+    var done = try answer(ws, o.jobs.items[0]);
+    defer done.deinit();
+    // geo.rs is not open: its start, from disk.
+    const first = viewOf(&done).picker.?.preview.?;
+    try t.expectEqual(@as(u32, 0), first.first_line);
+    try t.expectEqual(@as(?u32, 0), first.focus);
+    try t.expectEqual(@as(usize, 5), first.lines.len);
+    try t.expectEqualStrings("pub struct Circle { r: f64 }", first.lines[0]);
+
+    // lib.rs is open: the buffer, with its unsaved edit.
+    var down = try sendKeys(ws, v, "<down>");
+    defer down.deinit();
+    const second = viewOf(&down).picker.?.preview.?;
+    try t.expectEqualStrings("hey mod geo;", second.lines[0]);
+    try t.expectEqual(@as(usize, 7), second.lines.len);
+}
+
+test "the picker previews a result around its line" {
+    const ws = try Ws.create();
+    defer ws.destroy();
+    const v = try attach(ws, "src/lib.rs");
+    var o = try sendKeys(ws, v, "<space>/");
+    o.deinit();
+    var typed = try sendKeys(ws, v, "3.14");
+    defer typed.deinit();
+    var done = try answer(ws, .{ .view = typed.jobs.items[0].view });
+    defer done.deinit();
+    const pv = viewOf(&done).picker.?.preview.?;
+    // Line 3 of geo.rs, a third of the way down a 10-row view.
+    try t.expectEqual(@as(u32, 0), pv.first_line);
+    try t.expectEqual(@as(?u32, 3), pv.focus);
+    try t.expect(std.mem.indexOf(u8, pv.lines[3], "3.14") != null);
+}
+
+test "ui.picker_preview = false sends no preview" {
+    const ws = try Ws.create();
+    defer ws.destroy();
+    ws.server.config.picker_preview = false;
+    const v = try attach(ws, "src/lib.rs");
+    var o = try sendKeys(ws, v, "<space>f");
+    defer o.deinit();
+    var done = try answer(ws, o.jobs.items[0]);
+    defer done.deinit();
+    try t.expectEqual(null, viewOf(&done).picker.?.preview);
+}

@@ -235,6 +235,8 @@ pub const Config = struct {
     line_numbers: bool = true,
     relative_line_numbers: bool = false,
     statusline: bool = true,
+    /// Pickers show what the selected item points at.
+    picker_preview: bool = true,
     watch: bool = true,
     debounce_ms: u16 = 20,
     index_enabled: bool = true,
@@ -623,10 +625,11 @@ fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
     }
     if (try p.table(root, "ui")) {
         defer vm.pop(1);
-        try p.checkKeys(-1, &.{ "line_numbers", "relative_line_numbers", "statusline" });
+        try p.checkKeys(-1, &.{ "line_numbers", "relative_line_numbers", "statusline", "picker_preview" });
         try p.boolean(-1, "line_numbers", &c.line_numbers);
         try p.boolean(-1, "relative_line_numbers", &c.relative_line_numbers);
         try p.boolean(-1, "statusline", &c.statusline);
+        try p.boolean(-1, "picker_preview", &c.picker_preview);
     }
     if (try p.table(root, "external")) {
         defer vm.pop(1);
@@ -1277,6 +1280,15 @@ test "docs/themes/quiet.lua spells out the default theme and bare.lua the bare p
         defer c.deinit();
         try t.expectEqualDeep(case.want, ClientTheme.fromWire(c.theme.styles));
     }
+}
+
+test "ui.picker_preview turns the picker preview off" {
+    var c = try evalOk("return { ui = { picker_preview = false } }");
+    defer c.deinit();
+    try t.expect(!c.picker_preview);
+    var d = try evalOk("return {}");
+    defer d.deinit();
+    try t.expect(d.picker_preview);
 }
 
 test "a non-table result is an error" {

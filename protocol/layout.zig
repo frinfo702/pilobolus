@@ -32,6 +32,10 @@ pub fn hasStatuslineFor(viewport_height: u16, statusline: bool) bool {
     return statusline and viewport_height >= 2;
 }
 
+/// Lines a picker preview shows at most: the server sends no more, and the client's picker
+/// is tall enough for them when the screen allows.
+pub const picker_preview_rows: u16 = 16;
+
 /// Width of the line-number gutter (digits plus one space), or 0 when line numbers are off
 /// or would leave fewer than three text columns.
 pub fn gutterWidthFor(total_lines: u32, viewport_width: u16, line_numbers: bool) u16 {
