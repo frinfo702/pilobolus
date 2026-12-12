@@ -1439,13 +1439,19 @@ pub const Server = struct {
         v.nav.picker = nav.Picker.init(s.gpa, "buffers", null, entries);
     }
 
-    /// `:b <arg>`: a buffer number, or the one buffer whose name contains `arg`.
+    /// `:b <arg>`: a buffer number, the buffer named `arg`, or the one buffer whose name
+    /// contains `arg`.
     fn findBuffer(s: *const Server, o: *Outcome, arg: []const u8, why: *[]const u8) ?DocumentId {
         if (std.fmt.parseInt(u64, arg, 10)) |n| {
             for (s.documents.keys()) |id| if (@backingInt(id) == n) return id;
             why.* = std.fmt.allocPrint(o.arena(), "no buffer {d}", .{n}) catch oom();
             return null;
         } else |_| {}
+        // A name or file name that is exactly `arg` wins over names that merely contain it.
+        for (s.documents.values()) |m| {
+            const name = s.bufferName(o.arena(), m);
+            if (std.mem.eql(u8, name, arg) or std.mem.eql(u8, std.fs.path.basename(name), arg)) return m.id;
+        }
         var found: ?DocumentId = null;
         var count: usize = 0;
         for (s.documents.values()) |m| {

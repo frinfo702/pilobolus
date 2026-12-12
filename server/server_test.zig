@@ -712,6 +712,17 @@ test "hidden buffers: :e leaves an unsaved buffer open, :b and the picker come b
     try sendKeys(&s, v, "<ret>");
     try t.expectEqual(doc_b, s.viewDocument(v).?);
 
+    // `a.txt` is also part of `ba.txt`'s name, but names it exactly.
+    const ba = try d.path("ba.txt");
+    defer t.allocator.free(ba);
+    try writeFile(ba, "");
+    try command(&s, v, "e {s}", .{ba});
+    try command(&s, v, "b a.txt", .{});
+    try t.expectEqual(doc_a, s.viewDocument(v).?);
+    try command(&s, v, "b .txt", .{});
+    try t.expectEqual(doc_a, s.viewDocument(v).?);
+    try command(&s, v, "b {s}", .{b});
+    try t.expectEqual(doc_b, s.viewDocument(v).?);
     try command(&s, v, "b nope", .{});
     try t.expectEqual(doc_b, s.viewDocument(v).?);
     try command(&s, v, "b 9999", .{});

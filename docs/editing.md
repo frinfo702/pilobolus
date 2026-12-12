@@ -9,7 +9,7 @@ dialects; `keymap` in `init.lua` can bind any of them to keys.
 | --- | --- | --- |
 | Pick a file of the workspace | `space f` | `:files` |
 | Pick an open buffer | `space b` | `:b`, `:ls` |
-| Switch to a buffer by number or by part of its name | | `:b <n>`, `:b <name>` |
+| Switch to a buffer by number, by name, or by a part of its name only it has | | `:b <n>`, `:b <name>` |
 | Next / previous buffer | | `:bn`, `:bp` |
 | Close the buffer (`!` drops unsaved changes) | | `:bd`, `:bd!` |
 | Open a file | | `:e <path>` |
