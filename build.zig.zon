@@ -1,6 +1,6 @@
 .{
     .name = .pilobolus,
-    .version = "0.1.0",
+    .version = "0.2.0",
     .fingerprint = 0x3684abfc8c38971d, // Changing this has security and trust implications.
     // Must match the Zig that flake.nix's dev shell provides (`pkgs.zig_0_17`).
     .minimum_zig_version = "0.17.1",
