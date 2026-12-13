@@ -243,6 +243,23 @@ test "binding refuses a socket a server listens on and replaces a stale one" {
     (try c.expect(.welcome)).deinit();
 }
 
+test "a socket directory reached through a link is used as it is" {
+    // macOS's `/tmp` is a link to `/private/tmp`.
+    var sc: Scratch = .{ .tmp = t.tmpDir(.{}) };
+    defer sc.tmp.cleanup();
+    try sc.tmp.dir.createDir(t.io, "real", .default_dir);
+    try sc.tmp.dir.symLink(t.io, "real", "link", .{ .is_directory = true });
+    const path = sc.path("link/pb.sock");
+    const s, const thread = try startServer(path, null);
+    defer s.destroy();
+    defer thread.join();
+    defer s.requestShutdown();
+    const c = try Client.connect(path);
+    defer c.close();
+    try c.send(.{ .hello = .{ .protocol_version = view.protocol_version, .client_name = "c" } });
+    (try c.expect(.welcome)).deinit();
+}
+
 /// Reads updates until one shows `want` on its first line.
 fn expectFirstLine(c: *Client, want: []const u8) !void {
     var tries: usize = 0;

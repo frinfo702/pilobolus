@@ -3,6 +3,9 @@
 The editing features both dialects share, with their keys in each. Ex commands work in both
 dialects; `keymap` in `init.lua` can bind any of them to keys.
 
+While you type a command name after `:`, a list above the prompt shows the commands it
+could be. `Tab` puts the next one in the prompt and `Shift-Tab` the previous one.
+
 ## Files and buffers
 
 | What | Helix | Vim / any |
@@ -23,6 +26,11 @@ buffer where it left it. `:q` still refuses to leave the last view on unsaved ch
 The file picker lists what the index holds, or, with `index.enabled = false`, walks the
 workspace with the same ignore rules (`.gitignore`, `.ignore`, hidden files). A file that is
 already open switches to its buffer.
+
+On a terminal 70 columns or wider, pickers show what the selected item points at, next to
+the list: the start of a file, or the lines around a search result or symbol. A buffer that
+is open shows as edited; other files are read from disk, up to their first 256 KiB.
+`ui = { picker_preview = false }` in `init.lua` turns the preview off.
 
 ## Search and replace
 

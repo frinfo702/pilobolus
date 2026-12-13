@@ -425,6 +425,71 @@ test "diagnostics are anchored in the text and drawn in the view" {
     try t.expectEqual(@as(u32, 4), lines[1].marks[0].start_byte);
 }
 
+test "a line shows its most severe diagnostic's first line, and the view counts them" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const path = try d.path("a.rs");
+    defer t.allocator.free(path);
+    try writeFile(path, "let bad = 1;\nlet fine = 2;\n");
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attach(&s, path);
+
+    var o: Outcome = .init(t.allocator);
+    defer o.deinit();
+    _ = s.setDiagnostics(&o, "rust", .{
+        .path = path,
+        .basis = null,
+        .items = &.{
+            .{ .start = .{ .row = 0, .column = 0 }, .end = .{ .row = 0, .column = 3 }, .severity = .warning, .message = "unused" },
+            .{ .start = .{ .row = 0, .column = 4 }, .end = .{ .row = 0, .column = 7 }, .severity = .@"error", .message = "bad name\nsecond line" },
+            .{ .start = .{ .row = 1, .column = 4 }, .end = .{ .row = 1, .column = 8 }, .severity = .hint, .message = "fine" },
+        },
+    });
+    var fresh: Outcome = .init(t.allocator);
+    defer fresh.deinit();
+    const diff = s.fullViewDiff(fresh.arena(), v).?;
+    const lines = diff.line_ops[0].splice.insert;
+    try t.expectEqual(protocol.events.Severity.@"error", lines[0].diagnostic.?.severity);
+    try t.expectEqualStrings("bad name", lines[0].diagnostic.?.message);
+    try t.expectEqualStrings("fine", lines[1].diagnostic.?.message);
+    try t.expectEqual(null, lines[2].diagnostic);
+    try t.expectEqualDeep(protocol.view.DiagnosticCounts{ .errors = 1, .warnings = 1, .hints = 1 }, diff.diagnostics.?);
+}
+
+test "the : prompt offers the commands its word starts, and Tab cycles through them" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "x");
+    try sendKeys(&s, v, ":b");
+    var o: Outcome = .init(t.allocator);
+    defer o.deinit();
+    var p = s.fullViewDiff(o.arena(), v).?.prompt.?;
+    try t.expectEqual(5, p.completions.len);
+    try t.expectEqualStrings("buffer", p.completions[0].label);
+    try t.expectEqual(null, p.completion_selected);
+
+    // Tab puts the first in the input and keeps offering the same list.
+    try sendKeys(&s, v, "<tab><tab>");
+    p = s.fullViewDiff(o.arena(), v).?.prompt.?;
+    try t.expectEqualStrings("buffers", p.input);
+    try t.expectEqual(5, p.completions.len);
+    try t.expectEqual(@as(?u32, 1), p.completion_selected);
+    try sendKeys(&s, v, "<S-tab><S-tab>");
+    p = s.fullViewDiff(o.arena(), v).?.prompt.?;
+    try t.expectEqualStrings("bdelete", p.input);
+
+    // Typing ends the cycle; the list follows the input again.
+    try sendKeys(&s, v, "<bs><bs><bs><bs><bs><bs>n");
+    p = s.fullViewDiff(o.arena(), v).?.prompt.?;
+    try t.expectEqualStrings("bn", p.input);
+    try t.expectEqual(1, p.completions.len);
+    try t.expectEqualStrings("bnext", p.completions[0].label);
+    try sendKeys(&s, v, "<space>");
+    try t.expectEqual(0, s.fullViewDiff(o.arena(), v).?.prompt.?.completions.len);
+    try sendKeys(&s, v, "<esc>");
+}
+
 test "keymap bindings run command lines and keep other keys typing" {
     const config = @import("config.zig");
     var why: []const u8 = "";

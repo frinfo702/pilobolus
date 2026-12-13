@@ -34,6 +34,7 @@ const query_ = @import("../protocol/query.zig");
 const events = @import("../protocol/events.zig");
 const services = @import("services.zig");
 const chars = @import("../unicode/chars.zig");
+const cmdline = @import("cmdline.zig");
 const viewport = @import("viewport.zig");
 const line_ops = @import("line_ops.zig");
 const rope_types = @import("../rope/types.zig");
@@ -67,6 +68,8 @@ pub const Config = struct {
     line_numbers: bool = true,
     relative_line_numbers: bool = false,
     statusline: bool = true,
+    /// Pickers show what the selected item points at (`ui.picker_preview`).
+    picker_preview: bool = true,
     syntax_colors: bool = true,
     /// Merge what other programs write into open files (`external.watch`).
     watch: bool = true,
@@ -170,6 +173,41 @@ const Prompt = struct {
     kind: PromptKind,
     input: std.ArrayList(u8) = .empty,
     cursor_byte: usize = 0,
+    /// While `Tab` cycles the `:` completions: the word they complete (owned) and the one
+    /// in the input.
+    cycle: ?struct { stem: []u8, index: u32 } = null,
+
+    fn deinit(p: *Prompt, gpa: Allocator) void {
+        p.input.deinit(gpa);
+        p.endCycle(gpa);
+    }
+
+    fn endCycle(p: *Prompt, gpa: Allocator) void {
+        if (p.cycle) |c| gpa.free(c.stem);
+        p.cycle = null;
+    }
+
+    /// What the input offers to complete to, best first.
+    fn completions(p: *const Prompt, arena: Allocator) []const view_.PickerItem {
+        if (p.kind != .command) return &.{};
+        const word = if (p.cycle) |c| c.stem else cmdline.stem(p.input.items) orelse return &.{};
+        return cmdline.complete(arena, word);
+    }
+
+    /// `Tab` (`back`: with Shift): puts the next (previous) completion in the input.
+    fn cycleCompletion(p: *Prompt, gpa: Allocator, arena: Allocator, back: bool) void {
+        const items = p.completions(arena);
+        if (items.len == 0) return;
+        const n: u32 = @intCast(items.len);
+        if (p.cycle) |*c| {
+            c.index = if (back) (c.index + n - 1) % n else (c.index + 1) % n;
+        } else {
+            p.cycle = .{ .stem = gpa.dupe(u8, p.input.items) catch oom(), .index = if (back) n - 1 else 0 };
+        }
+        p.input.clearRetainingCapacity();
+        p.input.appendSlice(gpa, items[p.cycle.?.index].label) catch oom();
+        p.cursor_byte = p.input.items.len;
+    }
 };
 
 /// What a view was last sent (owned).
@@ -448,6 +486,7 @@ pub const Server = struct {
     fn freeDocument(gpa: Allocator, m: *ManagedDocument) void {
         if (m.path) |p| gpa.free(p);
         gpa.free(m.title);
+        for (m.diagnostics.items) |d| gpa.free(d.message);
         m.diagnostics.deinit(gpa);
         m.doc.deinit();
         gpa.destroy(m);
@@ -458,7 +497,7 @@ pub const Server = struct {
         v.ctx.deinit(gpa);
         v.dialect.deinit(gpa);
         if (v.sent) |sent| freeSent(gpa, sent);
-        if (v.prompt) |*p| p.input.deinit(gpa);
+        if (v.prompt) |*p| p.deinit(gpa);
         v.nav.deinit();
         v.keys_pending.deinit(gpa);
         if (v.status_message) |m| gpa.free(m);
@@ -1345,12 +1384,15 @@ pub const Server = struct {
                 return .{ .row = p.row, .column = @min(p.column, r.lineLen(p.row)) };
             }
         }.at;
+        for (m.diagnostics.items) |old| s.gpa.free(old.message);
         m.diagnostics.clearRetainingCapacity();
         for (d.items) |di| {
+            const first_line = di.message[0 .. std.mem.indexOfScalar(u8, di.message, '\n') orelse di.message.len];
             m.diagnostics.append(s.gpa, .{
                 .start = basis.anchorAfter(rope.pointToOffset(clamp(rope, di.start))),
                 .end = basis.anchorBefore(rope.pointToOffset(clamp(rope, di.end))),
                 .severity = di.severity,
+                .message = s.gpa.dupe(u8, chars.trimWhitespace(first_line)) catch oom(),
             }) catch oom();
         }
         // Least severe first: the client draws later marks over earlier ones.
@@ -2172,7 +2214,7 @@ pub const Server = struct {
     /// the selection's rows for `'<,'>` and leaves visual mode at once.
     fn openPrompt(s: *Server, v: *ViewSession, m: *ManagedDocument, request: command.PromptRequest) void {
         const gpa = s.gpa;
-        if (v.prompt) |*old| old.input.deinit(gpa);
+        if (v.prompt) |*old| old.deinit(gpa);
         v.prompt = .{ .kind = switch (request) {
             .command, .command_on_selection => .command,
             .search_forward => .search_forward,
@@ -2203,6 +2245,12 @@ pub const Server = struct {
         const gpa = s.gpa;
         const p = &(v.prompt.?);
         var submit = false;
+        if (event == .key and event.key.code == .tab) {
+            p.cycleCompletion(gpa, o.arena(), event.key.modifiers.shift);
+            return s.replyViewDiff(o, v.id);
+        }
+        // Anything else typed keeps the completion as it stands.
+        p.endCycle(gpa);
         switch (event) {
             .paste => |text| {
                 const line = gpa.dupe(u8, text) catch oom();
@@ -2252,7 +2300,7 @@ pub const Server = struct {
     fn closePrompt(s: *Server, o: *Outcome, v: *ViewSession, submit: bool) void {
         var p = v.prompt.?;
         v.prompt = null;
-        defer p.input.deinit(s.gpa);
+        defer p.deinit(s.gpa);
         if (!submit) return s.replyViewDiff(o, v.id);
         const text = o.arena().dupe(u8, p.input.items) catch oom();
         switch (p.kind) {
@@ -2533,6 +2581,7 @@ pub const Server = struct {
         const m = s.documents.get(v.document_id) orelse return null;
         const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, s.config.layoutOptions(), &v.scroll);
         applyDiagnostics(arena, m, v.scroll.top_line, snap);
+        if (v.nav.picker) |*p| s.refreshPickerPreview(p, v.size.height);
 
         v.revision += 1;
         var is_full = false;
@@ -2557,6 +2606,67 @@ pub const Server = struct {
         return s.viewDiffOf(arena, v, m, v.scroll, snap, is_full, title, ops);
     }
 
+    /// Brings the picker's preview to its selected entry: the lines around the place it
+    /// names, from the open buffer when there is one, else from the start of the file on
+    /// disk (read again only when the selection moves to another entry).
+    fn refreshPickerPreview(s: *Server, p: *nav.Picker, view_rows: u16) void {
+        if (!s.config.picker_preview or p.loading) return p.setPreview(null);
+        const e = p.current() orelse return p.setPreview(null);
+        if (p.preview) |*pv| if (pv.isDiskPreviewOf(e)) return;
+        const gpa = s.gpa;
+        const rows: u32 = @max(@min(view_rows, layout.picker_preview_rows), 1);
+        var pv: nav.Picker.Preview = .{ .key_path = gpa.dupe(u8, e.loc.path) catch oom(), .key_line = e.loc.line };
+        const open = if (e.doc orelse s.path_index.get(e.loc.path)) |id| s.documents.get(id) else null;
+        if (open) |m| {
+            nav.previewRope(&pv, gpa, m.doc.rope(), e.loc.line, rows);
+        } else if (e.loc.path.len > 0) {
+            pv.from_disk = true;
+            s.readFilePreview(&pv, e.loc.line, rows);
+        }
+        p.setPreview(pv);
+    }
+
+    /// At most this much of a file that is not open is read for its preview.
+    const preview_file_bytes = 256 * 1024;
+
+    /// Fills `pv` from the start of the file at `pv.key_path` (relative paths are under the
+    /// workspace root), reading only until the lines it shows are in.
+    fn readFilePreview(s: *Server, pv: *nav.Picker.Preview, line: u32, rows: u32) void {
+        const gpa = s.gpa;
+        const path = if (std.fs.path.isAbsolute(pv.key_path) or s.workspace_root == null)
+            gpa.dupe(u8, pv.key_path) catch oom()
+        else
+            std.fs.path.join(gpa, &.{ s.workspace_root.?, pv.key_path }) catch oom();
+        defer gpa.free(path);
+        const file = Io.Dir.cwd().openFile(s.io, path, .{}) catch {
+            pv.message = "cannot read the file";
+            return;
+        };
+        defer file.close(s.io);
+        const buf = gpa.alloc(u8, preview_file_bytes) catch oom();
+        defer gpa.free(buf);
+        // Lines up to the last one shown, plus the one that ends it.
+        const want_newlines = @as(usize, line) + rows + 1;
+        var n: usize = 0;
+        var newlines: usize = 0;
+        var eof = false;
+        while (n < buf.len and newlines < want_newlines) {
+            const start = n;
+            const end = @min(start + 16 * 1024, buf.len);
+            const got = file.readPositionalAll(s.io, buf[start..end], start) catch {
+                pv.message = "cannot read the file";
+                return;
+            };
+            newlines += std.mem.count(u8, buf[start .. start + got], "\n");
+            n = start + got;
+            if (got < end - start) {
+                eof = true;
+                break;
+            }
+        }
+        nav.previewText(pv, gpa, buf[0..n], !eof, line, rows);
+    }
+
     /// Puts the diagnostics' marks on the lines `snap` shows of `m`, anchored in the
     /// document's current text.
     fn applyDiagnostics(arena: Allocator, m: *const ManagedDocument, first: u32, snap: viewport.Snapshot) void {
@@ -2565,7 +2675,21 @@ pub const Server = struct {
         for (snap.visible_lines, marks) |*line, rm| {
             line.marks = rm.marks;
             line.gutter = rm.gutter;
+            line.diagnostic = rm.diagnostic;
         }
+    }
+
+    /// How many diagnostics of each severity `m` has; null when it has none.
+    fn diagnosticCounts(m: *const ManagedDocument) ?view_.DiagnosticCounts {
+        if (m.diagnostics.items.len == 0) return null;
+        var c: view_.DiagnosticCounts = .{};
+        for (m.diagnostics.items) |d| switch (d.severity) {
+            .@"error" => c.errors += 1,
+            .warning => c.warnings += 1,
+            .info => c.info += 1,
+            .hint => c.hints += 1,
+        };
+        return c;
     }
 
     fn viewDiffOf(
@@ -2600,6 +2724,8 @@ pub const Server = struct {
                 .prefix = p.kind.prefix(),
                 .input = arena.dupe(u8, p.input.items) catch oom(),
                 .cursor_byte = @intCast(p.cursor_byte),
+                .completions = p.completions(arena),
+                .completion_selected = if (p.cycle) |c| c.index else null,
             } else null,
             .status_message = if (v.status_message) |msg| arena.dupe(u8, msg) catch oom() else null,
             .picker = if (v.nav.picker) |*p| p.toView(arena) else null,
@@ -2609,6 +2735,7 @@ pub const Server = struct {
             } else null,
             .indicators = s.indicators,
             .read_only = m.read_only,
+            .diagnostics = diagnosticCounts(m),
         };
     }
 };

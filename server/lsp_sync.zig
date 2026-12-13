@@ -25,16 +25,21 @@ pub const StoredDiagnostic = struct {
     start: Anchor,
     end: Anchor,
     severity: Severity,
+    /// The message's first line (owned by the document's list).
+    message: []const u8 = "",
 };
 
-/// Marks and gutter severity for the rows `first..first + count` of a document.
+/// Marks, gutter severity and end-of-line diagnostic for the rows `first..first + count` of
+/// a document.
 pub const RowMarks = struct {
     marks: []const MarkSpan = &.{},
     gutter: ?Severity = null,
+    diagnostic: ?protocol.view.LineDiagnostic = null,
 };
 
 /// Marks and gutter severity of `diags` for rows `first..first + count`, allocated in
-/// `arena`. Diagnostics that cannot be resolved in `snapshot` are skipped.
+/// `arena`, and on each row the most severe diagnostic that starts there (the first of
+/// them). Diagnostics that cannot be resolved in `snapshot` are skipped.
 pub fn rowMarks(arena: Allocator, snapshot: *const text_mod.BufferSnapshot, diags: []const StoredDiagnostic, first: u32, count: usize) []RowMarks {
     const out = arena.alloc(RowMarks, count) catch oom();
     for (out) |*r| r.* = .{};
@@ -50,6 +55,11 @@ pub fn rowMarks(arena: Allocator, snapshot: *const text_mod.BufferSnapshot, diag
         if (e.row < s.row or (e.row == s.row and e.column < s.column)) e = s;
         if (e.row < first or s.row > last) continue;
         const kind: MarkKind = .{ .diagnostic = d.severity };
+        if (s.row >= first) {
+            const at = &out[s.row - first].diagnostic;
+            if (at.* == null or @backingInt(d.severity) < @backingInt(at.*.?.severity))
+                at.* = .{ .severity = d.severity, .message = arena.dupe(u8, d.message) catch oom() };
+        }
         var row = @max(s.row, first);
         while (row <= @min(e.row, last)) : (row += 1) {
             const len = rope.lineLen(row);

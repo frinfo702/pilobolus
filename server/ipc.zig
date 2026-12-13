@@ -187,12 +187,16 @@ pub const SocketServer = struct {
     /// the caller to report); other failures are logged. With `services`, the index opens in
     /// the background once `run` starts (when `index_enabled`), and queries are answered.
     pub fn bind(gpa: Allocator, io: Io, socket_path: []const u8, server: Server, services: ?*Services) (BindError || Allocator.Error)!*SocketServer {
-        if (std.fs.path.dirname(socket_path)) |parent| {
-            if (parent.len > 0) Io.Dir.cwd().createDirPath(io, parent) catch |e| {
+        if (std.fs.path.dirname(socket_path)) |parent| if (parent.len > 0) {
+            // An existing directory, or a link to one (macOS's `/tmp`), is used as it is:
+            // `createDirPath` rejects a link on the way.
+            if (Io.Dir.cwd().openDir(io, parent, .{})) |dir| {
+                dir.close(io);
+            } else |_| Io.Dir.cwd().createDirPath(io, parent) catch |e| {
                 log.warn("failed to create socket directory {s}: {t}", .{ parent, e });
                 return error.BindFailed;
             };
-        }
+        };
         const addr = Io.net.UnixAddress.init(socket_path) catch return error.BindFailed;
         if (Io.Dir.cwd().statFile(io, socket_path, .{})) |st| {
             // Connecting to anything but a socket is a usage error to `connect`.

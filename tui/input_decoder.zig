@@ -264,6 +264,12 @@ fn decodeCsi(params: []const u8, final: u8) ?DecodedInput {
     const mt = parseModsAndEventType(p1);
     if (final == 'u') return decodeKittyKey(p0, mt);
     if (mt.event_type == 3) return .ignored_release;
+    if (final == 'Z') {
+        // Back-tab: Shift-Tab without the Kitty protocol.
+        var mods = mt.mods;
+        mods.shift = true;
+        return keyItem(withMods(.key(.tab), mods));
+    }
 
     const code: KeyCode = switch (final) {
         'A' => .up,
@@ -359,6 +365,7 @@ test "plain bytes, control keys and UTF-8" {
 
 test "CSI and SS3 keys with modifiers" {
     try expectDecoded("\x1b[A\x1bOB\x1b[1;5C\x1b[3~\x1b[5;2~\x1b[H\x1b[1;1:3D", "<up><down><C-right><del><S-pageup><home>(release)");
+    try expectDecoded("\x1b[Z", "<S-tab>");
 }
 
 test "Kitty keys: shifted, released, functional" {

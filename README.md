@@ -62,7 +62,7 @@ index, language servers, capture limits, theme, keymap and outside-write behavio
 ```sh
 zig build test                       # all tests, including the fixtures in testdata/
 zig build test -Dtest-filter=<text>  # only tests whose names contain <text>
-PB_UPDATE_FIXTURES=1 zig build test  # rewrite the dialect, document and server fixtures
+PB_UPDATE_FIXTURES=1 zig build test  # rewrite the fixtures (dialect, document, server, .snap, TUI)
 zig fmt --check build.zig build.zig.zon *.zig app bench capture clock core diff index \
     lsp lua protocol regex rope server shell sum_tree testdata text tools tui unicode
 ```
