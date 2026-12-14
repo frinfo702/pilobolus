@@ -1,0 +1,10 @@
+id = "zig"
+name = "Zig Language Support"
+version = "0.1.0"
+abi_version = 1
+entry = "plugin.wasm"
+
+[permissions]
+lsp = true
+exec = ["zig", "zls"]
+fs_read = false

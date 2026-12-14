@@ -30,6 +30,8 @@ const events = protocol.events;
 const sup = @import("../lsp/supervisor.zig");
 const lsp_manager = @import("../lsp/manager.zig");
 const syntax = @import("../core/syntax/syntax.zig");
+const nav = @import("nav.zig");
+const plugin_host = @import("../plugin/host.zig");
 
 /// The language of the server covering `path`.
 fn languageOf(_: ?*anyopaque, path: []const u8) ?[]const u8 {
@@ -63,6 +65,224 @@ const LspBridge = struct {
         const bridge: *LspBridge = @ptrCast(@alignCast(ctx));
         const services = bridge.s.services orelse return;
         _ = services.messages.post(level, source, text, show);
+    }
+};
+
+/// Bridges Wasm plugin host calls (`plugin/host.zig`) to `SocketServer` and `Server`.
+/// Every callback runs off `server_mutex` and takes the lock only for the duration of the
+/// single server mutation.
+const PluginBridge = struct {
+    s: *SocketServer,
+
+    fn callbacks(b: *PluginBridge) plugin_host.HostCallbacks {
+        return .{
+            .ctx = b,
+            .register_language = registerLanguage,
+            .unregister_plugin = unregisterPlugin,
+            .register_command = registerCommand,
+            .set_status = setStatus,
+            .post_message = postMessage,
+            .set_indicator = setIndicator,
+            .show_popup = showPopup,
+            .close_popup = closePopup,
+            .open_picker = openPicker,
+            .set_diagnostics = setDiagnostics,
+            .lsp_request = lspRequest,
+            .get_active_view = getActiveView,
+            .get_buffer_text = getBufferText,
+            .apply_edits = applyEdits,
+            .open_file = openFile,
+            .open_virtual_buffer = openVirtualBuffer,
+        };
+    }
+
+    fn selfOf(ctx: ?*anyopaque) *SocketServer {
+        const b: *PluginBridge = @ptrCast(@alignCast(ctx.?));
+        return b.s;
+    }
+
+    fn registerLanguage(ctx: ?*anyopaque, plugin_id: []const u8, id: []const u8, extensions: []const []const u8, filenames: []const []const u8) void {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        s.server.registerLanguage(plugin_id, id, extensions, filenames);
+    }
+
+    fn unregisterPlugin(ctx: ?*anyopaque, plugin_id: []const u8) void {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        s.server.unregisterPlugin(plugin_id);
+    }
+
+    fn registerCommand(ctx: ?*anyopaque, plugin_id: []const u8, name: []const u8, detail: []const u8) bool {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        return s.server.registerPluginCommand(plugin_id, name, detail);
+    }
+
+    fn setStatus(ctx: ?*anyopaque, view_id: ?u64, text: []const u8) bool {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        var o: Outcome = .init(s.gpa);
+        defer o.deinit();
+        const vid: ?ViewId = if (view_id) |v| @fromBackingInt(v) else null;
+        const ok = s.server.setStatusForView(&o, vid, text);
+        s.deliver(&o);
+        return ok;
+    }
+
+    fn postMessage(ctx: ?*anyopaque, level: protocol.query.MessageLevel, source: []const u8, text: []const u8, show: bool) void {
+        const s = selfOf(ctx);
+        const services = s.services orelse return;
+        _ = services.messages.post(level, source, text, show);
+    }
+
+    fn setIndicator(ctx: ?*anyopaque, plugin_id: []const u8, id: []const u8, text: ?[]const u8, level: protocol.view.IndicatorLevel) void {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        var o: Outcome = .init(s.gpa);
+        defer o.deinit();
+        s.server.setPluginIndicator(&o, plugin_id, id, text, level);
+        s.deliver(&o);
+    }
+
+    fn showPopup(ctx: ?*anyopaque, view_id: ?u64, anchor: ?protocol.view.TextPoint, lines: []const []const u8) bool {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        var o: Outcome = .init(s.gpa);
+        defer o.deinit();
+        const vid: ?ViewId = if (view_id) |v| @fromBackingInt(v) else null;
+        const ok = s.server.showPopupForView(&o, vid, anchor, lines);
+        s.deliver(&o);
+        return ok;
+    }
+
+    fn closePopup(ctx: ?*anyopaque, view_id: ?u64) bool {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        var o: Outcome = .init(s.gpa);
+        defer o.deinit();
+        const vid: ?ViewId = if (view_id) |v| @fromBackingInt(v) else null;
+        const ok = s.server.closePopupForView(&o, vid);
+        s.deliver(&o);
+        return ok;
+    }
+
+    fn openPicker(ctx: ?*anyopaque, view_id: ?u64, plugin_id: []const u8, callback_id: u64, title: []const u8, items: []const plugin_host.PickerItemInput) bool {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        var o: Outcome = .init(s.gpa);
+        defer o.deinit();
+        const entries = o.arena().alloc(nav.PickerEntry, items.len) catch oom();
+        for (entries, items) |*dst, src| {
+            dst.* = .{
+                .label = src.label,
+                .detail = src.detail,
+                .loc = .{ .path = "", .line = 0, .col = 0 },
+                .item_id = src.id,
+            };
+        }
+        const vid: ?ViewId = if (view_id) |v| @fromBackingInt(v) else null;
+        const ok = s.server.openPluginPicker(&o, vid, plugin_id, callback_id, title, entries);
+        s.deliver(&o);
+        return ok;
+    }
+
+    fn setDiagnostics(ctx: ?*anyopaque, source: []const u8, path: []const u8, items: []const sup.Diagnostic) void {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        var o: Outcome = .init(s.gpa);
+        defer o.deinit();
+        const event = s.server.setDiagnostics(&o, source, .{
+            .path = path,
+            .basis = null,
+            .items = items,
+        });
+        s.deliver(&o);
+        SocketServer.deliverEvent(s, event);
+    }
+
+    fn lspRequest(ctx: ?*anyopaque, arena: Allocator, path: []const u8, method: []const u8, params: std.json.Value) ?[]const u8 {
+        const s = selfOf(ctx);
+        const services = s.services orelse return null;
+        return switch (services.lspRaw(arena, path, method, params)) {
+            .value => |v| std.json.Stringify.valueAlloc(arena, .{ .ok = true, .result = v }, .{}) catch null,
+            .err => |e| std.json.Stringify.valueAlloc(arena, .{ .ok = false, .@"error" = e }, .{}) catch null,
+        };
+    }
+
+    fn getActiveView(ctx: ?*anyopaque, arena: Allocator, view_id: ?u64) ?plugin_host.ActiveViewResult {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        const vid: ?ViewId = if (view_id) |v| @fromBackingInt(v) else null;
+        const info = s.server.activeViewSnapshot(arena, vid) orelse return null;
+        return .{
+            .view_id = @backingInt(info.view_id),
+            .document_id = @backingInt(info.document_id),
+            .path = info.path,
+            .language = info.language,
+            .line = info.line,
+            .column_byte = info.column_byte,
+        };
+    }
+
+    fn getBufferText(ctx: ?*anyopaque, arena: Allocator, doc_id: u64, start_line: ?u32, end_line: ?u32) ?[]const u8 {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        return s.server.documentText(arena, @fromBackingInt(doc_id), start_line, end_line);
+    }
+
+    fn applyEdits(ctx: ?*anyopaque, doc_id: u64, edits: []const lsp_manager.TextEdit) plugin_host.ApplyEditsResult {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        var o: Outcome = .init(s.gpa);
+        defer o.deinit();
+        const applied = s.server.applyTextEdits(&o, @fromBackingInt(doc_id), edits) catch |e| {
+            return .{ .err = @errorName(e) };
+        };
+        s.deliver(&o);
+        s.queueSyntaxJobs();
+        s.syncLspLocked();
+        return .{ .ok = applied };
+    }
+
+    fn openFile(ctx: ?*anyopaque, view_id: ?u64, path: []const u8, line: ?u32, col: ?u32) bool {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        var o: Outcome = .init(s.gpa);
+        defer o.deinit();
+        const vid: ?ViewId = if (view_id) |v| @fromBackingInt(v) else null;
+        const ok = s.server.openFileForView(&o, vid, path, line, col);
+        s.deliver(&o);
+        s.queueSyntaxJobs();
+        s.syncLspLocked();
+        s.forwardWatchChanges();
+        return ok;
+    }
+
+    fn openVirtualBuffer(ctx: ?*anyopaque, view_id: ?u64, title: []const u8, text: []const u8, read_only: bool) ?u64 {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        var o: Outcome = .init(s.gpa);
+        defer o.deinit();
+        const vid: ?ViewId = if (view_id) |v| @fromBackingInt(v) else null;
+        const doc_id = s.server.openVirtualBuffer(&o, vid, title, text, read_only) orelse return null;
+        s.deliver(&o);
+        s.queueSyntaxJobs();
+        return @backingInt(doc_id);
     }
 };
 
@@ -177,6 +397,11 @@ pub const SocketServer = struct {
     services: ?*Services,
     /// The language-server event bridge, when servers run.
     lsp_bridge: ?*LspBridge = null,
+    /// Merged LSP server specs (plugin-registered + config) kept alive for `lsp.Manager`.
+    merged_lsp_specs: []sup.ServerSpec = &.{},
+    /// Wasm plugin manager and its host bridge (initialized lazily on first plugin load).
+    plugin_bridge: ?*PluginBridge = null,
+    plugins: ?*plugin_host.Manager = null,
     /// Query threads still running; `run` waits for them before returning.
     jobs_mutex: Io.Mutex = .init,
     jobs_done: Io.Condition = .init,
@@ -246,12 +471,21 @@ pub const SocketServer = struct {
     /// included. Call after `run` returned (or instead of it).
     pub fn destroy(s: *SocketServer) void {
         const gpa = s.gpa;
+        // Stop LSP supervisor threads before freeing `merged_lsp_specs`, `plugins`, and
+        // `lsp_bridge`, which those threads reference until `services.shutdown()` joins them.
+        if (s.services) |sv| sv.shutdown();
         s.listener.deinit(s.io);
         Io.Dir.cwd().deleteFile(s.io, s.socket_path) catch {};
         gpa.free(s.socket_path);
         for (s.syntax.jobs.items) |j| s.server.cancelSyntaxJob(j.document_id, j.job);
         s.syntax.jobs.deinit(gpa);
         s.server.deinit();
+        if (s.merged_lsp_specs.len > 0) gpa.free(s.merged_lsp_specs);
+        if (s.plugins) |pm| {
+            pm.deinit();
+            gpa.destroy(pm);
+        }
+        if (s.plugin_bridge) |pb| gpa.destroy(pb);
         if (s.lsp_bridge) |b| gpa.destroy(b);
         s.connections.deinit(gpa);
         s.by_view.deinit(gpa);
@@ -266,8 +500,9 @@ pub const SocketServer = struct {
         defer if (s.services) |sv| sv.messages.clearSink();
         s.startIndex();
         s.startLsp();
-        // After the connections: a query thread replies to its connection, if still there.
+        // Terminate any in-flight Wasm calls before waiting for background jobs to exit.
         defer s.waitForJobs();
+        defer if (s.plugins) |pm| pm.terminateAll();
         const syntax_worker = try std.Thread.spawn(.{}, runSyntaxWorker, .{s});
         const indicator_poller = s.startIndicatorPoller();
         const file_watcher = s.startWatcher();
@@ -328,6 +563,7 @@ pub const SocketServer = struct {
     /// Stops `run` from another thread (tests, signals).
     pub fn requestShutdown(s: *SocketServer) void {
         if (s.shutting_down.swap(true, .acq_rel)) return;
+        if (s.plugins) |pm| pm.terminateAll();
         s.closeAllStreams();
         s.wakeAccept();
     }
@@ -438,13 +674,50 @@ pub const SocketServer = struct {
         return o.should_shutdown;
     }
 
+    /// Ensures the plugin manager is initialized and loads a Wasm plugin before `run`.
+    pub fn loadPlugin(
+        s: *SocketServer,
+        manifest: plugin_host.Manifest,
+        wasm_bytes: []const u8,
+        config_json: []const u8,
+    ) !void {
+        const pm = s.ensurePluginManager();
+        try pm.loadPlugin(manifest, wasm_bytes, config_json);
+    }
+
+    fn ensurePluginManager(s: *SocketServer) *plugin_host.Manager {
+        if (s.plugins) |pm| return pm;
+        const bridge = s.gpa.create(PluginBridge) catch oom();
+        bridge.* = .{ .s = s };
+        s.plugin_bridge = bridge;
+        const pm = s.gpa.create(plugin_host.Manager) catch oom();
+        pm.* = plugin_host.Manager.init(s.gpa, s.io, s.server.workspace_root, bridge.callbacks());
+        s.plugins = pm;
+        return pm;
+    }
+
     /// Runs `job` on a thread of its own, taking it over.
     fn spawnJob(s: *SocketServer, conn: *Connection, job: server_.Job) void {
+        if (job == .plugin) {
+            if (s.plugins == null) return job.destroy(s.gpa);
+            {
+                s.jobs_mutex.lockUncancelable(s.io);
+                defer s.jobs_mutex.unlock(s.io);
+                s.jobs_running += 1;
+            }
+            const thread = std.Thread.spawn(.{}, runPluginJob, .{ s, job.plugin }) catch |e| {
+                log.err("conn={d} cannot start a plugin thread: {t}", .{ conn.id, e });
+                job.destroy(s.gpa);
+                return s.jobDone();
+            };
+            thread.detach();
+            return;
+        }
         const services = s.services orelse {
             switch (job) {
                 .query => |q| s.sendTo(conn.id, .{ .query_error = .{ .id = q.id, .message = "no services" } }),
                 .lsp => |l| s.sendTo(conn.id, .{ .lsp_response = .{ .id = l.id, .@"error" = "no services" } }),
-                .view => {},
+                .view, .plugin => {},
             }
             return job.destroy(s.gpa);
         };
@@ -458,12 +731,22 @@ pub const SocketServer = struct {
             switch (job) {
                 .query => |q| s.sendTo(conn.id, .{ .query_error = .{ .id = q.id, .message = "the server cannot start a thread for the query" } }),
                 .lsp => |l| s.sendTo(conn.id, .{ .lsp_response = .{ .id = l.id, .@"error" = "the server cannot start a thread for the request" } }),
-                .view => {},
+                .view, .plugin => {},
             }
             job.destroy(s.gpa);
             return s.jobDone();
         };
         thread.detach();
+    }
+
+    fn runPluginJob(s: *SocketServer, j: *server_.PluginJob) void {
+        defer s.jobDone();
+        defer j.destroy(s.gpa);
+        const pm = s.plugins orelse return;
+        switch (j.kind) {
+            .command => |c| pm.dispatchCommand(c.plugin_id, c.name, c.args, @backingInt(c.view_id), @backingInt(c.document_id)),
+            .picker_select => |p| pm.dispatchPickerSelect(p.plugin_id, p.callback_id, p.item_id, @backingInt(p.view_id)),
+        }
     }
 
     fn runJob(s: *SocketServer, services: *Services, conn_id: u64, job: server_.Job) void {
@@ -509,7 +792,9 @@ pub const SocketServer = struct {
                 s.server.finishViewQuery(&o, j.view, j.token, answer);
                 s.deliver(&o);
                 s.queueSyntaxJobs();
+                s.syncLspLocked();
             },
+            .plugin => unreachable,
         }
     }
 
@@ -588,13 +873,30 @@ pub const SocketServer = struct {
         services.startIndex(settings);
     }
 
-    /// Starts the built-in language servers (none of them runs before a document of its
-    /// language opens) and turns on change tracking for them.
+    /// Starts the configured and plugin-registered language servers (none of them runs
+    /// before a document of its language opens) and turns on change tracking for them.
     fn startLsp(s: *SocketServer) void {
         const services = s.services orelse return;
         const root = services.root orelse return;
         const config = s.server.config;
-        if (config.lsp_specs.len == 0) return;
+
+        // Merge plugin-registered specs first, then config specs last (`lsp.Manager` lets
+        // the last entry for a language win, so user `init.lua` overrides plugins).
+        var merged: std.ArrayList(sup.ServerSpec) = .empty;
+        if (s.plugins) |pm| {
+            var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+            defer arena_state.deinit();
+            const plugin_specs = pm.collectLspSpecs(arena_state.allocator());
+            merged.appendSlice(s.gpa, plugin_specs) catch oom();
+        }
+        merged.appendSlice(s.gpa, config.lsp_specs) catch oom();
+        if (merged.items.len == 0) {
+            merged.deinit(s.gpa);
+            return;
+        }
+        if (s.merged_lsp_specs.len > 0) s.gpa.free(s.merged_lsp_specs);
+        s.merged_lsp_specs = merged.toOwnedSlice(s.gpa) catch oom();
+
         const bridge = s.gpa.create(LspBridge) catch oom();
         bridge.* = .{ .s = s };
         s.lsp_bridge = bridge;
@@ -602,8 +904,8 @@ pub const SocketServer = struct {
             .root = root,
             .timeout_ms = config.lsp_timeout_ms,
             .max_restarts = config.lsp_max_restarts,
-            .servers = config.lsp_specs,
-            .language_of = .{ .func = languageOf },
+            .servers = s.merged_lsp_specs,
+            .language_of = s.server.lang_registry.asLanguageOf(),
         }, bridge.events());
         services.setLsp(manager);
         s.server_mutex.lockUncancelable(s.io);

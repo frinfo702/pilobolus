@@ -44,6 +44,10 @@
             .url = "https://static.crates.io/crates/lua-src/lua-src-550.0.0.crate",
             .hash = "N-V-__8AACbeMwCWCNi2z0M-XdM5FhrfInNiW0ZXN-ThvDua",
         },
+        .wasm_micro_runtime = .{
+            .url = "https://github.com/wasm-micro-runtime/wasm-micro-runtime/archive/refs/tags/WAMR-2.3.1.tar.gz",
+            .hash = "N-V-__8AAF5BLAG2_GDnabTv6H4m-x8BuTGQaztIpZS3HTfq",
+        },
     },
     .paths = .{
         "build.zig",

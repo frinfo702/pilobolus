@@ -24,6 +24,8 @@ pub fn build(b: *std.Build) void {
     mod.linkLibrary(sqlite);
     const lua_lib = lua(b, target, optimize);
     mod.linkLibrary(lua_lib);
+    const wamr_lib = wamr(b, target, optimize);
+    mod.linkLibrary(wamr_lib);
 
     // `pb`: the client, and with `--server` the workspace server.
     const exe_mod = b.createModule(.{
@@ -79,9 +81,11 @@ pub fn build(b: *std.Build) void {
     });
     fake_lsp_mod.addOptions("build_options", buildOptions(b, false));
     const fake_lsp = b.addExecutable(.{ .name = "pb-fake-lsp", .root_module = fake_lsp_mod });
+    const test_plugin_wasm = buildTestPlugin(b, "testdata/plugins/test_plugin.zig", "test_plugin");
     const test_options = buildOptions(b, true);
     test_options.addOptionPath("fake_lsp", fake_lsp.getEmittedBin());
     test_options.addOptionPath("index_child", index_child.getEmittedBin());
+    test_options.addOptionPath("test_plugin_wasm", test_plugin_wasm.getEmittedBin());
     const test_mod = b.createModule(.{
         .root_source_file = b.path("root.zig"),
         .target = target,
@@ -92,6 +96,7 @@ pub fn build(b: *std.Build) void {
     tree_sitter.addTo(test_mod);
     test_mod.linkLibrary(sqlite);
     test_mod.linkLibrary(lua_lib);
+    test_mod.linkLibrary(wamr_lib);
     for ([_]*std.Build.Module{ test_mod, exe_mod }) |m| {
         const tests = b.addTest(.{ .root_module = m, .filters = filters });
         test_step.dependOn(&b.addRunArtifact(tests).step);
@@ -109,6 +114,7 @@ pub fn build(b: *std.Build) void {
     tree_sitter.addTo(full_size);
     full_size.linkLibrary(sqlite);
     full_size.linkLibrary(lua_lib);
+    full_size.linkLibrary(wamr_lib);
     // Filters match any of them, so a narrower one replaces "at full size" only when it
     // names full-size tests itself.
     const full_size_filter = test_filter orelse "at full size";
@@ -268,5 +274,174 @@ fn sqlite3(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             "-D_POSIX_THREAD_SAFE_FUNCTIONS",
         },
     });
+    return lib;
+}
+
+/// Builds a standalone Wasm32 plugin fixture from Zig source for the test suite.
+fn buildTestPlugin(b: *std.Build, source: []const u8, name: []const u8) *std.Build.Step.Compile {
+    const wasm_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .freestanding,
+    });
+    const exe = b.addExecutable(.{
+        .name = name,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path(source),
+            .target = wasm_target,
+            .optimize = .ReleaseSmall,
+        }),
+    });
+    exe.entry = .disabled;
+    exe.rdynamic = true;
+    return exe;
+}
+
+/// WebAssembly Micro Runtime (WAMR), compiled from the release tarball `build.zig.zon` pins
+/// in Fast Interpreter mode without hardware-signal bounds checks (so it never installs
+/// SIGSEGV handlers inside the workspace server).
+fn wamr(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
+    const lib = b.addLibrary(.{
+        .name = "wamr",
+        .linkage = .static,
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+    });
+    const dep = b.dependency("wasm_micro_runtime", .{});
+    const m = lib.root_module;
+
+    const is_darwin = switch (target.result.os.tag) {
+        .macos, .ios, .tvos, .watchos, .visionos => true,
+        else => false,
+    };
+    const platform_dir = if (is_darwin) "core/shared/platform/darwin" else "core/shared/platform/linux";
+
+    m.addIncludePath(dep.path("core/iwasm/include"));
+    m.addIncludePath(dep.path("core/iwasm/common"));
+    m.addIncludePath(dep.path("core/iwasm/interpreter"));
+    m.addIncludePath(dep.path("core/iwasm/libraries/thread-mgr"));
+    m.addIncludePath(dep.path("core/shared/include"));
+    m.addIncludePath(dep.path("core/shared/utils"));
+    m.addIncludePath(dep.path("core/shared/mem-alloc"));
+    m.addIncludePath(dep.path("core/shared/platform/include"));
+    m.addIncludePath(dep.path("core/shared/platform/common/libc-util"));
+    m.addIncludePath(dep.path(platform_dir));
+    // WAMR's darwin/platform_internal.h includes the obsolete <sys/timeb.h> without using it;
+    // Zig's macOS SDK headers omit it, so provide an empty shim header.
+    if (is_darwin) {
+        const shim = b.addWriteFiles();
+        _ = shim.add("sys/timeb.h", "/* obsolete header shim for WAMR */\n");
+        m.addIncludePath(shim.getDirectory());
+    }
+
+    var flags: std.ArrayList([]const u8) = .empty;
+    const base_flags = [_][]const u8{
+        "-std=gnu99",
+        "-DWASM_ENABLE_INTERP=1",
+        "-DWASM_ENABLE_FAST_INTERP=1",
+        "-DWASM_ENABLE_AOT=0",
+        "-DWASM_ENABLE_JIT=0",
+        "-DWASM_ENABLE_FAST_JIT=0",
+        "-DWASM_ENABLE_LIBC_BUILTIN=0",
+        "-DWASM_ENABLE_LIBC_WASI=0",
+        "-DWASM_ENABLE_MULTI_MODULE=0",
+        "-DWASM_ENABLE_BULK_MEMORY=1",
+        "-DWASM_ENABLE_REF_TYPES=1",
+        "-DWASM_ENABLE_THREAD_MGR=1",
+        "-DWASM_ENABLE_SIMD=0",
+        "-DWASM_DISABLE_HW_BOUND_CHECK=1",
+        "-DWASM_DISABLE_WAKEUP_BLOCKING_OP=1",
+        "-DBH_MALLOC=wasm_runtime_malloc",
+        "-DBH_FREE=wasm_runtime_free",
+        "-Wno-unused-parameter",
+        "-Wno-sign-compare",
+        "-Wno-implicit-fallthrough",
+        "-fno-sanitize=undefined",
+    };
+    for (base_flags) |f| flags.append(b.allocator, f) catch @panic("OOM");
+
+    if (is_darwin) {
+        flags.append(b.allocator, "-DBH_PLATFORM_DARWIN") catch @panic("OOM");
+    } else {
+        flags.append(b.allocator, "-DBH_PLATFORM_LINUX") catch @panic("OOM");
+        flags.append(b.allocator, "-D_GNU_SOURCE") catch @panic("OOM");
+    }
+
+    switch (target.result.cpu.arch) {
+        .aarch64 => flags.append(b.allocator, "-DBUILD_TARGET_AARCH64") catch @panic("OOM"),
+        .x86_64 => flags.append(b.allocator, "-DBUILD_TARGET_X86_64") catch @panic("OOM"),
+        else => {},
+    }
+
+    m.addCSourceFiles(.{
+        .root = dep.path("."),
+        .files = &.{
+            // Platform
+            if (is_darwin) "core/shared/platform/darwin/platform_init.c" else "core/shared/platform/linux/platform_init.c",
+            "core/shared/platform/common/posix/posix_malloc.c",
+            "core/shared/platform/common/posix/posix_memmap.c",
+            "core/shared/platform/common/posix/posix_thread.c",
+            "core/shared/platform/common/posix/posix_time.c",
+            "core/shared/platform/common/posix/posix_clock.c",
+            "core/shared/platform/common/posix/posix_sleep.c",
+            "core/shared/platform/common/libc-util/libc_errno.c",
+            "core/shared/platform/common/memory/mremap.c",
+            // Shared utils & allocator
+            "core/shared/mem-alloc/mem_alloc.c",
+            "core/shared/mem-alloc/ems/ems_alloc.c",
+            "core/shared/mem-alloc/ems/ems_hmu.c",
+            "core/shared/mem-alloc/ems/ems_kfc.c",
+            "core/shared/utils/bh_assert.c",
+            "core/shared/utils/bh_bitmap.c",
+            "core/shared/utils/bh_common.c",
+            "core/shared/utils/bh_hashmap.c",
+            "core/shared/utils/bh_leb128.c",
+            "core/shared/utils/bh_list.c",
+            "core/shared/utils/bh_log.c",
+            "core/shared/utils/bh_queue.c",
+            "core/shared/utils/bh_vector.c",
+            "core/shared/utils/runtime_timer.c",
+            // IWASM common
+            "core/iwasm/common/wasm_application.c",
+            "core/iwasm/common/wasm_blocking_op.c",
+            "core/iwasm/common/wasm_c_api.c",
+            "core/iwasm/common/wasm_exec_env.c",
+            "core/iwasm/common/wasm_loader_common.c",
+            "core/iwasm/common/wasm_memory.c",
+            "core/iwasm/common/wasm_native.c",
+            "core/iwasm/common/wasm_runtime_common.c",
+            // Interpreter (fast) & thread manager (enables cooperative termination)
+            "core/iwasm/interpreter/wasm_interp_fast.c",
+            "core/iwasm/interpreter/wasm_loader.c",
+            "core/iwasm/interpreter/wasm_runtime.c",
+            "core/iwasm/libraries/thread-mgr/thread_manager.c",
+        },
+        .flags = flags.items,
+    });
+
+    const invoke_native = switch (target.result.cpu.arch) {
+        .aarch64 => "core/iwasm/common/arch/invokeNative_aarch64.s",
+        .x86_64 => "core/iwasm/common/arch/invokeNative_em64.s",
+        else => "core/iwasm/common/arch/invokeNative_general.c",
+    };
+    if (target.result.cpu.arch == .aarch64 or target.result.cpu.arch == .x86_64) {
+        var asm_flags: std.ArrayList([]const u8) = .empty;
+        asm_flags.append(b.allocator, "-x") catch @panic("OOM");
+        asm_flags.append(b.allocator, "assembler-with-cpp") catch @panic("OOM");
+        if (is_darwin) asm_flags.append(b.allocator, "-DBH_PLATFORM_DARWIN") catch @panic("OOM");
+        m.addCSourceFile(.{
+            .file = dep.path(invoke_native),
+            .flags = asm_flags.items,
+        });
+    } else {
+        m.addCSourceFile(.{
+            .file = dep.path(invoke_native),
+            .flags = flags.items,
+        });
+    }
+
+    m.linkSystemLibrary("m", .{});
+    if (target.result.os.tag == .linux) {
+        m.linkSystemLibrary("pthread", .{});
+        m.linkSystemLibrary("dl", .{});
+    }
     return lib;
 }

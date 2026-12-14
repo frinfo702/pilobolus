@@ -1,0 +1,542 @@
+//! End-to-end tests for the Wasm plugin system:
+//! - Backend API: dynamic language + LSP registration, inline diagnostics, and `:format`
+//! - UI API: dynamic `:` command completion/execution, status messages, popups, and permissions
+
+const std = @import("std");
+const t = std.testing;
+const Io = std.Io;
+const posix = std.posix;
+const gpa = t.allocator;
+const build_options = @import("build_options");
+const protocol = @import("../protocol/root.zig");
+const codec = protocol.codec;
+const view_ = protocol.view;
+const ipc = @import("ipc.zig");
+const server_ = @import("server.zig");
+const services_ = @import("services.zig");
+const lang = @import("../index/lang.zig");
+const plugin_manifest = @import("../plugin/manifest.zig");
+
+const Client = struct {
+    stream: Io.net.Stream,
+    rbuf: [64 * 1024]u8 = undefined,
+    wbuf: [8192]u8 = undefined,
+    reader: Io.net.Stream.Reader = undefined,
+    writer: Io.net.Stream.Writer = undefined,
+    enc: codec.Encoder,
+
+    fn connect(path: []const u8) !*Client {
+        const addr: Io.net.UnixAddress = try .init(path);
+        const stream = try addr.connect(t.io);
+        const c = try gpa.create(Client);
+        c.* = .{ .stream = stream, .enc = .init(gpa) };
+        c.reader = stream.reader(t.io, &c.rbuf);
+        c.writer = stream.writer(t.io, &c.wbuf);
+        return c;
+    }
+
+    fn close(c: *Client) void {
+        c.enc.deinit();
+        c.stream.close(t.io);
+        gpa.destroy(c);
+    }
+
+    fn send(c: *Client, msg: view_.ClientMessage) !void {
+        try c.enc.writeFrame(&c.writer.interface, msg);
+    }
+
+    fn recv(c: *Client) !protocol.serde.Parsed(view_.ServerMessage) {
+        if (c.reader.interface.bufferedLen() == 0) {
+            var fds = [_]posix.pollfd{.{ .fd = c.stream.socket.handle, .events = posix.POLL.IN, .revents = 0 }};
+            if (try posix.poll(&fds, 5000) == 0) return error.Timeout;
+        }
+        return try codec.readMessage(view_.ServerMessage, &c.reader.interface, gpa) orelse error.EndOfStream;
+    }
+
+    fn sendKeys(c: *Client, view_id: view_.ViewId, seq: *u64, text: []const u8) !void {
+        for (text) |ch| {
+            seq.* += 1;
+            try c.send(.{ .input = .{
+                .view_id = view_id,
+                .seq = seq.*,
+                .event = .{ .key = .{ .code = .{ .char = .{ .cp = ch } }, .modifiers = .{} } },
+            } });
+        }
+    }
+
+    fn sendEnter(c: *Client, view_id: view_.ViewId, seq: *u64) !void {
+        seq.* += 1;
+        try c.send(.{ .input = .{
+            .view_id = view_id,
+            .seq = seq.*,
+            .event = .{ .key = .{ .code = .enter, .modifiers = .{} } },
+        } });
+    }
+};
+
+const Harness = struct {
+    tmp: t.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    root: []const u8,
+    sock_path: []const u8,
+    registry: lang.LanguageRegistry,
+    services: services_.Services,
+    socket: *ipc.SocketServer,
+    thread: ?std.Thread = null,
+
+    fn create(with_lsp_perm: bool) !*Harness {
+        const h = try gpa.create(Harness);
+        h.* = .{
+            .tmp = t.tmpDir(.{}),
+            .arena = .init(gpa),
+            .root = undefined,
+            .sock_path = undefined,
+            .registry = .builtin(gpa),
+            .services = undefined,
+            .socket = undefined,
+        };
+        errdefer {
+            h.registry.deinit();
+            h.arena.deinit();
+            h.tmp.cleanup();
+            gpa.destroy(h);
+        }
+        const a = h.arena.allocator();
+        h.root = try h.tmp.dir.realPathFileAlloc(t.io, ".", a);
+        h.sock_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/pb.sock", .{&h.tmp.sub_path});
+        try h.tmp.dir.writeFile(t.io, .{ .sub_path = "sample.fake", .data = "let x = ERR;   \n" });
+
+        h.services = .init(gpa, t.io, h.root, &h.registry);
+        var srv = server_.Server.init(gpa, t.io);
+        srv.setWorkspaceRoot(h.root);
+        srv.config.index_enabled = false;
+        srv.config.watch = false;
+        srv.config.lsp_timeout_ms = 5000;
+
+        h.socket = try ipc.SocketServer.bind(gpa, t.io, h.sock_path, srv, &h.services);
+
+        const wasm_bytes = try Io.Dir.cwd().readFileAlloc(t.io, build_options.test_plugin_wasm, gpa, .limited(4 * 1024 * 1024));
+        defer gpa.free(wasm_bytes);
+
+        const fake_abs = try Io.Dir.cwd().realPathFileAlloc(t.io, build_options.fake_lsp, a);
+        var m = try plugin_manifest.Manifest.defaultForId(gpa, "test-plugin", "plugin.wasm");
+        defer m.deinit(gpa);
+        m.permissions.lsp = with_lsp_perm;
+        if (with_lsp_perm) {
+            const exec_list = try gpa.alloc([]u8, 1);
+            exec_list[0] = try gpa.dupe(u8, fake_abs);
+            m.permissions.exec = exec_list;
+        }
+        const cfg_json = try std.json.Stringify.valueAlloc(a, .{
+            .fake_lsp = true,
+            .language = "fake",
+            .command = fake_abs,
+            .args = &[_][]const u8{},
+            .root_markers = &[_][]const u8{".git"},
+        }, .{});
+        try h.socket.loadPlugin(m, wasm_bytes, cfg_json);
+
+        h.thread = try std.Thread.spawn(.{}, struct {
+            fn run(s: *ipc.SocketServer) void {
+                s.run() catch {};
+            }
+        }.run, .{h.socket});
+        return h;
+    }
+
+    fn destroy(h: *Harness) void {
+        h.socket.requestShutdown();
+        if (h.thread) |th| th.join();
+        h.socket.destroy();
+        h.services.deinit();
+        h.registry.deinit();
+        h.arena.deinit();
+        h.tmp.cleanup();
+        gpa.destroy(h);
+    }
+
+    fn samplePath(h: *Harness) []const u8 {
+        return std.fs.path.join(h.arena.allocator(), &.{ h.root, "sample.fake" }) catch unreachable;
+    }
+};
+
+test "Plugin E2E: registers language + fake LSP, displays inline diagnostics, and formats buffer" {
+    if (!@hasDecl(build_options, "test_plugin_wasm")) return;
+    const h = try Harness.create(true);
+    defer h.destroy();
+
+    const c = try Client.connect(h.sock_path);
+    defer c.close();
+
+    try c.send(.{ .hello = .{ .protocol_version = view_.protocol_version, .client_name = "test" } });
+    try c.send(.{ .attach_view = .{
+        .document = h.samplePath(),
+        .size = .{ .width = 80, .height = 24 },
+    } });
+
+    var view_id: view_.ViewId = undefined;
+    var got_attach = false;
+    var got_inline_diag = false;
+    for (0..30) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        switch (msg.value) {
+            .view_attached => |va| {
+                view_id = va.view_id;
+                got_attach = true;
+            },
+            .view_update => |vu| {
+                for (vu.line_ops) |op| switch (op) {
+                    .splice => |sp| for (sp.insert) |line| {
+                        if (line.diagnostic) |d| {
+                            if (d.severity == .@"error" and std.mem.indexOf(u8, d.message, "found ERR") != null) {
+                                got_inline_diag = true;
+                            }
+                        }
+                    },
+                };
+                if (got_attach and got_inline_diag) break;
+            },
+            else => {},
+        }
+    }
+    try t.expect(got_attach);
+    try t.expect(got_inline_diag);
+
+    // Run `:format` and verify trailing spaces are removed by fake_lsp's textDocument/formatting.
+    var seq: u64 = 0;
+    try c.sendKeys(view_id, &seq, ":format");
+    try c.sendEnter(view_id, &seq);
+
+    var got_formatted = false;
+    for (0..40) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .view_update) {
+            for (msg.value.view_update.line_ops) |op| switch (op) {
+                .splice => |sp| for (sp.insert) |line| {
+                    if (std.mem.eql(u8, line.text, "let x = ERR;")) {
+                        got_formatted = true;
+                    }
+                },
+            };
+            if (got_formatted) break;
+        }
+    }
+    try t.expect(got_formatted);
+}
+
+test "Plugin E2E: UI API command completion, status, popup, and lsp permission denial" {
+    if (!@hasDecl(build_options, "test_plugin_wasm")) return;
+    const h = try Harness.create(false);
+    defer h.destroy();
+
+    const c = try Client.connect(h.sock_path);
+    defer c.close();
+
+    try c.send(.{ .hello = .{ .protocol_version = view_.protocol_version, .client_name = "test" } });
+    try c.send(.{ .attach_view = .{
+        .document = h.samplePath(),
+        .size = .{ .width = 80, .height = 24 },
+    } });
+
+    // Without lsp permission, backend.register_lsp must have been denied during loadPlugin.
+    try t.expectEqual(@as(usize, 0), h.socket.plugins.?.lsp_specs.items.len);
+
+    var view_id: view_.ViewId = undefined;
+    for (0..10) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .view_attached) {
+            view_id = msg.value.view_attached.view_id;
+            break;
+        }
+    }
+
+    // Type `:he` and verify plugin command `hello` appears in prompt completions.
+    var seq: u64 = 0;
+    try c.sendKeys(view_id, &seq, ":he");
+
+    var saw_completion = false;
+    for (0..20) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .view_update) {
+            if (msg.value.view_update.prompt) |pr| {
+                for (pr.completions) |comp| {
+                    if (std.mem.eql(u8, comp.label, "hello")) saw_completion = true;
+                }
+                if (std.mem.eql(u8, pr.input, "he")) break;
+            }
+        }
+    }
+    try t.expect(saw_completion);
+
+    // Finish `:hello` and confirm status + popup arrive from the Wasm plugin worker thread.
+    try c.sendKeys(view_id, &seq, "llo");
+    try c.sendEnter(view_id, &seq);
+
+    var saw_status = false;
+    var saw_popup = false;
+    for (0..40) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .view_update) {
+            if (msg.value.view_update.status_message) |st| {
+                if (std.mem.eql(u8, st, "hello from wasm")) saw_status = true;
+            }
+            if (msg.value.view_update.popup) |pop| {
+                if (pop.lines.len == 2 and std.mem.eql(u8, pop.lines[0], "Popup from Wasm")) saw_popup = true;
+            }
+            if (saw_status and saw_popup) break;
+        }
+    }
+    try t.expect(saw_status);
+    try t.expect(saw_popup);
+}
+
+test "Plugin E2E: picker open -> Enter -> picker_select callback and cleanup" {
+    if (!@hasDecl(build_options, "test_plugin_wasm")) return;
+    const h = try Harness.create(false);
+    defer h.destroy();
+
+    const c = try Client.connect(h.sock_path);
+    defer c.close();
+
+    try c.send(.{ .hello = .{ .protocol_version = view_.protocol_version, .client_name = "test" } });
+    try c.send(.{ .attach_view = .{
+        .document = h.samplePath(),
+        .size = .{ .width = 80, .height = 24 },
+    } });
+
+    var view_id: view_.ViewId = undefined;
+    for (0..10) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .view_attached) {
+            view_id = msg.value.view_attached.view_id;
+            break;
+        }
+    }
+
+    // Hyphenated command completion (`:open-` -> `open-picker`).
+    var seq: u64 = 0;
+    try c.sendKeys(view_id, &seq, ":open-");
+    var saw_hyphen_completion = false;
+    for (0..20) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .view_update) {
+            if (msg.value.view_update.prompt) |pr| {
+                for (pr.completions) |comp| {
+                    if (std.mem.eql(u8, comp.label, "open-picker")) saw_hyphen_completion = true;
+                }
+                if (std.mem.eql(u8, pr.input, "open-")) break;
+            }
+        }
+    }
+    try t.expect(saw_hyphen_completion);
+
+    // Run `:open-picker` and wait for the picker to appear.
+    try c.sendKeys(view_id, &seq, "picker");
+    try c.sendEnter(view_id, &seq);
+
+    var saw_picker = false;
+    for (0..40) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .view_update) {
+            if (msg.value.view_update.picker) |pk| {
+                if (std.mem.eql(u8, pk.title, "Wasm Picker") and pk.items.len == 2) {
+                    saw_picker = true;
+                    break;
+                }
+            }
+        }
+    }
+    try t.expect(saw_picker);
+
+    // Press Enter to select the first item ("a") and confirm picker closes and callback runs.
+    try c.sendEnter(view_id, &seq);
+
+    var picker_closed = false;
+    var saw_picked_status = false;
+    for (0..40) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .view_update) {
+            if (msg.value.view_update.picker == null) picker_closed = true;
+            if (msg.value.view_update.status_message) |st| {
+                if (std.mem.eql(u8, st, "picked:42:a")) saw_picked_status = true;
+            }
+            if (picker_closed and saw_picked_status) break;
+        }
+    }
+    try t.expect(picker_closed);
+    try t.expect(saw_picked_status);
+}
+
+test "Plugin E2E: pb_init trap rolls back language, LSP, and commands" {
+    if (!@hasDecl(build_options, "test_plugin_wasm")) return;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const sock_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/pb.sock", .{&tmp.sub_path});
+    var registry: lang.LanguageRegistry = .builtin(gpa);
+    defer registry.deinit();
+    var services: services_.Services = .init(gpa, t.io, root, &registry);
+    defer services.deinit();
+
+    var srv = server_.Server.init(gpa, t.io);
+    srv.setWorkspaceRoot(root);
+    srv.config.index_enabled = false;
+    srv.config.watch = false;
+
+    const socket = try ipc.SocketServer.bind(gpa, t.io, sock_path, srv, &services);
+    defer socket.destroy();
+
+    const wasm_bytes = try Io.Dir.cwd().readFileAlloc(t.io, build_options.test_plugin_wasm, gpa, .limited(4 * 1024 * 1024));
+    defer gpa.free(wasm_bytes);
+
+    const fake_abs = try Io.Dir.cwd().realPathFileAlloc(t.io, build_options.fake_lsp, a);
+    var m = try plugin_manifest.Manifest.defaultForId(gpa, "trapping-plugin", "plugin.wasm");
+    defer m.deinit(gpa);
+    m.permissions.lsp = true;
+    const exec_list = try gpa.alloc([]u8, 1);
+    exec_list[0] = try gpa.dupe(u8, fake_abs);
+    m.permissions.exec = exec_list;
+    const cfg_json = try std.json.Stringify.valueAlloc(a, .{
+        .fake_lsp = true,
+        .trap_init = true,
+        .language = "fake",
+        .command = fake_abs,
+        .args = &[_][]const u8{},
+        .root_markers = &[_][]const u8{".git"},
+    }, .{});
+
+    try t.expectError(error.Trap, socket.loadPlugin(m, wasm_bytes, cfg_json));
+    try t.expectEqual(@as(usize, 0), socket.plugins.?.lsp_specs.items.len);
+    try t.expectEqual(@as(?[]const u8, null), socket.server.lang_registry.languageForPath("sample.fake"));
+    try t.expectEqual(@as(usize, 0), socket.server.plugin_commands.items.len);
+}
+
+test "Plugin Server: applyTextEdits errors and no-op indicator/status deduplication" {
+    var srv = server_.Server.init(gpa, t.io);
+    defer srv.deinit();
+
+    var attach_out = srv.handle(.{ .attach_view = .{
+        .document = null,
+        .size = .{ .width = 80, .height = 24 },
+    } });
+    defer attach_out.deinit();
+
+    var o: server_.Outcome = .init(gpa);
+    defer o.deinit();
+
+    const missing_id: view_.DocumentId = @fromBackingInt(999);
+    try t.expectError(error.DocumentNotFound, srv.applyTextEdits(&o, missing_id, &.{}));
+
+    const vdoc = srv.openVirtualBuffer(&o, null, "*ro*", "immutable\n", true).?;
+    try t.expectError(error.ReadOnly, srv.applyTextEdits(&o, vdoc, &.{}));
+
+    // Repeated identical indicator or status updates should not broadcast redundant diffs.
+    var o1: server_.Outcome = .init(gpa);
+    defer o1.deinit();
+    srv.setPluginIndicator(&o1, "p", "ind", "ready", .normal);
+    try t.expect(o1.broadcasts.items.len > 0);
+
+    var o2: server_.Outcome = .init(gpa);
+    defer o2.deinit();
+    srv.setPluginIndicator(&o2, "p", "ind", "ready", .normal);
+    try t.expectEqual(@as(usize, 0), o2.broadcasts.items.len);
+
+    var o3: server_.Outcome = .init(gpa);
+    defer o3.deinit();
+    try t.expect(srv.setStatusForView(&o3, null, "same status"));
+    try t.expect(o3.broadcasts.items.len > 0);
+
+    var o4: server_.Outcome = .init(gpa);
+    defer o4.deinit();
+    try t.expect(srv.setStatusForView(&o4, null, "same status"));
+    try t.expectEqual(@as(usize, 0), o4.broadcasts.items.len);
+}
+
+test "Plugin Server: :format discards stale edits when buffer changes while in flight" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "race.txt", .data = "let x = 1;   \n" });
+    const file_path = try std.fs.path.join(gpa, &.{ root, "race.txt" });
+    defer gpa.free(file_path);
+
+    var srv = server_.Server.init(gpa, t.io);
+    defer srv.deinit();
+    srv.setWorkspaceRoot(root);
+
+    var attach_out = srv.handle(.{ .attach_view = .{
+        .document = file_path,
+        .size = .{ .width = 80, .height = 24 },
+    } });
+    defer attach_out.deinit();
+    const view_id = srv.views.keys()[0];
+
+    // Type `:format<Enter>` to queue an in-flight format job.
+    var seq: u64 = 0;
+    for (":format") |ch| {
+        seq += 1;
+        var out = srv.handle(.{ .input = .{
+            .view_id = view_id,
+            .seq = seq,
+            .event = .{ .key = .{ .code = .{ .char = .{ .cp = ch } }, .modifiers = .{} } },
+        } });
+        out.deinit();
+    }
+    seq += 1;
+    var fmt_out = srv.handle(.{ .input = .{
+        .view_id = view_id,
+        .seq = seq,
+        .event = .{ .key = .{ .code = .enter, .modifiers = .{} } },
+    } });
+    defer fmt_out.deinit();
+
+    var format_token: ?u64 = null;
+    for (fmt_out.jobs.items) |job| {
+        if (job == .view and job.view.request == .format) {
+            format_token = job.view.token;
+        }
+    }
+    try t.expect(format_token != null);
+
+    // Edit the buffer before the format response arrives (enter insert mode, type "X", escape).
+    const doc_id = srv.views.get(view_id).?.document_id;
+    var edit_out: server_.Outcome = .init(gpa);
+    defer edit_out.deinit();
+    const user_edit = [_]@import("../lsp/manager.zig").TextEdit{.{
+        .start = @import("../rope/rope.zig").Point.init(0, 0),
+        .end = @import("../rope/rope.zig").Point.init(0, 0),
+        .new_text = "/*user*/ ",
+    }};
+    _ = try srv.applyTextEdits(&edit_out, doc_id, &user_edit);
+
+    // Deliver the now-stale format edits computed against the pre-edit coordinates.
+    var fin_out: server_.Outcome = .init(gpa);
+    defer fin_out.deinit();
+    const stale_edit = [_]@import("../lsp/manager.zig").TextEdit{.{
+        .start = @import("../rope/rope.zig").Point.init(0, 10),
+        .end = @import("../rope/rope.zig").Point.init(0, 13),
+        .new_text = "",
+    }};
+    srv.finishViewQuery(&fin_out, view_id, format_token.?, .{ .format = .{ .edits = &stale_edit } });
+
+    // Buffer must keep the user's edit untouched and report the stale format status.
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const text = srv.documentText(arena_state.allocator(), doc_id, null, null).?;
+    try t.expectEqualStrings("/*user*/ let x = 1;   \n", text);
+    try t.expectEqualStrings("buffer changed; :format again", srv.views.get(view_id).?.status_message.?);
+}

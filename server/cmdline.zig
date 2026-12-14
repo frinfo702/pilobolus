@@ -30,22 +30,131 @@ pub const commands = [_]Command{
     .{ .name = "output", .detail = "show *capture*" },
     .{ .name = "ext", .detail = "undo or redo an outside write" },
     .{ .name = "dialect", .detail = "switch keys: helix or vim" },
+    .{ .name = "format", .detail = "format the buffer with its language server" },
     .{ .name = "reload", .detail = "reload init.lua" },
 };
+
+pub const Builtin = enum {
+    write,
+    wq,
+    quit,
+    qall,
+    wall,
+    wqall,
+    edit,
+    buffer,
+    buffers,
+    files,
+    bnext,
+    bprev,
+    bdelete,
+    dialect,
+    format,
+    reload,
+    output,
+    ext,
+};
+
+pub const ResolvedBuiltin = struct {
+    kind: Builtin,
+    bang: bool,
+};
+
+const BuiltinEntry = struct {
+    name: []const u8,
+    kind: Builtin,
+    allows_bang: bool = false,
+};
+
+/// Single source of truth for built-in command names and aliases, shared by
+/// `Server.executeCommandPrompt` and `isBuiltin`.
+const builtin_table = [_]BuiltinEntry{
+    .{ .name = "w", .kind = .write },
+    .{ .name = "write", .kind = .write },
+    .{ .name = "wq", .kind = .wq },
+    .{ .name = "x", .kind = .wq },
+    .{ .name = "q", .kind = .quit, .allows_bang = true },
+    .{ .name = "quit", .kind = .quit, .allows_bang = true },
+    .{ .name = "qa", .kind = .qall, .allows_bang = true },
+    .{ .name = "qall", .kind = .qall, .allows_bang = true },
+    .{ .name = "quitall", .kind = .qall, .allows_bang = true },
+    .{ .name = "wa", .kind = .wall },
+    .{ .name = "wall", .kind = .wall },
+    .{ .name = "wqa", .kind = .wqall },
+    .{ .name = "wqall", .kind = .wqall },
+    .{ .name = "xa", .kind = .wqall },
+    .{ .name = "xall", .kind = .wqall },
+    .{ .name = "e", .kind = .edit, .allows_bang = true },
+    .{ .name = "edit", .kind = .edit, .allows_bang = true },
+    .{ .name = "b", .kind = .buffer },
+    .{ .name = "buffer", .kind = .buffer },
+    .{ .name = "ls", .kind = .buffers },
+    .{ .name = "buffers", .kind = .buffers },
+    .{ .name = "files", .kind = .files },
+    .{ .name = "bn", .kind = .bnext },
+    .{ .name = "bnext", .kind = .bnext },
+    .{ .name = "bp", .kind = .bprev },
+    .{ .name = "bprev", .kind = .bprev },
+    .{ .name = "bprevious", .kind = .bprev },
+    .{ .name = "bN", .kind = .bprev },
+    .{ .name = "bNext", .kind = .bprev },
+    .{ .name = "bd", .kind = .bdelete, .allows_bang = true },
+    .{ .name = "bdelete", .kind = .bdelete, .allows_bang = true },
+    .{ .name = "dialect", .kind = .dialect },
+    .{ .name = "format", .kind = .format },
+    .{ .name = "reload", .kind = .reload },
+    .{ .name = "output", .kind = .output },
+    .{ .name = "capture", .kind = .output },
+    .{ .name = "ext", .kind = .ext },
+};
+
+/// Resolves a `:` command word (with optional trailing `!` where supported) to its
+/// built-in dispatch entry, or `null` if it is not a built-in.
+pub fn resolveBuiltin(cmd: []const u8) ?ResolvedBuiltin {
+    const bang = std.mem.endsWith(u8, cmd, "!");
+    const base = if (bang) cmd[0 .. cmd.len - 1] else cmd;
+    for (builtin_table) |entry| {
+        if (std.mem.eql(u8, entry.name, base)) {
+            if (bang and !entry.allows_bang) return null;
+            return .{ .kind = entry.kind, .bang = bang };
+        }
+    }
+    return null;
+}
+
+/// Whether `name` is a built-in command or alias that plugins must not shadow.
+pub fn isBuiltin(name: []const u8) bool {
+    const base = if (std.mem.endsWith(u8, name, "!")) name[0 .. name.len - 1] else name;
+    for (builtin_table) |entry| {
+        if (std.mem.eql(u8, entry.name, base)) return true;
+    }
+    return false;
+}
 
 /// The word `input` completes, or null when it is not a bare command name being typed: empty,
 /// past the first word, or after a range.
 pub fn stem(input: []const u8) ?[]const u8 {
-    if (input.len == 0) return null;
-    for (input) |c| if (!std.ascii.isAlphabetic(c)) return null;
+    if (input.len == 0 or !std.ascii.isAlphabetic(input[0])) return null;
+    for (input[1..]) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return null;
+    }
     return input;
 }
 
 /// The commands whose names start with `word`, allocated in `arena`. One that is exactly
 /// `word` and the only match offers nothing: there is nothing left to complete.
 pub fn complete(arena: Allocator, word: []const u8) []const view.PickerItem {
+    return completeWithExtra(arena, word, &.{});
+}
+
+/// Like `complete`, also offering dynamically registered commands (e.g. from plugins).
+pub fn completeWithExtra(arena: Allocator, word: []const u8, extra: []const Command) []const view.PickerItem {
     var out: std.ArrayList(view.PickerItem) = .empty;
     for (commands) |c| {
+        if (!std.mem.startsWith(u8, c.name, word)) continue;
+        out.append(arena, .{ .label = c.name, .detail = c.detail }) catch oom();
+    }
+    for (extra) |c| {
         if (!std.mem.startsWith(u8, c.name, word)) continue;
         out.append(arena, .{ .label = c.name, .detail = c.detail }) catch oom();
     }
@@ -68,8 +177,23 @@ test "a prefix completes to the commands it starts, in table order" {
 
 test "only a bare first word is completed" {
     try testing.expectEqualStrings("bn", stem("bn").?);
+    try testing.expectEqualStrings("zig-", stem("zig-").?);
+    try testing.expectEqualStrings("zig-check", stem("zig-check").?);
     try testing.expectEqual(null, stem(""));
+    try testing.expectEqual(null, stem("-flag"));
     try testing.expectEqual(null, stem("e src/"));
     try testing.expectEqual(null, stem("'<,'>s"));
     try testing.expectEqual(null, stem("q!"));
+}
+
+test "every completion command resolves in builtin_table" {
+    for (commands) |c| {
+        try testing.expect(isBuiltin(c.name));
+        try testing.expect(resolveBuiltin(c.name) != null);
+    }
+    try testing.expectEqual(Builtin.quit, resolveBuiltin("q!").?.kind);
+    try testing.expect(resolveBuiltin("q!").?.bang);
+    try testing.expectEqual(@as(?ResolvedBuiltin, null), resolveBuiltin("w!"));
+    try testing.expect(isBuiltin("w!"));
+    try testing.expect(!isBuiltin("zig-check"));
 }

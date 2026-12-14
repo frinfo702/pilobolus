@@ -1,0 +1,189 @@
+# Pilobolus Wasm Plugins
+
+Pilobolus supports WebAssembly (Wasm) plugins executed inside the headless workspace server via
+WAMR (WebAssembly Micro Runtime). Because the server owns all views, documents, and language
+servers, plugins can extend both the **UI** (commands, pickers, popups, status messages,
+indicators, virtual buffers) and the **backend** (new languages, external LSP servers, inline
+diagnostics, buffer edits, and permission-gated external commands).
+
+## Installing and Configuring Plugins
+
+Plugins are stored under `$XDG_DATA_HOME/pilobolus/plugins/<id>/` (default:
+`~/.local/share/pilobolus/plugins/<id>/`), each containing `plugin.toml` and its `.wasm` binary.
+
+```sh
+pb plugin install ./my-plugin-dir      # install from a local directory with plugin.toml
+pb plugin install ./my-plugin.wasm     # install a single .wasm file (deny-all permissions)
+pb plugin install https://.../foo.wasm # download and install a .wasm binary
+pb plugin list                         # list installed plugins and their permissions
+pb plugin remove <id>                  # remove an installed plugin
+```
+
+### `init.lua` Configuration
+
+```lua
+return {
+  plugins = {
+    enabled = true,
+    -- Configure or disable an installed plugin
+    zig = {
+      enabled = true,
+      settings = { format_on_save = true },
+    },
+    -- Load a plugin directly from a local development directory or .wasm file
+    my_dev = {
+      path = "/path/to/my-plugin",
+      settings = {},
+    },
+  },
+}
+```
+
+## Manifest (`plugin.toml`)
+
+Permissions are **deny-by-default**. Note that the manifest parser is a line-oriented TOML subset,
+so array values (such as `exec = [...]`) must be written on a single line:
+
+```toml
+id = "zig"
+name = "Zig Language Support"
+version = "0.1.0"
+abi_version = 1
+entry = "plugin.wasm"
+
+[permissions]
+lsp = true              # allows backend.register_lsp and backend.lsp_request
+exec = ["zls", "zig"]   # command whitelist for backend.exec (empty = denied)
+fs_read = false
+```
+
+## Core Wasm ABI v1
+
+Plugins compile to `wasm32-freestanding` (or any Wasm32 target exporting these symbols) in Zig,
+Rust, Go/TinyGo, AssemblyScript, etc.
+
+### Required & Optional Exports
+
+| Symbol | Signature | Description |
+| --- | --- | --- |
+| `pb_abi_version` | `() -> u32` | Must return `1`. |
+| `pb_alloc` | `(len: u32) -> u32` | Allocates `len` bytes in linear memory for host writes. |
+| `pb_dealloc` | `(ptr: u32, len: u32) -> void` | Frees a buffer allocated by `pb_alloc`. |
+| `pb_init` | `(ptr: u32, len: u32) -> u64` | Called once on load with `settings` JSON; returns packed `(ptr << 32) \| len`. |
+| `pb_handle` | `(ptr: u32, len: u32) -> u64` | Optional. Called asynchronously off the server lock for commands and picker selections. |
+
+### `pb_handle` Event Payloads
+
+`pb_handle` receives a UTF-8 JSON object discriminated by `"kind"`:
+
+- **Command invocation** (registered via `ui.register_command`):
+  ```json
+  {"kind":"command","name":"hello","args":"world","view_id":1,"document_id":1}
+  ```
+- **Picker selection** (opened via `ui.open_picker`):
+  ```json
+  {"kind":"picker_select","callback_id":42,"item_id":"a","view_id":1}
+  ```
+
+### Host Imports
+
+```zig
+// Module: "pb", Symbol: "pb_host_call"
+// Writes response JSON into out_ptr[0..out_cap].
+// Returns:
+//   >= 0  : bytes written
+//   -1    : error (invalid pointers/args or payload exceeds 4 MiB)
+//   <= -2 : call succeeded, but response exceeded out_cap; `-ret` is the
+//           required buffer size in bytes. The host holds the response until
+//           the next pb_host_call or end of the current pb_init/pb_handle call,
+//           so the guest can allocate `-ret` bytes and fetch it with pb_host_take
+//           without re-running side-effecting operations.
+extern "pb" fn pb_host_call(
+    op_ptr: u32, op_len: u32,
+    req_ptr: u32, req_len: u32,
+    out_ptr: u32, out_cap: u32,
+) i32;
+
+// Module: "pb", Symbol: "pb_host_take"
+// Copies the stashed oversized response from the last pb_host_call into
+// out_ptr[0..out_cap] and clears it. Returns bytes written (>= 0), -1 if none
+// is pending or pointers are invalid, or <= -2 (-needed) if still too small.
+extern "pb" fn pb_host_take(out_ptr: u32, out_cap: u32) i32;
+```
+
+## Host API Reference
+
+### Backend API
+
+- `backend.register_language` *(init only)*: `{"id": "zig", "extensions": ["zig", "zon"], "filenames": []}`
+- `backend.register_lsp` *(init only, requires `permissions.lsp = true` and `command` allowed in `permissions.exec`)*:
+  `{"language": "zig", "command": "zls", "args": [], "root_markers": ["build.zig", ".git"], "init_options": null, "settings": null}`
+  Once registered, opening matching files automatically starts the LSP server, displays inline
+  diagnostics and gutter marks, enables hover/goto, and enables `:format` (`textDocument/formatting`).
+- `backend.lsp_request` *(requires `permissions.lsp = true`)*:
+  `{"path": "...", "method": "textDocument/...", "params": {...}}`
+- `backend.set_diagnostics`:
+  `{"source": "my-linter", "path": "...", "items": [{"line": 0, "col": 0, "end_line": 0, "end_col": 5, "severity": "error", "message": "..."}]}`
+- `backend.exec` *(requires exact command match or `"*"` in `permissions.exec`; 5 s timeout; `cwd` outside the workspace requires `permissions.fs_read = true`)*:
+  `{"command": "zig", "args": ["fmt", "--stdin"], "cwd": "..."}` → `{"ok": true, "exit_code": 0, "stdout": "...", "stderr": "..."}`
+
+### UI & Editor API
+
+For operations that accept an optional `view_id`, omitting it (or passing `null`) targets the most
+recently attached view—not necessarily the view the user is focused on when multiple views are open.
+Plugins handling `pb_handle` events should forward the `view_id` provided in the event payload.
+
+- `ui.register_command`: `{"name": "hello", "detail": "say hello"}` (appears in `:` completion and can be bound in `keymap`)
+- `ui.set_status`: `{"view_id": 1, "text": "..."}`
+- `ui.post_message`: `{"level": "info", "text": "...", "show": true}`
+- `ui.set_indicator`: `{"id": "status", "text": "zig", "level": "normal"}` (`text: null` clears it)
+- `ui.show_popup`: `{"view_id": 1, "anchor": {"line": 0, "column_byte": 0}, "lines": ["..."]}`
+- `ui.close_popup`: `{"view_id": 1}`
+- `ui.open_picker`: `{"view_id": 1, "title": "...", "callback_id": 1, "items": [{"id": "a", "label": "Alpha", "detail": "..."}]}`
+- `editor.get_active_view`: `{"view_id": null}` → `{"ok": true, "view_id": 1, "document_id": 1, "path": "...", "language": "...", "line": 0, "column_byte": 0}`
+- `editor.get_buffer_text`: `{"document_id": 1, "start_line": null, "end_line": null}`
+- `editor.apply_edits`: `{"document_id": 1, "edits": [{"start": {"line": 0, "col": 0}, "end": {"line": 0, "col": 3}, "new_text": "foo"}]}` (edits must be in-bounds, land on UTF-8 character boundaries, and be pairwise disjoint; returns an error if the document does not exist or is read-only)
+- `editor.open_file`: `{"view_id": 1, "path": "...", "line": 0, "col": 0}` (paths outside the workspace root require `permissions.fs_read = true`; files larger than 4 MiB are rejected)
+- `editor.open_virtual_buffer`: `{"view_id": 1, "title": "*plugin*", "text": "...", "read_only": true}`
+
+## Minimal Zig Plugin Example (LSP + Command)
+
+```zig
+const std = @import("std");
+
+extern "pb" fn pb_host_call(op_ptr: u32, op_len: u32, req_ptr: u32, req_len: u32, out_ptr: u32, out_cap: u32) i32;
+
+var heap_buf: [64 * 1024]u8 = undefined;
+var fba = std.heap.FixedBufferAllocator.init(&heap_buf);
+var resp_buf: [4096]u8 = undefined;
+
+fn hostCall(op: []const u8, req: []const u8) []const u8 {
+    const n = pb_host_call(@intFromPtr(op.ptr), @intCast(op.len), @intFromPtr(req.ptr), @intCast(req.len), @intFromPtr(&resp_buf), resp_buf.len);
+    return if (n > 0) resp_buf[0..@intCast(n)] else "";
+}
+
+export fn pb_abi_version() u32 { return 1; }
+export fn pb_alloc(len: u32) u32 {
+    const b = fba.allocator().alloc(u8, len) catch return 0;
+    return @intFromPtr(b.ptr);
+}
+export fn pb_dealloc(_: u32, _: u32) void {}
+
+export fn pb_init(_: u32, _: u32) u64 {
+    _ = hostCall("backend.register_language", "{\"id\":\"zig\",\"extensions\":[\"zig\",\"zon\"],\"filenames\":[]}");
+    _ = hostCall("backend.register_lsp", "{\"language\":\"zig\",\"command\":\"zls\",\"args\":[],\"root_markers\":[\"build.zig\",\".git\"]}");
+    _ = hostCall("ui.register_command", "{\"name\":\"zig-hello\",\"detail\":\"show a greeting\"}");
+    return 0;
+}
+
+export fn pb_handle(_: u32, _: u32) u64 {
+    _ = hostCall("ui.set_status", "{\"text\":\"Hello from Zig Wasm plugin!\"}");
+    return 0;
+}
+```
+
+Build with:
+
+```sh
+zig build-exe plugin.zig -target wasm32-freestanding -fno-entry -rdynamic -O ReleaseSmall
+```

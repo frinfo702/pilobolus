@@ -15,6 +15,7 @@ pub const index = @import("index/root.zig");
 pub const regex = @import("regex/root.zig");
 pub const lsp = @import("lsp/root.zig");
 pub const lua = @import("lua/root.zig");
+pub const plugin = @import("plugin/root.zig");
 pub const server = @import("server/root.zig");
 pub const app = @import("app/root.zig");
 pub const shell = @import("shell/root.zig");

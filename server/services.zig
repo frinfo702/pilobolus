@@ -200,6 +200,8 @@ pub const ViewRequest = union(enum) {
     hover: struct { path: []const u8, line: u32, col: u32 },
     /// The workspace's files, for the file picker.
     files,
+    /// `textDocument/formatting` for a document.
+    format: struct { path: []const u8, tab_size: u32, insert_spaces: bool },
 };
 
 /// The answer to a `ViewRequest`. A query's reply or a hover's lines, or why there is none;
@@ -215,10 +217,17 @@ pub const FilesAnswer = union(enum) {
     err: []const u8,
 };
 
+/// Edits from `textDocument/formatting`, or why formatting failed.
+pub const FormatAnswer = union(enum) {
+    edits: []const lsp_manager.TextEdit,
+    err: []const u8,
+};
+
 pub const ViewAnswer = union(enum) {
     reply: Answer,
     hover: HoverAnswer,
     files: FilesAnswer,
+    format: FormatAnswer,
 };
 
 /// The index and the message log, shared by every thread of the server.
@@ -418,6 +427,10 @@ pub const Services = struct {
             .files => {
                 const paths = c.files() catch return .{ .files = .{ .err = c.why } };
                 return .{ .files = .{ .paths = paths } };
+            },
+            .format => |f| {
+                const edits = c.format(f.path, f.tab_size, f.insert_spaces) catch return .{ .format = .{ .err = c.why } };
+                return .{ .format = .{ .edits = edits } };
             },
         }
     }
@@ -883,6 +896,18 @@ const Call = struct {
             break :blk iq.lineText(c.a, bytes, line);
         };
         return wordAtCol(text, col);
+    }
+
+    /// Formatting edits for `path` from its language server.
+    fn format(c: *Call, path: []const u8, tab_size: u32, insert_spaces: bool) Error![]const lsp_manager.TextEdit {
+        const abs = c.s.absolute(c.a, path);
+        const manager = c.s.lspManager() orelse return c.fail("no language server configured", .{});
+        const res = manager.format(c.a, abs, tab_size, insert_spaces) orelse
+            return c.fail("no language server for {s}", .{path});
+        return switch (res) {
+            .ok => |edits| edits,
+            .err => |e| c.fail("{s}", .{e}),
+        };
     }
 
     /// Hover text for the word at a position: what the language server says, else the
