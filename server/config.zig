@@ -222,6 +222,19 @@ const theme_style_names = blk: {
 /// The palette may give at most this many colors names.
 const max_palette = 64;
 
+/// One plugin entry under `plugins.<id>`.
+pub const PluginSpec = struct {
+    enabled: bool = true,
+    /// Optional explicit path to a plugin directory or `.wasm` file (owned).
+    path: ?[]u8 = null,
+    /// Arbitrary JSON settings passed to `pb_init` (lives in the config's JSON arena).
+    settings: ?Value = null,
+
+    fn deinit(ps: *PluginSpec, gpa: Allocator) void {
+        if (ps.path) |p| gpa.free(p);
+    }
+};
+
 pub const Config = struct {
     gpa: Allocator,
     dialect: Dialect = .helix,
@@ -252,6 +265,8 @@ pub const Config = struct {
     capture_max_bytes: u64 = 64 << 20,
     theme: Theme = .{},
     keymap: Keymap = .{},
+    plugins_enabled: bool = true,
+    plugins: std.StringArrayHashMapUnmanaged(PluginSpec) = .empty,
     /// JSON values (`init_options`, `settings`) live here.
     json: std.heap.ArenaAllocator,
     /// Sections accepted but not applied yet, reported once each.
@@ -272,6 +287,12 @@ pub const Config = struct {
             e.value_ptr.deinit(c.gpa);
         }
         c.lsp_servers.deinit(c.gpa);
+        var plugs = c.plugins.iterator();
+        while (plugs.next()) |e| {
+            c.gpa.free(e.key_ptr.*);
+            e.value_ptr.deinit(c.gpa);
+        }
+        c.plugins.deinit(c.gpa);
         for (c.warnings.items) |w| c.gpa.free(w);
         c.warnings.deinit(c.gpa);
         c.keymap.deinit(c.gpa);
@@ -588,7 +609,7 @@ fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
     const root = lua.lua_absindex(vm.L, -1);
     try p.checkKeys(root, &.{
         "dialect", "editor",  "syntax", "ui",     "external", "index",
-        "lsp",     "capture", "theme",  "keymap",
+        "lsp",     "capture", "theme",  "keymap", "plugins",
     });
 
     vm.getfield(root, "dialect");
@@ -744,6 +765,43 @@ fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
         if (try p.table(-1, "vim")) {
             defer vm.pop(1);
             try readKeymap(&p, &c.keymap.vim, -1, "vim");
+        }
+    }
+    if (try p.table(root, "plugins")) {
+        defer vm.pop(1);
+        const plugs_idx = lua.lua_absindex(vm.L, -1);
+        lua.lua_pushnil(vm.L);
+        while (lua.lua_next(vm.L, plugs_idx) != 0) {
+            defer vm.pop(1);
+            var len: usize = 0;
+            const key = vm.string(-2, &len) orelse
+                return p.fail("plugins keys must be strings", .{});
+            if (std.mem.eql(u8, key, "enabled")) {
+                if (lua.lua_type(vm.L, -1) != lua.tboolean)
+                    return p.fail("`plugins.enabled` must be a boolean, got {s}", .{p.typeNameAt(-1)});
+                c.plugins_enabled = vm.boolean(-1);
+                continue;
+            }
+            if (lua.lua_type(vm.L, -1) != lua.ttable)
+                return p.fail("plugins.{s} must be a table, got {s}", .{ key, p.typeNameAt(-1) });
+            const owned_id = p.gpa().dupe(u8, key) catch oom();
+            var id_kept = false;
+            defer if (!id_kept) p.gpa().free(owned_id);
+            var spec: PluginSpec = .{};
+            var spec_kept = false;
+            defer if (!spec_kept) spec.deinit(p.gpa());
+            const spec_idx = lua.lua_absindex(vm.L, -1);
+            try p.checkKeys(spec_idx, &.{ "enabled", "path", "settings" });
+            try p.boolean(spec_idx, "enabled", &spec.enabled);
+            spec.path = try p.string(spec_idx, "path");
+            if (spec.path) |sp| {
+                if (std.mem.trim(u8, sp, " \t\r\n").len == 0)
+                    return p.fail("plugins.{s}.path must not be empty", .{owned_id});
+            }
+            spec.settings = try jsonField(&p, spec_idx, "settings");
+            c.plugins.put(p.gpa(), owned_id, spec) catch oom();
+            id_kept = true;
+            spec_kept = true;
         }
     }
 }
@@ -1045,9 +1103,10 @@ test "lsp servers follow the built-in choices and the user's" {
     try expectRejected("return { lsp = { servers = { rust = { command = '  ' } } } }", "must not be empty");
 }
 
-test "removed plugin settings are rejected" {
-    try expectRejected("return { plugins = {} }", "unknown field");
+test "unknown plugin settings are rejected" {
     try expectRejected("return { plugin_workers = 3 }", "unknown field");
+    try expectRejected("return { plugins = { zig = { bogus = true } } }", "unknown field");
+    try expectRejected("return { plugins = { zig = { path = '   ' } } }", "must not be empty");
 }
 
 test "pb.setup carries the config when the chunk returns nothing" {
@@ -1293,4 +1352,24 @@ test "ui.picker_preview turns the picker preview off" {
 
 test "a non-table result is an error" {
     try expectRejected("return 42", "config must return a table");
+}
+
+test "plugins section parses enabled, path, and settings" {
+    var c = try evalOk(
+        \\return {
+        \\  plugins = {
+        \\    enabled = true,
+        \\    zig = { enabled = false, settings = { format_on_save = true } },
+        \\    dev = { path = "/tmp/my-plugin" },
+        \\  },
+        \\}
+    );
+    defer c.deinit();
+    try t.expect(c.plugins_enabled);
+    const zig = c.plugins.get("zig").?;
+    try t.expect(!zig.enabled);
+    try t.expect(zig.settings != null);
+    const dev = c.plugins.get("dev").?;
+    try t.expect(dev.enabled);
+    try t.expectEqualStrings("/tmp/my-plugin", dev.path.?);
 }

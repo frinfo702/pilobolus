@@ -49,6 +49,13 @@ pub const Symbol = struct {
     container: ?[]const u8 = null,
 };
 
+/// A single text edit returned by `textDocument/formatting`, in byte points.
+pub const TextEdit = struct {
+    start: Point,
+    end: Point,
+    new_text: []const u8,
+};
+
 /// An answer, or why there is none.
 pub fn Result(comptime T: type) type {
     return union(enum) { ok: T, err: []const u8 };
@@ -204,6 +211,30 @@ pub const Manager = struct {
         });
     }
 
+    /// `textDocument/formatting` for `path`, returning byte-point edits in `arena`.
+    pub fn format(m: *Manager, arena: Allocator, path: []const u8, tab_size: u32, insert_spaces: bool) ?Result([]TextEdit) {
+        const slot = m.slotForPath(path) orelse return null;
+        const uri = wire.pathToUri(arena, path) catch oom();
+        var td: std.json.ObjectMap = .empty;
+        td.put(arena, "uri", .{ .string = uri }) catch oom();
+        var opts: std.json.ObjectMap = .empty;
+        opts.put(arena, "tabSize", .{ .integer = @intCast(tab_size) }) catch oom();
+        opts.put(arena, "insertSpaces", .{ .bool = insert_spaces }) catch oom();
+        var params: std.json.ObjectMap = .empty;
+        params.put(arena, "textDocument", .{ .object = td }) catch oom();
+        params.put(arena, "options", .{ .object = opts }) catch oom();
+        const o = m.slots[slot].request(arena, "textDocument/formatting", .{ .raw = .{ .object = params } });
+        defer o.deinit();
+        return switch (o.result) {
+            .ok => |v| blk: {
+                var texts: Texts = .{ .shared = &m.shared };
+                defer texts.deinit();
+                break :blk .{ .ok = parseTextEdits(arena, m.slots[slot].encoding(), &texts, path, v) };
+            },
+            .err => |e| .{ .err = arena.dupe(u8, e) catch oom() },
+        };
+    }
+
     /// `workspace/symbol` from every running server; null when none runs.
     pub fn workspaceSymbols(m: *Manager, arena: Allocator, query: []const u8) ?Result([]Symbol) {
         var out: std.ArrayList(Symbol) = .empty;
@@ -306,6 +337,32 @@ fn u32Of(v: ?Value) ?u32 {
 fn stringOf(v: ?Value) ?[]const u8 {
     const x = v orelse return null;
     return if (x == .string) x.string else null;
+}
+
+/// `TextEdit[]` returned by `textDocument/formatting`, converted to byte points in `path`.
+fn parseTextEdits(a: Allocator, enc: wire.Encoding, texts: *Texts, path: []const u8, v: Value) []TextEdit {
+    var out: std.ArrayList(TextEdit) = .empty;
+    if (v != .array) return out.items;
+    const rope = texts.get(path);
+    const P = struct {
+        fn at(e: wire.Encoding, r: ?*const Rope, pos: ?Value) ?Point {
+            const p = pos orelse return null;
+            if (r) |x| return e.fromLsp(x, p);
+            return .init(u32Of(field(p, "line")) orelse return null, u32Of(field(p, "character")) orelse return null);
+        }
+    };
+    for (v.array.items) |item| {
+        const range = field(item, "range") orelse continue;
+        const new_text = stringOf(field(item, "newText")) orelse continue;
+        const start = P.at(enc, rope, field(range, "start")) orelse continue;
+        const end = P.at(enc, rope, field(range, "end")) orelse continue;
+        out.append(a, .{
+            .start = start,
+            .end = end,
+            .new_text = a.dupe(u8, new_text) catch oom(),
+        }) catch oom();
+    }
+    return out.items;
 }
 
 /// `Location`s and `LocationLink`s (their selection range when they have one), as a list or

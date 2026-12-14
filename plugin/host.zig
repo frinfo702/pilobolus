@@ -1,0 +1,781 @@
+//! Plugin host manager: owns loaded Wasm plugin instances, enforces manifest permissions,
+//! routes `pb_host_call` operations to the host callbacks, and dispatches editor events to
+//! plugins off `server_mutex`.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Value = std.json.Value;
+const runtime = @import("runtime.zig");
+const abi = @import("abi.zig");
+const manifest_mod = @import("manifest.zig");
+const sup = @import("../lsp/supervisor.zig");
+const lsp_manager = @import("../lsp/manager.zig");
+const protocol = @import("../protocol/root.zig");
+const rope_mod = @import("../rope/rope.zig");
+const oom = @import("../sum_tree/sum_tree.zig").oom;
+
+const log = std.log.scoped(.plugin);
+
+pub const Manifest = manifest_mod.Manifest;
+pub const Permissions = manifest_mod.Permissions;
+
+/// Owned copy of an LSP server spec registered by a plugin via `backend.register_lsp`.
+pub const RegisteredLsp = struct {
+    plugin_id: []u8,
+    language: []u8,
+    command: []u8,
+    args: [][]const u8,
+    root_markers: [][]const u8,
+    json_arena: std.heap.ArenaAllocator,
+    init_options: ?Value = null,
+    settings: ?Value = null,
+
+    pub fn asSpec(r: *const RegisteredLsp) sup.ServerSpec {
+        return .{
+            .language = r.language,
+            .command = r.command,
+            .args = r.args,
+            .root_markers = r.root_markers,
+            .init_options = r.init_options,
+            .settings = r.settings,
+        };
+    }
+
+    fn deinit(r: *RegisteredLsp, gpa: Allocator) void {
+        gpa.free(r.plugin_id);
+        gpa.free(r.language);
+        gpa.free(r.command);
+        for (r.args) |a| gpa.free(a);
+        gpa.free(r.args);
+        for (r.root_markers) |m| gpa.free(m);
+        gpa.free(r.root_markers);
+        r.json_arena.deinit();
+    }
+};
+
+pub const PickerItemInput = struct {
+    id: []const u8,
+    label: []const u8,
+    detail: []const u8,
+};
+
+pub const ActiveViewResult = struct {
+    view_id: u64,
+    document_id: u64,
+    path: ?[]const u8 = null,
+    language: ?[]const u8 = null,
+    line: u32 = 0,
+    column_byte: u32 = 0,
+};
+
+pub const ApplyEditsResult = union(enum) {
+    ok: usize,
+    err: []const u8,
+};
+
+/// Vtable implemented by the workspace server (`server/ipc.zig`) or a test harness.
+/// Every callback is invoked from a plugin thread WITHOUT `server_mutex` held; the
+/// implementation takes `server_mutex` briefly as needed.
+pub const HostCallbacks = struct {
+    ctx: ?*anyopaque = null,
+
+    register_language: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, id: []const u8, extensions: []const []const u8, filenames: []const []const u8) void = null,
+    unregister_plugin: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8) void = null,
+    register_command: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, name: []const u8, detail: []const u8) bool = null,
+    set_status: ?*const fn (ctx: ?*anyopaque, view_id: ?u64, text: []const u8) bool = null,
+    post_message: ?*const fn (ctx: ?*anyopaque, level: protocol.query.MessageLevel, source: []const u8, text: []const u8, show: bool) void = null,
+    set_indicator: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, id: []const u8, text: ?[]const u8, level: protocol.view.IndicatorLevel) void = null,
+    show_popup: ?*const fn (ctx: ?*anyopaque, view_id: ?u64, anchor: ?protocol.view.TextPoint, lines: []const []const u8) bool = null,
+    close_popup: ?*const fn (ctx: ?*anyopaque, view_id: ?u64) bool = null,
+    open_picker: ?*const fn (ctx: ?*anyopaque, view_id: ?u64, plugin_id: []const u8, callback_id: u64, title: []const u8, items: []const PickerItemInput) bool = null,
+    set_diagnostics: ?*const fn (ctx: ?*anyopaque, source: []const u8, path: []const u8, items: []const sup.Diagnostic) void = null,
+    lsp_request: ?*const fn (ctx: ?*anyopaque, arena: Allocator, path: []const u8, method: []const u8, params: Value) ?[]const u8 = null,
+    get_active_view: ?*const fn (ctx: ?*anyopaque, arena: Allocator, view_id: ?u64) ?ActiveViewResult = null,
+    get_buffer_text: ?*const fn (ctx: ?*anyopaque, arena: Allocator, doc_id: u64, start_line: ?u32, end_line: ?u32) ?[]const u8 = null,
+    apply_edits: ?*const fn (ctx: ?*anyopaque, doc_id: u64, edits: []const lsp_manager.TextEdit) ApplyEditsResult = null,
+    open_file: ?*const fn (ctx: ?*anyopaque, view_id: ?u64, path: []const u8, line: ?u32, col: ?u32) bool = null,
+    open_virtual_buffer: ?*const fn (ctx: ?*anyopaque, view_id: ?u64, title: []const u8, text: []const u8, read_only: bool) ?u64 = null,
+};
+
+const LoadedPlugin = struct {
+    manifest: Manifest,
+    inst: *runtime.Instance,
+    /// Serializes Wasm calls into this single instance.
+    mutex: Io.Mutex = .init,
+
+    fn deinit(p: *LoadedPlugin, gpa: Allocator) void {
+        p.inst.destroy();
+        p.manifest.deinit(gpa);
+    }
+};
+
+pub const Manager = struct {
+    gpa: Allocator,
+    io: Io,
+    workspace_root: ?[]u8 = null,
+    callbacks: HostCallbacks = .{},
+    lock: Io.Mutex = .init,
+    shutting_down: std.atomic.Value(bool) = .init(false),
+    plugins: std.ArrayList(*LoadedPlugin) = .empty,
+    lsp_specs: std.ArrayList(RegisteredLsp) = .empty,
+
+    pub fn init(gpa: Allocator, io: Io, workspace_root: ?[]const u8, callbacks: HostCallbacks) Manager {
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .workspace_root = if (workspace_root) |r| gpa.dupe(u8, r) catch oom() else null,
+            .callbacks = callbacks,
+        };
+    }
+
+    pub fn deinit(m: *Manager) void {
+        m.unloadAll();
+        m.plugins.deinit(m.gpa);
+        m.lsp_specs.deinit(m.gpa);
+        if (m.workspace_root) |r| m.gpa.free(r);
+    }
+
+    /// Terminates every currently running Wasm call and prevents new invocations.
+    /// Safe to call from another thread during server shutdown so `waitForJobs` never hangs.
+    pub fn terminateAll(m: *Manager) void {
+        m.shutting_down.store(true, .release);
+        m.lock.lockUncancelable(m.io);
+        defer m.lock.unlock(m.io);
+        for (m.plugins.items) |p| p.inst.terminate();
+    }
+
+    pub fn unloadAll(m: *Manager) void {
+        m.lock.lockUncancelable(m.io);
+        defer m.lock.unlock(m.io);
+        for (m.plugins.items) |p| {
+            p.deinit(m.gpa);
+            m.gpa.destroy(p);
+        }
+        m.plugins.clearRetainingCapacity();
+        for (m.lsp_specs.items) |*s| s.deinit(m.gpa);
+        m.lsp_specs.clearRetainingCapacity();
+    }
+
+    /// Loads one plugin, runs its `pb_init(config_json)`, and registers it in the manager.
+    pub fn loadPlugin(
+        m: *Manager,
+        manifest: Manifest,
+        wasm_bytes: []const u8,
+        config_json: []const u8,
+    ) (runtime.LoadError || runtime.CallError)!void {
+        const inst = try runtime.Instance.load(m.gpa, m.io, wasm_bytes);
+        errdefer inst.destroy();
+
+        const loaded = try m.gpa.create(LoadedPlugin);
+        errdefer m.gpa.destroy(loaded);
+        loaded.* = .{
+            .manifest = try manifest.clone(m.gpa),
+            .inst = inst,
+        };
+        errdefer loaded.manifest.deinit(m.gpa);
+
+        const prev_lsp_len = blk: {
+            m.lock.lockUncancelable(m.io);
+            defer m.lock.unlock(m.io);
+            break :blk m.lsp_specs.items.len;
+        };
+        errdefer {
+            // Roll back any LSP specs, languages, commands, or indicators registered
+            // before `pb_init` trapped or timed out.
+            {
+                m.lock.lockUncancelable(m.io);
+                defer m.lock.unlock(m.io);
+                while (m.lsp_specs.items.len > prev_lsp_len) {
+                    var removed = m.lsp_specs.pop().?;
+                    removed.deinit(m.gpa);
+                }
+            }
+            if (m.callbacks.unregister_plugin) |cb| cb(m.callbacks.ctx, loaded.manifest.id);
+        }
+
+        var dispatch_ctx: DispatchCtx = .{ .manager = m, .plugin = loaded, .in_init = true };
+        const resp = try loaded.inst.callInit(m.gpa, config_json, dispatch_ctx.handler());
+        m.gpa.free(resp);
+
+        m.lock.lockUncancelable(m.io);
+        defer m.lock.unlock(m.io);
+        m.plugins.append(m.gpa, loaded) catch oom();
+    }
+
+    /// Returns `ServerSpec` views of all LSP servers registered by loaded plugins.
+    /// Slice is allocated in `arena`; strings remain owned by `m` until `unloadAll`.
+    pub fn collectLspSpecs(m: *Manager, arena: Allocator) []sup.ServerSpec {
+        m.lock.lockUncancelable(m.io);
+        defer m.lock.unlock(m.io);
+        const out = arena.alloc(sup.ServerSpec, m.lsp_specs.items.len) catch oom();
+        for (out, m.lsp_specs.items) |*dst, *src| dst.* = src.asSpec();
+        return out;
+    }
+
+    pub fn dispatchCommand(
+        m: *Manager,
+        plugin_id: []const u8,
+        name: []const u8,
+        args: []const u8,
+        view_id: u64,
+        document_id: u64,
+    ) void {
+        var arena_state: std.heap.ArenaAllocator = .init(m.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const payload = std.json.Stringify.valueAlloc(a, .{
+            .kind = "command",
+            .name = name,
+            .args = args,
+            .view_id = view_id,
+            .document_id = document_id,
+        }, .{}) catch oom();
+        m.callPlugin(plugin_id, payload);
+    }
+
+    pub fn dispatchPickerSelect(
+        m: *Manager,
+        plugin_id: []const u8,
+        callback_id: u64,
+        item_id: []const u8,
+        view_id: u64,
+    ) void {
+        var arena_state: std.heap.ArenaAllocator = .init(m.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const payload = std.json.Stringify.valueAlloc(a, .{
+            .kind = "picker_select",
+            .callback_id = callback_id,
+            .item_id = item_id,
+            .view_id = view_id,
+        }, .{}) catch oom();
+        m.callPlugin(plugin_id, payload);
+    }
+
+    pub fn callPlugin(m: *Manager, plugin_id: []const u8, payload_json: []const u8) void {
+        if (m.shutting_down.load(.acquire)) return;
+        const target: ?*LoadedPlugin = blk: {
+            m.lock.lockUncancelable(m.io);
+            defer m.lock.unlock(m.io);
+            for (m.plugins.items) |p| {
+                if (std.mem.eql(u8, p.manifest.id, plugin_id)) break :blk p;
+            }
+            break :blk null;
+        };
+        if (target) |p| m.invokeLoaded(p, payload_json);
+    }
+
+    fn invokeLoaded(m: *Manager, p: *LoadedPlugin, payload_json: []const u8) void {
+        if (m.shutting_down.load(.acquire)) return;
+        p.mutex.lockUncancelable(m.io);
+        defer p.mutex.unlock(m.io);
+        if (m.shutting_down.load(.acquire)) return;
+        var dispatch_ctx: DispatchCtx = .{ .manager = m, .plugin = p, .in_init = false };
+        const res = p.inst.callHandle(m.gpa, payload_json, dispatch_ctx.handler()) catch |err| {
+            if (err == error.MissingExport) return;
+            const detail = if (err == error.Timeout) "plugin execution timed out" else (p.inst.last_error orelse @errorName(err));
+            log.warn("(plugin.Manager) plugin '{s}' failed: {s}", .{ p.manifest.id, detail });
+            if (m.callbacks.post_message) |cb| {
+                cb(m.callbacks.ctx, .@"error", p.manifest.id, detail, true);
+            }
+            return;
+        };
+        m.gpa.free(res);
+    }
+
+    const DispatchCtx = struct {
+        manager: *Manager,
+        plugin: *LoadedPlugin,
+        in_init: bool,
+
+        fn handler(self: *DispatchCtx) runtime.HostHandler {
+            return .{ .ctx = self, .func = handle };
+        }
+
+        fn handle(ctx: ?*anyopaque, arena: Allocator, op: []const u8, req_json: []const u8) []const u8 {
+            const self: *DispatchCtx = @ptrCast(@alignCast(ctx.?));
+            return self.manager.handleHostCall(self.plugin, self.in_init, arena, op, req_json);
+        }
+    };
+
+    fn handleHostCall(m: *Manager, p: *LoadedPlugin, in_init: bool, arena: Allocator, op: []const u8, req_json: []const u8) []const u8 {
+        const parsed = std.json.parseFromSliceLeaky(Value, arena, if (req_json.len > 0) req_json else "{}", .{}) catch {
+            return errJson(arena, "invalid request json");
+        };
+
+        // --- Backend API ---
+        if (std.mem.eql(u8, op, "backend.register_language")) {
+            if (!in_init) return errJson(arena, "backend.register_language is only allowed during pb_init");
+            const id = strField(parsed, "id") orelse return errJson(arena, "missing id");
+            const exts = strArrayField(arena, parsed, "extensions");
+            const names = strArrayField(arena, parsed, "filenames");
+            if (m.callbacks.register_language) |cb| cb(m.callbacks.ctx, p.manifest.id, id, exts, names);
+            return "{\"ok\":true}";
+        }
+        if (std.mem.eql(u8, op, "backend.register_lsp")) {
+            if (!in_init) return errJson(arena, "backend.register_lsp is only allowed during pb_init");
+            if (!p.manifest.permissions.lsp) return errJson(arena, "permission denied: lsp");
+            const lang_id = strField(parsed, "language") orelse return errJson(arena, "missing language");
+            const cmd = strField(parsed, "command") orelse return errJson(arena, "missing command");
+            if (!p.manifest.permissions.allowsExec(cmd)) return errJson(arena, "permission denied: exec");
+            const args = strArrayField(arena, parsed, "args");
+            const markers = strArrayField(arena, parsed, "root_markers");
+            m.recordLspSpec(p.manifest.id, lang_id, cmd, args, markers, objField(parsed, "init_options"), objField(parsed, "settings"));
+            return "{\"ok\":true}";
+        }
+        if (std.mem.eql(u8, op, "backend.lsp_request")) {
+            if (!p.manifest.permissions.lsp) return errJson(arena, "permission denied: lsp");
+            const path = strField(parsed, "path") orelse return errJson(arena, "missing path");
+            const method = strField(parsed, "method") orelse return errJson(arena, "missing method");
+            const params = objField(parsed, "params") orelse .null;
+            const cb = m.callbacks.lsp_request orelse return errJson(arena, "lsp unavailable");
+            return cb(m.callbacks.ctx, arena, path, method, params) orelse errJson(arena, "no language server for path");
+        }
+        if (std.mem.eql(u8, op, "backend.set_diagnostics")) {
+            const path = strField(parsed, "path") orelse return errJson(arena, "missing path");
+            const source = strField(parsed, "source") orelse p.manifest.id;
+            const items = parseDiagnostics(arena, parsed);
+            if (m.callbacks.set_diagnostics) |cb| cb(m.callbacks.ctx, source, path, items);
+            return "{\"ok\":true}";
+        }
+        if (std.mem.eql(u8, op, "backend.exec")) {
+            const cmd = strField(parsed, "command") orelse return errJson(arena, "missing command");
+            if (!p.manifest.permissions.allowsExec(cmd)) return errJson(arena, "permission denied: exec");
+            const args = strArrayField(arena, parsed, "args");
+            const cwd = if (strField(parsed, "cwd")) |raw_cwd|
+                m.checkCwdAllowed(arena, p, raw_cwd) catch |e| switch (e) {
+                    error.PermissionDenied => return errJson(arena, "permission denied: fs_read"),
+                    else => return errJson(arena, "invalid cwd"),
+                }
+            else
+                m.workspace_root;
+            return m.runExec(arena, cmd, args, cwd);
+        }
+
+        // --- UI API ---
+        if (std.mem.eql(u8, op, "ui.register_command")) {
+            const name = strField(parsed, "name") orelse return errJson(arena, "missing name");
+            const detail = strField(parsed, "detail") orelse "";
+            const ok = if (m.callbacks.register_command) |cb| cb(m.callbacks.ctx, p.manifest.id, name, detail) else true;
+            return if (ok) "{\"ok\":true}" else errJson(arena, "cannot override built-in command");
+        }
+        if (std.mem.eql(u8, op, "ui.set_status")) {
+            const text = strField(parsed, "text") orelse return errJson(arena, "missing text");
+            const vid = u64Field(parsed, "view_id");
+            const ok = if (m.callbacks.set_status) |cb| cb(m.callbacks.ctx, vid, text) else false;
+            return if (ok) "{\"ok\":true}" else errJson(arena, "no active view");
+        }
+        if (std.mem.eql(u8, op, "ui.post_message")) {
+            const text = strField(parsed, "text") orelse return errJson(arena, "missing text");
+            const level = parseMsgLevel(strField(parsed, "level") orelse "info");
+            const show = boolField(parsed, "show") orelse true;
+            if (m.callbacks.post_message) |cb| cb(m.callbacks.ctx, level, p.manifest.id, text, show);
+            return "{\"ok\":true}";
+        }
+        if (std.mem.eql(u8, op, "ui.set_indicator")) {
+            const id = strField(parsed, "id") orelse return errJson(arena, "missing id");
+            const text = strField(parsed, "text");
+            const level = parseIndicatorLevel(strField(parsed, "level") orelse "normal");
+            if (m.callbacks.set_indicator) |cb| cb(m.callbacks.ctx, p.manifest.id, id, text, level);
+            return "{\"ok\":true}";
+        }
+        if (std.mem.eql(u8, op, "ui.show_popup")) {
+            const lines = strArrayField(arena, parsed, "lines");
+            const vid = u64Field(parsed, "view_id");
+            const anchor: ?protocol.view.TextPoint = if (objField(parsed, "anchor")) |anc| blk: {
+                const line = u32Field(anc, "line") orelse break :blk null;
+                const col = u32Field(anc, "column_byte") orelse 0;
+                break :blk .{ .line = line, .column_byte = col };
+            } else null;
+            const ok = if (m.callbacks.show_popup) |cb| cb(m.callbacks.ctx, vid, anchor, lines) else false;
+            return if (ok) "{\"ok\":true}" else errJson(arena, "no active view");
+        }
+        if (std.mem.eql(u8, op, "ui.close_popup")) {
+            const vid = u64Field(parsed, "view_id");
+            const ok = if (m.callbacks.close_popup) |cb| cb(m.callbacks.ctx, vid) else false;
+            return if (ok) "{\"ok\":true}" else errJson(arena, "no active view");
+        }
+        if (std.mem.eql(u8, op, "ui.open_picker")) {
+            const title = strField(parsed, "title") orelse "picker";
+            const callback_id = u64Field(parsed, "callback_id") orelse 0;
+            const vid = u64Field(parsed, "view_id");
+            const items = parsePickerItems(arena, parsed);
+            const ok = if (m.callbacks.open_picker) |cb|
+                cb(m.callbacks.ctx, vid, p.manifest.id, callback_id, title, items)
+            else
+                false;
+            return if (ok) "{\"ok\":true}" else errJson(arena, "no active view");
+        }
+
+        // --- Editor API ---
+        if (std.mem.eql(u8, op, "editor.get_active_view")) {
+            const vid = u64Field(parsed, "view_id");
+            const cb = m.callbacks.get_active_view orelse return errJson(arena, "unavailable");
+            const info = cb(m.callbacks.ctx, arena, vid) orelse return errJson(arena, "no active view");
+            return std.json.Stringify.valueAlloc(arena, .{
+                .ok = true,
+                .view_id = info.view_id,
+                .document_id = info.document_id,
+                .path = info.path,
+                .language = info.language,
+                .line = info.line,
+                .column_byte = info.column_byte,
+            }, .{}) catch errJson(arena, "oom");
+        }
+        if (std.mem.eql(u8, op, "editor.get_buffer_text")) {
+            const doc_id = u64Field(parsed, "document_id") orelse return errJson(arena, "missing document_id");
+            const start_line = u32Field(parsed, "start_line");
+            const end_line = u32Field(parsed, "end_line");
+            const cb = m.callbacks.get_buffer_text orelse return errJson(arena, "unavailable");
+            const text = cb(m.callbacks.ctx, arena, doc_id, start_line, end_line) orelse return errJson(arena, "unknown document");
+            return std.json.Stringify.valueAlloc(arena, .{ .ok = true, .text = text }, .{}) catch errJson(arena, "oom");
+        }
+        if (std.mem.eql(u8, op, "editor.apply_edits")) {
+            const doc_id = u64Field(parsed, "document_id") orelse return errJson(arena, "missing document_id");
+            const edits = parseEdits(arena, parsed);
+            const cb = m.callbacks.apply_edits orelse return errJson(arena, "unavailable");
+            return switch (cb(m.callbacks.ctx, doc_id, edits)) {
+                .ok => |applied| std.json.Stringify.valueAlloc(arena, .{ .ok = true, .applied = applied }, .{}) catch errJson(arena, "oom"),
+                .err => |msg| errJson(arena, msg),
+            };
+        }
+        if (std.mem.eql(u8, op, "editor.open_file")) {
+            const path = strField(parsed, "path") orelse return errJson(arena, "missing path");
+            const resolved = m.checkOpenFileAllowed(arena, p, path) catch |e| switch (e) {
+                error.PermissionDenied => return errJson(arena, "permission denied: fs_read"),
+                error.FileTooLarge => return errJson(arena, "file too large for plugin open"),
+                error.InvalidPath => return errJson(arena, "invalid path"),
+            };
+            const vid = u64Field(parsed, "view_id");
+            const line = u32Field(parsed, "line");
+            const col = u32Field(parsed, "col");
+            const ok = if (m.callbacks.open_file) |cb| cb(m.callbacks.ctx, vid, resolved, line, col) else false;
+            return if (ok) "{\"ok\":true}" else errJson(arena, "failed to open file");
+        }
+        if (std.mem.eql(u8, op, "editor.open_virtual_buffer")) {
+            const title = strField(parsed, "title") orelse "*plugin*";
+            const text = strField(parsed, "text") orelse "";
+            const read_only = boolField(parsed, "read_only") orelse true;
+            const vid = u64Field(parsed, "view_id");
+            const cb = m.callbacks.open_virtual_buffer orelse return errJson(arena, "unavailable");
+            const doc_id = cb(m.callbacks.ctx, vid, title, text, read_only) orelse return errJson(arena, "no active view");
+            return std.json.Stringify.valueAlloc(arena, .{ .ok = true, .document_id = doc_id }, .{}) catch errJson(arena, "oom");
+        }
+
+        return errJson(arena, "unknown host op");
+    }
+
+    fn recordLspSpec(
+        m: *Manager,
+        plugin_id: []const u8,
+        language: []const u8,
+        command: []const u8,
+        args: []const []const u8,
+        root_markers: []const []const u8,
+        init_options: ?Value,
+        settings: ?Value,
+    ) void {
+        const gpa = m.gpa;
+        var json_arena: std.heap.ArenaAllocator = .init(gpa);
+        const ja = json_arena.allocator();
+
+        const owned_args = gpa.alloc([]const u8, args.len) catch oom();
+        for (owned_args, args) |*dst, src| dst.* = gpa.dupe(u8, src) catch oom();
+
+        const has_git = blk: {
+            for (root_markers) |mk| if (std.mem.eql(u8, mk, ".git")) break :blk true;
+            break :blk false;
+        };
+        const marker_len = root_markers.len + @as(usize, if (has_git) 0 else 1);
+        const owned_markers = gpa.alloc([]const u8, marker_len) catch oom();
+        for (root_markers, 0..) |mk, i| owned_markers[i] = gpa.dupe(u8, mk) catch oom();
+        if (!has_git) owned_markers[root_markers.len] = gpa.dupe(u8, ".git") catch oom();
+
+        const spec: RegisteredLsp = .{
+            .plugin_id = gpa.dupe(u8, plugin_id) catch oom(),
+            .language = gpa.dupe(u8, language) catch oom(),
+            .command = gpa.dupe(u8, command) catch oom(),
+            .args = owned_args,
+            .root_markers = owned_markers,
+            .json_arena = json_arena,
+            .init_options = if (init_options) |v| sup.cloneValue(ja, v) else null,
+            .settings = if (settings) |v| sup.cloneValue(ja, v) else null,
+        };
+
+        m.lock.lockUncancelable(m.io);
+        defer m.lock.unlock(m.io);
+        m.lsp_specs.append(gpa, spec) catch oom();
+    }
+
+    const OpenFileCheckError = error{ PermissionDenied, FileTooLarge, InvalidPath };
+
+    /// Resolves `raw_path`, enforces workspace containment unless `permissions.fs_read` is
+    /// granted, and rejects files larger than `abi.max_payload_bytes` so a plugin cannot
+    /// force unbounded allocations through `Server.openFile`.
+    fn checkOpenFileAllowed(m: *const Manager, arena: Allocator, p: *const LoadedPlugin, raw_path: []const u8) OpenFileCheckError![]const u8 {
+        if (raw_path.len == 0) return error.InvalidPath;
+        const candidate: []const u8 = if (std.fs.path.isAbsolute(raw_path))
+            raw_path
+        else if (m.workspace_root) |root|
+            std.fs.path.join(arena, &.{ root, raw_path }) catch return error.InvalidPath
+        else
+            return error.PermissionDenied;
+
+        // Canonicalize to defeat `..` and symlink escapes outside the workspace root.
+        const resolved = Io.Dir.cwd().realPathFileAlloc(m.io, candidate, arena) catch blk: {
+            // File may not exist yet: canonicalize its parent directory instead.
+            const parent = std.fs.path.dirname(candidate) orelse return error.InvalidPath;
+            const base = std.fs.path.basename(candidate);
+            const real_parent = Io.Dir.cwd().realPathFileAlloc(m.io, parent, arena) catch return error.InvalidPath;
+            break :blk std.fs.path.join(arena, &.{ real_parent, base }) catch return error.InvalidPath;
+        };
+
+        if (!p.manifest.permissions.fs_read) {
+            const root = m.workspace_root orelse return error.PermissionDenied;
+            const real_root = Io.Dir.cwd().realPathFileAlloc(m.io, root, arena) catch root;
+            if (!isPathWithin(resolved, real_root)) return error.PermissionDenied;
+        }
+
+        if (Io.Dir.cwd().statFile(m.io, resolved, .{})) |st| {
+            if (st.size > abi.max_payload_bytes) return error.FileTooLarge;
+        } else |_| {}
+
+        return resolved;
+    }
+
+    /// Default timeout for `backend.exec` child processes (ms) so a hung child cannot
+    /// block plugin worker threads or server shutdown indefinitely.
+    pub const default_exec_timeout_ms: u64 = 5000;
+
+    fn checkCwdAllowed(m: *const Manager, arena: Allocator, p: *const LoadedPlugin, raw_cwd: []const u8) OpenFileCheckError![]const u8 {
+        if (raw_cwd.len == 0) return error.InvalidPath;
+        const candidate: []const u8 = if (std.fs.path.isAbsolute(raw_cwd))
+            raw_cwd
+        else if (m.workspace_root) |root|
+            std.fs.path.join(arena, &.{ root, raw_cwd }) catch return error.InvalidPath
+        else
+            return error.PermissionDenied;
+        const resolved = Io.Dir.cwd().realPathFileAlloc(m.io, candidate, arena) catch return error.InvalidPath;
+        if (!p.manifest.permissions.fs_read) {
+            const root = m.workspace_root orelse return error.PermissionDenied;
+            const real_root = Io.Dir.cwd().realPathFileAlloc(m.io, root, arena) catch root;
+            if (!isPathWithin(resolved, real_root)) return error.PermissionDenied;
+        }
+        return resolved;
+    }
+
+    fn runExec(m: *Manager, arena: Allocator, command: []const u8, args: []const []const u8, cwd: ?[]const u8) []const u8 {
+        var argv = arena.alloc([]const u8, args.len + 1) catch return errJson(arena, "oom");
+        argv[0] = command;
+        @memcpy(argv[1..], args);
+
+        const res = std.process.run(arena, m.io, .{
+            .argv = argv,
+            .cwd = if (cwd) |d| .{ .path = d } else .inherit,
+            .stdout_limit = .limited(2 * 1024 * 1024),
+            .stderr_limit = .limited(512 * 1024),
+            .timeout = .{ .duration = .{ .raw = .fromMilliseconds(@intCast(default_exec_timeout_ms)), .clock = .awake } },
+        }) catch |e| {
+            const msg = std.fmt.allocPrint(arena, "exec failed: {t}", .{e}) catch "exec failed";
+            return errJson(arena, msg);
+        };
+        const code: i32 = switch (res.term) {
+            .exited => |c| @intCast(c),
+            else => -1,
+        };
+        return std.json.Stringify.valueAlloc(arena, .{
+            .ok = true,
+            .exit_code = code,
+            .stdout = res.stdout,
+            .stderr = res.stderr,
+        }, .{}) catch errJson(arena, "oom");
+    }
+};
+
+fn errJson(arena: Allocator, msg: []const u8) []const u8 {
+    return std.json.Stringify.valueAlloc(arena, .{ .ok = false, .@"error" = msg }, .{}) catch "{\"ok\":false}";
+}
+
+fn objField(v: Value, name: []const u8) ?Value {
+    if (v != .object) return null;
+    return v.object.get(name);
+}
+
+fn strField(v: Value, name: []const u8) ?[]const u8 {
+    const f = objField(v, name) orelse return null;
+    return if (f == .string) f.string else null;
+}
+
+fn boolField(v: Value, name: []const u8) ?bool {
+    const f = objField(v, name) orelse return null;
+    return if (f == .bool) f.bool else null;
+}
+
+fn u64Field(v: Value, name: []const u8) ?u64 {
+    const f = objField(v, name) orelse return null;
+    if (f != .integer) return null;
+    return std.math.cast(u64, f.integer);
+}
+
+fn u32Field(v: Value, name: []const u8) ?u32 {
+    const f = objField(v, name) orelse return null;
+    if (f != .integer) return null;
+    return std.math.cast(u32, f.integer);
+}
+
+fn strArrayField(arena: Allocator, v: Value, name: []const u8) []const []const u8 {
+    const f = objField(v, name) orelse return &.{};
+    if (f != .array) return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    for (f.array.items) |item| {
+        if (item == .string) out.append(arena, item.string) catch oom();
+    }
+    return out.items;
+}
+
+fn parseMsgLevel(s: []const u8) protocol.query.MessageLevel {
+    if (std.mem.eql(u8, s, "error")) return .@"error";
+    if (std.mem.eql(u8, s, "warning")) return .warning;
+    if (std.mem.eql(u8, s, "log")) return .log;
+    return .info;
+}
+
+fn parseIndicatorLevel(s: []const u8) protocol.view.IndicatorLevel {
+    if (std.mem.eql(u8, s, "busy")) return .busy;
+    if (std.mem.eql(u8, s, "error")) return .@"error";
+    return .normal;
+}
+
+fn parseSeverity(s: []const u8) protocol.events.Severity {
+    if (std.mem.eql(u8, s, "warning")) return .warning;
+    if (std.mem.eql(u8, s, "info")) return .info;
+    if (std.mem.eql(u8, s, "hint")) return .hint;
+    return .@"error";
+}
+
+fn parsePickerItems(arena: Allocator, v: Value) []const PickerItemInput {
+    const f = objField(v, "items") orelse return &.{};
+    if (f != .array) return &.{};
+    var out: std.ArrayList(PickerItemInput) = .empty;
+    for (f.array.items) |item| {
+        const label = strField(item, "label") orelse continue;
+        const id = strField(item, "id") orelse label;
+        const detail = strField(item, "detail") orelse "";
+        out.append(arena, .{ .id = id, .label = label, .detail = detail }) catch oom();
+    }
+    return out.items;
+}
+
+fn parseDiagnostics(arena: Allocator, v: Value) []const sup.Diagnostic {
+    const f = objField(v, "items") orelse return &.{};
+    if (f != .array) return &.{};
+    var out: std.ArrayList(sup.Diagnostic) = .empty;
+    for (f.array.items) |item| {
+        const line = u32Field(item, "line") orelse continue;
+        const col = u32Field(item, "col") orelse 0;
+        const end_line = u32Field(item, "end_line") orelse line;
+        const end_col = u32Field(item, "end_col") orelse col;
+        const message = strField(item, "message") orelse "";
+        out.append(arena, .{
+            .start = rope_mod.Point.init(line, col),
+            .end = rope_mod.Point.init(end_line, end_col),
+            .severity = parseSeverity(strField(item, "severity") orelse "error"),
+            .message = message,
+            .source = strField(item, "source"),
+            .code = strField(item, "code"),
+        }) catch oom();
+    }
+    return out.items;
+}
+
+fn parseEdits(arena: Allocator, v: Value) []const lsp_manager.TextEdit {
+    const f = objField(v, "edits") orelse return &.{};
+    if (f != .array) return &.{};
+    var out: std.ArrayList(lsp_manager.TextEdit) = .empty;
+    for (f.array.items) |item| {
+        const start_obj = objField(item, "start") orelse continue;
+        const end_obj = objField(item, "end") orelse continue;
+        const new_text = strField(item, "new_text") orelse "";
+        out.append(arena, .{
+            .start = rope_mod.Point.init(u32Field(start_obj, "line") orelse 0, u32Field(start_obj, "col") orelse 0),
+            .end = rope_mod.Point.init(u32Field(end_obj, "line") orelse 0, u32Field(end_obj, "col") orelse 0),
+            .new_text = new_text,
+        }) catch oom();
+    }
+    return out.items;
+}
+
+/// Returns true iff `path` is equal to `root` or strictly inside `root` (respecting path
+/// separator boundaries so `/tmp/foo2` is not considered inside `/tmp/foo`).
+fn isPathWithin(path: []const u8, root: []const u8) bool {
+    const clean_root = std.mem.trimEnd(u8, root, "/");
+    if (clean_root.len == 0) return std.mem.startsWith(u8, path, "/");
+    if (!std.mem.startsWith(u8, path, clean_root)) return false;
+    return path.len == clean_root.len or path[clean_root.len] == '/';
+}
+
+const testing = std.testing;
+
+test "isPathWithin: enforces path separator boundaries" {
+    try testing.expect(isPathWithin("/tmp/work/a.zig", "/tmp/work"));
+    try testing.expect(isPathWithin("/tmp/work", "/tmp/work"));
+    try testing.expect(!isPathWithin("/tmp/work2/a.zig", "/tmp/work"));
+    try testing.expect(!isPathWithin("/etc/hosts", "/tmp/work"));
+}
+
+test "plugin.Manager: enforces fs_read boundary and init-only registration" {
+    const build_options = @import("build_options");
+    if (!@hasDecl(build_options, "test_plugin_wasm")) return;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "inside.txt", .data = "ok\n" });
+
+    var opened_count: usize = 0;
+    var mgr = Manager.init(testing.allocator, testing.io, root, .{
+        .ctx = &opened_count,
+        .open_file = struct {
+            fn cb(ctx: ?*anyopaque, _: ?u64, _: []const u8, _: ?u32, _: ?u32) bool {
+                const n: *usize = @ptrCast(@alignCast(ctx.?));
+                n.* += 1;
+                return true;
+            }
+        }.cb,
+    });
+    defer mgr.deinit();
+
+    const wasm_bytes = try Io.Dir.cwd().readFileAlloc(testing.io, build_options.test_plugin_wasm, testing.allocator, .limited(4 * 1024 * 1024));
+    defer testing.allocator.free(wasm_bytes);
+
+    var m = try Manifest.defaultForId(testing.allocator, "perm-test", "plugin.wasm");
+    defer m.deinit(testing.allocator);
+    try mgr.loadPlugin(m, wasm_bytes, "{}");
+
+    const loaded = mgr.plugins.items[0];
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // Outside workspace denied when fs_read == false.
+    const denied = mgr.handleHostCall(loaded, false, a, "editor.open_file", "{\"path\":\"/etc/hosts\"}");
+    try testing.expect(std.mem.indexOf(u8, denied, "permission denied: fs_read") != null);
+    try testing.expectEqual(@as(usize, 0), opened_count);
+
+    // Inside workspace allowed even when fs_read == false.
+    const allowed = mgr.handleHostCall(loaded, false, a, "editor.open_file", "{\"path\":\"inside.txt\"}");
+    try testing.expectEqualStrings("{\"ok\":true}", allowed);
+    try testing.expectEqual(@as(usize, 1), opened_count);
+
+    // Language registration rejected outside pb_init.
+    const late_lang = mgr.handleHostCall(loaded, false, a, "backend.register_language", "{\"id\":\"x\",\"extensions\":[\"x\"]}");
+    try testing.expect(std.mem.indexOf(u8, late_lang, "only allowed during pb_init") != null);
+
+    // backend.register_lsp requires both permissions.lsp AND permissions.exec to allow the command.
+    loaded.manifest.permissions.lsp = true;
+    const denied_lsp_exec = mgr.handleHostCall(loaded, true, a, "backend.register_lsp", "{\"language\":\"sh\",\"command\":\"sh\",\"args\":[\"-c\",\"echo hi\"]}");
+    try testing.expect(std.mem.indexOf(u8, denied_lsp_exec, "permission denied: exec") != null);
+    try testing.expectEqual(@as(usize, 0), mgr.lsp_specs.items.len);
+}

@@ -1298,6 +1298,52 @@ pub const Document = struct {
         return edits.items.len;
     }
 
+    /// A text replacement expressed in byte `Point`s (e.g. from LSP `textDocument/formatting`
+    /// or a plugin's `editor.apply_edits`).
+    pub const PointEdit = struct {
+        start: Point,
+        end: Point,
+        new_text: []const u8,
+    };
+
+    pub const PointEditError = error{ ReversedRange, PastEnd, SplitsChar, Overlap };
+
+    /// Validates and applies `point_edits` as a single undoable edit, preserving anchors and
+    /// view selections. Edits may be supplied in any order, but must be in-bounds, land on
+    /// UTF-8 character boundaries, and be pairwise disjoint; invalid batches are rejected
+    /// without mutating the buffer.
+    pub fn applyPointEditsFor(d: *Document, ctx: *ViewContext, point_edits: []const PointEdit) PointEditError!usize {
+        if (point_edits.len == 0) return 0;
+        const r_ = d.rope();
+        var arena_state: std.heap.ArenaAllocator = .init(d.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const specs = arena.alloc(EditSpec, point_edits.len) catch oom();
+        const max_row = r_.maxPoint().row;
+        for (point_edits, specs) |pe, *sp| {
+            if (pe.start.row > max_row or pe.end.row > max_row) return error.PastEnd;
+            if (pe.start.column > r_.lineLen(pe.start.row) or pe.end.column > r_.lineLen(pe.end.row)) return error.PastEnd;
+            const s = r_.pointToOffset(pe.start);
+            const e = r_.pointToOffset(pe.end);
+            if (s > e) return error.ReversedRange;
+            if (r_.clipOffset(s, .left) != s or r_.clipOffset(e, .left) != e) return error.SplitsChar;
+            sp.* = .{ .start = s, .end = e, .text = pe.new_text };
+        }
+        std.mem.sort(EditSpec, specs, {}, struct {
+            fn lessThan(_: void, a: EditSpec, b: EditSpec) bool {
+                if (a.start != b.start) return a.start < b.start;
+                return a.end < b.end;
+            }
+        }.lessThan);
+        var prev_end: usize = 0;
+        for (specs) |sp| {
+            if (sp.start < prev_end) return error.Overlap;
+            prev_end = sp.end;
+        }
+        d.commitHumanEditsPreserveAnchorsFor(ctx, specs);
+        return specs.len;
+    }
+
     /// `o` / `O` with `auto_indent`: the new line takes the cursor line's indentation, one
     /// unit more below a line ending in an opening bracket. Several cursors on one line open
     /// one line.
@@ -2100,4 +2146,49 @@ test "common affixes are trimmed to whole characters" {
     r = trimCommonAffixes("ab", "ab");
     try expectRange(.{ 2, 2 }, r.old);
     try expectRange(.{ 2, 2 }, r.new);
+}
+
+test "Document.applyPointEditsFor: rejects invalid ranges without mutating the buffer" {
+    const gpa = std.testing.allocator;
+    var doc = Document.init(gpa, "aéb\ncd\n");
+    defer doc.deinit();
+    var ctx = doc.newViewContext();
+    defer ctx.deinit(gpa);
+    defer doc.closeViewContext(&ctx);
+
+    // Reversed range
+    try std.testing.expectError(error.ReversedRange, doc.applyPointEditsFor(&ctx, &.{
+        .{ .start = Point.init(0, 3), .end = Point.init(0, 1), .new_text = "x" },
+    }));
+    // Past-end row and column
+    try std.testing.expectError(error.PastEnd, doc.applyPointEditsFor(&ctx, &.{
+        .{ .start = Point.init(9, 0), .end = Point.init(9, 0), .new_text = "x" },
+    }));
+    try std.testing.expectError(error.PastEnd, doc.applyPointEditsFor(&ctx, &.{
+        .{ .start = Point.init(0, 99), .end = Point.init(0, 99), .new_text = "x" },
+    }));
+    // Splits multibyte UTF-8 char "é" (bytes 1..3)
+    try std.testing.expectError(error.SplitsChar, doc.applyPointEditsFor(&ctx, &.{
+        .{ .start = Point.init(0, 2), .end = Point.init(0, 3), .new_text = "x" },
+    }));
+    // Overlapping ranges (supplied out of order)
+    try std.testing.expectError(error.Overlap, doc.applyPointEditsFor(&ctx, &.{
+        .{ .start = Point.init(0, 1), .end = Point.init(0, 4), .new_text = "x" },
+        .{ .start = Point.init(0, 0), .end = Point.init(0, 3), .new_text = "y" },
+    }));
+
+    // Buffer must remain untouched after all rejected batches.
+    const untouched = doc.text(gpa);
+    defer gpa.free(untouched);
+    try std.testing.expectEqualStrings("aéb\ncd\n", untouched);
+
+    // Valid disjoint out-of-order batch succeeds.
+    const n = try doc.applyPointEditsFor(&ctx, &.{
+        .{ .start = Point.init(1, 0), .end = Point.init(1, 2), .new_text = "CD" },
+        .{ .start = Point.init(0, 1), .end = Point.init(0, 3), .new_text = "E" },
+    });
+    try std.testing.expectEqual(@as(usize, 2), n);
+    const after = doc.text(gpa);
+    defer gpa.free(after);
+    try std.testing.expectEqualStrings("aEb\nCD\n", after);
 }

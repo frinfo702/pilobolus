@@ -284,7 +284,7 @@ pub fn main(init: std.process.Init) !void {
                 fake.hang_on = gpa.dupe(u8, w.string) catch oom();
             };
             result = .{ .json = std.fmt.allocPrint(arena,
-                \\{{"capabilities":{{"positionEncoding":"{s}","textDocumentSync":{{"openClose":true,"change":2,"save":{{"includeText":false}}}},"definitionProvider":true,"referencesProvider":true,"hoverProvider":true,"documentSymbolProvider":true,"workspaceSymbolProvider":true}},"serverInfo":{{"name":"pb-fake-lsp"}}}}
+                \\{{"capabilities":{{"positionEncoding":"{s}","textDocumentSync":{{"openClose":true,"change":2,"save":{{"includeText":false}}}},"definitionProvider":true,"referencesProvider":true,"hoverProvider":true,"documentSymbolProvider":true,"workspaceSymbolProvider":true,"documentFormattingProvider":true}},"serverInfo":{{"name":"pb-fake-lsp"}}}}
             , .{if (fake.utf8) "utf-8" else "utf-16"}) catch oom() };
         } else if (std.mem.eql(u8, method, "initialized")) {
             fake.send(.{ .jsonrpc = "2.0", .method = "window/logMessage", .params = .{ .type = 3, .message = "fake ready" } });
@@ -350,6 +350,29 @@ pub fn main(init: std.process.Init) !void {
             var syms: std.ArrayList(Sym) = .empty;
             for (fake.fns(arena, str(get(get(params, "textDocument"), "uri")))) |f| syms.append(arena, .{ .name = f.name, .range = f.range, .selectionRange = f.range }) catch oom();
             result = .{ .json = std.json.Stringify.valueAlloc(arena, syms.items, .{}) catch oom() };
+        } else if (std.mem.eql(u8, method, "textDocument/formatting")) {
+            const uri = str(get(get(params, "textDocument"), "uri"));
+            const Edit = struct { range: Range, newText: []const u8 };
+            var edits: std.ArrayList(Edit) = .empty;
+            if (fake.docs.get(uri)) |d| {
+                // Trim trailing spaces on each line as a deterministic test formatter.
+                const text = d.items;
+                var line_start: usize = 0;
+                while (line_start <= text.len) {
+                    const nl = std.mem.indexOfScalarPos(u8, text, line_start, '\n') orelse text.len;
+                    var trimmed = nl;
+                    while (trimmed > line_start and text[trimmed - 1] == ' ') trimmed -= 1;
+                    if (trimmed < nl) {
+                        edits.append(arena, .{
+                            .range = fake.range(text, trimmed, nl),
+                            .newText = "",
+                        }) catch oom();
+                    }
+                    if (nl == text.len) break;
+                    line_start = nl + 1;
+                }
+            }
+            result = .{ .json = std.json.Stringify.valueAlloc(arena, edits.items, .{}) catch oom() };
         } else if (std.mem.eql(u8, method, "workspace/symbol")) {
             const q = str(get(params, "query"));
             const Sym = struct { name: []const u8, kind: u8 = 12, location: Fake.Loc };

@@ -23,6 +23,7 @@ const usage =
     \\    pb query [--json] <command> [args] (see pb query --help)
     \\    pb run [--socket <path>] [--config <path>] -- <cmd> [args]
     \\    pb shell [--socket <path>] [--config <path>]
+    \\    pb plugin <list|install|remove> [args]
     \\    pb update [--check] [<tag>]   (see pb update --help)
     \\    pb --version
     \\
@@ -115,6 +116,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "server")) return serverMain(init, argv[2..]);
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "run")) return captureMain(init, argv[2..], .run);
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "shell")) return captureMain(init, argv[2..], .shell);
+    if (argv.len > 1 and std.mem.eql(u8, argv[1], "plugin")) return pb.app.plugin_cli.main(gpa, io, init.environ_map, argv[2..]);
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "update")) return updateMain(init, argv[2..]);
     if (argv.len == 2 and (std.mem.eql(u8, argv[1], "--version") or std.mem.eql(u8, argv[1], "-V"))) {
         var out = Io.File.stdout().writerStreaming(io, &.{});
@@ -374,8 +376,92 @@ fn runServer(gpa: Allocator, io: Io, socket: []const u8, root: []const u8, confi
         return 1;
     };
     defer s.destroy();
+    if (c.plugins_enabled) loadConfiguredPlugins(gpa, io, env, c, s);
     try s.run();
     return 0;
+}
+
+/// Loads installed plugins from `$XDG_DATA_HOME/pilobolus/plugins` plus any explicit
+/// `plugins.<id>.path` entries from `init.lua`. Individual load errors are logged and
+/// skipped so a broken plugin never prevents the server from starting.
+fn loadConfiguredPlugins(
+    gpa: Allocator,
+    io: Io,
+    env: *const std.process.Environ.Map,
+    c: *const pb.server.config.Config,
+    s: *pb.server.ipc.SocketServer,
+) void {
+    const loader = pb.plugin.loader;
+    var loaded_ids: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var it = loaded_ids.keyIterator();
+        while (it.next()) |k| gpa.free(k.*);
+        loaded_ids.deinit(gpa);
+    }
+
+    // 1. Explicit path overrides in `init.lua`.
+    var spec_it = c.plugins.iterator();
+    while (spec_it.next()) |entry| {
+        const id = entry.key_ptr.*;
+        const spec = entry.value_ptr.*;
+        if (!spec.enabled) continue;
+        const p = spec.path orelse continue;
+        if (loadOnePlugin(gpa, io, s, id, p, spec.settings)) |manifest_id| {
+            const gop = loaded_ids.getOrPut(gpa, manifest_id) catch {
+                gpa.free(manifest_id);
+                continue;
+            };
+            if (gop.found_existing) gpa.free(manifest_id);
+        }
+    }
+
+    // 2. Auto-discovered plugins from `$XDG_DATA_HOME/pilobolus/plugins`.
+    const plugin_dir = (loader.defaultPluginDir(gpa, env) catch return) orelse return;
+    defer gpa.free(plugin_dir);
+    const installed = loader.discoverInstalled(gpa, io, plugin_dir) catch return;
+    defer {
+        for (installed) |*item| item.deinit(gpa);
+        gpa.free(installed);
+    }
+    for (installed) |item| {
+        if (loaded_ids.contains(item.manifest.id)) continue;
+        var settings: ?std.json.Value = null;
+        if (c.plugins.get(item.manifest.id)) |spec| {
+            if (!spec.enabled) continue;
+            settings = spec.settings;
+        }
+        if (loadOnePlugin(gpa, io, s, item.manifest.id, item.dir_path, settings)) |mid| {
+            gpa.free(mid);
+        }
+    }
+}
+
+fn loadOnePlugin(
+    gpa: Allocator,
+    io: Io,
+    s: *pb.server.ipc.SocketServer,
+    id: []const u8,
+    path: []const u8,
+    settings: ?std.json.Value,
+) ?[]u8 {
+    var art = pb.plugin.loader.loadFromPath(gpa, io, path, id) catch |e| {
+        std.log.warn("failed to read plugin '{s}' from {s}: {t}", .{ id, path, e });
+        return null;
+    };
+    defer art.deinit(gpa);
+
+    const cfg_json = if (settings) |v|
+        std.json.Stringify.valueAlloc(gpa, v, .{}) catch return null
+    else
+        gpa.dupe(u8, "{}") catch return null;
+    defer gpa.free(cfg_json);
+
+    s.loadPlugin(art.manifest, art.wasm_bytes, cfg_json) catch |e| {
+        std.log.warn("failed to initialize plugin '{s}': {t}", .{ art.manifest.id, e });
+        return null;
+    };
+    std.log.info("loaded plugin '{s}' ({s})", .{ art.manifest.id, art.manifest.version });
+    return gpa.dupe(u8, art.manifest.id) catch null;
 }
 
 const CaptureMode = enum { run, shell };

@@ -47,7 +47,9 @@ const fuzzyScore = @import("../index/names.zig").fuzzyScore;
 const lsp_sync = @import("lsp_sync.zig");
 const server_config = @import("config.zig");
 const capture = @import("capture.zig");
+const lang_registry = @import("lang_registry.zig");
 const sup = @import("../lsp/supervisor.zig");
+const lsp_manager = @import("../lsp/manager.zig");
 
 /// Makes each atomic-save temporary name unique within the process.
 var save_counter: std.atomic.Value(u64) = .init(0);
@@ -188,15 +190,15 @@ const Prompt = struct {
     }
 
     /// What the input offers to complete to, best first.
-    fn completions(p: *const Prompt, arena: Allocator) []const view_.PickerItem {
+    fn completions(p: *const Prompt, arena: Allocator, extra: []const cmdline.Command) []const view_.PickerItem {
         if (p.kind != .command) return &.{};
         const word = if (p.cycle) |c| c.stem else cmdline.stem(p.input.items) orelse return &.{};
-        return cmdline.complete(arena, word);
+        return cmdline.completeWithExtra(arena, word, extra);
     }
 
     /// `Tab` (`back`: with Shift): puts the next (previous) completion in the input.
-    fn cycleCompletion(p: *Prompt, gpa: Allocator, arena: Allocator, back: bool) void {
-        const items = p.completions(arena);
+    fn cycleCompletion(p: *Prompt, gpa: Allocator, arena: Allocator, back: bool, extra: []const cmdline.Command) void {
+        const items = p.completions(arena, extra);
         if (items.len == 0) return;
         const n: u32 = @intCast(items.len);
         if (p.cycle) |*c| {
@@ -299,17 +301,83 @@ pub const LspJob = struct {
     }
 };
 
+/// A plugin-registered `:` command. Owned by `Server`.
+pub const PluginCommand = struct {
+    plugin_id: []u8,
+    name: []u8,
+    detail: []u8,
+
+    fn deinit(c: *PluginCommand, gpa: Allocator) void {
+        gpa.free(c.plugin_id);
+        gpa.free(c.name);
+        gpa.free(c.detail);
+    }
+};
+
+/// A plugin-registered statusline indicator. Owned by `Server`.
+pub const PluginIndicator = struct {
+    plugin_id: []u8,
+    id: []u8,
+    text: []u8,
+    level: view_.IndicatorLevel,
+
+    fn deinit(i: *PluginIndicator, gpa: Allocator) void {
+        gpa.free(i.plugin_id);
+        gpa.free(i.id);
+        gpa.free(i.text);
+    }
+};
+
+/// An asynchronous event dispatched to a Wasm plugin off `server_mutex`.
+pub const PluginJob = struct {
+    arena_state: std.heap.ArenaAllocator,
+    kind: Kind,
+
+    pub const Kind = union(enum) {
+        command: struct {
+            plugin_id: []const u8,
+            name: []const u8,
+            args: []const u8,
+            view_id: ViewId,
+            document_id: DocumentId,
+        },
+        picker_select: struct {
+            plugin_id: []const u8,
+            callback_id: u64,
+            item_id: []const u8,
+            view_id: ViewId,
+        },
+    };
+
+    pub fn destroy(j: *PluginJob, gpa: Allocator) void {
+        j.arena_state.deinit();
+        gpa.destroy(j);
+    }
+};
+
+/// Snapshot of the active view returned to plugins (`editor.get_active_view`).
+pub const ActiveViewInfo = struct {
+    view_id: ViewId,
+    document_id: DocumentId,
+    path: ?[]const u8,
+    language: ?[]const u8,
+    line: u32,
+    column_byte: u32,
+};
+
 /// Work a message hands out to run without the server lock.
 pub const Job = union(enum) {
     query: *QueryJob,
     view: *ViewJob,
     lsp: *LspJob,
+    plugin: *PluginJob,
 
     pub fn destroy(j: Job, gpa: Allocator) void {
         switch (j) {
             .query => |q| q.destroy(gpa),
             .view => |v| v.destroy(gpa),
             .lsp => |l| l.destroy(gpa),
+            .plugin => |p| p.destroy(gpa),
         }
     }
 };
@@ -423,9 +491,20 @@ pub const Server = struct {
     lsp: lsp_sync.Tracking,
     /// The captured commands' buffer and records.
     capture: capture.Store = .{},
+    /// Dynamic language mappings (built-ins + plugin-registered languages).
+    lang_registry: lang_registry.LanguageRegistry,
+    /// Dynamic `:` commands registered by plugins.
+    plugin_commands: std.ArrayList(PluginCommand) = .empty,
+    /// Statusline indicators set by plugins, appended to `indicators` in `ViewDiff`.
+    plugin_indicators: std.ArrayList(PluginIndicator) = .empty,
 
     pub fn init(gpa: Allocator, io: Io) Server {
-        return .{ .gpa = gpa, .io = io, .lsp = .init(gpa) };
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .lsp = .init(gpa),
+            .lang_registry = .init(gpa, io),
+        };
     }
 
     pub fn deinit(s: *Server) void {
@@ -444,6 +523,11 @@ pub const Server = struct {
         s.freeIndicators();
         s.lsp.deinit();
         s.capture.deinit(gpa);
+        s.lang_registry.deinit();
+        for (s.plugin_commands.items) |*c| c.deinit(gpa);
+        s.plugin_commands.deinit(gpa);
+        for (s.plugin_indicators.items) |*ind| ind.deinit(gpa);
+        s.plugin_indicators.deinit(gpa);
         s.config.keymap.deinit(gpa);
         if (s.workspace_root) |r| gpa.free(r);
         s.* = undefined;
@@ -584,7 +668,7 @@ pub const Server = struct {
         }
         for (s.documents.values()) |m| {
             const path = m.path orelse continue;
-            const lang = m.doc.language() orelse continue;
+            const lang_name = s.lang_registry.languageForPath(path) orelse if (m.doc.language()) |l| l.name() else continue;
             if (m.read_only) continue;
             const id = @backingInt(m.id);
             const snapshot = m.doc.snapshot();
@@ -599,7 +683,7 @@ pub const Server = struct {
                     .path = gpa.dupe(u8, path) catch oom(),
                     .version = snapshot.version.clone(gpa) catch oom(),
                 }) catch oom();
-                out.append(gpa, sup.DocSync.opened(gpa, id, path, lang.name(), snapshot)) catch oom();
+                out.append(gpa, sup.DocSync.opened(gpa, id, path, lang_name, snapshot)) catch oom();
             }
         }
         for (s.lsp.saved.items) |id| {
@@ -1306,6 +1390,7 @@ pub const Server = struct {
         s.next_query_token += 1;
         const token = s.next_query_token;
         _ = o;
+        if (v.nav.pending) |*old| old.kind.deinit(s.gpa);
         v.nav.pending = .{ .token = token, .kind = kind };
         return token;
     }
@@ -1324,6 +1409,11 @@ pub const Server = struct {
                 .path = a.dupe(u8, h.path) catch oom(),
                 .line = h.line,
                 .col = h.col,
+            } },
+            .format => |f| job.request = .{ .format = .{
+                .path = a.dupe(u8, f.path) catch oom(),
+                .tab_size = f.tab_size,
+                .insert_spaces = f.insert_spaces,
             } },
         }
         job.ctx = s.snapshotDocs(a);
@@ -1435,6 +1525,23 @@ pub const Server = struct {
     /// What the buffer picker and `:b` call a buffer.
     fn bufferName(s: *const Server, arena: Allocator, m: *const ManagedDocument) []const u8 {
         return if (m.path) |p| s.displayPath(arena, p) else m.title;
+    }
+
+    /// Asks the language server covering `v`'s document to format it.
+    fn requestFormat(s: *Server, o: *Outcome, v: *ViewSession) void {
+        const m = s.documents.get(v.document_id) orelse return;
+        if (m.read_only) return s.setStatus(v, "buffer is read-only", .{});
+        const path = m.path orelse return s.setStatus(v, "buffer has no file path", .{});
+        const token = s.nextToken(o, v, .{ .format = .{
+            .doc_id = v.document_id,
+            .version = m.doc.snapshot().version.clone(s.gpa) catch oom(),
+        } });
+        const job = s.viewJob(token, v.id, .{ .format = .{
+            .path = path,
+            .tab_size = s.config.tab_width,
+            .insert_spaces = s.config.insert_spaces,
+        } });
+        o.jobs.append(o.arena(), .{ .view = job }) catch oom();
     }
 
     /// Asks for the workspace's files; the picker opens when they arrive.
@@ -1677,8 +1784,10 @@ pub const Server = struct {
                 },
                 else => {},
             }
-        } else if (v.nav.pending) |pending| if (pending.token == token) {
+        } else if (v.nav.pending) |pending_val| if (pending_val.token == token) {
+            var pending = pending_val;
             v.nav.pending = null;
+            defer pending.kind.deinit(gpa);
             switch (pending.kind) {
                 .hover => |at| switch (answer) {
                     .hover => |h| switch (h) {
@@ -1709,6 +1818,27 @@ pub const Server = struct {
                             } else {
                                 if (v.nav.picker) |*p| p.deinit();
                                 v.nav.picker = nav.Picker.init(gpa, "document symbols", null, entries);
+                            }
+                        },
+                        .err => |e| s.setStatus(v, "{s}", .{e}),
+                    },
+                    else => {},
+                },
+                .format => |req| switch (answer) {
+                    .format => |f| switch (f) {
+                        .edits => |edits| {
+                            if (v.document_id == req.doc_id) {
+                                if (s.documents.get(req.doc_id)) |cur| {
+                                    if (!cur.doc.snapshot().version.eql(&req.version)) {
+                                        s.setStatus(v, "buffer changed; :format again", .{});
+                                    } else if (edits.len == 0) {
+                                        s.setStatus(v, "already formatted", .{});
+                                    } else if (s.applyTextEdits(o, req.doc_id, edits)) |applied| {
+                                        s.setStatus(v, "formatted ({d} edits)", .{applied});
+                                    } else |err| {
+                                        s.setStatus(v, "format failed: {t}", .{err});
+                                    }
+                                }
                             }
                         },
                         .err => |e| s.setStatus(v, "{s}", .{e}),
@@ -1819,10 +1949,18 @@ pub const Server = struct {
                     }
                 },
                 .enter => if (p.current()) |e| {
-                    action = if (e.doc) |id|
-                        .{ .switch_doc = id }
-                    else
-                        .{ .accept = .{ .path = gpa.dupe(u8, e.loc.path) catch oom(), .line = e.loc.line, .col = e.loc.col } };
+                    if (p.plugin_callback) |cb| {
+                        action = .{ .plugin_select = .{
+                            .plugin_id = gpa.dupe(u8, cb.plugin_id) catch oom(),
+                            .callback_id = cb.callback_id,
+                            .item_id = gpa.dupe(u8, e.item_id orelse e.label) catch oom(),
+                        } };
+                    } else {
+                        action = if (e.doc) |id|
+                            .{ .switch_doc = id }
+                        else
+                            .{ .accept = .{ .path = gpa.dupe(u8, e.loc.path) catch oom(), .line = e.loc.line, .col = e.loc.col } };
+                    }
                 },
                 .up => p.moveSelection(-1),
                 .down, .tab => p.moveSelection(1),
@@ -1873,6 +2011,26 @@ pub const Server = struct {
             if (s.documents.contains(action.switch_doc)) {
                 if (action.switch_doc != v.document_id) s.switchToDocument(o, v, action.switch_doc);
             } else s.setStatus(v, "that buffer is closed", .{});
+        }
+        if (action == .plugin_select) {
+            const ps = action.plugin_select;
+            defer {
+                gpa.free(ps.plugin_id);
+                gpa.free(ps.item_id);
+            }
+            var picker = v.nav.picker.?;
+            v.nav.picker = null;
+            picker.deinit();
+            const job = gpa.create(PluginJob) catch oom();
+            job.* = .{ .arena_state = .init(gpa), .kind = undefined };
+            const a = job.arena_state.allocator();
+            job.kind = .{ .picker_select = .{
+                .plugin_id = a.dupe(u8, ps.plugin_id) catch oom(),
+                .callback_id = ps.callback_id,
+                .item_id = a.dupe(u8, ps.item_id) catch oom(),
+                .view_id = v.id,
+            } };
+            o.jobs.append(o.arena(), .{ .plugin = job }) catch oom();
         }
         if (action == .requery) {
             if (s.requeryPicker(o, v)) |job| o.jobs.append(o.arena(), .{ .view = job }) catch oom();
@@ -2246,7 +2404,7 @@ pub const Server = struct {
         const p = &(v.prompt.?);
         var submit = false;
         if (event == .key and event.key.code == .tab) {
-            p.cycleCompletion(gpa, o.arena(), event.key.modifiers.shift);
+            p.cycleCompletion(gpa, o.arena(), event.key.modifiers.shift, s.extraCommands(o.arena()));
             return s.replyViewDiff(o, v.id);
         }
         // Anything else typed keeps the completion as it stands.
@@ -2405,81 +2563,104 @@ pub const Server = struct {
             .invalid => |msg| return o.fail(view_id, "{s}", .{msg}),
         }
 
-        if (eqlAny(cmd, &.{ "w", "write", "wq", "x" })) {
-            const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
-            if (arg) |target| s.bindDocumentPath(o, v.document_id, target, &why) catch return o.fail(view_id, "{s}", .{why});
-            return s.finishSaveForView(o, view_id, v.document_id, eqlAny(cmd, &.{ "wq", "x" }));
-        }
-        const bang = std.mem.endsWith(u8, cmd, "!");
-        const name = if (bang) cmd[0 .. cmd.len - 1] else cmd;
-        if (eqlAny(cmd, &.{ "q", "quit", "q!", "quit!" })) {
-            if (!bang and s.abandonsUnsavedChanges(view_id))
-                return o.fail(view_id, "unsaved changes (add ! to override)", .{});
-            return s.detachForQuit(o, view_id);
-        }
-        if (eqlAny(name, &.{ "qa", "qall", "quitall" })) {
-            if (!bang) if (s.firstUnsaved()) |m| return o.fail(view_id, "{s} has unsaved changes (add ! to override)", .{m.title});
-            return s.detachForQuit(o, view_id);
-        }
-        if (eqlAny(cmd, &.{ "wa", "wall" })) {
-            _ = s.saveAll(o, view_id);
-            return s.replyViewDiff(o, view_id);
-        }
-        if (eqlAny(cmd, &.{ "wqa", "wqall", "xa", "xall" })) {
-            if (!s.saveAll(o, view_id)) return;
-            return s.detachForQuit(o, view_id);
-        }
-        if (eqlAny(name, &.{ "e", "edit" })) {
-            // Buffers stay open when the view leaves them, saved or not (hidden buffers).
-            const path = arg orelse {
-                if (bang) return s.revertBuffer(o, view_id);
-                return o.fail(view_id, "usage: :e <path>, or :e! to revert", .{});
-            };
-            const new_doc_id = s.openFile(o, path, &why) catch return o.fail(view_id, "{s}", .{why});
-            const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
-            if (new_doc_id != v.document_id) s.switchToDocument(o, v, new_doc_id);
-            return s.replyViewDiff(o, view_id);
-        }
-        if (eqlAny(cmd, &.{ "b", "buffer", "ls", "buffers" })) {
-            const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
-            if (arg) |a| if (cmd[0] == 'b') {
-                const id = s.findBuffer(o, a, &why) orelse return o.fail(view_id, "{s}", .{why});
-                if (id != v.document_id) s.switchToDocument(o, v, id);
-                return s.replyViewDiff(o, view_id);
-            };
-            s.openBufferPicker(o, v);
-            return s.replyViewDiff(o, view_id);
-        }
-        if (std.mem.eql(u8, cmd, "files")) {
-            const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
-            s.requestFiles(o, v);
-            return s.replyViewDiff(o, view_id);
-        }
-        if (eqlAny(cmd, &.{ "bn", "bnext", "bp", "bprev", "bprevious", "bN", "bNext" })) {
-            const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
-            s.cycleBuffer(o, v, cmd[1] == 'n');
-            return s.replyViewDiff(o, view_id);
-        }
-        if (eqlAny(name, &.{ "bd", "bdelete" })) return s.deleteBuffer(o, view_id, bang);
-        if (std.mem.eql(u8, cmd, "dialect")) {
-            const kind: DialectKind = if (arg != null and std.mem.eql(u8, arg.?, "helix"))
-                .helix
-            else if (arg != null and std.mem.eql(u8, arg.?, "vim"))
-                .vim
-            else
-                return o.fail(view_id, "usage: :dialect <helix|vim>", .{});
-            if (s.views.get(view_id)) |v| {
-                if (s.documents.get(v.document_id)) |m| m.doc.closeViewContext(&v.ctx);
-                v.dialect.deinit(s.gpa);
-                v.dialect_kind = kind;
-                v.dialect = .init(kind);
-                s.setStatus(v, "dialect: {t}", .{kind});
+        if (cmdline.resolveBuiltin(cmd)) |builtin| {
+            const bang = builtin.bang;
+            switch (builtin.kind) {
+                .write, .wq => {
+                    const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+                    if (arg) |target| s.bindDocumentPath(o, v.document_id, target, &why) catch return o.fail(view_id, "{s}", .{why});
+                    return s.finishSaveForView(o, view_id, v.document_id, builtin.kind == .wq);
+                },
+                .quit => {
+                    if (!bang and s.abandonsUnsavedChanges(view_id))
+                        return o.fail(view_id, "unsaved changes (add ! to override)", .{});
+                    return s.detachForQuit(o, view_id);
+                },
+                .qall => {
+                    if (!bang) if (s.firstUnsaved()) |m| return o.fail(view_id, "{s} has unsaved changes (add ! to override)", .{m.title});
+                    return s.detachForQuit(o, view_id);
+                },
+                .wall => {
+                    _ = s.saveAll(o, view_id);
+                    return s.replyViewDiff(o, view_id);
+                },
+                .wqall => {
+                    if (!s.saveAll(o, view_id)) return;
+                    return s.detachForQuit(o, view_id);
+                },
+                .edit => {
+                    // Buffers stay open when the view leaves them, saved or not (hidden buffers).
+                    const path = arg orelse {
+                        if (bang) return s.revertBuffer(o, view_id);
+                        return o.fail(view_id, "usage: :e <path>, or :e! to revert", .{});
+                    };
+                    const new_doc_id = s.openFile(o, path, &why) catch return o.fail(view_id, "{s}", .{why});
+                    const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+                    if (new_doc_id != v.document_id) s.switchToDocument(o, v, new_doc_id);
+                    return s.replyViewDiff(o, view_id);
+                },
+                .buffer, .buffers => {
+                    const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+                    if (arg) |a| if (cmd[0] == 'b') {
+                        const id = s.findBuffer(o, a, &why) orelse return o.fail(view_id, "{s}", .{why});
+                        if (id != v.document_id) s.switchToDocument(o, v, id);
+                        return s.replyViewDiff(o, view_id);
+                    };
+                    s.openBufferPicker(o, v);
+                    return s.replyViewDiff(o, view_id);
+                },
+                .files => {
+                    const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+                    s.requestFiles(o, v);
+                    return s.replyViewDiff(o, view_id);
+                },
+                .bnext, .bprev => {
+                    const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+                    s.cycleBuffer(o, v, builtin.kind == .bnext);
+                    return s.replyViewDiff(o, view_id);
+                },
+                .bdelete => return s.deleteBuffer(o, view_id, bang),
+                .dialect => {
+                    const kind: DialectKind = if (arg != null and std.mem.eql(u8, arg.?, "helix"))
+                        .helix
+                    else if (arg != null and std.mem.eql(u8, arg.?, "vim"))
+                        .vim
+                    else
+                        return o.fail(view_id, "usage: :dialect <helix|vim>", .{});
+                    if (s.views.get(view_id)) |v| {
+                        if (s.documents.get(v.document_id)) |m| m.doc.closeViewContext(&v.ctx);
+                        v.dialect.deinit(s.gpa);
+                        v.dialect_kind = kind;
+                        v.dialect = .init(kind);
+                        s.setStatus(v, "dialect: {t}", .{kind});
+                    }
+                    return s.replyViewDiff(o, view_id);
+                },
+                .format => {
+                    const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+                    s.requestFormat(o, v);
+                    return s.replyViewDiff(o, view_id);
+                },
+                .reload => return o.fail(view_id, "no config path configured", .{}),
+                .output => return s.showCapture(o, view_id),
+                .ext => return s.handleExternalHistory(o, view_id, arg),
             }
+        }
+        if (s.findPluginCommand(cmd)) |pc| {
+            const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+            const job = s.gpa.create(PluginJob) catch oom();
+            job.* = .{ .arena_state = .init(s.gpa), .kind = undefined };
+            const a = job.arena_state.allocator();
+            job.kind = .{ .command = .{
+                .plugin_id = a.dupe(u8, pc.plugin_id) catch oom(),
+                .name = a.dupe(u8, pc.name) catch oom(),
+                .args = a.dupe(u8, arg orelse "") catch oom(),
+                .view_id = view_id,
+                .document_id = v.document_id,
+            } };
+            o.jobs.append(o.arena(), .{ .plugin = job }) catch oom();
             return s.replyViewDiff(o, view_id);
         }
-        if (std.mem.eql(u8, cmd, "reload")) return o.fail(view_id, "no config path configured", .{});
-        if (eqlAny(cmd, &.{ "output", "capture" })) return s.showCapture(o, view_id);
-        if (std.mem.eql(u8, cmd, "ext")) return s.handleExternalHistory(o, view_id, arg);
         o.fail(view_id, "unknown command: {s}", .{cmd});
     }
 
@@ -2724,7 +2905,7 @@ pub const Server = struct {
                 .prefix = p.kind.prefix(),
                 .input = arena.dupe(u8, p.input.items) catch oom(),
                 .cursor_byte = @intCast(p.cursor_byte),
-                .completions = p.completions(arena),
+                .completions = p.completions(arena, s.extraCommands(arena)),
                 .completion_selected = if (p.cycle) |c| c.index else null,
             } else null,
             .status_message = if (v.status_message) |msg| arena.dupe(u8, msg) catch oom() else null,
@@ -2733,10 +2914,314 @@ pub const Server = struct {
                 .anchor = pop.anchor,
                 .lines = clone.clone([]const []const u8, arena, pop.lines) catch oom(),
             } else null,
-            .indicators = s.indicators,
+            .indicators = s.allIndicators(arena),
             .read_only = m.read_only,
             .diagnostics = diagnosticCounts(m),
         };
+    }
+
+    // -------------------------------------------------------------------------
+    // Plugin host API surface (called under `server_mutex` by the plugin bridge)
+    // -------------------------------------------------------------------------
+
+    fn extraCommands(s: *const Server, arena: Allocator) []const cmdline.Command {
+        if (s.plugin_commands.items.len == 0) return &.{};
+        const out = arena.alloc(cmdline.Command, s.plugin_commands.items.len) catch oom();
+        for (out, s.plugin_commands.items) |*dst, src| {
+            dst.* = .{ .name = src.name, .detail = src.detail };
+        }
+        return out;
+    }
+
+    fn findPluginCommand(s: *const Server, name: []const u8) ?*const PluginCommand {
+        var i = s.plugin_commands.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (std.mem.eql(u8, s.plugin_commands.items[i].name, name)) return &s.plugin_commands.items[i];
+        }
+        return null;
+    }
+
+    fn allIndicators(s: *const Server, arena: Allocator) []const view_.StatusIndicator {
+        if (s.plugin_indicators.items.len == 0) return s.indicators;
+        const out = arena.alloc(view_.StatusIndicator, s.indicators.len + s.plugin_indicators.items.len) catch oom();
+        @memcpy(out[0..s.indicators.len], s.indicators);
+        for (out[s.indicators.len..], s.plugin_indicators.items) |*dst, src| {
+            dst.* = .{ .text = arena.dupe(u8, src.text) catch oom(), .level = src.level };
+        }
+        return out;
+    }
+
+    pub fn registerLanguage(
+        s: *Server,
+        plugin_id: ?[]const u8,
+        id: []const u8,
+        extensions: []const []const u8,
+        filenames: []const []const u8,
+    ) void {
+        s.lang_registry.registerForPlugin(plugin_id, id, extensions, filenames);
+    }
+
+    /// Removes languages, commands, and indicators registered by `plugin_id` (used when
+    /// `pb_init` traps or times out).
+    pub fn unregisterPlugin(s: *Server, plugin_id: []const u8) void {
+        s.lang_registry.unregisterPlugin(plugin_id);
+        var i = s.plugin_commands.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (std.mem.eql(u8, s.plugin_commands.items[i].plugin_id, plugin_id)) {
+                var removed = s.plugin_commands.orderedRemove(i);
+                removed.deinit(s.gpa);
+            }
+        }
+        var j = s.plugin_indicators.items.len;
+        while (j > 0) {
+            j -= 1;
+            if (std.mem.eql(u8, s.plugin_indicators.items[j].plugin_id, plugin_id)) {
+                var removed = s.plugin_indicators.orderedRemove(j);
+                removed.deinit(s.gpa);
+            }
+        }
+    }
+
+    pub fn registerPluginCommand(s: *Server, plugin_id: []const u8, name: []const u8, detail: []const u8) bool {
+        if (cmdline.isBuiltin(name)) return false;
+        const gpa = s.gpa;
+        for (s.plugin_commands.items) |*existing| {
+            if (std.mem.eql(u8, existing.name, name)) {
+                existing.deinit(gpa);
+                existing.* = .{
+                    .plugin_id = gpa.dupe(u8, plugin_id) catch oom(),
+                    .name = gpa.dupe(u8, name) catch oom(),
+                    .detail = gpa.dupe(u8, detail) catch oom(),
+                };
+                return true;
+            }
+        }
+        s.plugin_commands.append(gpa, .{
+            .plugin_id = gpa.dupe(u8, plugin_id) catch oom(),
+            .name = gpa.dupe(u8, name) catch oom(),
+            .detail = gpa.dupe(u8, detail) catch oom(),
+        }) catch oom();
+        return true;
+    }
+
+    pub fn setPluginIndicator(
+        s: *Server,
+        o: *Outcome,
+        plugin_id: []const u8,
+        id: []const u8,
+        text: ?[]const u8,
+        level: view_.IndicatorLevel,
+    ) void {
+        const gpa = s.gpa;
+        var found: ?usize = null;
+        for (s.plugin_indicators.items, 0..) |ind, i| {
+            if (std.mem.eql(u8, ind.plugin_id, plugin_id) and std.mem.eql(u8, ind.id, id)) {
+                found = i;
+                break;
+            }
+        }
+        if (text) |t| {
+            if (found) |idx| {
+                const cur = &s.plugin_indicators.items[idx];
+                if (cur.level == level and std.mem.eql(u8, cur.text, t)) return;
+                gpa.free(cur.text);
+                cur.text = gpa.dupe(u8, t) catch oom();
+                cur.level = level;
+            } else {
+                s.plugin_indicators.append(gpa, .{
+                    .plugin_id = gpa.dupe(u8, plugin_id) catch oom(),
+                    .id = gpa.dupe(u8, id) catch oom(),
+                    .text = gpa.dupe(u8, t) catch oom(),
+                    .level = level,
+                }) catch oom();
+            }
+        } else if (found) |idx| {
+            var old = s.plugin_indicators.orderedRemove(idx);
+            old.deinit(gpa);
+        } else {
+            return;
+        }
+        for (s.views.values()) |v| {
+            if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
+        }
+    }
+
+    pub const ApplyTextEditsError = Document.PointEditError || error{ DocumentNotFound, ReadOnly };
+
+    /// Validates and applies `edits` (in byte points) to `doc_id` as a single undoable edit
+    /// and broadcasts the updated view diffs to every view showing `doc_id`.
+    pub fn applyTextEdits(s: *Server, o: *Outcome, doc_id: DocumentId, edits: []const lsp_manager.TextEdit) ApplyTextEditsError!usize {
+        const m = s.documents.get(doc_id) orelse return error.DocumentNotFound;
+        if (m.read_only) return error.ReadOnly;
+        if (edits.len == 0) return 0;
+        const point_edits = o.arena().alloc(Document.PointEdit, edits.len) catch oom();
+        for (point_edits, edits) |*dst, src| {
+            dst.* = .{ .start = src.start, .end = src.end, .new_text = src.new_text };
+        }
+        var applied: usize = 0;
+        var owner_view: ?*ViewSession = null;
+        for (s.views.values()) |v| {
+            if (v.document_id == doc_id) {
+                owner_view = v;
+                break;
+            }
+        }
+        if (owner_view) |v| {
+            applied = try m.doc.applyPointEditsFor(&v.ctx, point_edits);
+        } else {
+            var tmp_ctx = m.doc.newViewContext();
+            defer tmp_ctx.deinit(s.gpa);
+            defer m.doc.closeViewContext(&tmp_ctx);
+            applied = try m.doc.applyPointEditsFor(&tmp_ctx, point_edits);
+        }
+        if (applied > 0) {
+            for (s.views.values()) |v| {
+                if (v.document_id == doc_id) {
+                    if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
+                }
+            }
+        }
+        return applied;
+    }
+
+    fn resolveView(s: *Server, view_id: ?ViewId) ?*ViewSession {
+        if (view_id) |id| return s.views.get(id);
+        return if (s.views.count() > 0) s.views.values()[s.views.count() - 1] else null;
+    }
+
+    pub fn setStatusForView(s: *Server, o: *Outcome, view_id: ?ViewId, text: []const u8) bool {
+        const v = s.resolveView(view_id) orelse return false;
+        if (v.status_message) |cur| if (std.mem.eql(u8, cur, text)) return true;
+        s.setStatus(v, "{s}", .{text});
+        if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
+        return true;
+    }
+
+    pub fn showPopupForView(s: *Server, o: *Outcome, view_id: ?ViewId, anchor: ?view_.TextPoint, lines: []const []const u8) bool {
+        const v = s.resolveView(view_id) orelse return false;
+        const m = s.documents.get(v.document_id) orelse return false;
+        if (v.nav.popup) |old| nav.NavState.freePopup(s.gpa, old);
+        const owned = s.gpa.alloc([]const u8, lines.len) catch oom();
+        for (owned, lines) |*dst, l| dst.* = s.gpa.dupe(u8, l) catch oom();
+        const at: view_.TextPoint = anchor orelse blk: {
+            const r_ = m.doc.rope();
+            var sels = m.doc.selectionsFor(&v.ctx);
+            defer sels.deinit(s.gpa);
+            const pt = r_.offsetToPoint(sels.primary().cursor(r_));
+            break :blk .{ .line = pt.row, .column_byte = pt.column };
+        };
+        v.nav.popup = .{ .anchor = at, .lines = owned };
+        if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
+        return true;
+    }
+
+    pub fn closePopupForView(s: *Server, o: *Outcome, view_id: ?ViewId) bool {
+        const v = s.resolveView(view_id) orelse return false;
+        if (v.nav.popup) |old| {
+            nav.NavState.freePopup(s.gpa, old);
+            v.nav.popup = null;
+            if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
+        }
+        return true;
+    }
+
+    pub fn openPluginPicker(
+        s: *Server,
+        o: *Outcome,
+        view_id: ?ViewId,
+        plugin_id: []const u8,
+        callback_id: u64,
+        title: []const u8,
+        items: []const nav.PickerEntry,
+    ) bool {
+        const v = s.resolveView(view_id) orelse return false;
+        if (v.nav.picker) |*old| old.deinit();
+        var picker = nav.Picker.init(s.gpa, title, null, items);
+        picker.plugin_callback = .{
+            .plugin_id = s.gpa.dupe(u8, plugin_id) catch oom(),
+            .callback_id = callback_id,
+        };
+        v.nav.picker = picker;
+        if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
+        return true;
+    }
+
+    pub fn openVirtualBuffer(s: *Server, o: *Outcome, view_id: ?ViewId, title: []const u8, text: []const u8, read_only: bool) ?DocumentId {
+        const v = s.resolveView(view_id) orelse return null;
+        const doc_id: DocumentId = @fromBackingInt(s.next_doc_id);
+        s.next_doc_id += 1;
+        const m = s.gpa.create(ManagedDocument) catch oom();
+        m.* = .{
+            .id = doc_id,
+            .path = null,
+            .title = s.gpa.dupe(u8, title) catch oom(),
+            .doc = Document.init(s.gpa, text),
+            .disk_synced = false,
+            .read_only = read_only,
+        };
+        m.doc.setTabConfig(s.config.tab_width, s.config.insert_spaces);
+        m.doc.setAutoIndent(s.config.auto_indent);
+        s.documents.put(s.gpa, doc_id, m) catch oom();
+        s.switchToDocument(o, v, doc_id);
+        if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
+        return doc_id;
+    }
+
+    pub fn openFileForView(s: *Server, o: *Outcome, view_id: ?ViewId, path: []const u8, line: ?u32, col: ?u32) bool {
+        const v = s.resolveView(view_id) orelse return false;
+        var why: []const u8 = "";
+        const doc_id = s.openFile(o, path, &why) catch return false;
+        if (doc_id != v.document_id) s.switchToDocument(o, v, doc_id);
+        if (line) |l| {
+            if (s.documents.get(doc_id)) |m| {
+                const r_ = m.doc.rope();
+                const clamped_row = @min(l, r_.maxPoint().row);
+                const clamped_col = @min(col orelse 0, r_.lineLen(clamped_row));
+                m.doc.setCursorFor(&v.ctx, r_.pointToOffset(.{ .row = clamped_row, .column = clamped_col }));
+            }
+        }
+        if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
+        return true;
+    }
+
+    pub fn activeViewSnapshot(s: *Server, arena: Allocator, view_id: ?ViewId) ?ActiveViewInfo {
+        const v = s.resolveView(view_id) orelse return null;
+        const m = s.documents.get(v.document_id) orelse return null;
+        const r_ = m.doc.rope();
+        var sels = m.doc.selectionsFor(&v.ctx);
+        defer sels.deinit(s.gpa);
+        const pt = r_.offsetToPoint(sels.primary().cursor(r_));
+        const lang_name: ?[]const u8 = if (m.path) |p|
+            s.lang_registry.languageForPath(p)
+        else if (m.doc.language()) |l|
+            l.name()
+        else
+            null;
+        return .{
+            .view_id = v.id,
+            .document_id = v.document_id,
+            .path = if (m.path) |p| arena.dupe(u8, p) catch oom() else null,
+            .language = if (lang_name) |ln| arena.dupe(u8, ln) catch oom() else null,
+            .line = pt.row,
+            .column_byte = pt.column,
+        };
+    }
+
+    pub fn documentText(s: *const Server, arena: Allocator, doc_id: DocumentId, start_line: ?u32, end_line: ?u32) ?[]u8 {
+        const m = s.documents.get(doc_id) orelse return null;
+        const r_ = m.doc.rope();
+        if (start_line == null and end_line == null) return m.doc.text(arena);
+        const max_row = r_.maxPoint().row;
+        const lo = @min(start_line orelse 0, max_row);
+        const hi = @min(@max(end_line orelse max_row, lo), max_row);
+        const from = r_.pointToOffset(.{ .row = lo, .column = 0 });
+        const to = if (hi < max_row) r_.pointToOffset(.{ .row = hi + 1, .column = 0 }) else r_.len();
+        var out: std.ArrayList(u8) = .empty;
+        var chunks = r_.chunksInRange(from, to);
+        while (chunks.next()) |chunk| out.appendSlice(arena, chunk) catch oom();
+        return out.toOwnedSlice(arena) catch oom();
     }
 };
 
@@ -2818,11 +3303,6 @@ fn minId(ids: []const DocumentId) DocumentId {
 
 fn removeId(list: *std.ArrayList(DocumentId), id: DocumentId) void {
     if (std.mem.indexOfScalar(DocumentId, list.items, id)) |i| _ = list.orderedRemove(i);
-}
-
-fn eqlAny(s: []const u8, options: []const []const u8) bool {
-    for (options) |o| if (std.mem.eql(u8, s, o)) return true;
-    return false;
 }
 
 /// `splitn(2, char::is_whitespace)`: the text before the first white space, and what follows

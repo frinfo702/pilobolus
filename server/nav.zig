@@ -15,6 +15,7 @@ const rope_mod = @import("../rope/rope.zig");
 const protocol = @import("../protocol/root.zig");
 const command = @import("../core/command.zig");
 const names = @import("../index/names.zig");
+const clock = @import("../clock/root.zig");
 
 const Rope = rope_mod.Rope;
 const Point = rope_mod.Point;
@@ -87,6 +88,8 @@ pub const PickerEntry = struct {
     loc: Location,
     /// An open buffer to switch to (the buffer picker) instead of `loc`.
     doc: ?DocumentId = null,
+    /// Optional plugin-defined item identifier (owned by the picker when set).
+    item_id: ?[]const u8 = null,
 };
 
 /// What a goto command is called in a picker's title and the "no … found" status.
@@ -117,6 +120,13 @@ pub const Picker = struct {
     token: u64 = 0,
     /// The selected entry's preview, kept while the selection stays on it.
     preview: ?Preview = null,
+    /// When set, confirming an item dispatches a plugin callback instead of jumping.
+    plugin_callback: ?PluginCallback = null,
+
+    pub const PluginCallback = struct {
+        plugin_id: []u8,
+        callback_id: u64,
+    };
 
     /// Lines of what an entry points at. Owns its lines and `key_path`.
     pub const Preview = struct {
@@ -160,6 +170,7 @@ pub const Picker = struct {
                 .detail = gpa.dupe(u8, e.detail) catch oom(),
                 .loc = .{ .path = gpa.dupe(u8, e.loc.path) catch oom(), .line = e.loc.line, .col = e.loc.col },
                 .doc = e.doc,
+                .item_id = if (e.item_id) |id| gpa.dupe(u8, id) catch oom() else null,
             }) catch oom();
         }
         p.refilter();
@@ -173,10 +184,12 @@ pub const Picker = struct {
             p.gpa.free(e.label);
             p.gpa.free(e.detail);
             p.gpa.free(e.loc.path);
+            if (e.item_id) |id| p.gpa.free(id);
         }
         p.entries.deinit(p.gpa);
         p.visible.deinit(p.gpa);
         p.setPreview(null);
+        if (p.plugin_callback) |cb| p.gpa.free(cb.plugin_id);
     }
 
     pub fn refilter(p: *Picker) void {
@@ -335,6 +348,15 @@ pub const PendingNav = union(enum) {
     document_symbols,
     files,
     hover: TextPoint,
+    /// Document and version snapshot at `:format` request time; stale edits are discarded.
+    format: struct { doc_id: DocumentId, version: clock.Global },
+
+    pub fn deinit(k: *PendingNav, gpa: Allocator) void {
+        switch (k.*) {
+            .format => |*f| f.version.deinit(gpa),
+            else => {},
+        }
+    }
 };
 
 /// Per-view navigation state. Everything in it is owned and freed by `deinit`.
@@ -351,6 +373,7 @@ pub const NavState = struct {
     pub fn deinit(n: *NavState) void {
         if (n.picker) |*p| p.deinit();
         if (n.popup) |pop| freePopup(n.jumps.gpa, pop);
+        if (n.pending) |*p| p.kind.deinit(n.jumps.gpa);
         n.jumps.deinit();
         n.* = undefined;
     }
@@ -371,6 +394,8 @@ pub const PickerAction = union(enum) {
     accept: Location,
     /// The buffer picker's choice.
     switch_doc: DocumentId,
+    /// A plugin picker's choice (caller frees `plugin_id` and `item_id`).
+    plugin_select: struct { plugin_id: []u8, callback_id: u64, item_id: []u8 },
     /// A live picker's query changed and it needs a new job.
     requery,
 };
