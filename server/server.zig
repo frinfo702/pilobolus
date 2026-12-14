@@ -709,7 +709,10 @@ pub const Server = struct {
             if (parsed.tree) |tree| ts.ts_tree_delete(tree);
             return;
         };
-        if (m.doc.finishParse(parsed)) s.buildDiffsForDocument(o, doc_id);
+        if (m.doc.finishParse(parsed)) {
+            s.buildDiffsForDocument(o, doc_id);
+            s.refreshPickerPreviewsFor(o, doc_id);
+        }
     }
 
     /// Takes back a job from `takeSyntaxJobs` that will not run.
@@ -2735,6 +2738,21 @@ pub const Server = struct {
     fn buildDiffsForDocument(s: *Server, o: *Outcome, doc_id: DocumentId) void {
         for (s.views.values()) |v| {
             if (v.document_id != doc_id) continue;
+            if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
+        }
+    }
+
+    /// Views whose picker previews `doc_id` refresh their preview when its parse lands, so
+    /// the preview gets its spans without waiting for the view's next update.
+    fn refreshPickerPreviewsFor(s: *Server, o: *Outcome, doc_id: DocumentId) void {
+        if (!s.config.picker_preview) return;
+        for (s.views.values()) |v| {
+            if (v.document_id == doc_id) continue;
+            const p: *nav.Picker = if (v.nav.picker) |*p| p else continue;
+            if (p.loading) continue;
+            const e = p.current() orelse continue;
+            const id = e.doc orelse s.path_index.get(e.loc.path) orelse continue;
+            if (id != doc_id) continue;
             if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
         }
     }

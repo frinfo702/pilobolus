@@ -414,6 +414,32 @@ test "the picker preview highlights code, from disk and from an open buffer" {
     try t.expectEqual(protocol.view.SpanKind.keyword, second.spans[0][0].kind);
 }
 
+test "a picker preview of another open buffer gets its highlights once parsed" {
+    const ws = try Ws.create();
+    defer ws.destroy();
+    const v = try attach(ws, "src/lib.rs");
+    _ = try attach(ws, "src/geo.rs");
+    var o = try sendKeys(ws, v, "<space>f");
+    defer o.deinit();
+    var done = try answer(ws, o.jobs.items[0]);
+    defer done.deinit();
+    // geo.rs is selected: an open buffer whose tree has not been parsed yet.
+    const before = viewOf(&done).picker.?.preview.?;
+    try t.expectEqual(@as(usize, 0), before.spans.len);
+
+    var parsed: server_.Outcome = .init(gpa);
+    defer parsed.deinit();
+    ws.server.parseSyntaxNow(&parsed);
+    var refreshed = false;
+    for (parsed.broadcasts.items) |b| {
+        if (b.view_id != v or b.msg != .view_update) continue;
+        const pv = b.msg.view_update.picker orelse continue;
+        const preview = pv.preview orelse continue;
+        if (preview.spans.len == preview.lines.len and preview.spans.len > 0 and preview.spans[0].len > 0) refreshed = true;
+    }
+    try t.expect(refreshed);
+}
+
 test "ui.picker_preview = false sends no preview" {
     const ws = try Ws.create();
     defer ws.destroy();
