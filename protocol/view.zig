@@ -238,12 +238,15 @@ pub const PickerPreview = struct {
     /// The 0-based line number of `lines[0]`.
     first_line: u32 = 0,
     lines: []const []const u8 = &.{},
+    /// Syntax spans for each line, parallel to `lines`; empty when there is nothing
+    /// highlighted.
+    spans: []const []const SemanticSpan = &.{},
     /// The index in `lines` of the line the item points at.
     focus: ?u32 = null,
     /// Said instead of lines when there are none to show (a binary file, an unreadable one).
     message: ?[]const u8 = null,
 
-    pub const serde: wire.Options = .{ .skip_if_empty = &.{ "focus", "message" } };
+    pub const serde: wire.Options = .{ .skip_if_empty = &.{ "focus", "message", "spans" } };
 };
 
 pub const PopupView = struct {

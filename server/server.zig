@@ -2800,6 +2800,9 @@ pub const Server = struct {
         const open = if (e.doc orelse s.path_index.get(e.loc.path)) |id| s.documents.get(id) else null;
         if (open) |m| {
             nav.previewRope(&pv, gpa, m.doc.rope(), e.loc.line, rows);
+            const first = pv.first_line;
+            const raw = m.doc.highlightLines(first, first +| @as(u32, @intCast(pv.lines.len)));
+            nav.setPreviewSpans(&pv, gpa, raw);
         } else if (e.loc.path.len > 0) {
             pv.from_disk = true;
             s.readFilePreview(&pv, e.loc.line, rows);
@@ -2846,6 +2849,9 @@ pub const Server = struct {
             }
         }
         nav.previewText(pv, gpa, buf[0..n], !eof, line, rows);
+        if (pv.message == null) {
+            nav.highlightPreviewText(pv, gpa, buf[0..n], !eof, LanguageId.fromPath(pv.key_path), s.config.syntax);
+        }
     }
 
     /// Puts the diagnostics' marks on the lines `snap` shows of `m`, anchored in the

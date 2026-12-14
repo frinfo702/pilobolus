@@ -269,7 +269,7 @@ pub const ClientViewState = struct {
         }
 
         if (s.overlay.popup) |popup| try s.renderPopup(&grid, popup, ed_rows, gutter_w, text_w, theme);
-        if (s.overlay.picker) |picker| try renderPicker(&grid, picker, ed_rows, theme);
+        if (s.overlay.picker) |picker| try renderPicker(&grid, picker, ed_rows, theme, s.syntax_colors);
         return grid;
     }
 
@@ -667,7 +667,7 @@ fn writePath(grid: *ScreenGrid, row: u16, col: u16, max_w: u16, label: []const u
 /// The floating picker: a thin box with the title and count on its top edge, the query
 /// line over a rule, and the rows around the selection, their matches highlighted. On a
 /// wide enough screen, what the selected item points at shows on the right.
-fn renderPicker(grid: *ScreenGrid, picker: view.PickerView, ed_rows: u16, theme: *const Theme) Allocator.Error!void {
+fn renderPicker(grid: *ScreenGrid, picker: view.PickerView, ed_rows: u16, theme: *const Theme, syntax_colors: bool) Allocator.Error!void {
     const w = grid.width;
     if (w < 12 or ed_rows < 5) return;
     const preview = if (w >= 70) picker.preview else null;
@@ -780,12 +780,12 @@ fn renderPicker(grid: *ScreenGrid, picker: view.PickerView, ed_rows: u16, theme:
         if (detail_w > 0) _ = try writeTruncatedText(grid, row, list_right - 1 - detail_w, detail_w, item.detail, over(st, theme.picker_detail));
     }
 
-    if (preview) |pv| try renderPreview(grid, pv, top + 1, list_right + 1, (left + box_w - 1) - (list_right + 1), height - 2, theme);
+    if (preview) |pv| try renderPreview(grid, pv, top + 1, list_right + 1, (left + box_w - 1) - (list_right + 1), height - 2, theme, syntax_colors);
 }
 
 /// The picker's preview in the `pw × rows` area at `(top, x0)`: line numbers, then the
-/// lines, the one the item points at marked.
-fn renderPreview(grid: *ScreenGrid, pv: view.PickerPreview, top: u16, x0: u16, pw: u16, rows: u16, theme: *const Theme) Allocator.Error!void {
+/// lines, syntax-highlighted and with the one the item points at marked.
+fn renderPreview(grid: *ScreenGrid, pv: view.PickerPreview, top: u16, x0: u16, pw: u16, rows: u16, theme: *const Theme, syntax_colors: bool) Allocator.Error!void {
     if (pw < 8) return;
     const fill = theme.picker;
     if (pv.message) |m| {
@@ -810,8 +810,34 @@ fn renderPreview(grid: *ScreenGrid, pv: view.PickerPreview, top: u16, x0: u16, p
         if (is_focus) grid.fillRect(row, x0, pw, 1, st);
         const num = std.fmt.bufPrint(&nbuf, "{d: >[1]} ", .{ first_line + k + 1, digits + 1 }) catch unreachable;
         _ = try writeClippedText(grid, row, x0, num_w, num, over(st, if (is_focus) theme.gutter_active else theme.gutter));
-        _ = try writeClippedText(grid, row, x0 + num_w, pw -| (num_w + 1), line, over(st, theme.text));
+        const line_index: usize = @as(usize, skip) + k;
+        const spans: []const view.SemanticSpan = if (pv.spans.len == pv.lines.len) pv.spans[line_index] else &.{};
+        _ = try writeHighlightedLine(grid, row, x0 + num_w, pw -| (num_w + 1), line, spans, over(st, theme.text), theme, syntax_colors);
     }
+}
+
+/// Writes the clusters of `line` that fit whole in `max_w` cells, colored by syntax
+/// `spans`; returns the cells used.
+fn writeHighlightedLine(grid: *ScreenGrid, row: u16, start_col: u16, max_w: u16, line: []const u8, spans: []const view.SemanticSpan, base: CellStyle, theme: *const Theme, syntax_colors: bool) Allocator.Error!u16 {
+    var dx: u16 = 0;
+    var at: usize = 0;
+    var it = grapheme.iterate(line);
+    while (it.next()) |g| : (at += g.len) {
+        const d = width.sanitize(g, dx, width.tab_width);
+        if (d.width == 0) continue;
+        if (dx + d.width > max_w) break;
+        var st = base;
+        const byte_start: u32 = @intCast(at);
+        const byte_end: u32 = @intCast(at + g.len);
+        for (spans) |span| {
+            if (span.end_byte > byte_start and span.start_byte < byte_end) {
+                if (theme.styleForSpan(span.kind, syntax_colors)) |x| st = over(base, x);
+            }
+        }
+        try putDisplay(grid, row, start_col + dx, d.text, d.width, st);
+        dx += d.width;
+    }
+    return dx;
 }
 
 /// `writeClippedText`, ending in `…` when `text` does not fit in `max_w`.
@@ -1105,6 +1131,29 @@ test "a diff that does not apply leaves the state as it was" {
     try s.applyDiff(diff);
     try testing.expectEqualStrings("a", s.visible_lines.items[1].text);
     try testing.expectEqualStrings("t", s.title);
+}
+
+test "the picker preview colors syntax spans unless colors are off" {
+    const theme: Theme = .{};
+    const line_spans: []const view.SemanticSpan = &.{
+        .{ .start_byte = 0, .end_byte = 2, .kind = .keyword },
+        .{ .start_byte = 3, .end_byte = 7, .kind = .function },
+    };
+    const pv: view.PickerPreview = .{
+        .lines = &.{"fn main() {}"},
+        .spans = &.{line_spans},
+    };
+    var grid = try ScreenGrid.init(testing.allocator, 30, 2);
+    defer grid.deinit();
+    try renderPreview(&grid, pv, 0, 0, 30, 2, &theme, true);
+    // The gutter is " 1 "; text starts at column 3.
+    try testing.expectEqual(theme.keyword.fg, grid.cell(0, 3).?.style.fg);
+    try testing.expectEqual(theme.function.fg, grid.cell(0, 6).?.style.fg);
+    try testing.expectEqual(theme.text.fg, grid.cell(0, 5).?.style.fg);
+
+    grid.clear();
+    try renderPreview(&grid, pv, 0, 0, 30, 2, &theme, false);
+    try testing.expectEqual(theme.text.fg, grid.cell(0, 3).?.style.fg);
 }
 
 test "set_clipboard is written to the terminal as OSC 52" {
