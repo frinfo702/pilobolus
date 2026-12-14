@@ -709,7 +709,10 @@ pub const Server = struct {
             if (parsed.tree) |tree| ts.ts_tree_delete(tree);
             return;
         };
-        if (m.doc.finishParse(parsed)) s.buildDiffsForDocument(o, doc_id);
+        if (m.doc.finishParse(parsed)) {
+            s.buildDiffsForDocument(o, doc_id);
+            s.refreshPickerPreviewsFor(o, doc_id);
+        }
     }
 
     /// Takes back a job from `takeSyntaxJobs` that will not run.
@@ -2739,6 +2742,21 @@ pub const Server = struct {
         }
     }
 
+    /// Views whose picker previews `doc_id` refresh their preview when its parse lands, so
+    /// the preview gets its spans without waiting for the view's next update.
+    fn refreshPickerPreviewsFor(s: *Server, o: *Outcome, doc_id: DocumentId) void {
+        if (!s.config.picker_preview) return;
+        for (s.views.values()) |v| {
+            if (v.document_id == doc_id) continue;
+            const p: *nav.Picker = if (v.nav.picker) |*p| p else continue;
+            if (p.loading) continue;
+            const e = p.current() orelse continue;
+            const id = e.doc orelse s.path_index.get(e.loc.path) orelse continue;
+            if (id != doc_id) continue;
+            if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
+        }
+    }
+
     /// A full update for the view, allocated in `arena`, leaving what was sent and the
     /// scroll position alone: what a client starting afresh would be sent (tests compare it
     /// with what the incremental updates built). Null for an unknown view or document.
@@ -2800,6 +2818,9 @@ pub const Server = struct {
         const open = if (e.doc orelse s.path_index.get(e.loc.path)) |id| s.documents.get(id) else null;
         if (open) |m| {
             nav.previewRope(&pv, gpa, m.doc.rope(), e.loc.line, rows);
+            const first = pv.first_line;
+            const raw = m.doc.highlightLines(first, first +| @as(u32, @intCast(pv.lines.len)));
+            nav.setPreviewSpans(&pv, gpa, raw);
         } else if (e.loc.path.len > 0) {
             pv.from_disk = true;
             s.readFilePreview(&pv, e.loc.line, rows);
@@ -2846,6 +2867,9 @@ pub const Server = struct {
             }
         }
         nav.previewText(pv, gpa, buf[0..n], !eof, line, rows);
+        if (pv.message == null) {
+            nav.highlightPreviewText(pv, gpa, buf[0..n], !eof, LanguageId.fromPath(pv.key_path), s.config.syntax);
+        }
     }
 
     /// Puts the diagnostics' marks on the lines `snap` shows of `m`, anchored in the

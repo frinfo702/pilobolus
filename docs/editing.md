@@ -30,6 +30,7 @@ already open switches to its buffer.
 On a terminal 70 columns or wider, pickers show what the selected item points at, next to
 the list: the start of a file, or the lines around a search result or symbol. A buffer that
 is open shows as edited; other files are read from disk, up to their first 256 KiB.
+The lines are syntax-highlighted when the file's language is one the editor knows.
 `ui = { picker_preview = false }` in `init.lua` turns the preview off.
 
 ## Search and replace

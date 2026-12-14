@@ -14,6 +14,7 @@ const oom = @import("../sum_tree/sum_tree.zig").oom;
 const rope_mod = @import("../rope/rope.zig");
 const protocol = @import("../protocol/root.zig");
 const command = @import("../core/command.zig");
+const syntax = @import("../core/syntax/syntax.zig");
 const names = @import("../index/names.zig");
 const clock = @import("../clock/root.zig");
 
@@ -137,6 +138,8 @@ pub const Picker = struct {
         from_disk: bool = false,
         first_line: u32 = 0,
         lines: []const []const u8 = &.{},
+        /// Syntax spans per line, parallel to `lines`.
+        spans: []const []const view.SemanticSpan = &.{},
         focus: ?u32 = null,
         /// A string literal.
         message: ?[]const u8 = null,
@@ -149,6 +152,8 @@ pub const Picker = struct {
         pub fn deinit(pv: *Preview, gpa: Allocator) void {
             for (pv.lines) |l| gpa.free(l);
             gpa.free(pv.lines);
+            for (pv.spans) |s| gpa.free(s);
+            gpa.free(pv.spans);
             gpa.free(pv.key_path);
         }
     };
@@ -262,6 +267,7 @@ pub const Picker = struct {
             .preview = if (p.preview) |pv| .{
                 .first_line = pv.first_line,
                 .lines = pv.lines,
+                .spans = pv.spans,
                 .focus = pv.focus,
                 .message = pv.message,
             } else null,
@@ -309,6 +315,11 @@ pub fn previewRope(pv: *Picker.Preview, gpa: Allocator, rope: *const Rope, line:
     pv.lines = lines.toOwnedSlice(gpa) catch oom();
 }
 
+/// `text_in` without its partial last line when `cut`, as `previewText` reads it.
+fn previewTextSlice(text_in: []const u8, cut: bool) []const u8 {
+    return if (cut) text_in[0..(std.mem.lastIndexOfScalar(u8, text_in, '\n') orelse 0)] else text_in;
+}
+
 /// Fills `pv` from `text`, the start of a file: up to `rows` lines around `line`. `cut` says
 /// `text` stops before the file's end, so its last line may be partial and is left out.
 pub fn previewText(pv: *Picker.Preview, gpa: Allocator, text_in: []const u8, cut: bool, line: u32, rows: u32) void {
@@ -316,7 +327,7 @@ pub fn previewText(pv: *Picker.Preview, gpa: Allocator, text_in: []const u8, cut
         pv.message = "empty file";
         return;
     }
-    const text = if (cut) text_in[0..(std.mem.lastIndexOfScalar(u8, text_in, '\n') orelse 0)] else text_in;
+    const text = previewTextSlice(text_in, cut);
     if (std.mem.indexOfScalar(u8, text, 0) != null or !std.unicode.utf8ValidateSlice(text)) {
         pv.message = "binary file";
         return;
@@ -340,6 +351,56 @@ pub fn previewText(pv: *Picker.Preview, gpa: Allocator, text_in: []const u8, cut
         if (row >= pv.first_line) lines.append(gpa, previewLine(gpa, l)) catch oom();
     }
     pv.lines = lines.toOwnedSlice(gpa) catch oom();
+}
+
+/// Sets `pv.spans` from `raw` (highlight spans for lines starting at `pv.first_line`),
+/// clipped to what each preview line holds, and frees `raw`.
+pub fn setPreviewSpans(pv: *Picker.Preview, gpa: Allocator, raw: [][]view.SemanticSpan) void {
+    var any = false;
+    for (raw, 0..) |line_spans, i| {
+        if (i >= pv.lines.len or pv.lines[i].len == 0) continue;
+        const limit: u32 = @intCast(pv.lines[i].len);
+        for (line_spans) |span| {
+            if (span.start_byte < limit and span.start_byte < span.end_byte) any = true;
+        }
+    }
+    if (!any) {
+        syntax.freeLines(gpa, raw);
+        return;
+    }
+    const out = gpa.alloc([]const view.SemanticSpan, pv.lines.len) catch oom();
+    for (out, pv.lines, 0..) |*dst, line, i| {
+        const src: []const view.SemanticSpan = if (i < raw.len) raw[i] else &.{};
+        const limit: u32 = @intCast(line.len);
+        var kept: std.ArrayList(view.SemanticSpan) = .empty;
+        for (src) |span| {
+            if (span.start_byte >= limit) continue;
+            const end = @min(span.end_byte, limit);
+            if (span.start_byte < end) kept.append(gpa, .{ .start_byte = span.start_byte, .end_byte = end, .kind = span.kind }) catch oom();
+        }
+        dst.* = kept.toOwnedSlice(gpa) catch oom();
+    }
+    syntax.freeLines(gpa, raw);
+    pv.spans = out;
+}
+
+/// Highlights `pv`'s lines parsed from `text_in`, cut as `previewText` takes it, when
+/// `lang` is supported and syntax highlighting is on.
+pub fn highlightPreviewText(pv: *Picker.Preview, gpa: Allocator, text_in: []const u8, cut: bool, lang: ?syntax.LanguageId, options: syntax.SyntaxOptions) void {
+    const language = lang orelse return;
+    if (pv.lines.len == 0 or !options.enabled or !options.highlight) return;
+    const text = previewTextSlice(text_in, cut);
+    if (text.len == 0 or text.len > syntax.max_syntax_bytes) return;
+    var rope: Rope = .fromSlice(gpa, text);
+    defer rope.deinit(gpa);
+    var syn: syntax.DocumentSyntax = .init(options);
+    defer syn.deinit(gpa);
+    syn.setLanguage(language);
+    const job = syn.takeParseJob(gpa, &rope) orelse return;
+    _ = syn.finishParse(job.run(gpa));
+    const first = pv.first_line;
+    const raw = syn.highlightLines(gpa, &rope, first, first +| @as(u32, @intCast(pv.lines.len)));
+    setPreviewSpans(pv, gpa, raw);
 }
 
 /// What a view is waiting for.
@@ -493,4 +554,33 @@ test "a preview line is cut at a char boundary" {
     defer testing.allocator.free(line);
     try testing.expectEqual(@as(usize, preview_line_bytes), line.len);
     try testing.expect(std.unicode.utf8ValidateSlice(line));
+}
+
+test "preview spans stop at the cut line, and plain previews have none" {
+    var buf: [617]u8 = undefined;
+    @memcpy(buf[0..3], "// ");
+    @memset(buf[3..603], 'x');
+    @memcpy(buf[603..], "\nfn main() {}\n");
+    const text = buf[0..];
+
+    var pv = testPreview();
+    defer pv.deinit(testing.allocator);
+    previewText(&pv, testing.allocator, text, false, 0, 8);
+    highlightPreviewText(&pv, testing.allocator, text, false, .rust, .{});
+    try testing.expectEqual(@as(usize, 2), pv.spans.len);
+    try testing.expectEqual(@as(usize, preview_line_bytes), pv.lines[0].len);
+    try testing.expect(pv.spans[0].len > 0);
+    for (pv.spans[0]) |s| {
+        try testing.expect(s.start_byte < s.end_byte);
+        try testing.expect(s.end_byte <= preview_line_bytes);
+    }
+    try testing.expectEqual(@as(u32, preview_line_bytes), pv.spans[0][pv.spans[0].len - 1].end_byte);
+
+    var plain = testPreview();
+    defer plain.deinit(testing.allocator);
+    previewText(&plain, testing.allocator, text, false, 0, 8);
+    highlightPreviewText(&plain, testing.allocator, text, false, .rust, .{ .highlight = false });
+    try testing.expectEqual(@as(usize, 0), plain.spans.len);
+    highlightPreviewText(&plain, testing.allocator, text, false, null, .{});
+    try testing.expectEqual(@as(usize, 0), plain.spans.len);
 }

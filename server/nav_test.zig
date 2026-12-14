@@ -386,6 +386,60 @@ test "the picker previews a result around its line" {
     try t.expect(std.mem.indexOf(u8, pv.lines[3], "3.14") != null);
 }
 
+test "the picker preview highlights code, from disk and from an open buffer" {
+    const ws = try Ws.create();
+    defer ws.destroy();
+    const v = try attach(ws, "src/lib.rs");
+    var parsed: server_.Outcome = .init(gpa);
+    defer parsed.deinit();
+    ws.server.parseSyntaxNow(&parsed);
+
+    var o = try sendKeys(ws, v, "<space>f");
+    defer o.deinit();
+    var done = try answer(ws, o.jobs.items[0]);
+    defer done.deinit();
+    // geo.rs is not open: its disk preview is highlighted too.
+    const first = viewOf(&done).picker.?.preview.?;
+    try t.expectEqual(first.lines.len, first.spans.len);
+    try t.expect(first.spans[0].len > 0);
+    try t.expectEqual(@as(u32, 0), first.spans[0][0].start_byte);
+    try t.expectEqual(protocol.view.SpanKind.keyword, first.spans[0][0].kind);
+
+    // lib.rs is open: its preview uses the buffer's tree.
+    var down = try sendKeys(ws, v, "<down>");
+    defer down.deinit();
+    const second = viewOf(&down).picker.?.preview.?;
+    try t.expectEqual(second.lines.len, second.spans.len);
+    try t.expect(second.spans[0].len > 0);
+    try t.expectEqual(protocol.view.SpanKind.keyword, second.spans[0][0].kind);
+}
+
+test "a picker preview of another open buffer gets its highlights once parsed" {
+    const ws = try Ws.create();
+    defer ws.destroy();
+    const v = try attach(ws, "src/lib.rs");
+    _ = try attach(ws, "src/geo.rs");
+    var o = try sendKeys(ws, v, "<space>f");
+    defer o.deinit();
+    var done = try answer(ws, o.jobs.items[0]);
+    defer done.deinit();
+    // geo.rs is selected: an open buffer whose tree has not been parsed yet.
+    const before = viewOf(&done).picker.?.preview.?;
+    try t.expectEqual(@as(usize, 0), before.spans.len);
+
+    var parsed: server_.Outcome = .init(gpa);
+    defer parsed.deinit();
+    ws.server.parseSyntaxNow(&parsed);
+    var refreshed = false;
+    for (parsed.broadcasts.items) |b| {
+        if (b.view_id != v or b.msg != .view_update) continue;
+        const pv = b.msg.view_update.picker orelse continue;
+        const preview = pv.preview orelse continue;
+        if (preview.spans.len == preview.lines.len and preview.spans.len > 0 and preview.spans[0].len > 0) refreshed = true;
+    }
+    try t.expect(refreshed);
+}
+
 test "ui.picker_preview = false sends no preview" {
     const ws = try Ws.create();
     defer ws.destroy();
