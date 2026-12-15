@@ -15,15 +15,19 @@ jobs:
         include:
           - runner: ubuntu-latest
             target: x86_64-linux
+            zig_target: x86_64-linux-gnu
           - runner: ubuntu-24.04-arm
             target: aarch64-linux
+            zig_target: aarch64-linux-gnu
           - runner: macos-latest
             target: aarch64-macos
+            zig_target: aarch64-macos
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v31
-      - run: nix develop --command zig build -Doptimize=ReleaseFast
+      # Explicit target: native would link Nix's glibc and store loader path.
+      - run: nix develop --command zig build -Doptimize=ReleaseFast -Dtarget=${{ matrix.zig_target }}
       - run: tar -czf pb-${{ matrix.target }}.tar.gz -C zig-out/bin pb
       - uses: actions/upload-artifact@v4
         with:
