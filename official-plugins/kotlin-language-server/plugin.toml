@@ -1,0 +1,10 @@
+id = "kotlin-language-server"
+name = "Kotlin Language Server"
+version = "0.1.0"
+abi_version = 1
+entry = "plugin.wasm"
+
+[permissions]
+lsp = true
+exec = ["kotlin-language-server"]
+fs_read = false

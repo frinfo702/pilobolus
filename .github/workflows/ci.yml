@@ -20,6 +20,17 @@ jobs:
         run: nix develop --command zig fmt --check build.zig build.zig.zon $(git ls-files '*.zig')
       - name: test
         run: nix develop --command zig build test --summary all
+      - name: build official plugins
+        run: |
+          nix develop --command bash -c '
+            set -e
+            for dir in official-plugins/*/; do
+              dir=${dir%/}
+              zig build-exe "$dir/plugin.zig" \
+                -target wasm32-freestanding -fno-entry -rdynamic -O ReleaseSmall \
+                -femit-bin="$dir/plugin.wasm"
+            done
+          '
 
   build-linux:
     runs-on: ubuntu-latest

@@ -9,7 +9,7 @@ two parts:
   touching the site. `/` redirects to `/docs`.
 
 - **Extensions** (`/extensions`, `/extensions/:id`) — official plugins read from
-  `../examples/plugins/*/plugin.toml` and `README.md`, with text search and LSP/command filters.
+  `../official-plugins/*/plugin.toml` and `README.md`, with text search and LSP/command filters.
   Each plugin's binary is served at `/plugins/:id/plugin.wasm`. A card opens the extension detail
   page with its description, features, version, permissions, install command and repository link.
 
@@ -34,19 +34,22 @@ The docs and extension searches are handled in the browser in the static export.
 
 ## Serving a plugin binary
 
-The extensions page serves `examples/plugins/<id>/<entry>` from the repository. The Zig example
-is compiled with:
+The extensions page serves `official-plugins/<id>/<entry>` from the repository. Build every
+official plugin with:
 
 ```sh
-zig build-exe examples/plugins/zig/plugin.zig \
-  -target wasm32-freestanding -fno-entry -rdynamic -O ReleaseSmall \
-  -femit-bin=examples/plugins/zig/plugin.wasm
+for dir in official-plugins/*/; do
+  dir=${dir%/}
+  zig build-exe "$dir/plugin.zig" \
+    -target wasm32-freestanding -fno-entry -rdynamic -O ReleaseSmall \
+    -femit-bin="$dir/plugin.wasm"
+done
 ```
 
-Without the built `.wasm`, `/plugins/zig/plugin.wasm` returns `404` with a note, and the page
+Without the built `.wasm`, `/plugins/<id>/plugin.wasm` returns `404` with a note, and the page
 still lists the plugin and its install command. The existing URL branch of `pb plugin install`
 downloads only the `.wasm` and writes a default manifest (deny-all permissions); installing from
-the directory (`pb plugin install examples/plugins/zig`) keeps the `plugin.toml` permissions.
+the directory (`pb plugin install official-plugins/zig`) keeps the `plugin.toml` permissions.
 
 ## Layout
 

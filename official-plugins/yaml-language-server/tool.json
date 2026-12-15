@@ -1,0 +1,1 @@
+{"id":"yaml-language-server","command":"yaml-language-server","args":["--stdio"],"root_markers":[".yamllint",".yamllint.yaml",".yamllint.yml","docker-compose.yml","docker-compose.yaml"]}

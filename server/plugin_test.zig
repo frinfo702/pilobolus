@@ -16,6 +16,7 @@ const server_ = @import("server.zig");
 const services_ = @import("services.zig");
 const lang = @import("../index/lang.zig");
 const plugin_manifest = @import("../plugin/manifest.zig");
+const server_config = @import("config.zig");
 
 const Client = struct {
     stream: Io.net.Stream,
@@ -83,8 +84,17 @@ const Harness = struct {
     services: services_.Services,
     socket: *ipc.SocketServer,
     thread: ?std.Thread = null,
+    sample_name: []const u8,
 
     fn create(with_lsp_perm: bool) !*Harness {
+        return createMode(with_lsp_perm, false);
+    }
+
+    fn createTool() !*Harness {
+        return createMode(true, true);
+    }
+
+    fn createMode(with_lsp_perm: bool, tool_mode: bool) !*Harness {
         const h = try gpa.create(Harness);
         h.* = .{
             .tmp = t.tmpDir(.{}),
@@ -94,6 +104,7 @@ const Harness = struct {
             .registry = .builtin(gpa),
             .services = undefined,
             .socket = undefined,
+            .sample_name = if (tool_mode) "sample.cpp" else "sample.fake",
         };
         errdefer {
             h.registry.deinit();
@@ -104,7 +115,7 @@ const Harness = struct {
         const a = h.arena.allocator();
         h.root = try h.tmp.dir.realPathFileAlloc(t.io, ".", a);
         h.sock_path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/pb.sock", .{&h.tmp.sub_path});
-        try h.tmp.dir.writeFile(t.io, .{ .sub_path = "sample.fake", .data = "let x = ERR;   \n" });
+        try h.tmp.dir.writeFile(t.io, .{ .sub_path = h.sample_name, .data = "let x = ERR;   \n" });
 
         h.services = .init(gpa, t.io, h.root, &h.registry);
         var srv = server_.Server.init(gpa, t.io);
@@ -112,6 +123,11 @@ const Harness = struct {
         srv.config.index_enabled = false;
         srv.config.watch = false;
         srv.config.lsp_timeout_ms = 5000;
+        if (tool_mode) {
+            const refs = try a.alloc(server_config.LspServerRef, 1);
+            refs[0] = .{ .language = "cpp", .tool = "fake-tool" };
+            srv.config.lsp_server_refs = refs;
+        }
 
         h.socket = try ipc.SocketServer.bind(gpa, t.io, h.sock_path, srv, &h.services);
 
@@ -127,13 +143,22 @@ const Harness = struct {
             exec_list[0] = try gpa.dupe(u8, fake_abs);
             m.permissions.exec = exec_list;
         }
-        const cfg_json = try std.json.Stringify.valueAlloc(a, .{
-            .fake_lsp = true,
-            .language = "fake",
-            .command = fake_abs,
-            .args = &[_][]const u8{},
-            .root_markers = &[_][]const u8{".git"},
-        }, .{});
+        const cfg_json = if (tool_mode)
+            try std.json.Stringify.valueAlloc(a, .{
+                .lsp_tool = true,
+                .id = "fake-tool",
+                .command = fake_abs,
+                .args = &[_][]const u8{},
+                .root_markers = &[_][]const u8{".git"},
+            }, .{})
+        else
+            try std.json.Stringify.valueAlloc(a, .{
+                .fake_lsp = true,
+                .language = "fake",
+                .command = fake_abs,
+                .args = &[_][]const u8{},
+                .root_markers = &[_][]const u8{".git"},
+            }, .{});
         try h.socket.loadPlugin(m, wasm_bytes, cfg_json);
 
         h.thread = try std.Thread.spawn(.{}, struct {
@@ -156,7 +181,7 @@ const Harness = struct {
     }
 
     fn samplePath(h: *Harness) []const u8 {
-        return std.fs.path.join(h.arena.allocator(), &.{ h.root, "sample.fake" }) catch unreachable;
+        return std.fs.path.join(h.arena.allocator(), &.{ h.root, h.sample_name }) catch unreachable;
     }
 };
 
@@ -224,6 +249,46 @@ test "Plugin E2E: registers language + fake LSP, displays inline diagnostics, an
         }
     }
     try t.expect(got_formatted);
+}
+
+test "Plugin E2E: lsp.servers links a language to a plugin-registered tool" {
+    if (!@hasDecl(build_options, "test_plugin_wasm")) return;
+    const h = try Harness.createTool();
+    defer h.destroy();
+
+    const c = try Client.connect(h.sock_path);
+    defer c.close();
+
+    try c.send(.{ .hello = .{ .protocol_version = view_.protocol_version, .client_name = "test" } });
+    try c.send(.{ .attach_view = .{
+        .document = h.samplePath(),
+        .size = .{ .width = 80, .height = 24 },
+    } });
+
+    var got_attach = false;
+    var got_inline_diag = false;
+    for (0..30) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        switch (msg.value) {
+            .view_attached => got_attach = true,
+            .view_update => |vu| {
+                for (vu.line_ops) |op| switch (op) {
+                    .splice => |sp| for (sp.insert) |line| {
+                        if (line.diagnostic) |d| {
+                            if (d.severity == .@"error" and std.mem.indexOf(u8, d.message, "found ERR") != null) {
+                                got_inline_diag = true;
+                            }
+                        }
+                    },
+                };
+                if (got_attach and got_inline_diag) break;
+            },
+            else => {},
+        }
+    }
+    try t.expect(got_attach);
+    try t.expect(got_inline_diag);
 }
 
 test "Plugin E2E: UI API command completion, status, popup, and lsp permission denial" {
@@ -411,6 +476,7 @@ test "Plugin E2E: pb_init trap rolls back language, LSP, and commands" {
     m.permissions.exec = exec_list;
     const cfg_json = try std.json.Stringify.valueAlloc(a, .{
         .fake_lsp = true,
+        .lsp_tool = true,
         .trap_init = true,
         .language = "fake",
         .command = fake_abs,
@@ -420,6 +486,7 @@ test "Plugin E2E: pb_init trap rolls back language, LSP, and commands" {
 
     try t.expectError(error.Trap, socket.loadPlugin(m, wasm_bytes, cfg_json));
     try t.expectEqual(@as(usize, 0), socket.plugins.?.lsp_specs.items.len);
+    try t.expectEqual(@as(usize, 0), socket.plugins.?.lsp_tools.items.len);
     try t.expectEqual(@as(?[]const u8, null), socket.server.lang_registry.languageForPath("sample.fake"));
     try t.expectEqual(@as(usize, 0), socket.server.plugin_commands.items.len);
 }

@@ -1,0 +1,10 @@
+id = "haskell-language-server"
+name = "Haskell Language Server"
+version = "0.1.0"
+abi_version = 1
+entry = "plugin.wasm"
+
+[permissions]
+lsp = true
+exec = ["haskell-language-server-wrapper"]
+fs_read = false

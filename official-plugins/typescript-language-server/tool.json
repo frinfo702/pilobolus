@@ -1,0 +1,1 @@
+{"id":"typescript-language-server","command":"typescript-language-server","args":["--stdio"],"root_markers":["package-lock.json","yarn.lock","pnpm-lock.yaml","bun.lockb","bun.lock","tsconfig.json","jsconfig.json","package.json"]}

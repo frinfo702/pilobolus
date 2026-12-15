@@ -1,0 +1,10 @@
+id = "taplo"
+name = "Taplo TOML Language Server"
+version = "0.1.0"
+abi_version = 1
+entry = "plugin.wasm"
+
+[permissions]
+lsp = true
+exec = ["taplo"]
+fs_read = false

@@ -1,0 +1,10 @@
+id = "vscode-json-language-server"
+name = "JSON Language Server"
+version = "0.1.0"
+abi_version = 1
+entry = "plugin.wasm"
+
+[permissions]
+lsp = true
+exec = ["vscode-json-language-server"]
+fs_read = false

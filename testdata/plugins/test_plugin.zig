@@ -58,6 +58,9 @@ export fn pb_init(ptr: u32, len: u32) u64 {
         // Pass through the config's fake_lsp path by forwarding the config payload.
         _ = hostCall("backend.register_lsp", cfg);
     }
+    if (std.mem.indexOf(u8, cfg, "\"lsp_tool\":true") != null) {
+        _ = hostCall("backend.register_lsp_tool", cfg);
+    }
     _ = hostCall("ui.register_command", "{\"name\":\"hello\",\"detail\":\"plugin test command\"}");
     _ = hostCall("ui.register_command", "{\"name\":\"open-picker\",\"detail\":\"open test picker\"}");
     if (std.mem.indexOf(u8, cfg, "\"trap_init\":true") != null) {

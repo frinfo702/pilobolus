@@ -1,0 +1,10 @@
+id = "omnisharp"
+name = "OmniSharp C# Language Server"
+version = "0.1.0"
+abi_version = 1
+entry = "plugin.wasm"
+
+[permissions]
+lsp = true
+exec = ["OmniSharp"]
+fs_read = false

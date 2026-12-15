@@ -1,0 +1,1 @@
+{"id":"r-languageserver","command":"R","args":["--no-echo","-e","languageserver::run()"],"root_markers":["DESCRIPTION","NAMESPACE","renv.lock",".Rprofile"]}

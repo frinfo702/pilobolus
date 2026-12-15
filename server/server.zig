@@ -91,6 +91,10 @@ pub const Config = struct {
     index_threads: u16 = 0,
     /// The language servers to run (`config.resolveServers`); none starts nothing.
     lsp_specs: []const sup.ServerSpec = &.{},
+    /// Languages selecting plugin-registered LSP tools (`lsp.servers.<language> = "clangd"`).
+    lsp_server_refs: []const server_config.LspServerRef = &.{},
+    /// Per-tool overrides (`lsp.tools.<tool>`) applied when resolving `lsp_server_refs`.
+    lsp_tools: []const server_config.LspTool = &.{},
     /// Language-server timeout (`lsp.timeout_ms`).
     lsp_timeout_ms: u32 = 2000,
     /// Restarts before a server is given up (`lsp.max_restarts`).

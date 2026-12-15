@@ -1,0 +1,1 @@
+{"id":"intelephense","command":"intelephense","args":["--stdio"],"root_markers":["composer.json","phpunit.xml"]}

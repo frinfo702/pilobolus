@@ -49,6 +49,15 @@ pub const ServerSpec = struct {
     settings: ?Value = null,
 };
 
+/// Returns `markers`, appending `.git` in `arena` when it is missing.
+pub fn withGitRootMarker(arena: Allocator, markers: []const []const u8) []const []const u8 {
+    for (markers) |m| if (std.mem.eql(u8, m, ".git")) return markers;
+    const list = arena.alloc([]const u8, markers.len + 1) catch oom();
+    @memcpy(list[0..markers.len], markers);
+    list[markers.len] = ".git";
+    return list;
+}
+
 /// Key of an open document (the server's document id).
 pub const DocKey = u64;
 

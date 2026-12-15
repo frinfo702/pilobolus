@@ -1,0 +1,1 @@
+{"id":"ruby-lsp","command":"ruby-lsp","args":[],"root_markers":["Gemfile","Rakefile",".ruby-version","config.ru"],"init_options":{"formatter":"auto"}}

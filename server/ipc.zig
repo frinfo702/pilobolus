@@ -23,6 +23,7 @@ const Server = server_.Server;
 const Outcome = server_.Outcome;
 const SyntaxJob = server_.SyntaxJob;
 const watcher = @import("watcher.zig");
+const config_mod = @import("config.zig");
 const services_ = @import("services.zig");
 const Services = services_.Services;
 const QueryJob = server_.QueryJob;
@@ -399,6 +400,10 @@ pub const SocketServer = struct {
     lsp_bridge: ?*LspBridge = null,
     /// Merged LSP server specs (plugin-registered + config) kept alive for `lsp.Manager`.
     merged_lsp_specs: []sup.ServerSpec = &.{},
+    /// Owns the `root_markers` arrays built while resolving `lsp_server_refs`; kept for
+    /// `lsp.Manager`. Command, args, init_options and settings are borrowed from the plugin
+    /// manager and config, which outlive `merged_lsp_specs`.
+    lsp_spec_arena: std.heap.ArenaAllocator,
     /// Wasm plugin manager and its host bridge (initialized lazily on first plugin load).
     plugin_bridge: ?*PluginBridge = null,
     plugins: ?*plugin_host.Manager = null,
@@ -459,6 +464,7 @@ pub const SocketServer = struct {
             .listener = listener,
             .server = server,
             .services = services,
+            .lsp_spec_arena = .init(gpa),
         };
         if (services) |sv| {
             if (server.config.index_enabled and sv.root != null) sv.index_enabled = true;
@@ -481,6 +487,7 @@ pub const SocketServer = struct {
         s.syntax.jobs.deinit(gpa);
         s.server.deinit();
         if (s.merged_lsp_specs.len > 0) gpa.free(s.merged_lsp_specs);
+        s.lsp_spec_arena.deinit();
         if (s.plugins) |pm| {
             pm.deinit();
             gpa.destroy(pm);
@@ -880,16 +887,22 @@ pub const SocketServer = struct {
         const root = services.root orelse return;
         const config = s.server.config;
 
-        // Merge plugin-registered specs first, then config specs last (`lsp.Manager` lets
-        // the last entry for a language win, so user `init.lua` overrides plugins).
+        // Merge plugin-registered specs first, then config specs, then language-to-tool
+        // references (`lsp.Manager` lets the last entry for a language win, so user
+        // `init.lua` overrides plugins).
+        var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
         var merged: std.ArrayList(sup.ServerSpec) = .empty;
+        var tool_views: []plugin_host.LspToolView = &.{};
         if (s.plugins) |pm| {
-            var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
-            defer arena_state.deinit();
-            const plugin_specs = pm.collectLspSpecs(arena_state.allocator());
+            const plugin_specs = pm.collectLspSpecs(a);
             merged.appendSlice(s.gpa, plugin_specs) catch oom();
+            tool_views = pm.collectLspTools(a);
         }
         merged.appendSlice(s.gpa, config.lsp_specs) catch oom();
+        _ = s.lsp_spec_arena.reset(.retain_capacity);
+        appendReferencedToolSpecs(&merged, s.gpa, s.lsp_spec_arena.allocator(), config.lsp_server_refs, config.lsp_tools, tool_views);
         if (merged.items.len == 0) {
             merged.deinit(s.gpa);
             return;
@@ -1447,6 +1460,122 @@ const Watching = struct {
     }
 };
 
+/// Resolves `lsp.servers.<language> = "<tool>"` references against plugin-registered
+/// tools, applies `lsp.tools.<id>` overrides, and appends one spec per known tool.
+/// Unknown tool names are logged and skipped; markers without `.git` get it appended.
+fn appendReferencedToolSpecs(
+    out: *std.ArrayList(sup.ServerSpec),
+    gpa: Allocator,
+    arena: Allocator,
+    refs: []const config_mod.LspServerRef,
+    overrides: []const config_mod.LspTool,
+    tools: []const plugin_host.LspToolView,
+) void {
+    for (refs) |ref| {
+        const tool: plugin_host.LspToolView = blk: {
+            var i = tools.len;
+            while (i > 0) {
+                i -= 1;
+                if (std.mem.eql(u8, tools[i].id, ref.tool)) break :blk tools[i];
+            }
+            log.warn("lsp: language '{s}' selects unknown tool '{s}'; install its plugin or configure lsp.servers.{s} directly", .{ ref.language, ref.tool, ref.language });
+            continue;
+        };
+        const override: ?config_mod.LspTool = for (overrides) |t| {
+            if (std.mem.eql(u8, t.id, ref.tool)) break t;
+        } else null;
+        const command = if (override) |ov| (ov.command orelse tool.command) else tool.command;
+        var args: []const []const u8 = tool.args;
+        if (override) |ov| if (ov.args) |a| {
+            args = a;
+        };
+        var init_options = tool.init_options;
+        var settings = tool.settings;
+        if (override) |ov| {
+            if (ov.init_options) |v| init_options = v;
+            if (ov.settings) |v| settings = v;
+        }
+        const base_markers = if (override) |ov|
+            (ov.root_markers orelse tool.root_markers)
+        else
+            tool.root_markers;
+        const markers = sup.withGitRootMarker(arena, base_markers);
+        out.append(gpa, .{
+            .language = ref.language,
+            .command = command,
+            .args = args,
+            .root_markers = markers,
+            .init_options = init_options,
+            .settings = settings,
+        }) catch oom();
+    }
+}
+
 fn oom() noreturn {
     @panic("out of memory");
+}
+
+test "lsp tool references apply overrides and skip unknown tools" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var out: std.ArrayList(sup.ServerSpec) = .empty;
+    defer out.deinit(testing.allocator);
+
+    const tools = [_]plugin_host.LspToolView{
+        .{
+            .id = "clangd",
+            .command = "clangd",
+            .args = &.{"--plugin-default"},
+            .root_markers = &.{ "compile_commands.json", ".git" },
+            .init_options = null,
+            .settings = null,
+        },
+        .{
+            .id = "cleared",
+            .command = "other-lsp",
+            .args = &.{"--remove-me"},
+            .root_markers = &.{},
+            .init_options = null,
+            .settings = null,
+        },
+    };
+    const refs = [_]config_mod.LspServerRef{
+        .{ .language = "cpp", .tool = "clangd" },
+        .{ .language = "missing", .tool = "absent" },
+        .{ .language = "zig", .tool = "cleared" },
+    };
+    const overrides = [_]config_mod.LspTool{
+        .{
+            .id = "clangd",
+            .command = "/opt/clangd/bin/clangd",
+            .args = &.{"--background-index"},
+            .root_markers = &.{ "CMakeLists.txt", "compile_flags.txt" },
+            .init_options = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"a\":1}", .{}),
+            .settings = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"b\":true}", .{}),
+        },
+        .{ .id = "cleared", .args = &.{} },
+    };
+    appendReferencedToolSpecs(&out, testing.allocator, a, &refs, &overrides, &tools);
+    try testing.expectEqual(@as(usize, 2), out.items.len);
+
+    const cpp = out.items[0];
+    try testing.expectEqualStrings("cpp", cpp.language);
+    try testing.expectEqualStrings("/opt/clangd/bin/clangd", cpp.command);
+    try testing.expectEqual(@as(usize, 1), cpp.args.len);
+    try testing.expectEqualStrings("--background-index", cpp.args[0]);
+    try testing.expectEqual(@as(usize, 3), cpp.root_markers.len);
+    try testing.expectEqualStrings("CMakeLists.txt", cpp.root_markers[0]);
+    try testing.expectEqualStrings("compile_flags.txt", cpp.root_markers[1]);
+    try testing.expectEqualStrings(".git", cpp.root_markers[2]);
+    try testing.expectEqual(@as(i64, 1), cpp.init_options.?.object.get("a").?.integer);
+    try testing.expectEqual(true, cpp.settings.?.object.get("b").?.bool);
+
+    const zig = out.items[1];
+    try testing.expectEqualStrings("zig", zig.language);
+    try testing.expectEqualStrings("other-lsp", zig.command);
+    try testing.expectEqual(@as(usize, 0), zig.args.len);
+    try testing.expectEqual(@as(usize, 1), zig.root_markers.len);
+    try testing.expectEqualStrings(".git", zig.root_markers[0]);
 }

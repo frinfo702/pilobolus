@@ -1,0 +1,1 @@
+{"id":"vscode-html-language-server","command":"vscode-html-language-server","args":["--stdio"],"root_markers":["package.json"]}

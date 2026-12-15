@@ -1,0 +1,1 @@
+{"id":"haskell-language-server","command":"haskell-language-server-wrapper","args":["--lsp"],"root_markers":["cabal.project","stack.yaml","package.yaml","hie.yaml"]}

@@ -1,0 +1,10 @@
+id = "lua-language-server"
+name = "Lua Language Server"
+version = "0.1.0"
+abi_version = 1
+entry = "plugin.wasm"
+
+[permissions]
+lsp = true
+exec = ["lua-language-server"]
+fs_read = false
