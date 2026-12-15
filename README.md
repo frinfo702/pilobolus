@@ -99,6 +99,7 @@ code. Build in release: the debug build is far slower.
 | `shell/` | `pb run` and `pb shell` under a pseudo-terminal. |
 | `lua/` | The sandboxed Lua 5.4 configuration VM. |
 | `regex/`, `unicode/` | The regex engine and character tables the editor needs. |
+| `site/` | Official website (Remix): documentation and plugin marketplace. |
 | `testdata/`, `bench/`, `tools/` | Fixtures, benchmarks and table generators. |
 
 ## License
