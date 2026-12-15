@@ -338,6 +338,7 @@ fn runServer(gpa: Allocator, io: Io, socket: []const u8, root: []const u8, confi
     services.global_gitignore = global_gitignore;
     var server: pb.server.Server = .init(gpa, io);
     server.setWorkspaceRoot(root);
+    const resolved_lsp = pb.server.config.resolveLsp(c);
     server.config = .{
         .dialect = if (c.dialect == .vim) .vim else .helix,
         .tab_width = c.tab_width,
@@ -357,7 +358,9 @@ fn runServer(gpa: Allocator, io: Io, socket: []const u8, root: []const u8, confi
         .index_enabled = c.index_enabled,
         .index_exclude = c.index_exclude,
         .index_threads = c.index_threads,
-        .lsp_specs = pb.server.config.resolveServers(c),
+        .lsp_specs = resolved_lsp.servers,
+        .lsp_server_refs = resolved_lsp.server_refs,
+        .lsp_tools = resolved_lsp.tools,
         .lsp_timeout_ms = c.lsp_timeout_ms,
         .lsp_max_restarts = c.lsp_max_restarts,
         .capture_enabled = c.capture_enabled,

@@ -9,7 +9,7 @@ const Allocator = std.mem.Allocator;
 const abi = @import("abi.zig");
 
 pub const Permissions = struct {
-    /// Allows `backend.register_lsp` and `backend.lsp_request`.
+    /// Allows `backend.register_lsp`, `backend.register_lsp_tool`, and `backend.lsp_request`.
     lsp: bool = false,
     /// Whitelist of command basenames allowed for `backend.exec`. Empty denies all exec.
     exec: [][]u8 = &.{},

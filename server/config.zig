@@ -30,6 +30,8 @@ pub const Server = struct {
     command: ?[]u8 = null,
     /// Owned slice and strings.
     args: [][]const u8 = &.{},
+    /// Whether `args` was present in the table (distinguishes an explicit empty list).
+    args_set: bool = false,
     /// Owned slice and strings; null keeps the built-in markers.
     root_markers: ?[][]const u8 = null,
     /// In the config's JSON arena.
@@ -46,6 +48,31 @@ pub const Server = struct {
             gpa.free(m);
         }
     }
+};
+
+/// One language's link to a plugin-registered LSP tool (`lsp.servers.<language> = "clangd"`).
+pub const LspServerRef = struct {
+    language: []const u8,
+    tool: []const u8,
+};
+
+/// Per-tool overrides under `lsp.tools.<id>`.
+pub const LspTool = struct {
+    id: []const u8,
+    command: ?[]const u8 = null,
+    /// Null keeps the tool's arguments; an empty slice clears them.
+    args: ?[]const []const u8 = null,
+    root_markers: ?[]const []const u8 = null,
+    init_options: ?Value = null,
+    settings: ?Value = null,
+};
+
+/// The resolved language servers plus the `lsp.servers` tool references that plugins fill in
+/// after they load.
+pub const ResolvedLsp = struct {
+    servers: []sup.ServerSpec = &.{},
+    server_refs: []LspServerRef = &.{},
+    tools: []LspTool = &.{},
 };
 
 /// `keymap`: key sequences to command lines, pre-parsed at load so a key press only
@@ -260,6 +287,10 @@ pub const Config = struct {
     lsp_timeout_ms: u32 = 2000,
     lsp_max_restarts: u32 = 5,
     lsp_servers: std.StringArrayHashMapUnmanaged(Server) = .empty,
+    /// `lsp.servers.<language> = "tool"`: languages linked to plugin-registered tools.
+    lsp_server_refs: std.StringArrayHashMapUnmanaged([]u8) = .empty,
+    /// `lsp.tools.<id>`: overrides for plugin-registered tools.
+    lsp_tools: std.StringArrayHashMapUnmanaged(Server) = .empty,
     capture_enabled: bool = true,
     capture_max_records: u32 = 1000,
     capture_max_bytes: u64 = 64 << 20,
@@ -271,8 +302,8 @@ pub const Config = struct {
     json: std.heap.ArenaAllocator,
     /// Sections accepted but not applied yet, reported once each.
     warnings: std.ArrayList([]u8) = .empty,
-    /// The servers to run (`resolveServers`), in the JSON arena.
-    resolved: []sup.ServerSpec = &.{},
+    /// The LSP settings resolved for the server (`resolveLsp`), in the JSON arena.
+    resolved_lsp: ResolvedLsp = .{},
 
     pub fn init(gpa: Allocator) Config {
         return .{ .gpa = gpa, .json = .init(gpa) };
@@ -287,6 +318,18 @@ pub const Config = struct {
             e.value_ptr.deinit(c.gpa);
         }
         c.lsp_servers.deinit(c.gpa);
+        var refs = c.lsp_server_refs.iterator();
+        while (refs.next()) |e| {
+            c.gpa.free(e.key_ptr.*);
+            c.gpa.free(e.value_ptr.*);
+        }
+        c.lsp_server_refs.deinit(c.gpa);
+        var tools = c.lsp_tools.iterator();
+        while (tools.next()) |e| {
+            c.gpa.free(e.key_ptr.*);
+            e.value_ptr.deinit(c.gpa);
+        }
+        c.lsp_tools.deinit(c.gpa);
         var plugs = c.plugins.iterator();
         while (plugs.next()) |e| {
             c.gpa.free(e.key_ptr.*);
@@ -479,6 +522,35 @@ const Parser = struct {
             filled += 1;
         }
         return out;
+    }
+
+    /// Shared parser for one `lsp.servers.<language>` or `lsp.tools.<id>` table.
+    fn readLspServer(
+        p: *Parser,
+        idx: c_int,
+        srv: *Server,
+        comptime section: []const u8,
+        name: []const u8,
+        with_enabled: bool,
+    ) error{Config}!void {
+        if (with_enabled) {
+            try p.checkKeys(idx, &.{ "enabled", "command", "args", "root_markers", "init_options", "settings" });
+            try p.boolean(idx, "enabled", &srv.enabled);
+        } else {
+            try p.checkKeys(idx, &.{ "command", "args", "root_markers", "init_options", "settings" });
+        }
+        srv.command = try p.string(idx, "command");
+        if (srv.command) |cmd| {
+            if (std.mem.trim(u8, cmd, " \t\r\n").len == 0)
+                return p.fail(section ++ ".{s}.command must not be empty", .{name});
+        }
+        if (try p.stringList(idx, "args")) |args| {
+            srv.args = args;
+            srv.args_set = true;
+        }
+        srv.root_markers = try p.stringList(idx, "root_markers");
+        srv.init_options = try jsonField(p, idx, "init_options");
+        srv.settings = try jsonField(p, idx, "settings");
     }
 };
 
@@ -680,7 +752,7 @@ fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
     }
     if (try p.table(root, "lsp")) {
         defer vm.pop(1);
-        try p.checkKeys(-1, &.{ "enabled", "timeout_ms", "max_restarts", "servers" });
+        try p.checkKeys(-1, &.{ "enabled", "timeout_ms", "max_restarts", "servers", "tools" });
         try p.boolean(-1, "enabled", &c.lsp_enabled);
         try p.int(-1, "timeout_ms", 100, 60_000, &c.lsp_timeout_ms);
         try p.int(-1, "max_restarts", 0, 20, &c.lsp_max_restarts);
@@ -693,28 +765,55 @@ fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
                 var len: usize = 0;
                 const lang = vm.string(-2, &len) orelse
                     return p.fail("lsp.servers keys must be language names", .{});
-                if (lua.lua_type(vm.L, -1) != lua.ttable)
-                    return p.fail("lsp.servers.{s} must be a table, got {s}", .{ lang, p.typeNameAt(-1) });
                 const owned_lang = p.gpa().dupe(u8, lang) catch oom();
                 var lang_kept = false;
                 defer if (!lang_kept) p.gpa().free(owned_lang);
+                if (lua.lua_type(vm.L, -1) == lua.tstring) {
+                    var vlen: usize = 0;
+                    const raw = vm.string(-1, &vlen).?;
+                    const tool = std.mem.trim(u8, raw, " \t\r\n");
+                    if (tool.len == 0)
+                        return p.fail("lsp.servers.{s} must name a tool", .{lang});
+                    const owned_tool = p.gpa().dupe(u8, tool) catch oom();
+                    c.lsp_server_refs.put(p.gpa(), owned_lang, owned_tool) catch oom();
+                    lang_kept = true;
+                    continue;
+                }
+                if (lua.lua_type(vm.L, -1) != lua.ttable)
+                    return p.fail("lsp.servers.{s} must be a tool name or table, got {s}", .{ lang, p.typeNameAt(-1) });
                 var srv: Server = .{};
                 var srv_kept = false;
                 defer if (!srv_kept) srv.deinit(p.gpa());
                 const srv_idx = lua.lua_absindex(vm.L, -1);
-                try p.checkKeys(srv_idx, &.{ "enabled", "command", "args", "root_markers", "init_options", "settings" });
-                try p.boolean(srv_idx, "enabled", &srv.enabled);
-                srv.command = try p.string(srv_idx, "command");
-                if (srv.command) |cmd| {
-                    if (std.mem.trim(u8, cmd, " \t\r\n").len == 0)
-                        return p.fail("lsp.servers.{s}.command must not be empty", .{owned_lang});
-                }
-                srv.args = try p.stringList(srv_idx, "args") orelse &.{};
-                srv.root_markers = try p.stringList(srv_idx, "root_markers");
-                srv.init_options = try jsonField(&p, srv_idx, "init_options");
-                srv.settings = try jsonField(&p, srv_idx, "settings");
+                try p.readLspServer(srv_idx, &srv, "lsp.servers", lang, true);
                 c.lsp_servers.put(p.gpa(), owned_lang, srv) catch oom();
                 lang_kept = true;
+                srv_kept = true;
+            }
+        }
+        if (try p.table(-1, "tools")) {
+            defer vm.pop(1);
+            const tools = lua.lua_absindex(vm.L, -1);
+            lua.lua_pushnil(vm.L);
+            while (lua.lua_next(vm.L, tools) != 0) {
+                defer vm.pop(1);
+                var len: usize = 0;
+                const id = vm.string(-2, &len) orelse
+                    return p.fail("lsp.tools keys must be tool names", .{});
+                if (std.mem.trim(u8, id, " \t\r\n").len == 0)
+                    return p.fail("lsp.tools keys must not be empty", .{});
+                if (lua.lua_type(vm.L, -1) != lua.ttable)
+                    return p.fail("lsp.tools.{s} must be a table, got {s}", .{ id, p.typeNameAt(-1) });
+                const owned_id = p.gpa().dupe(u8, id) catch oom();
+                var id_kept = false;
+                defer if (!id_kept) p.gpa().free(owned_id);
+                var srv: Server = .{};
+                var srv_kept = false;
+                defer if (!srv_kept) srv.deinit(p.gpa());
+                const srv_idx = lua.lua_absindex(vm.L, -1);
+                try p.readLspServer(srv_idx, &srv, "lsp.tools", id, false);
+                c.lsp_tools.put(p.gpa(), owned_id, srv) catch oom();
+                id_kept = true;
                 srv_kept = true;
             }
         }
@@ -890,12 +989,12 @@ const builtin = [_]struct {
     .{ .language = "python", .command = "pyright-langserver", .args = &.{"--stdio"}, .markers = &.{ "pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "pyrightconfig.json" } },
 };
 
-/// The servers to run: the built-ins and the user's choices, minus the disabled, each with
-/// `.git` among its root markers when it has none. The list lives in the config's JSON
-/// arena; `init_options`/`settings` of servers the user configured point at config values.
-pub fn resolveServers(c: *Config) []sup.ServerSpec {
-    if (!c.lsp_enabled) return &.{};
-    if (c.resolved.len > 0) return c.resolved;
+/// The LSP configuration to apply: built-in and inline servers (minus disabled languages and
+/// languages that reference a plugin tool), plus the tool references and overrides for the
+/// server to resolve after plugins load. Arrays live in the config's JSON arena.
+pub fn resolveLsp(c: *Config) ResolvedLsp {
+    if (!c.lsp_enabled) return .{};
+    if (c.resolved_lsp.servers.len > 0 or c.resolved_lsp.server_refs.len > 0 or c.resolved_lsp.tools.len > 0) return c.resolved_lsp;
     const arena = c.json.allocator();
     var out: std.ArrayList(sup.ServerSpec) = .empty;
     var languages: std.ArrayList([]const u8) = .empty;
@@ -908,6 +1007,7 @@ pub fn resolveServers(c: *Config) []sup.ServerSpec {
         if (!known) languages.append(arena, lang) catch oom();
     }
     for (languages.items) |lang| {
+        if (c.lsp_server_refs.contains(lang)) continue;
         const user: ?*const Server = if (c.lsp_servers.getPtr(lang)) |u| u else null;
         if (user) |u| if (!u.enabled) continue;
         const b = blk: {
@@ -918,7 +1018,7 @@ pub fn resolveServers(c: *Config) []sup.ServerSpec {
         const cmd = command orelse continue;
         var args: []const []const u8 = &.{};
         if (user) |u| {
-            if (u.args.len > 0) {
+            if (u.args_set or u.args.len > 0) {
                 const list = arena.alloc([]const u8, u.args.len) catch oom();
                 for (list, u.args) |*o, a| o.* = a;
                 args = list;
@@ -928,17 +1028,7 @@ pub fn resolveServers(c: *Config) []sup.ServerSpec {
             }
         } else if (b) |bb| args = bb.args;
         const base_markers = if (user) |u| (u.root_markers orelse if (b) |bb| bb.markers else &.{}) else if (b) |bb| bb.markers else &.{};
-        var markers: []const []const u8 = base_markers;
-        var has_git = false;
-        for (base_markers) |m| {
-            if (std.mem.eql(u8, m, ".git")) has_git = true;
-        }
-        if (!has_git) {
-            const list = arena.alloc([]const u8, base_markers.len + 1) catch oom();
-            for (list[0..base_markers.len], base_markers) |*o, m| o.* = m;
-            list[base_markers.len] = ".git";
-            markers = list;
-        }
+        const markers = sup.withGitRootMarker(arena, base_markers);
         out.append(arena, .{
             .language = lang,
             .command = cmd,
@@ -948,8 +1038,35 @@ pub fn resolveServers(c: *Config) []sup.ServerSpec {
             .settings = if (user) |u| u.settings else null,
         }) catch oom();
     }
-    c.resolved = out.items;
-    return c.resolved;
+
+    const refs = arena.alloc(LspServerRef, c.lsp_server_refs.count()) catch oom();
+    var ref_it = c.lsp_server_refs.iterator();
+    var ref_i: usize = 0;
+    while (ref_it.next()) |e| : (ref_i += 1) {
+        refs[ref_i] = .{ .language = e.key_ptr.*, .tool = e.value_ptr.* };
+    }
+    const tools = arena.alloc(LspTool, c.lsp_tools.count()) catch oom();
+    var tool_it = c.lsp_tools.iterator();
+    var tool_i: usize = 0;
+    while (tool_it.next()) |e| : (tool_i += 1) {
+        const srv = e.value_ptr;
+        tools[tool_i] = .{
+            .id = e.key_ptr.*,
+            .command = srv.command,
+            .args = if (srv.args_set) srv.args else null,
+            .root_markers = srv.root_markers,
+            .init_options = srv.init_options,
+            .settings = srv.settings,
+        };
+    }
+    c.resolved_lsp = .{ .servers = out.items, .server_refs = refs, .tools = tools };
+    return c.resolved_lsp;
+}
+
+/// The servers to run: the built-ins and the user's choices, minus the disabled, each with
+/// `.git` among its root markers when it has none.
+pub fn resolveServers(c: *Config) []sup.ServerSpec {
+    return resolveLsp(c).servers;
 }
 
 /// Where `init.lua` lives when `--config` does not name it.
@@ -1101,6 +1218,64 @@ test "lsp servers follow the built-in choices and the user's" {
     try expectRejected("return { lsp = { timeout_ms = 5 } }", "100..=60000");
     try expectRejected("return { lsp = { servers = { rust = { cmd = 'x' } } } }", "unknown field");
     try expectRejected("return { lsp = { servers = { rust = { command = '  ' } } } }", "must not be empty");
+}
+
+test "lsp servers select plugin tools and override tool settings" {
+    var c = try evalOk(
+        \\return {
+        \\    lsp = {
+        \\        servers = {
+        \\            rust = "clangd",
+        \\            cpp = "clangd",
+        \\            lua = { enabled = false },
+        \\        },
+        \\        tools = {
+        \\            clangd = {
+        \\                command = "/opt/clangd/bin/clangd",
+        \\                args = { "--background-index" },
+        \\                root_markers = { "compile_commands.json" },
+        \\                init_options = { a = 1 },
+        \\                settings = { b = 2 },
+        \\            },
+        \\        },
+        \\    },
+        \\}
+    );
+    defer c.deinit();
+    try t.expectEqualStrings("clangd", c.lsp_server_refs.get("rust").?);
+    try t.expectEqualStrings("clangd", c.lsp_server_refs.get("cpp").?);
+    const clangd = c.lsp_tools.get("clangd").?;
+    try t.expectEqualStrings("/opt/clangd/bin/clangd", clangd.command.?);
+    try t.expectEqualStrings("--background-index", clangd.args[0]);
+    try t.expect(clangd.args_set);
+    const resolved = resolveLsp(&c);
+    // The tool references replace the built-in rust server; lua is disabled, leaving python.
+    try t.expectEqual(@as(usize, 1), resolved.servers.len);
+    try t.expectEqualStrings("python", resolved.servers[0].language);
+    try t.expectEqual(@as(usize, 2), resolved.server_refs.len);
+    try t.expectEqual(@as(usize, 1), resolved.tools.len);
+    const tool = resolved.tools[0];
+    try t.expectEqualStrings("clangd", tool.id);
+    try t.expectEqualStrings("/opt/clangd/bin/clangd", tool.command.?);
+    try t.expectEqualStrings("--background-index", tool.args.?[0]);
+    try t.expectEqualStrings("compile_commands.json", tool.root_markers.?[0]);
+    try t.expectEqual(@as(i64, 1), tool.init_options.?.object.get("a").?.integer);
+    try t.expectEqual(@as(i64, 2), tool.settings.?.object.get("b").?.integer);
+
+    var empty_args = try evalOk("return { lsp = { tools = { clangd = { args = {} } } } }");
+    defer empty_args.deinit();
+    const cleared = resolveLsp(&empty_args).tools[0];
+    try t.expect(cleared.args != null);
+    try t.expectEqual(@as(usize, 0), cleared.args.?.len);
+    var no_args = try evalOk("return { lsp = { tools = { clangd = { command = 'clangd' } } } }");
+    defer no_args.deinit();
+    try t.expect(resolveLsp(&no_args).tools[0].args == null);
+
+    try expectRejected("return { lsp = { servers = { cpp = '  ' } } }", "must name a tool");
+    try expectRejected("return { lsp = { servers = { cpp = 42 } } }", "tool name or table");
+    try expectRejected("return { lsp = { tools = { clangd = { command = '  ' } } } }", "must not be empty");
+    try expectRejected("return { lsp = { tools = { clangd = { cmd = 'x' } } } }", "unknown field");
+    try expectRejected("return { lsp = { tools = { [''] = {} } } }", "must not be empty");
 }
 
 test "unknown plugin settings are rejected" {
@@ -1256,9 +1431,12 @@ test "the built-in servers, the user's choices and lsp.enabled" {
     try t.expectEqualStrings("build.zig", servers[2].root_markers[0]);
     try t.expectEqualStrings(".git", servers[2].root_markers[1]);
 
-    var off = try evalOk("return { lsp = { enabled = false } }");
+    var off = try evalOk("return { lsp = { enabled = false, servers = { cpp = 'clangd' } } }");
     defer off.deinit();
-    try t.expectEqual(@as(usize, 0), resolveServers(&off).len);
+    const disabled = resolveLsp(&off);
+    try t.expectEqual(@as(usize, 0), disabled.servers.len);
+    try t.expectEqual(@as(usize, 0), disabled.server_refs.len);
+    try t.expectEqual(@as(usize, 0), disabled.tools.len);
 }
 
 test "the config file's path follows --config, XDG_HOME, then HOME" {

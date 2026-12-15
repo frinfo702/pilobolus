@@ -9,12 +9,12 @@ A reference Wasm plugin implementing both Backend API and UI API features:
 ## Build & Install
 
 ```sh
-zig build-exe examples/plugins/zig/plugin.zig \
+zig build-exe official-plugins/zig/plugin.zig \
     -target wasm32-freestanding \
     -fno-entry -rdynamic -O ReleaseSmall \
-    -femit-bin=examples/plugins/zig/plugin.wasm
+    -femit-bin=official-plugins/zig/plugin.wasm
 
-pb plugin install examples/plugins/zig
+pb plugin install official-plugins/zig
 pb plugin list
 ```
 

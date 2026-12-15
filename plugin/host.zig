@@ -20,6 +20,61 @@ const log = std.log.scoped(.plugin);
 pub const Manifest = manifest_mod.Manifest;
 pub const Permissions = manifest_mod.Permissions;
 
+/// Owned copies of the shared LSP fields registered by plugins.
+const OwnedLsp = struct {
+    command: []u8,
+    args: [][]const u8,
+    root_markers: [][]const u8,
+    json_arena: std.heap.ArenaAllocator,
+    init_options: ?Value = null,
+    settings: ?Value = null,
+
+    fn init(
+        gpa: Allocator,
+        command: []const u8,
+        args: []const []const u8,
+        root_markers: []const []const u8,
+        init_options: ?Value,
+        settings: ?Value,
+    ) OwnedLsp {
+        var json_arena: std.heap.ArenaAllocator = .init(gpa);
+        const ja = json_arena.allocator();
+        const owned_args = gpa.alloc([]const u8, args.len) catch oom();
+        for (owned_args, args) |*dst, src| dst.* = gpa.dupe(u8, src) catch oom();
+
+        const has_git = blk: {
+            for (root_markers) |mk| if (std.mem.eql(u8, mk, ".git")) break :blk true;
+            break :blk false;
+        };
+        const marker_len = root_markers.len + @as(usize, if (has_git) 0 else 1);
+        const owned_markers = gpa.alloc([]const u8, marker_len) catch oom();
+        for (root_markers, 0..) |mk, i| owned_markers[i] = gpa.dupe(u8, mk) catch oom();
+        if (!has_git) owned_markers[root_markers.len] = gpa.dupe(u8, ".git") catch oom();
+
+        // Clone into the arena before copying its state into the returned struct.
+        const owned_init_options = if (init_options) |v| sup.cloneValue(ja, v) else null;
+        const owned_settings = if (settings) |v| sup.cloneValue(ja, v) else null;
+
+        return .{
+            .command = gpa.dupe(u8, command) catch oom(),
+            .args = owned_args,
+            .root_markers = owned_markers,
+            .json_arena = json_arena,
+            .init_options = owned_init_options,
+            .settings = owned_settings,
+        };
+    }
+
+    fn deinit(o: *OwnedLsp, gpa: Allocator) void {
+        gpa.free(o.command);
+        for (o.args) |a| gpa.free(a);
+        gpa.free(o.args);
+        for (o.root_markers) |m| gpa.free(m);
+        gpa.free(o.root_markers);
+        o.json_arena.deinit();
+    }
+};
+
 /// Owned copy of an LSP server spec registered by a plugin via `backend.register_lsp`.
 pub const RegisteredLsp = struct {
     plugin_id: []u8,
@@ -45,13 +100,53 @@ pub const RegisteredLsp = struct {
     fn deinit(r: *RegisteredLsp, gpa: Allocator) void {
         gpa.free(r.plugin_id);
         gpa.free(r.language);
-        gpa.free(r.command);
-        for (r.args) |a| gpa.free(a);
-        gpa.free(r.args);
-        for (r.root_markers) |m| gpa.free(m);
-        gpa.free(r.root_markers);
-        r.json_arena.deinit();
+        var owned: OwnedLsp = .{
+            .command = r.command,
+            .args = r.args,
+            .root_markers = r.root_markers,
+            .json_arena = r.json_arena,
+            .init_options = r.init_options,
+            .settings = r.settings,
+        };
+        owned.deinit(gpa);
     }
+};
+
+/// Owned copy of a language-agnostic LSP tool registered by a plugin via
+/// `backend.register_lsp_tool`. Users bind it to languages in `init.lua`.
+pub const RegisteredLspTool = struct {
+    plugin_id: []u8,
+    id: []u8,
+    command: []u8,
+    args: [][]const u8,
+    root_markers: [][]const u8,
+    json_arena: std.heap.ArenaAllocator,
+    init_options: ?Value = null,
+    settings: ?Value = null,
+
+    fn deinit(r: *RegisteredLspTool, gpa: Allocator) void {
+        gpa.free(r.plugin_id);
+        gpa.free(r.id);
+        var owned: OwnedLsp = .{
+            .command = r.command,
+            .args = r.args,
+            .root_markers = r.root_markers,
+            .json_arena = r.json_arena,
+            .init_options = r.init_options,
+            .settings = r.settings,
+        };
+        owned.deinit(gpa);
+    }
+};
+
+/// Borrowed view of one registered tool. Strings live until `Manager.unloadAll`.
+pub const LspToolView = struct {
+    id: []const u8,
+    command: []const u8,
+    args: []const []const u8,
+    root_markers: []const []const u8,
+    init_options: ?Value,
+    settings: ?Value,
 };
 
 pub const PickerItemInput = struct {
@@ -119,6 +214,7 @@ pub const Manager = struct {
     shutting_down: std.atomic.Value(bool) = .init(false),
     plugins: std.ArrayList(*LoadedPlugin) = .empty,
     lsp_specs: std.ArrayList(RegisteredLsp) = .empty,
+    lsp_tools: std.ArrayList(RegisteredLspTool) = .empty,
 
     pub fn init(gpa: Allocator, io: Io, workspace_root: ?[]const u8, callbacks: HostCallbacks) Manager {
         return .{
@@ -133,6 +229,7 @@ pub const Manager = struct {
         m.unloadAll();
         m.plugins.deinit(m.gpa);
         m.lsp_specs.deinit(m.gpa);
+        m.lsp_tools.deinit(m.gpa);
         if (m.workspace_root) |r| m.gpa.free(r);
     }
 
@@ -155,6 +252,8 @@ pub const Manager = struct {
         m.plugins.clearRetainingCapacity();
         for (m.lsp_specs.items) |*s| s.deinit(m.gpa);
         m.lsp_specs.clearRetainingCapacity();
+        for (m.lsp_tools.items) |*t| t.deinit(m.gpa);
+        m.lsp_tools.clearRetainingCapacity();
     }
 
     /// Loads one plugin, runs its `pb_init(config_json)`, and registers it in the manager.
@@ -175,19 +274,23 @@ pub const Manager = struct {
         };
         errdefer loaded.manifest.deinit(m.gpa);
 
-        const prev_lsp_len = blk: {
+        const prev_lsp = blk: {
             m.lock.lockUncancelable(m.io);
             defer m.lock.unlock(m.io);
-            break :blk m.lsp_specs.items.len;
+            break :blk .{ m.lsp_specs.items.len, m.lsp_tools.items.len };
         };
         errdefer {
-            // Roll back any LSP specs, languages, commands, or indicators registered
+            // Roll back any LSP specs/tools, languages, commands, or indicators registered
             // before `pb_init` trapped or timed out.
             {
                 m.lock.lockUncancelable(m.io);
                 defer m.lock.unlock(m.io);
-                while (m.lsp_specs.items.len > prev_lsp_len) {
+                while (m.lsp_specs.items.len > prev_lsp[0]) {
                     var removed = m.lsp_specs.pop().?;
+                    removed.deinit(m.gpa);
+                }
+                while (m.lsp_tools.items.len > prev_lsp[1]) {
+                    var removed = m.lsp_tools.pop().?;
                     removed.deinit(m.gpa);
                 }
             }
@@ -203,13 +306,30 @@ pub const Manager = struct {
         m.plugins.append(m.gpa, loaded) catch oom();
     }
 
-    /// Returns `ServerSpec` views of all LSP servers registered by loaded plugins.
+    /// Returns `ServerSpec` views of all language-bound LSP servers registered by loaded plugins.
     /// Slice is allocated in `arena`; strings remain owned by `m` until `unloadAll`.
     pub fn collectLspSpecs(m: *Manager, arena: Allocator) []sup.ServerSpec {
         m.lock.lockUncancelable(m.io);
         defer m.lock.unlock(m.io);
         const out = arena.alloc(sup.ServerSpec, m.lsp_specs.items.len) catch oom();
         for (out, m.lsp_specs.items) |*dst, *src| dst.* = src.asSpec();
+        return out;
+    }
+
+    /// Returns views of all language-agnostic LSP tools registered by loaded plugins.
+    /// Slice is allocated in `arena`; strings remain owned by `m` until `unloadAll`.
+    pub fn collectLspTools(m: *Manager, arena: Allocator) []LspToolView {
+        m.lock.lockUncancelable(m.io);
+        defer m.lock.unlock(m.io);
+        const out = arena.alloc(LspToolView, m.lsp_tools.items.len) catch oom();
+        for (out, m.lsp_tools.items) |*dst, *src| dst.* = .{
+            .id = src.id,
+            .command = src.command,
+            .args = src.args,
+            .root_markers = src.root_markers,
+            .init_options = src.init_options,
+            .settings = src.settings,
+        };
         return out;
     }
 
@@ -322,6 +442,18 @@ pub const Manager = struct {
             const args = strArrayField(arena, parsed, "args");
             const markers = strArrayField(arena, parsed, "root_markers");
             m.recordLspSpec(p.manifest.id, lang_id, cmd, args, markers, objField(parsed, "init_options"), objField(parsed, "settings"));
+            return "{\"ok\":true}";
+        }
+        if (std.mem.eql(u8, op, "backend.register_lsp_tool")) {
+            if (!in_init) return errJson(arena, "backend.register_lsp_tool is only allowed during pb_init");
+            if (!p.manifest.permissions.lsp) return errJson(arena, "permission denied: lsp");
+            const tool_id = strField(parsed, "id") orelse p.manifest.id;
+            if (!manifest_mod.isValidId(tool_id)) return errJson(arena, "invalid tool id");
+            const cmd = strField(parsed, "command") orelse return errJson(arena, "missing command");
+            if (!p.manifest.permissions.allowsExec(cmd)) return errJson(arena, "permission denied: exec");
+            const args = strArrayField(arena, parsed, "args");
+            const markers = strArrayField(arena, parsed, "root_markers");
+            m.recordLspTool(p.manifest.id, tool_id, cmd, args, markers, objField(parsed, "init_options"), objField(parsed, "settings"));
             return "{\"ok\":true}";
         }
         if (std.mem.eql(u8, op, "backend.lsp_request")) {
@@ -477,35 +609,49 @@ pub const Manager = struct {
         settings: ?Value,
     ) void {
         const gpa = m.gpa;
-        var json_arena: std.heap.ArenaAllocator = .init(gpa);
-        const ja = json_arena.allocator();
-
-        const owned_args = gpa.alloc([]const u8, args.len) catch oom();
-        for (owned_args, args) |*dst, src| dst.* = gpa.dupe(u8, src) catch oom();
-
-        const has_git = blk: {
-            for (root_markers) |mk| if (std.mem.eql(u8, mk, ".git")) break :blk true;
-            break :blk false;
-        };
-        const marker_len = root_markers.len + @as(usize, if (has_git) 0 else 1);
-        const owned_markers = gpa.alloc([]const u8, marker_len) catch oom();
-        for (root_markers, 0..) |mk, i| owned_markers[i] = gpa.dupe(u8, mk) catch oom();
-        if (!has_git) owned_markers[root_markers.len] = gpa.dupe(u8, ".git") catch oom();
-
+        const owned = OwnedLsp.init(gpa, command, args, root_markers, init_options, settings);
         const spec: RegisteredLsp = .{
             .plugin_id = gpa.dupe(u8, plugin_id) catch oom(),
             .language = gpa.dupe(u8, language) catch oom(),
-            .command = gpa.dupe(u8, command) catch oom(),
-            .args = owned_args,
-            .root_markers = owned_markers,
-            .json_arena = json_arena,
-            .init_options = if (init_options) |v| sup.cloneValue(ja, v) else null,
-            .settings = if (settings) |v| sup.cloneValue(ja, v) else null,
+            .command = owned.command,
+            .args = owned.args,
+            .root_markers = owned.root_markers,
+            .json_arena = owned.json_arena,
+            .init_options = owned.init_options,
+            .settings = owned.settings,
         };
 
         m.lock.lockUncancelable(m.io);
         defer m.lock.unlock(m.io);
         m.lsp_specs.append(gpa, spec) catch oom();
+    }
+
+    fn recordLspTool(
+        m: *Manager,
+        plugin_id: []const u8,
+        tool_id: []const u8,
+        command: []const u8,
+        args: []const []const u8,
+        root_markers: []const []const u8,
+        init_options: ?Value,
+        settings: ?Value,
+    ) void {
+        const gpa = m.gpa;
+        const owned = OwnedLsp.init(gpa, command, args, root_markers, init_options, settings);
+        const tool: RegisteredLspTool = .{
+            .plugin_id = gpa.dupe(u8, plugin_id) catch oom(),
+            .id = gpa.dupe(u8, tool_id) catch oom(),
+            .command = owned.command,
+            .args = owned.args,
+            .root_markers = owned.root_markers,
+            .json_arena = owned.json_arena,
+            .init_options = owned.init_options,
+            .settings = owned.settings,
+        };
+
+        m.lock.lockUncancelable(m.io);
+        defer m.lock.unlock(m.io);
+        m.lsp_tools.append(gpa, tool) catch oom();
     }
 
     const OpenFileCheckError = error{ PermissionDenied, FileTooLarge, InvalidPath };
@@ -724,6 +870,21 @@ test "isPathWithin: enforces path separator boundaries" {
     try testing.expect(!isPathWithin("/etc/hosts", "/tmp/work"));
 }
 
+test "plugin.Manager: frees cloned lsp tool init_options and settings" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const init_options = try std.json.parseFromSliceLeaky(Value, a, "{\"key\":\"value\"}", .{});
+    const settings = try std.json.parseFromSliceLeaky(Value, a, "{\"items\":[1,2,3]}", .{});
+    var mgr = Manager.init(testing.allocator, testing.io, null, .{});
+    defer mgr.deinit();
+    mgr.recordLspTool("plugin", "tool", "clangd", &.{"--x"}, &.{"src"}, init_options, settings);
+    try testing.expectEqual(@as(usize, 1), mgr.lsp_tools.items.len);
+    const tool = mgr.lsp_tools.items[0];
+    try testing.expectEqualStrings("value", tool.init_options.?.object.get("key").?.string);
+    try testing.expectEqual(@as(i64, 2), tool.settings.?.object.get("items").?.array.items[1].integer);
+}
+
 test "plugin.Manager: enforces fs_read boundary and init-only registration" {
     const build_options = @import("build_options");
     if (!@hasDecl(build_options, "test_plugin_wasm")) return;
@@ -778,4 +939,32 @@ test "plugin.Manager: enforces fs_read boundary and init-only registration" {
     const denied_lsp_exec = mgr.handleHostCall(loaded, true, a, "backend.register_lsp", "{\"language\":\"sh\",\"command\":\"sh\",\"args\":[\"-c\",\"echo hi\"]}");
     try testing.expect(std.mem.indexOf(u8, denied_lsp_exec, "permission denied: exec") != null);
     try testing.expectEqual(@as(usize, 0), mgr.lsp_specs.items.len);
+
+    // Language-agnostic LSP tools use the same lsp + exec permission checks.
+    const denied_tool_exec = mgr.handleHostCall(loaded, true, a, "backend.register_lsp_tool", "{\"id\":\"clangd\",\"command\":\"sh\"}");
+    try testing.expect(std.mem.indexOf(u8, denied_tool_exec, "permission denied: exec") != null);
+    try testing.expectEqual(@as(usize, 0), mgr.lsp_tools.items.len);
+
+    const exec = try testing.allocator.alloc([]u8, 1);
+    exec[0] = try testing.allocator.dupe(u8, "clangd");
+    loaded.manifest.permissions.exec = exec;
+    const denied_tool_late = mgr.handleHostCall(loaded, false, a, "backend.register_lsp_tool", "{\"id\":\"clangd\",\"command\":\"clangd\"}");
+    try testing.expect(std.mem.indexOf(u8, denied_tool_late, "only allowed during pb_init") != null);
+    const ok_tool = mgr.handleHostCall(loaded, true, a, "backend.register_lsp_tool", "{\"id\":\"clangd\",\"command\":\"clangd\",\"args\":[\"--background-index\"],\"root_markers\":[\"compile_commands.json\"],\"init_options\":{\"a\":1},\"settings\":{\"b\":true}}");
+    try testing.expectEqualStrings("{\"ok\":true}", ok_tool);
+    const tool_views = mgr.collectLspTools(a);
+    try testing.expectEqual(@as(usize, 1), tool_views.len);
+    try testing.expectEqualStrings("clangd", tool_views[0].id);
+    try testing.expectEqualStrings("--background-index", tool_views[0].args[0]);
+    try testing.expectEqualStrings("compile_commands.json", tool_views[0].root_markers[0]);
+    try testing.expectEqualStrings(".git", tool_views[0].root_markers[1]);
+    try testing.expectEqual(@as(i64, 1), tool_views[0].init_options.?.object.get("a").?.integer);
+    try testing.expectEqual(true, tool_views[0].settings.?.object.get("b").?.bool);
+
+    // Omitting id registers the tool under the plugin manifest id.
+    const ok_default_id = mgr.handleHostCall(loaded, true, a, "backend.register_lsp_tool", "{\"command\":\"clangd\"}");
+    try testing.expectEqualStrings("{\"ok\":true}", ok_default_id);
+    const all_views = mgr.collectLspTools(a);
+    try testing.expectEqual(@as(usize, 2), all_views.len);
+    try testing.expectEqualStrings("perm-test", all_views[1].id);
 }

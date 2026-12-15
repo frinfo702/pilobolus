@@ -14,5 +14,5 @@
 /zig-out/
 /zig-pkg/
 
-# Built example plugin binaries
-/examples/plugins/*/plugin.wasm
+# Built official plugin binaries
+/official-plugins/*/plugin.wasm

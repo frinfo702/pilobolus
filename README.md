@@ -64,7 +64,7 @@ zig build test                       # all tests, including the fixtures in test
 zig build test -Dtest-filter=<text>  # only tests whose names contain <text>
 PB_UPDATE_FIXTURES=1 zig build test  # rewrite the fixtures (dialect, document, server, .snap, TUI)
 zig fmt --check build.zig build.zig.zon *.zig app bench capture clock core diff index \
-    lsp lua protocol regex rope server shell sum_tree testdata text tools tui unicode
+    lsp lua official-plugins protocol regex rope server shell sum_tree testdata text tools tui unicode
 ```
 
 `testdata/` holds the protocol, CRDT, capture, TUI, server and index fixtures the tests
@@ -88,6 +88,7 @@ code. Build in release: the debug build is far slower.
 | --- | --- |
 | `main.zig` | The `pb` binary: argument parsing, client and server dispatch. |
 | `app/` | Workspace and socket paths, the query CLI, starting the server. |
+| `official-plugins/` | Official Wasm plugins and LSP tool registrations. |
 | `protocol/` | Wire messages, serde, input events, layouts and widths. |
 | `tui/` | The client view state, rendering, input decoding and the terminal. |
 | `server/` | Documents, views, diffs, prompts, capture, IPC, index/LSP services, config. |

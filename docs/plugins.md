@@ -19,6 +19,8 @@ pb plugin list                         # list installed plugins and their permis
 pb plugin remove <id>                  # remove an installed plugin
 ```
 
+Official plugins live under [`official-plugins/`](../official-plugins/README.md), each with build and install instructions. LSP tool plugins are per tool (for example `clangd`), not per language; select the tool for each language in `init.lua`. The `zig` reference plugin registers the `zig` language and its `zls` server directly. The built-in defaults for Rust, Lua and Python can also be overridden there.
+
 ### `init.lua` Configuration
 
 ```lua
@@ -39,6 +41,35 @@ return {
 }
 ```
 
+### Choosing an LSP server per language
+
+`lsp.servers.<language>` picks the language server. Give it a string to use a tool registered by a plugin, or a table to configure a command inline.
+
+```lua
+return {
+  lsp = {
+    servers = {
+      c = "clangd",
+      cpp = "clangd",
+      -- Python can pick basedpyright, ruff, ty, etc. once that tool plugin is installed.
+      python = "basedpyright",
+    },
+    -- Optional per-tool overrides applied wherever the tool is selected.
+    tools = {
+      clangd = {
+        command = "/path/to/clangd",
+        args = { "--background-index" },
+        root_markers = { "compile_commands.json", "CMakeLists.txt" },
+        init_options = {},
+        settings = {},
+      },
+    },
+  },
+}
+```
+
+For example, the `clangd` plugin registers the `clangd` tool; `lsp.servers.cpp = "clangd"` binds it to C++. A table value configures that language directly, such as `cpp = { command = "clangd", args = { "--background-index" } }`. `lsp.tools.<tool>` can override `command`, `args`, `root_markers`, `init_options` and `settings`; `args = {}` explicitly clears the tool's default arguments. Rust, Lua and Python have built-in defaults (`rust-analyzer`, `lua-language-server`, `pyright-langserver`) that are replaced when `lsp.servers.<language>` is set.
+
 ## Manifest (`plugin.toml`)
 
 Permissions are **deny-by-default**. Note that the manifest parser is a line-oriented TOML subset,
@@ -52,7 +83,7 @@ abi_version = 1
 entry = "plugin.wasm"
 
 [permissions]
-lsp = true              # allows backend.register_lsp and backend.lsp_request
+lsp = true              # allows backend.register_lsp, backend.register_lsp_tool and backend.lsp_request
 exec = ["zls", "zig"]   # command whitelist for backend.exec (empty = denied)
 fs_read = false
 ```
@@ -118,7 +149,11 @@ extern "pb" fn pb_host_take(out_ptr: u32, out_cap: u32) i32;
 - `backend.register_language` *(init only)*: `{"id": "zig", "extensions": ["zig", "zon"], "filenames": []}`
 - `backend.register_lsp` *(init only, requires `permissions.lsp = true` and `command` allowed in `permissions.exec`)*:
   `{"language": "zig", "command": "zls", "args": [], "root_markers": ["build.zig", ".git"], "init_options": null, "settings": null}`
-  Once registered, opening matching files automatically starts the LSP server, displays inline
+  Registers a language-bound server directly (used by language plugins such as `zig`).
+- `backend.register_lsp_tool` *(init only, requires `permissions.lsp = true` and `command` allowed in `permissions.exec`)*:
+  `{"id": "clangd", "command": "clangd", "args": [], "root_markers": ["compile_commands.json", "CMakeLists.txt"], "init_options": null, "settings": null}`
+  Registers a language-agnostic tool. `id` is optional and defaults to the plugin manifest id. Select it per language with `lsp.servers.<language> = "<id>"` and override its defaults under `lsp.tools.<id>`.
+  Once registered and selected, opening matching files automatically starts the LSP server, displays inline
   diagnostics and gutter marks, enables hover/goto, and enables `:format` (`textDocument/formatting`).
 - `backend.lsp_request` *(requires `permissions.lsp = true`)*:
   `{"path": "...", "method": "textDocument/...", "params": {...}}`
@@ -171,7 +206,7 @@ export fn pb_dealloc(_: u32, _: u32) void {}
 
 export fn pb_init(_: u32, _: u32) u64 {
     _ = hostCall("backend.register_language", "{\"id\":\"zig\",\"extensions\":[\"zig\",\"zon\"],\"filenames\":[]}");
-    _ = hostCall("backend.register_lsp", "{\"language\":\"zig\",\"command\":\"zls\",\"args\":[],\"root_markers\":[\"build.zig\",\".git\"]}");
+    _ = hostCall("backend.register_lsp_tool", "{\"id\":\"zls\",\"command\":\"zls\",\"args\":[],\"root_markers\":[\"build.zig\",\".git\"]}");
     _ = hostCall("ui.register_command", "{\"name\":\"zig-hello\",\"detail\":\"show a greeting\"}");
     return 0;
 }
@@ -187,3 +222,5 @@ Build with:
 ```sh
 zig build-exe plugin.zig -target wasm32-freestanding -fno-entry -rdynamic -O ReleaseSmall
 ```
+
+Select the example tool for Zig with `lsp = { servers = { zig = "zls" } }` in `init.lua`.
