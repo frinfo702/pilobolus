@@ -274,25 +274,57 @@ pub const ClientViewState = struct {
     }
 
     /// A hover box under the anchor, or over it when there is no room below, in a thin
-    /// border starting at the anchor's column.
+    /// border starting at the anchor's column. It never covers the anchor's own row: on a
+    /// short view it shrinks to fit one side, and if not even one line fits, it is skipped.
+    /// Anchors outside the visible rows are skipped.
     fn renderPopup(s: *const ClientViewState, grid: *ScreenGrid, popup: view.PopupView, ed_rows: u16, gutter_w: u16, text_w: u16, theme: *const Theme) Allocator.Error!void {
         const w = grid.width;
         if (popup.lines.len == 0 or w < 6 or ed_rows < 4) return;
-        const rows: u16 = @min(@as(u16, @truncate(popup.lines.len)), ed_rows -| 3, 12);
+        var rows: u16 = @min(@as(u16, @truncate(popup.lines.len)), ed_rows -| 3, 12);
         var widest: u16 = 0;
         for (popup.lines) |l| widest = @max(widest, @as(u16, @truncate(width.strWidth(l, width.tab_width))));
         const box_w = @min(widest +| 4, @max(w -| gutter_w, 6), 84);
-        const anchor_row: u16 = @truncate(popup.anchor.line -| s.viewport.top_line);
-        const top = if (@as(u32, anchor_row) + 1 + rows + 2 <= ed_rows) anchor_row + 1 else anchor_row -| (rows + 1);
-        // The anchor's column, when its line is on screen (the box starts one cell left of
-        // it, so the text lines up with the anchor).
-        var anchor_col: u16 = 0;
+        // The anchor's visual row on screen and its column, when its line is on screen
+        // (the box starts one cell left of it, so the text lines up with the anchor).
+        const tab_size: u32 = @max(s.layout.tab_width, 1);
+        var anchor_pos: ?struct { row: u16, col: u16 } = null;
         if (popup.anchor.line >= s.viewport.top_line) {
-            const i = popup.anchor.line - s.viewport.top_line;
-            if (i < s.visible_lines.items.len) {
-                const pos = layout.byteColToVisualPos(s.visible_lines.items[i].text, popup.anchor.column_byte, text_w, @max(s.layout.tab_width, 1));
-                anchor_col = pos.col;
+            const target: u32 = popup.anchor.line - s.viewport.top_line;
+            if (target < s.visible_lines.items.len) {
+                var row: u32 = 0;
+                var i: u32 = 0;
+                while (i < target) : (i += 1) {
+                    const n = layout.visualRowCount(s.visible_lines.items[i].text, text_w, tab_size);
+                    const skip: u32 = if (i == 0) s.viewport.sub_line_row_offset else 0;
+                    row +|= n -| skip;
+                }
+                const line = s.visible_lines.items[target];
+                const pos = layout.byteColToVisualPos(line.text, popup.anchor.column_byte, text_w, tab_size);
+                const skip: u32 = if (target == 0) s.viewport.sub_line_row_offset else 0;
+                if (pos.row >= skip and row + (pos.row - skip) < ed_rows) {
+                    anchor_pos = .{ .row = @intCast(row + (pos.row - skip)), .col = pos.col };
+                }
             }
+        }
+        const anchor = anchor_pos orelse return;
+        const anchor_row = anchor.row;
+        const anchor_col = anchor.col;
+        // Below the anchor when the whole box fits there, else above it; never over the
+        // anchor's own row when either side has room, shrinking the box on very short views.
+        const below_room = ed_rows -| (anchor_row + 1);
+        var top: u16 = undefined;
+        if (rows + 2 <= below_room) {
+            top = anchor_row + 1;
+        } else if (rows + 2 <= anchor_row) {
+            top = anchor_row - (rows + 2);
+        } else if (below_room >= anchor_row) {
+            rows = below_room -| 2;
+            if (rows == 0) return;
+            top = anchor_row + 1;
+        } else {
+            rows = anchor_row -| 2;
+            if (rows == 0) return;
+            top = anchor_row - (rows + 2);
         }
         const left = @min((gutter_w + anchor_col) -| 2, w -| box_w);
         const st = theme.popup;
@@ -1154,6 +1186,105 @@ test "the picker preview colors syntax spans unless colors are off" {
     grid.clear();
     try renderPreview(&grid, pv, 0, 0, 30, 2, &theme, false);
     try testing.expectEqual(theme.text.fg, grid.cell(0, 3).?.style.fg);
+}
+
+test "a hover popup never covers the anchor's line" {
+    const theme: Theme = .{};
+    const mkState = struct {
+        fn f(lines: []const view.VisibleLine, size: view.ViewportSize, anchor: TextPoint, popup_lines: []const []const u8) !ClientViewState {
+            var s: ClientViewState = .initEmpty(testing.allocator, @fromBackingInt(@intCast(1)), @fromBackingInt(@intCast(1)), size);
+            errdefer s.deinit();
+            var vp = s.viewport;
+            vp.total_lines = @intCast(lines.len);
+            const diff: view.ViewDiff = .{
+                .view_id = @fromBackingInt(@intCast(1)),
+                .document_id = @fromBackingInt(@intCast(1)),
+                .revision = 1,
+                .ack_seq = 0,
+                .is_full = true,
+                .viewport = vp,
+                .mode = .normal,
+                .dirty = false,
+                .title = null,
+                .line_ops = &.{.{ .splice = .{ .index = 0, .delete_count = 0, .insert = lines } }},
+                .selections = &.{},
+                .popup = .{ .anchor = anchor, .lines = popup_lines },
+            };
+            try s.applyDiff(diff);
+            return s;
+        }
+    }.f;
+
+    // Near the bottom: the box goes above the anchor, ending one row above it.
+    const bottom_lines = [_]view.VisibleLine{
+        .{ .text = "l0", .spans = &.{} }, .{ .text = "l1", .spans = &.{} },
+        .{ .text = "l2", .spans = &.{} }, .{ .text = "l3", .spans = &.{} },
+        .{ .text = "l4", .spans = &.{} }, .{ .text = "l5", .spans = &.{} },
+        .{ .text = "l6", .spans = &.{} }, .{ .text = "l7", .spans = &.{} },
+        .{ .text = "l8", .spans = &.{} },
+    };
+    var bottom = try mkState(&bottom_lines, .{ .width = 30, .height = 12 }, .{ .line = 8, .column_byte = 0 }, &.{ "fn foo", "    code" });
+    defer bottom.deinit();
+    var grid = try bottom.renderGrid(&theme);
+    defer grid.deinit();
+    try testing.expectEqualStrings("\u{256d}", grid.cell(4, 0).?.text().?);
+    try testing.expectEqualStrings("\u{2570}", grid.cell(7, 0).?.text().?);
+    try testing.expectEqualStrings("l", grid.cell(8, 2).?.text().?);
+    try testing.expectEqualStrings("8", grid.cell(8, 3).?.text().?);
+
+    // Wrapped lines above the anchor shift its screen row down.
+    const wrap_lines = [_]view.VisibleLine{
+        .{ .text = "aaaaaaaaaaaaaaa", .spans = &.{} },
+        .{ .text = "target", .spans = &.{} },
+    };
+    var wrapped = try mkState(&wrap_lines, .{ .width = 12, .height = 10 }, .{ .line = 1, .column_byte = 0 }, &.{ "fn foo", "    code" });
+    defer wrapped.deinit();
+    var wgrid = try wrapped.renderGrid(&theme);
+    defer wgrid.deinit();
+    try testing.expectEqualStrings("t", wgrid.cell(2, 2).?.text().?);
+    try testing.expectEqualStrings("\u{256d}", wgrid.cell(3, 0).?.text().?);
+
+    // An anchor on a continuation row uses that visual row and its wrapped column.
+    var cont = try mkState(&wrap_lines, .{ .width = 12, .height = 10 }, .{ .line = 0, .column_byte = 12 }, &.{ "fn foo", "    code" });
+    defer cont.deinit();
+    var cgrid = try cont.renderGrid(&theme);
+    defer cgrid.deinit();
+    try testing.expectEqualStrings("a", cgrid.cell(1, 2).?.text().?);
+    try testing.expectEqualStrings("\u{256d}", cgrid.cell(2, 2).?.text().?);
+
+    const hasBorder = struct {
+        fn f(g: *const ScreenGrid) bool {
+            for (g.cells) |*c| if (c.text()) |txt| {
+                if (std.mem.eql(u8, txt, "\u{256d}") or std.mem.eql(u8, txt, "\u{2570}")) return true;
+            };
+            return false;
+        }
+    }.f;
+
+    // On a short screen the box shrinks to the side that has room, keeping the anchor row.
+    var short = try mkState(&bottom_lines, .{ .width = 30, .height = 6 }, .{ .line = 1, .column_byte = 0 }, &.{ "fn foo", "    code" });
+    defer short.deinit();
+    var sgrid = try short.renderGrid(&theme);
+    defer sgrid.deinit();
+    try testing.expectEqualStrings("l", sgrid.cell(1, 2).?.text().?);
+    try testing.expectEqualStrings("\u{256d}", sgrid.cell(2, 0).?.text().?);
+    try testing.expectEqualStrings("f", sgrid.cell(3, 2).?.text().?);
+    try testing.expectEqualStrings("\u{2570}", sgrid.cell(4, 0).?.text().?);
+
+    // When not even one line fits on either side, the popup is skipped.
+    var none = try mkState(&bottom_lines, .{ .width = 30, .height = 6 }, .{ .line = 2, .column_byte = 0 }, &.{ "fn foo", "    code" });
+    defer none.deinit();
+    var ngrid = try none.renderGrid(&theme);
+    defer ngrid.deinit();
+    try testing.expectEqualStrings("l", ngrid.cell(2, 2).?.text().?);
+    try testing.expect(!hasBorder(&ngrid));
+
+    // An anchor scrolled out of the visible rows is not drawn at the top edge.
+    var off = try mkState(&bottom_lines, .{ .width = 30, .height = 6 }, .{ .line = 8, .column_byte = 0 }, &.{ "fn foo", "    code" });
+    defer off.deinit();
+    var ogrid = try off.renderGrid(&theme);
+    defer ogrid.deinit();
+    try testing.expect(!hasBorder(&ogrid));
 }
 
 test "set_clipboard is written to the terminal as OSC 52" {
