@@ -1,0 +1,1 @@
+{"id":"taplo","command":"taplo","args":["lsp","stdio"],"root_markers":[".taplo.toml","taplo.toml","Cargo.toml"]}

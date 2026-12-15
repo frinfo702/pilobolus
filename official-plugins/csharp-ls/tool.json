@@ -1,0 +1,1 @@
+{"id":"csharp-ls","command":"csharp-ls","args":[],"root_markers":["omnisharp.json","global.json","Directory.Build.props"],"init_options":{"AutomaticWorkspaceInit":true}}

@@ -1,0 +1,10 @@
+id = "typescript-language-server"
+name = "TypeScript Language Server"
+version = "0.1.0"
+abi_version = 1
+entry = "plugin.wasm"
+
+[permissions]
+lsp = true
+exec = ["typescript-language-server"]
+fs_read = false

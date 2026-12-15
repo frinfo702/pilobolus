@@ -1,0 +1,1 @@
+{"id":"gopls","command":"gopls","args":[],"root_markers":["go.mod","go.work","go.sum"]}

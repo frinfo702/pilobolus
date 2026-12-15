@@ -23,8 +23,17 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v31
-      - name: Build Zig plugin
-        run: nix develop --command zig build-exe examples/plugins/zig/plugin.zig -target wasm32-freestanding -fno-entry -rdynamic -O ReleaseSmall -femit-bin=examples/plugins/zig/plugin.wasm
+      - name: Build official plugins
+        run: |
+          nix develop --command bash -c '
+            set -e
+            for dir in official-plugins/*/; do
+              dir=${dir%/}
+              zig build-exe "$dir/plugin.zig" \
+                -target wasm32-freestanding -fno-entry -rdynamic -O ReleaseSmall \
+                -femit-bin="$dir/plugin.wasm"
+            done
+          '
       - uses: actions/setup-node@v4
         with:
           node-version: 24

@@ -1,0 +1,1 @@
+{"id":"vscode-json-language-server","command":"vscode-json-language-server","args":["--stdio"],"root_markers":["package.json","tsconfig.json","jsconfig.json"]}

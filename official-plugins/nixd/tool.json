@@ -1,0 +1,1 @@
+{"id":"nixd","command":"nixd","args":[],"root_markers":["flake.nix","default.nix","shell.nix"]}

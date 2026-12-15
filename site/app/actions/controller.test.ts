@@ -63,6 +63,8 @@ describe('site routes', () => {
     assert.match(html, /Zig Language Support/)
     assert.match(html, /A reference Wasm plugin/)
     assert.match(html, /href="\/extensions\/zig"/)
+    assert.match(html, /basedpyright Language Server/)
+    assert.match(html, /href="\/extensions\/basedpyright"/)
     assert.doesNotMatch(html, /plugin-kind/)
     assert.doesNotMatch(html, /Official ·/)
     assert.doesNotMatch(html, /pb plugin install/)
@@ -83,7 +85,7 @@ describe('site routes', () => {
     assert.match(html, /pb plugin install http:\/\/localhost\/plugins\/zig\/plugin\.wasm/)
     assert.match(
       html,
-      /href="https:\/\/github\.com\/frinfo702\/pilobolus\/tree\/main\/examples\/plugins\/zig"/,
+      /href="https:\/\/github\.com\/frinfo702\/pilobolus\/tree\/main\/official-plugins\/zig"/,
     )
   })
 

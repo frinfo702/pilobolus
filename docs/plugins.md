@@ -19,7 +19,7 @@ pb plugin list                         # list installed plugins and their permis
 pb plugin remove <id>                  # remove an installed plugin
 ```
 
-Official plugins live under [`official-plugins/`](../official-plugins/README.md), each with build and install instructions. LSP tool plugins are per tool (for example `clangd`), not per language; select the tool for each language in `init.lua`. The `zig` reference plugin registers the `zig` language and its `zls` server directly. The built-in defaults for Rust, Lua and Python can also be overridden there.
+Official plugins live under [`official-plugins/`](../official-plugins/README.md), each with build and install instructions; the catalog table there lists the available language servers and the languages they bind to. LSP tool plugins are per tool (for example `clangd` or `basedpyright`), not per language; select the tool for each language in `init.lua`. The `zig` reference plugin registers the `zig` language and its `zls` server directly. The built-in defaults for Rust, Lua and Python can be overridden there.
 
 ### `init.lua` Configuration
 
@@ -51,7 +51,7 @@ return {
     servers = {
       c = "clangd",
       cpp = "clangd",
-      -- Python can pick basedpyright, ruff, ty, etc. once that tool plugin is installed.
+      -- Python can pick basedpyright, ruff, ty, etc. from the official plugins.
       python = "basedpyright",
     },
     -- Optional per-tool overrides applied wherever the tool is selected.

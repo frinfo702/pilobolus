@@ -1,0 +1,1 @@
+{"id":"bash-language-server","command":"bash-language-server","args":["start"],"root_markers":[".shellcheckrc"]}

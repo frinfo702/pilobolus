@@ -1,0 +1,1 @@
+{"id":"ty","command":"ty","args":["server"],"root_markers":["ty.toml","pyproject.toml","setup.py","setup.cfg","requirements.txt"]}

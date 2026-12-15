@@ -1,0 +1,1 @@
+{"id":"elixir-ls","command":"elixir-ls","args":[],"root_markers":["mix.exs","mix.lock",".formatter.exs"]}

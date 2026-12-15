@@ -1,0 +1,10 @@
+id = "ruff"
+name = "ruff Language Server"
+version = "0.1.0"
+abi_version = 1
+entry = "plugin.wasm"
+
+[permissions]
+lsp = true
+exec = ["ruff"]
+fs_read = false

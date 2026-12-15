@@ -1,0 +1,1 @@
+{"id":"ruff","command":"ruff","args":["server"],"root_markers":["pyproject.toml","ruff.toml",".ruff.toml"]}

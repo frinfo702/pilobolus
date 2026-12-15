@@ -30,7 +30,7 @@ export function pluginKind(manifest: PluginManifest): string {
   return 'Extension'
 }
 
-const PLUGINS_DIR = 'examples/plugins'
+const PLUGINS_DIR = 'official-plugins'
 
 export async function listPlugins(): Promise<PluginListing[]> {
   const dir = resolve(repoRoot, PLUGINS_DIR)

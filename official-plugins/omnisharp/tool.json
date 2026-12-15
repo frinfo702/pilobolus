@@ -1,0 +1,1 @@
+{"id":"omnisharp","command":"OmniSharp","args":["--languageserver"],"root_markers":["omnisharp.json","global.json","Directory.Build.props"]}
