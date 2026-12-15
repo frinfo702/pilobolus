@@ -22,26 +22,91 @@ fn parsed(gpa: std.mem.Allocator, rope: *const Rope, lang: LanguageId) !Document
     return syn;
 }
 
-test "all four language grammars compile and highlight" {
+fn sampleText(lang: LanguageId) []const u8 {
+    return switch (lang) {
+        .rust => "fn main() { let x: i32 = 42; }\n",
+        .lua => "local function f(x) return x + 1 end\n",
+        .toml => "[package]\nname = \"pilobolus\"\n",
+        .json => "{\"enabled\": true, \"count\": 3}\n",
+        .python => "def f(x):\n    return x + 1\n",
+        .zig => "fn main() void {}\n",
+        .javascript => "function f(x) { return x + 1; }\n",
+        .typescript => "function f(x: number): number { return x + 1; }\n",
+        .tsx => "function f(x: number) { return <div>{x}</div>; }\n",
+        .go => "package main\nfunc main() { x := 1; _ = x }\n",
+        .c => "int main(void) { return 0; }\n",
+        .cpp => "class A { public: int x; };\n",
+        .csharp => "class A { void Main() { var x = 1; } }\n",
+        .java => "class A { int x = 1; }\n",
+        .bash => "if true; then echo hi; fi\n",
+        .html => "<div class=\"a\">hi</div>\n",
+        .css => "body { color: red; }\n",
+        .yaml => "key: value\nflag: true\n",
+        .ruby => "def foo(x)\n  x + 1\nend\n",
+        .kotlin => "fun main() { val x = 1 }\n",
+        .swift => "func main() { let x = 1 }\n",
+        .php => "<?php\nfunction f($x) { return $x + 1; }\n",
+        .nix => "let x = 1; in x\n",
+        .scala => "def main(args: Array[String]): Unit = ()\n",
+        .dart => "void main() { var x = 1; }\n",
+        .r => "f <- function(x) {\n  x + 1\n}\n",
+        .haskell => "main :: IO ()\nmain = putStrLn \"hi\"\n",
+        .elixir => "defmodule A do\n  def f(x), do: x + 1\nend\n",
+    };
+}
+
+test "all built-in language grammars compile and highlight" {
     const gpa = t.allocator;
-    for ([_]struct { LanguageId, []const u8 }{
-        .{ .rust, "fn main() { let x: i32 = 42; }\n" },
-        .{ .lua, "local function f(x) return x + 1 end\n" },
-        .{ .toml, "[package]\nname = \"pilobolus\"\n" },
-        .{ .json, "{\"enabled\": true, \"count\": 3}\n" },
-    }) |case| {
-        var rope: Rope = .fromSlice(gpa, case[1]);
+    for (LanguageId.all) |lang| {
+        const text = sampleText(lang);
+        var rope: Rope = .fromSlice(gpa, text);
         defer rope.deinit(gpa);
-        var syn = try parsed(gpa, &rope, case[0]);
+        var syn = try parsed(gpa, &rope, lang);
         defer syn.deinit(gpa);
-        const lines = syn.highlightLines(gpa, &rope, 0, 1);
+        const lines = syn.highlightLines(gpa, &rope, 0, rope.maxPoint().row + 1);
         defer syntax.freeLines(gpa, lines);
         try t.expect(lines.len > 0);
-        t.expect(lines[0].len > 0) catch |err| {
-            std.debug.print("expected highlight spans for {t}\n", .{case[0]});
+        var meaningful = false;
+        for (lines) |spans| for (spans) |span| {
+            if (span.kind != .punctuation) meaningful = true;
+        };
+        t.expect(meaningful) catch |err| {
+            std.debug.print("expected non-punctuation highlight spans for {t}\n", .{lang});
             return err;
         };
     }
+}
+
+test "zig and tsx highlight keywords, functions and tags" {
+    const gpa = t.allocator;
+    {
+        var rope: Rope = .fromSlice(gpa, "fn main() void {}\n");
+        defer rope.deinit(gpa);
+        var syn = try parsed(gpa, &rope, .zig);
+        defer syn.deinit(gpa);
+        const lines = syn.highlightLines(gpa, &rope, 0, 1);
+        defer syntax.freeLines(gpa, lines);
+        try t.expectEqual(SpanKind.keyword, kindAt(lines, 0).?);
+        try t.expectEqual(SpanKind.function, kindAt(lines, 3).?);
+    }
+    {
+        const text = "function f() { return <div>x</div>; }\n";
+        var rope: Rope = .fromSlice(gpa, text);
+        defer rope.deinit(gpa);
+        var syn = try parsed(gpa, &rope, .tsx);
+        defer syn.deinit(gpa);
+        const lines = syn.highlightLines(gpa, &rope, 0, 1);
+        defer syntax.freeLines(gpa, lines);
+        try t.expectEqual(SpanKind.keyword, kindAt(lines, 0).?);
+        try t.expectEqual(SpanKind.function, kindAt(lines, @intCast(std.mem.indexOf(u8, text, "div").?)).?);
+    }
+}
+
+test "language names are standard LSP identifiers" {
+    try t.expectEqualStrings("csharp", LanguageId.csharp.name());
+    try t.expectEqualStrings("shellscript", LanguageId.bash.name());
+    try t.expectEqualStrings("typescriptreact", LanguageId.tsx.name());
+    try t.expectEqualStrings("typescript", LanguageId.typescript.name());
 }
 
 test "edits made while a parse job runs are replayed onto its result" {
@@ -140,9 +205,18 @@ test "languages from paths and names" {
     try t.expectEqual(null, LanguageId.fromPath("Makefile"));
     try t.expectEqual(null, LanguageId.fromPath("a."));
     try t.expectEqual(LanguageId.lua, LanguageId.fromPath("dir.lua/init.lua"));
+    try t.expectEqual(LanguageId.zig, LanguageId.fromPath("src/main.zig"));
+    try t.expectEqual(LanguageId.zig, LanguageId.fromPath("build.zig.zon"));
+    try t.expectEqual(LanguageId.typescript, LanguageId.fromPath("a.ts"));
+    try t.expectEqual(LanguageId.tsx, LanguageId.fromPath("a.tsx"));
+    try t.expectEqual(LanguageId.bash, LanguageId.fromPath("run.sh"));
     try t.expectEqual(LanguageId.rust, LanguageId.fromName(" RS\n"));
     try t.expectEqual(LanguageId.toml, LanguageId.fromName("\u{3000}toml\u{85}"));
-    try t.expectEqual(null, LanguageId.fromName("ruby"));
+    try t.expectEqual(LanguageId.csharp, LanguageId.fromName("CS"));
+    try t.expectEqual(LanguageId.csharp, LanguageId.fromName("csharp"));
+    try t.expectEqual(LanguageId.bash, LanguageId.fromName("shellscript"));
+    try t.expectEqual(LanguageId.tsx, LanguageId.fromName("typescriptreact"));
+    try t.expectEqual(null, LanguageId.fromName("cobol"));
 }
 
 /// The kind of the span covering column `col` of line 0.

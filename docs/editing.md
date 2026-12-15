@@ -33,6 +33,15 @@ is open shows as edited; other files are read from disk, up to their first 256 K
 The lines are syntax-highlighted when the file's language is one the editor knows.
 `ui = { picker_preview = false }` in `init.lua` turns the preview off.
 
+## Syntax highlighting
+
+Buffers and picker previews are highlighted with Tree-sitter for Rust, Lua, TOML, JSON,
+Python, Zig, JavaScript, TypeScript, TSX, Go, C, C++, C#, Java, Bash, HTML, CSS, YAML, Ruby,
+Kotlin, Swift, PHP, Nix, Scala, Dart, R, Haskell and Elixir. `syntax.highlight = false`
+turns the highlighting off, and `theme.syntax_colors = false` leaves the text uncolored.
+The style of each kind of span is set under `theme` (see
+[docs/themes/README.md](themes/README.md)).
+
 ## Search and replace
 
 Patterns are regular expressions (the `regex/` engine, Rust `regex` syntax) with smart

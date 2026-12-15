@@ -136,36 +136,87 @@ fn buildOptions(b: *std.Build, small_sizes: bool) *std.Build.Step.Options {
     return options;
 }
 
+const ExtraQuery = struct { suffix: []const u8, path: []const u8 };
+
 /// The grammars `editor_core` parses with: their `build.zig.zon` dependency, whether they
 /// have an external scanner, and the queries the port embeds.
-const grammars = [_]struct { name: []const u8, dep: []const u8, scanner: bool, tags: bool }{
+const Grammar = struct {
+    name: []const u8,
+    dep: []const u8,
+    scanner: bool,
+    tags: bool,
+    src: []const u8 = "src",
+    extra_queries: []const ExtraQuery = &.{},
+    /// `tree-sitter-kotlin`'s scanner calls `memcpy` with a null source and zero length on
+    /// an empty stack, which UBSan rejects on Linux.
+    no_sanitize: bool = false,
+};
+
+const grammars = [_]Grammar{
     .{ .name = "rust", .dep = "tree_sitter_rust", .scanner = true, .tags = true },
     .{ .name = "lua", .dep = "tree_sitter_lua", .scanner = true, .tags = true },
     .{ .name = "toml", .dep = "tree_sitter_toml_ng", .scanner = true, .tags = false },
     .{ .name = "json", .dep = "tree_sitter_json", .scanner = false, .tags = false },
     .{ .name = "python", .dep = "tree_sitter_python", .scanner = true, .tags = true },
+    .{ .name = "zig", .dep = "tree_sitter_zig", .scanner = false, .tags = false },
+    .{
+        .name = "javascript",
+        .dep = "tree_sitter_javascript",
+        .scanner = true,
+        .tags = false,
+        .extra_queries = &.{
+            .{ .suffix = "highlights_jsx", .path = "queries/highlights-jsx.scm" },
+            .{ .suffix = "highlights_params", .path = "queries/highlights-params.scm" },
+        },
+    },
+    .{ .name = "typescript", .dep = "tree_sitter_typescript", .scanner = true, .tags = false, .src = "typescript/src" },
+    .{ .name = "tsx", .dep = "tree_sitter_typescript", .scanner = true, .tags = false, .src = "tsx/src" },
+    .{ .name = "go", .dep = "tree_sitter_go", .scanner = false, .tags = false },
+    .{ .name = "c", .dep = "tree_sitter_c", .scanner = false, .tags = false },
+    .{ .name = "cpp", .dep = "tree_sitter_cpp", .scanner = true, .tags = false },
+    .{ .name = "java", .dep = "tree_sitter_java", .scanner = false, .tags = false },
+    .{ .name = "bash", .dep = "tree_sitter_bash", .scanner = true, .tags = false },
+    .{ .name = "html", .dep = "tree_sitter_html", .scanner = true, .tags = false },
+    .{ .name = "css", .dep = "tree_sitter_css", .scanner = true, .tags = false },
+    .{ .name = "yaml", .dep = "tree_sitter_yaml", .scanner = true, .tags = false },
+    .{ .name = "ruby", .dep = "tree_sitter_ruby", .scanner = true, .tags = false },
+    .{ .name = "c_sharp", .dep = "tree_sitter_c_sharp", .scanner = true, .tags = false },
+    .{ .name = "kotlin", .dep = "tree_sitter_kotlin", .scanner = true, .tags = false, .no_sanitize = true },
+    .{ .name = "swift", .dep = "tree_sitter_swift", .scanner = true, .tags = false },
+    .{ .name = "php", .dep = "tree_sitter_php", .scanner = true, .tags = false, .src = "php/src" },
+    .{ .name = "nix", .dep = "tree_sitter_nix", .scanner = true, .tags = false },
+    .{ .name = "scala", .dep = "tree_sitter_scala", .scanner = true, .tags = false },
+    .{ .name = "dart", .dep = "tree_sitter_dart", .scanner = true, .tags = false },
+    .{ .name = "r", .dep = "tree_sitter_r", .scanner = true, .tags = false },
+    .{ .name = "haskell", .dep = "tree_sitter_haskell", .scanner = true, .tags = false },
+    .{ .name = "elixir", .dep = "tree_sitter_elixir", .scanner = true, .tags = false },
 };
 
 const TreeSitter = struct {
-    lib: *std.Build.Step.Compile,
+    libs: []const *std.Build.Step.Compile,
     /// `tree_sitter_queries`: `<name>_highlights` and `<name>_tags`, the grammars' query
     /// sources.
     queries: *std.Build.Module,
 
     fn addTo(ts: TreeSitter, m: *std.Build.Module) void {
-        m.linkLibrary(ts.lib);
+        for (ts.libs) |lib| m.linkLibrary(lib);
         m.addImport("tree_sitter_queries", ts.queries);
     }
 };
 
 /// tree-sitter and its grammars, built from the crates.io sources the Rust build compiles
-/// (the versions `build.zig.zon` pins), with the flags their `build.rs` files pass.
+/// (the versions `build.zig.zon` pins), with the flags their `build.rs` files pass. Each
+/// grammar is its own static library so its private `tree_sitter/` headers never shadow
+/// another grammar's.
 fn treeSitter(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) TreeSitter {
+    var libs: std.ArrayList(*std.Build.Step.Compile) = .empty;
+
     const lib = b.addLibrary(.{
         .name = "tree-sitter",
         .linkage = .static,
         .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
     });
+    libs.append(b.allocator, lib) catch @panic("OOM");
     const m = lib.root_module;
     const core = b.dependency("tree_sitter", .{});
     m.addIncludePath(core.path("src"));
@@ -182,20 +233,33 @@ fn treeSitter(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
     var source: std.ArrayList(u8) = .empty;
     for (grammars) |g| {
         const dep = b.dependency(g.dep, .{});
-        m.addCSourceFiles(.{
-            .root = dep.path("src"),
-            .files = if (g.scanner) &.{ "parser.c", "scanner.c" } else &.{"parser.c"},
-            .flags = &.{"-std=c11"},
+        const glib = b.addLibrary(.{
+            .name = b.fmt("tree-sitter-{s}", .{g.name}),
+            .linkage = .static,
+            .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
         });
+        const gm = glib.root_module;
+        gm.addIncludePath(dep.path(g.src));
+        gm.addCSourceFiles(.{
+            .root = dep.path(g.src),
+            .files = if (g.scanner) &.{ "parser.c", "scanner.c" } else &.{"parser.c"},
+            .flags = if (g.no_sanitize) &.{ "-std=c11", "-fno-sanitize=undefined" } else &.{"-std=c11"},
+        });
+        libs.append(b.allocator, glib) catch @panic("OOM");
         for ([_][]const u8{ "highlights", "tags" }) |kind| {
             if (std.mem.eql(u8, kind, "tags") and !g.tags) continue;
             const file = b.fmt("{s}/{s}.scm", .{ g.name, kind });
             _ = queries.addCopyFile(dep.path(b.fmt("queries/{s}.scm", .{kind})), file);
             source.appendSlice(b.allocator, b.fmt("pub const {s}_{s} = @embedFile(\"{s}\");\n", .{ g.name, kind, file })) catch @panic("OOM");
         }
+        for (g.extra_queries) |q| {
+            const file = b.fmt("{s}/{s}.scm", .{ g.name, q.suffix });
+            _ = queries.addCopyFile(dep.path(q.path), file);
+            source.appendSlice(b.allocator, b.fmt("pub const {s}_{s} = @embedFile(\"{s}\");\n", .{ g.name, q.suffix, file })) catch @panic("OOM");
+        }
     }
     const root = queries.add("queries.zig", source.items);
-    return .{ .lib = lib, .queries = b.createModule(.{ .root_source_file = root }) };
+    return .{ .libs = libs.items, .queries = b.createModule(.{ .root_source_file = root }) };
 }
 
 /// Lua 5.4, from the sources the `lua-src` crate the Rust build's mlua vendors (Lua 5.4.8),

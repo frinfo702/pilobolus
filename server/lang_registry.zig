@@ -1,10 +1,9 @@
 //! Dynamic language registry mapping file paths to language IDs for LSP servers and
 //! plugins.
 //!
-//! Built-in languages (`syntax.LanguageId`: rust, lua, toml, json, python) remain the
-//! fallback so existing behavior is unchanged, while plugins can register additional
-//! languages by extension or exact filename (e.g. `zig` -> `[".zig", ".zon"]`) without
-//! requiring a compiled-in Tree-sitter grammar.
+//! Built-in languages (`syntax.LanguageId`) remain the fallback, while plugins can
+//! register additional languages by extension or exact filename without requiring a
+//! compiled-in Tree-sitter grammar.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -164,7 +163,8 @@ test "LanguageRegistry: resolves built-ins and plugin-registered languages" {
     defer reg.deinit();
 
     try testing.expectEqualStrings("rust", reg.languageForPath("src/main.rs").?);
-    try testing.expectEqual(@as(?[]const u8, null), reg.languageForPath("build.zig"));
+    try testing.expectEqualStrings("zig", reg.languageForPath("build.zig").?);
+    try testing.expectEqual(@as(?[]const u8, null), reg.languageForPath("notes.unknown"));
 
     reg.register("zig", &.{ ".zig", "zon" }, &.{"build.zig.zon"});
     try testing.expectEqualStrings("zig", reg.languageForPath("src/main.zig").?);

@@ -29,9 +29,37 @@ pub const LanguageId = enum {
     toml,
     json,
     python,
+    zig,
+    javascript,
+    typescript,
+    tsx,
+    go,
+    c,
+    cpp,
+    csharp,
+    java,
+    bash,
+    html,
+    css,
+    yaml,
+    ruby,
+    kotlin,
+    swift,
+    php,
+    nix,
+    scala,
+    dart,
+    r,
+    haskell,
+    elixir,
 
     /// Every built-in language, in a stable order.
-    pub const all = [_]LanguageId{ .rust, .lua, .toml, .json, .python };
+    pub const all = [_]LanguageId{
+        .rust, .lua,  .toml,    .json,   .python, .zig,  .javascript, .typescript,
+        .tsx,  .go,   .c,       .cpp,    .csharp, .java, .bash,       .html,
+        .css,  .yaml, .ruby,    .kotlin, .swift,  .php,  .nix,        .scala,
+        .dart, .r,    .haskell, .elixir,
+    };
 
     /// The language of a file path's extension (case-insensitive).
     pub fn fromPath(path: []const u8) ?LanguageId {
@@ -41,17 +69,42 @@ pub const LanguageId = enum {
         if (dot == 0) return null;
         const ext = base[dot + 1 ..];
         return matchName(ext, &.{
-            .{ "rs", .rust },    .{ "lua", .lua },   .{ "toml", .toml },  .{ "json", .json },
-            .{ "jsonl", .json }, .{ "py", .python }, .{ "pyi", .python },
+            .{ "rs", .rust },        .{ "lua", .lua },       .{ "toml", .toml },      .{ "json", .json },
+            .{ "jsonl", .json },     .{ "py", .python },     .{ "pyi", .python },     .{ "zig", .zig },
+            .{ "zon", .zig },        .{ "js", .javascript }, .{ "jsx", .javascript }, .{ "mjs", .javascript },
+            .{ "cjs", .javascript }, .{ "ts", .typescript }, .{ "mts", .typescript }, .{ "cts", .typescript },
+            .{ "tsx", .tsx },        .{ "go", .go },         .{ "c", .c },            .{ "h", .c },
+            .{ "cpp", .cpp },        .{ "cc", .cpp },        .{ "cxx", .cpp },        .{ "c++", .cpp },
+            .{ "hpp", .cpp },        .{ "hh", .cpp },        .{ "hxx", .cpp },        .{ "h++", .cpp },
+            .{ "cs", .csharp },      .{ "java", .java },     .{ "sh", .bash },        .{ "bash", .bash },
+            .{ "zsh", .bash },       .{ "html", .html },     .{ "htm", .html },       .{ "css", .css },
+            .{ "yaml", .yaml },      .{ "yml", .yaml },      .{ "rb", .ruby },        .{ "kt", .kotlin },
+            .{ "kts", .kotlin },     .{ "swift", .swift },   .{ "php", .php },        .{ "phtml", .php },
+            .{ "nix", .nix },        .{ "scala", .scala },   .{ "sc", .scala },       .{ "dart", .dart },
+            .{ "r", .r },            .{ "hs", .haskell },    .{ "ex", .elixir },      .{ "exs", .elixir },
         });
     }
 
-    /// The language a name (`"rust"`, `"lua"`, `"toml"`, `"json"`, `"python"`, or `"rs"`,
-    /// `"py"`) stands for, ignoring case and surrounding whitespace.
+    /// The language a name (`"rust"`, `"zig"`, `"typescript"`, or `"rs"`, `"py"`, …) stands
+    /// for, ignoring case and surrounding whitespace.
     pub fn fromName(name_: []const u8) ?LanguageId {
         return matchName(chars.trimWhitespace(name_), &.{
-            .{ "rust", .rust }, .{ "rs", .rust },       .{ "lua", .lua },   .{ "toml", .toml },
-            .{ "json", .json }, .{ "python", .python }, .{ "py", .python },
+            .{ "rust", .rust },     .{ "rs", .rust },        .{ "lua", .lua },
+            .{ "toml", .toml },     .{ "json", .json },      .{ "python", .python },
+            .{ "py", .python },     .{ "zig", .zig },        .{ "javascript", .javascript },
+            .{ "js", .javascript }, .{ "jsx", .javascript }, .{ "typescript", .typescript },
+            .{ "ts", .typescript }, .{ "tsx", .tsx },        .{ "typescriptreact", .tsx },
+            .{ "go", .go },         .{ "golang", .go },      .{ "c", .c },
+            .{ "cpp", .cpp },       .{ "c++", .cpp },        .{ "cxx", .cpp },
+            .{ "csharp", .csharp }, .{ "c_sharp", .csharp }, .{ "c-sharp", .csharp },
+            .{ "cs", .csharp },     .{ "java", .java },      .{ "bash", .bash },
+            .{ "sh", .bash },       .{ "shell", .bash },     .{ "shellscript", .bash },
+            .{ "html", .html },     .{ "css", .css },        .{ "yaml", .yaml },
+            .{ "yml", .yaml },      .{ "ruby", .ruby },      .{ "rb", .ruby },
+            .{ "kotlin", .kotlin }, .{ "kt", .kotlin },      .{ "swift", .swift },
+            .{ "php", .php },       .{ "nix", .nix },        .{ "scala", .scala },
+            .{ "dart", .dart },     .{ "r", .r },            .{ "haskell", .haskell },
+            .{ "hs", .haskell },    .{ "elixir", .elixir },  .{ "ex", .elixir },
         });
     }
 
@@ -60,9 +113,14 @@ pub const LanguageId = enum {
         return null;
     }
 
-    /// The lowercase name configuration (`lsp.servers.<name>`) and query output use.
+    /// The lowercase name configuration (`lsp.servers.<name>`) and query output use, matching
+    /// the LSP language IDs.
     pub fn name(l: LanguageId) []const u8 {
-        return @tagName(l);
+        return switch (l) {
+            .bash => "shellscript",
+            .tsx => "typescriptreact",
+            else => @tagName(l),
+        };
     }
 
     /// The LSP `languageId` for `textDocument/didOpen`.
@@ -77,6 +135,29 @@ pub const LanguageId = enum {
             .toml => ts.tree_sitter_toml(),
             .json => ts.tree_sitter_json(),
             .python => ts.tree_sitter_python(),
+            .zig => ts.tree_sitter_zig(),
+            .javascript => ts.tree_sitter_javascript(),
+            .typescript => ts.tree_sitter_typescript(),
+            .tsx => ts.tree_sitter_tsx(),
+            .go => ts.tree_sitter_go(),
+            .c => ts.tree_sitter_c(),
+            .cpp => ts.tree_sitter_cpp(),
+            .csharp => ts.tree_sitter_c_sharp(),
+            .java => ts.tree_sitter_java(),
+            .bash => ts.tree_sitter_bash(),
+            .html => ts.tree_sitter_html(),
+            .css => ts.tree_sitter_css(),
+            .yaml => ts.tree_sitter_yaml(),
+            .ruby => ts.tree_sitter_ruby(),
+            .kotlin => ts.tree_sitter_kotlin(),
+            .swift => ts.tree_sitter_swift(),
+            .php => ts.tree_sitter_php(),
+            .nix => ts.tree_sitter_nix(),
+            .scala => ts.tree_sitter_scala(),
+            .dart => ts.tree_sitter_dart(),
+            .r => ts.tree_sitter_r(),
+            .haskell => ts.tree_sitter_haskell(),
+            .elixir => ts.tree_sitter_elixir(),
         };
     }
 
@@ -88,7 +169,7 @@ pub const LanguageId = enum {
             .rust => rust_tags_query,
             .lua => queries.lua_tags,
             .python => python_tags_query,
-            .toml, .json => null,
+            else => null,
         };
     }
 
@@ -101,7 +182,7 @@ pub const LanguageId = enum {
             .rust => rust_imports_query,
             .lua => lua_imports_query,
             .python => python_imports_query,
-            .toml, .json => null,
+            else => null,
         };
     }
 
@@ -112,6 +193,29 @@ pub const LanguageId = enum {
             .toml => queries.toml_highlights,
             .json => queries.json_highlights,
             .python => queries.python_highlights,
+            .zig => queries.zig_highlights,
+            .javascript => queries.javascript_highlights ++ "\n" ++ queries.javascript_highlights_params ++ "\n" ++ queries.javascript_highlights_jsx,
+            .typescript => queries.javascript_highlights ++ "\n" ++ queries.typescript_highlights,
+            .tsx => queries.javascript_highlights ++ "\n" ++ queries.typescript_highlights ++ "\n" ++ queries.javascript_highlights_jsx,
+            .go => queries.go_highlights,
+            .c => queries.c_highlights,
+            .cpp => queries.cpp_highlights,
+            .csharp => queries.c_sharp_highlights,
+            .java => queries.java_highlights,
+            .bash => queries.bash_highlights,
+            .html => queries.html_highlights,
+            .css => queries.css_highlights,
+            .yaml => queries.yaml_highlights,
+            .ruby => queries.ruby_highlights,
+            .kotlin => queries.kotlin_highlights,
+            .swift => queries.swift_highlights,
+            .php => queries.php_highlights,
+            .nix => queries.nix_highlights,
+            .scala => queries.scala_highlights,
+            .dart => queries.dart_highlights,
+            .r => queries.r_highlights,
+            .haskell => queries.haskell_highlights,
+            .elixir => queries.elixir_highlights,
         };
     }
 
@@ -149,10 +253,17 @@ const Grammar = struct {
 
     fn init(gpa: Allocator, l: LanguageId) Grammar {
         const language = l.treeSitterLanguage();
-        const q = Query.init(gpa, language, l.highlightsQuery(), null) catch |err|
-            std.debug.panic("built-in tree-sitter highlight query failed to compile: {t}", .{err});
+        var diag: query_.Diagnostic = .{};
+        const q = Query.init(gpa, language, l.highlightsQuery(), &diag) catch |err|
+            std.debug.panic("built-in tree-sitter highlight query failed to compile for {t}: {t} (at byte {d})", .{ l, err, diag.offset });
         const kinds = gpa.alloc(?SpanKind, q.capture_names.len) catch oom();
-        for (q.capture_names, kinds) |n, *k| k.* = mapCaptureName(n);
+        // The five ported languages keep the original capture map so the Rust highlight
+        // fixtures stay unchanged; newer grammars also map the additional standard captures.
+        const extended = switch (l) {
+            .rust, .lua, .toml, .json, .python => false,
+            else => true,
+        };
+        for (q.capture_names, kinds) |n, *k| k.* = mapCaptureName(n, extended);
         return .{ .language = language, .query = q, .capture_kinds = kinds };
     }
 
@@ -162,12 +273,25 @@ const Grammar = struct {
     }
 };
 
-fn mapCaptureName(n: []const u8) ?SpanKind {
+fn mapCaptureName(n: []const u8, extended: bool) ?SpanKind {
     const base = n[0 .. std.mem.indexOfScalar(u8, n, '.') orelse n.len];
     const eql = std.mem.eql;
     if (eql(u8, n, "variable.parameter") or eql(u8, n, "parameter")) return .variable;
     if (eql(u8, n, "variable.builtin") or eql(u8, n, "constant.builtin")) return .constant;
     if (eql(u8, n, "punctuation.special")) return .operator;
+    if (extended) {
+        if (eql(u8, n, "variable.member")) return .property;
+        const aliases = [_]struct { []const u8, SpanKind }{
+            .{ "module", .type },          .{ "namespace", .type },        .{ "tag", .function },
+            .{ "selector", .function },    .{ "conditional", .keyword },   .{ "repeat", .keyword },
+            .{ "preproc", .keyword },      .{ "include", .keyword },       .{ "exception", .keyword },
+            .{ "storageclass", .keyword }, .{ "directive", .keyword },     .{ "charset", .keyword },
+            .{ "import", .keyword },       .{ "keyframes", .keyword },     .{ "media", .keyword },
+            .{ "supports", .keyword },     .{ "delimiter", .punctuation }, .{ "unit", .number },
+            .{ "color", .constant },       .{ "macro", .function },
+        };
+        for (aliases) |entry| if (eql(u8, base, entry[0])) return entry[1];
+    }
     const table = [_]struct { []const u8, SpanKind }{
         .{ "keyword", .keyword },   .{ "function", .function },       .{ "method", .function },
         .{ "type", .type },         .{ "constructor", .type },        .{ "string", .string },
@@ -684,6 +808,15 @@ fn isSyntaxKind(lang: LanguageId, node: ts.Node, kind: SyntaxNodeKind) bool {
             .parameter => node.isNamed() and parentKindIn(node, &.{"array"}),
             .function, .type, .comment => false,
         },
+        .zig => switch (kind) {
+            .function => kindIn(k, &.{ "function_declaration", "function_signature" }),
+            .parameter => node.isNamed() and parentKindIn(node, &.{"parameter_list"}),
+            .block => kindIn(k, &.{ "block", "initializer_list", "struct_declaration", "enum_declaration", "union_declaration", "opaque_declaration" }),
+            .type => kindIn(k, &.{ "struct_declaration", "enum_declaration", "union_declaration", "opaque_declaration", "error_union_expression", "type_identifier", "builtin_type" }),
+            .statement => kindIn(k, &.{ "variable_declaration", "const_declaration", "return_expression", "if_statement", "for_statement", "while_statement", "switch_expression" }),
+            .comment => kindIn(k, &.{"comment"}),
+        },
+        else => false,
     };
 }
 
