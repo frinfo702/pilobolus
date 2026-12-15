@@ -2,6 +2,7 @@ import type { Handle, RemixNode } from 'remix/component'
 import { ImportMap } from 'remix/component/server'
 
 import { scriptEntry } from '../assets.ts'
+import { siteHref } from '../base.ts'
 
 export interface DocumentProps {
   children?: RemixNode
@@ -30,14 +31,14 @@ export function Document(handle: Handle<DocumentProps>) {
           <meta charSet="utf-8" />
           <meta name="viewport" content="width=device-width, initial-scale=1" />
           <meta name="description" content={description} />
-          <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+          <link rel="icon" type="image/svg+xml" href={siteHref('/favicon.svg')} />
           <link rel="preconnect" href="https://fonts.googleapis.com" />
           <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
           <link
             rel="stylesheet"
             href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Newsreader:opsz,wght@6..72,400;6..72,500&display=swap"
           />
-          <link rel="stylesheet" href="/site.css" />
+          <link rel="stylesheet" href={siteHref('/site.css')} />
           <title>{title}</title>
           {head}
           <ImportMap value={importMap} />
@@ -45,6 +46,7 @@ export function Document(handle: Handle<DocumentProps>) {
             <link key={preloadHref} rel="modulepreload" href={preloadHref} />
           ))}
           <script type="module" src={href}></script>
+          <script src={siteHref('/site.js')} defer></script>
         </head>
         <body>{children}</body>
       </html>

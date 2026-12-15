@@ -68,7 +68,7 @@ export default createController(routes, {
     async extension(context) {
       let plugin = await findPlugin(context.params.id)
       if (!plugin) return context.render(<NotFoundPage />, { status: 404 })
-      let origin = new URL(context.request.url).origin
+      let origin = (process.env.SITE_ORIGIN ?? new URL(context.request.url).origin).replace(/\/+$/, '')
       return context.render(<ExtensionPage plugin={plugin} origin={origin} />)
     },
     async pluginBinary(context) {

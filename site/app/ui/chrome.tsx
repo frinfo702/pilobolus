@@ -58,11 +58,11 @@ export function SiteFooter() {
         </div>
         <nav class="footer-col" aria-label="Documentation">
           <p class="footer-label">Docs</p>
-          <a href="/docs/editing">Editing</a>
-          <a href="/docs/capture">Command capture</a>
-          <a href="/docs/pb-query">pb query</a>
-          <a href="/docs/plugins">Wasm plugins</a>
-          <a href="/docs/themes">Themes</a>
+          <a href={routes.doc.href({ slug: 'editing' })}>Editing</a>
+          <a href={routes.doc.href({ slug: 'capture' })}>Command capture</a>
+          <a href={routes.doc.href({ slug: 'pb-query' })}>pb query</a>
+          <a href={routes.doc.href({ slug: 'plugins' })}>Wasm plugins</a>
+          <a href={routes.doc.href({ slug: 'themes' })}>Themes</a>
         </nav>
         <nav class="footer-col" aria-label="Project">
           <p class="footer-label">Project</p>

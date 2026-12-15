@@ -2,6 +2,8 @@ import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { marked } from 'marked'
 
+import { siteHref } from '../base.ts'
+
 export const repoRoot = resolve(process.env.PILOBOLUS_ROOT ?? resolve(process.cwd(), '..'))
 
 export interface DocMeta {
@@ -102,11 +104,13 @@ export async function renderDoc(slug: string): Promise<RenderedDoc | undefined> 
 
 function mapMarkdownLink(path: string): string {
   const file = path.replace(/^\.?\//, '')
-  if (file === 'themes/README.md' || file === 'docs/themes/README.md') return '/docs/themes'
+  if (file === 'themes/README.md' || file === 'docs/themes/README.md') {
+    return siteHref('/docs/themes')
+  }
   const name = file.endsWith('README.md')
     ? file.split('/').slice(-2, -1)[0]
     : file.replace(/^docs\//, '').replace(/\.md$/, '')
-  return DOCS.some((doc) => doc.slug === name) ? `/docs/${name}` : '/docs'
+  return siteHref(DOCS.some((doc) => doc.slug === name) ? `/docs/${name}` : '/docs')
 }
 
 function slugify(text: string): string {

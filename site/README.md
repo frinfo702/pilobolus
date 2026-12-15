@@ -23,9 +23,14 @@ npm i
 npm run dev        # serves on http://localhost:44100, watches for changes
 npm run hmr        # development with browser hot reload
 npm run start      # production mode, no build step
+npm run export     # static site in dist/ for GitHub Pages
 npm test
 npm run typecheck
 ```
+
+`npm run export` defaults to `BASE_PATH=/pilobolus` and
+`SITE_ORIGIN=https://frinfo702.github.io`; override them for another Pages path or custom domain.
+The docs and extension searches are handled in the browser in the static export.
 
 ## Serving a plugin binary
 

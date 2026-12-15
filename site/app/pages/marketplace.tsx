@@ -1,7 +1,7 @@
 import { unsafeHTML, type Handle } from 'remix/component'
 
 import { Document } from '../actions/document.tsx'
-import type { PluginListing } from '../data/plugins.ts'
+import { pluginKind, type PluginListing } from '../data/plugins.ts'
 import { routes } from '../routes.ts'
 import { PageShell } from '../ui/chrome.tsx'
 
@@ -86,17 +86,14 @@ export function MarketplacePage(
               ))}
             </nav>
 
-            {plugins.length > 0 ? (
-              <div class="plugin-grid">
-                {plugins.map((plugin) => (
-                  <PluginCard key={plugin.manifest.id} plugin={plugin} />
-                ))}
-              </div>
-            ) : (
-              <p class="market-empty">
-                No extensions match this search. <a href={routes.marketplace.href()}>Clear filters</a>
-              </p>
-            )}
+            <div class="plugin-grid">
+              {plugins.map((plugin) => (
+                <PluginCard key={plugin.manifest.id} plugin={plugin} />
+              ))}
+            </div>
+            <p class="market-empty" hidden={plugins.length > 0}>
+              No extensions match this search. <a href={routes.marketplace.href()}>Clear filters</a>
+            </p>
           </section>
         </PageShell>
       </Document>
@@ -108,9 +105,24 @@ function PluginCard(handle: Handle<{ plugin: PluginListing }>) {
   return () => {
     let { plugin } = handle.props
     let { manifest, summaryHtml } = plugin
+    let search = [
+      manifest.name,
+      manifest.id,
+      pluginKind(manifest),
+      summaryHtml.replace(/<[^>]+>/g, ' '),
+    ]
+      .join(' ')
+      .toLowerCase()
 
     return (
-      <a class="plugin-card" href={routes.extension.href({ id: manifest.id })}>
+      <a
+        class="plugin-card"
+        href={routes.extension.href({ id: manifest.id })}
+        data-kind={pluginKind(manifest)}
+        data-lsp={manifest.permissions.lsp ? 'true' : 'false'}
+        data-commands={manifest.permissions.exec.length > 0 ? 'true' : 'false'}
+        data-search={search}
+      >
         <h3>{manifest.name}</h3>
         <div class="plugin-summary" innerHTML={unsafeHTML(summaryHtml)} />
       </a>

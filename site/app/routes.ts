@@ -1,11 +1,13 @@
 import { get, route } from 'remix/routes'
 
+import { basePath } from './base.ts'
+
 export const routes = route({
-  assets: get('/assets/*path'),
-  home: get('/'),
-  docs: get('/docs'),
-  doc: get('/docs/:slug'),
-  marketplace: get('/extensions'),
-  extension: get('/extensions/:id'),
-  pluginBinary: get('/plugins/:id/plugin.wasm'),
+  assets: get(`${basePath}/assets/*path`),
+  home: get(`${basePath}/`),
+  docs: get(`${basePath}/docs`),
+  doc: get(`${basePath}/docs/:slug`),
+  marketplace: get(`${basePath}/extensions`),
+  extension: get(`${basePath}/extensions/:id`),
+  pluginBinary: get(`${basePath}/plugins/:id/plugin.wasm`),
 })

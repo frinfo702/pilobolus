@@ -1,0 +1,51 @@
+name: Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      - name: Build Zig plugin
+        run: nix develop --command zig build-exe examples/plugins/zig/plugin.zig -target wasm32-freestanding -fno-entry -rdynamic -O ReleaseSmall -femit-bin=examples/plugins/zig/plugin.wasm
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install site dependencies
+        run: npm ci
+        working-directory: site
+      - name: Typecheck site
+        run: npm run typecheck
+        working-directory: site
+      - name: Test site
+        run: npm test
+        working-directory: site
+      - name: Export static site
+        run: npm run export
+        working-directory: site
+        env:
+          BASE_PATH: /${{ github.event.repository.name }}
+          SITE_ORIGIN: https://${{ github.repository_owner }}.github.io
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/dist
+      - id: deployment
+        uses: actions/deploy-pages@v4

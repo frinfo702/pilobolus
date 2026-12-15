@@ -2,6 +2,7 @@ import { unsafeHTML, type Handle } from 'remix/component'
 
 import { Document } from '../actions/document.tsx'
 import { CopyButton } from '../actions/public/copy-button.tsx'
+import { siteHref } from '../base.ts'
 import { DOCS, docNeighbours, type RenderedDoc } from '../data/docs.ts'
 import { routes } from '../routes.ts'
 import { INSTALL_COMMAND, REPO_URL, PageShell } from '../ui/chrome.tsx'
@@ -25,7 +26,7 @@ export function DocsIndexPage(handle: Handle<{ query?: string }>) {
         <PageShell active="docs">
           <div class="container docs-shell">
             <DocsSidebar active="start" query={query} />
-            <article class="doc-article">
+            <article class="doc-article" data-docs-index="">
               {needle ? (
                 <div class="search-results">
                   <p class="eyebrow">Search</p>
@@ -53,7 +54,7 @@ export function DocsIndexPage(handle: Handle<{ query?: string }>) {
                   <h1>What is Pilobolus</h1>
                   <figure class="doc-figure">
                     <img
-                      src="/what-is-pilobolus.webp"
+                      src={siteHref('/what-is-pilobolus.webp')}
                       width="1600"
                       height="1067"
                       alt="Glowing glass-like Pilobolus characters wearing tiny hats, growing from a patch of moss and roots."
@@ -176,7 +177,13 @@ function DocsSidebar(handle: Handle<{ active?: string; query?: string }>) {
 
     return (
       <aside class="docs-side">
-        <form class="side-search" action={routes.docs.href()} method="get" role="search">
+        <form
+          class="side-search"
+          action={routes.docs.href()}
+          method="get"
+          role="search"
+          data-docs={JSON.stringify(DOCS.map(({ slug, title, blurb }) => ({ slug, title, blurb })))}
+        >
           <svg class="side-search-icon" viewBox="0 0 16 16" aria-hidden="true">
             <circle cx="7" cy="7" r="4.5" />
             <path d="m10.5 10.5 3 3" />

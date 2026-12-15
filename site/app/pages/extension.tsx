@@ -2,6 +2,7 @@ import { unsafeHTML, type Handle } from 'remix/component'
 
 import { Document } from '../actions/document.tsx'
 import { CopyButton } from '../actions/public/copy-button.tsx'
+import { siteHref } from '../base.ts'
 import { pluginKind, type PluginListing } from '../data/plugins.ts'
 import { routes } from '../routes.ts'
 import { REPO_URL, PageShell } from '../ui/chrome.tsx'
@@ -18,7 +19,7 @@ export function ExtensionPage(handle: Handle<{ plugin: PluginListing; origin: st
       permissions.exec.length > 0 ? 'exec' : '',
       permissions.fsRead ? 'fs_read' : '',
     ].filter(Boolean)
-    let installCommand = `pb plugin install ${origin}/plugins/${manifest.id}/plugin.wasm`
+    let installCommand = `pb plugin install ${origin}${siteHref(`/plugins/${manifest.id}/plugin.wasm`)}`
     let description = summaryHtml.replace(/<[^>]+>/g, '')
 
     return (
