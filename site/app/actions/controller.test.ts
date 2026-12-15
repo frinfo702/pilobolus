@@ -1,0 +1,117 @@
+import * as assert from 'remix/assert'
+import { describe, it } from 'remix/test'
+
+import { router } from '../router.ts'
+import { routes } from '../routes.ts'
+
+function get(path: string) {
+  return router.fetch(new URL(path, 'http://localhost'))
+}
+
+describe('site routes', () => {
+  it('GET / redirects to the docs index', async () => {
+    let response = await get(routes.home.href())
+
+    assert.equal(response.status, 302)
+    assert.equal(response.headers.get('Location'), '/docs')
+  })
+
+  it('GET /docs lists every guide', async () => {
+    let response = await get(routes.docs.href())
+
+    assert.equal(response.status, 200)
+    let html = await response.text()
+    for (const slug of ['editing', 'capture', 'pb-query', 'plugins', 'themes']) {
+      assert.match(html, new RegExp(`href="/docs/${slug}"`))
+    }
+    assert.match(html, /curl -fsSL https:\/\/raw\.githubusercontent\.com\/frinfo702\/pilobolus\/main\/install\.sh \| sh/)
+    assert.match(html, /class="copy-btn"/)
+  })
+
+  it('GET /docs?q= searches the reference pages', async () => {
+    let response = await get('/docs?q=plugin')
+    let html = await response.text()
+
+    assert.equal(response.status, 200)
+    assert.match(html, /Results for/)
+    assert.match(html, /href="\/docs\/plugins"/)
+  })
+
+  it('GET /docs/editing renders the markdown guide', async () => {
+    let response = await get(routes.doc.href({ slug: 'editing' }))
+
+    assert.equal(response.status, 200)
+    let html = await response.text()
+    assert.match(html, /Search and replace/)
+    assert.match(html, /<h2 id="files-and-buffers">/)
+    assert.match(html, /href="\/docs\/themes"/)
+    assert.match(html, /class="table-wrap"/)
+  })
+
+  it('GET /docs/unknown returns a 404 page', async () => {
+    let response = await get(routes.doc.href({ slug: 'nope' }))
+
+    assert.equal(response.status, 404)
+    assert.match(await response.text(), /Nothing lives/)
+  })
+
+  it('GET /extensions lists the official Zig extension', async () => {
+    let response = await get(routes.marketplace.href())
+
+    assert.equal(response.status, 200)
+    let html = await response.text()
+    assert.match(html, /Zig Language Support/)
+    assert.match(html, /A reference Wasm plugin/)
+    assert.match(html, /href="\/extensions\/zig"/)
+    assert.doesNotMatch(html, /plugin-kind/)
+    assert.doesNotMatch(html, /Official ·/)
+    assert.doesNotMatch(html, /pb plugin install/)
+  })
+
+  it('GET /extensions/:id renders the extension detail page', async () => {
+    let response = await get(routes.extension.href({ id: 'zig' }))
+
+    assert.equal(response.status, 200)
+    let html = await response.text()
+    assert.match(html, /Back to Extensions/)
+    assert.match(html, /<h1>Zig Language Support<\/h1>/)
+    assert.match(html, /Version: 0.1.0/)
+    assert.match(html, /class="ext-tag">Language</)
+    assert.match(html, /class="ext-tag">lsp</)
+    assert.match(html, /class="ext-tag">exec</)
+    assert.match(html, /ABI version: 1/)
+    assert.match(html, /pb plugin install http:\/\/localhost\/plugins\/zig\/plugin\.wasm/)
+    assert.match(
+      html,
+      /href="https:\/\/github\.com\/frinfo702\/pilobolus\/tree\/main\/examples\/plugins\/zig"/,
+    )
+  })
+
+  it('GET /extensions/unknown returns a 404 page', async () => {
+    let response = await get('/extensions/nope')
+
+    assert.equal(response.status, 404)
+    assert.match(await response.text(), /Nothing lives/)
+  })
+
+  it('GET /extensions filters and searches the catalog', async () => {
+    for (const filter of ['languages', 'lsp', 'commands']) {
+      let response = await get(`/extensions?filter=${filter}`)
+      assert.match(await response.text(), /Zig Language Support/)
+    }
+
+    let found = await get('/extensions?q=zig')
+    assert.match(await found.text(), /Zig Language Support/)
+
+    let empty = await get('/extensions?q=nothing-here')
+    assert.match(await empty.text(), /No extensions match/)
+  })
+
+  it('GET /plugins/:id/plugin.wasm rejects unknown or unsafe ids', async () => {
+    let missing = await get('/plugins/nope/plugin.wasm')
+    assert.equal(missing.status, 404)
+
+    let unsafe = await get('/plugins/..%2Fzig/plugin.wasm')
+    assert.equal(unsafe.status, 404)
+  })
+})
