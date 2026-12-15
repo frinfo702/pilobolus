@@ -299,7 +299,7 @@ pub const LanguageRegistry = struct {
                 .rust => &.{"rs"},
                 .lua => &.{"lua"},
                 .python => &.{ "py", "pyi" },
-                .toml, .json => continue,
+                else => continue,
             };
             // Built-in queries are checked by the syntax tests.
             reg.register(.{

@@ -31,6 +31,94 @@
             .url = "https://static.crates.io/crates/tree-sitter-toml-ng/tree-sitter-toml-ng-0.7.0.crate",
             .hash = "N-V-__8AAJTuAgAjblMPkbuVCRoBso3TyvpQCRr6AtC67Lh8",
         },
+        .tree_sitter_zig = .{
+            .url = "https://static.crates.io/crates/tree-sitter-zig/tree-sitter-zig-1.1.2.crate",
+            .hash = "N-V-__8AAPIxXQAiBF4ZuU8WhivjhYqZTSEmksWrzRQWd30R",
+        },
+        .tree_sitter_javascript = .{
+            .url = "https://static.crates.io/crates/tree-sitter-javascript/tree-sitter-javascript-0.25.0.crate",
+            .hash = "N-V-__8AAM1_MADdZ5PBrHKtTtQQj_lPiRCBfBkSH3qYnc-I",
+        },
+        .tree_sitter_typescript = .{
+            .url = "https://static.crates.io/crates/tree-sitter-typescript/tree-sitter-typescript-0.23.2.crate",
+            .hash = "N-V-__8AABSuGAFA8vCv2xYnjeCQE6yi8Bv-wYkzDVHh2k2P",
+        },
+        .tree_sitter_go = .{
+            .url = "https://static.crates.io/crates/tree-sitter-go/tree-sitter-go-0.25.0.crate",
+            .hash = "N-V-__8AAMW0HADWTO3ABe9ADQDJhari3SehaOETaB5fdbVr",
+        },
+        .tree_sitter_c = .{
+            .url = "https://static.crates.io/crates/tree-sitter-c/tree-sitter-c-0.24.2.crate",
+            .hash = "N-V-__8AAAojQQAC-fqBYa4Zcy5x51U3F-Fx-XC3k-VRIXrm",
+        },
+        .tree_sitter_cpp = .{
+            .url = "https://static.crates.io/crates/tree-sitter-cpp/tree-sitter-cpp-0.23.4.crate",
+            .hash = "N-V-__8AAAY1EQF14p4wwZTnOp5g9aLzd65vQAlxgJJiIdWx",
+        },
+        .tree_sitter_java = .{
+            .url = "https://static.crates.io/crates/tree-sitter-java/tree-sitter-java-0.23.5.crate",
+            .hash = "N-V-__8AAEwTLAANOFhfvgw3A1AYGzlfJSC34fwZztTIpQHE",
+        },
+        .tree_sitter_bash = .{
+            .url = "https://static.crates.io/crates/tree-sitter-bash/tree-sitter-bash-0.25.1.crate",
+            .hash = "N-V-__8AACBvnADjge6jKqq5l_RnZM49LrucFO1VIe0-yz0O",
+        },
+        .tree_sitter_html = .{
+            .url = "https://static.crates.io/crates/tree-sitter-html/tree-sitter-html-0.23.2.crate",
+            .hash = "N-V-__8AAEP5AQCmuACH5qSYXIdzaig3IRWILIywa-KCtTxl",
+        },
+        .tree_sitter_css = .{
+            .url = "https://static.crates.io/crates/tree-sitter-css/tree-sitter-css-0.25.0.crate",
+            .hash = "N-V-__8AAOv1CQCEo4WUMMibRv1iNezsXjCD5hNpaozoSOsJ",
+        },
+        .tree_sitter_yaml = .{
+            .url = "https://static.crates.io/crates/tree-sitter-yaml/tree-sitter-yaml-0.7.2.crate",
+            .hash = "N-V-__8AAGV8GACrhc1Ebal7ay9IhHdPJRA-AubfqWek0KvE",
+        },
+        .tree_sitter_ruby = .{
+            .url = "https://static.crates.io/crates/tree-sitter-ruby/tree-sitter-ruby-0.23.1.crate",
+            .hash = "N-V-__8AAIix7gCWHwqaAK2fTeJAQd5bHxW2g5wsxjD--_w2",
+        },
+        .tree_sitter_c_sharp = .{
+            .url = "https://static.crates.io/crates/tree-sitter-c-sharp/tree-sitter-c-sharp-0.24.0.crate",
+            .hash = "N-V-__8AAPn6UAJ73E-Fa12_HVKTX02TzZHCiLQJ0hNoQvPo",
+        },
+        .tree_sitter_kotlin = .{
+            .url = "https://static.crates.io/crates/tree-sitter-kotlin/tree-sitter-kotlin-0.3.8.crate",
+            .hash = "N-V-__8AAHINbwGsYwubyqbM7-wIoCO2X4YCushTyU8PpyN2",
+        },
+        .tree_sitter_swift = .{
+            .url = "https://static.crates.io/crates/tree-sitter-swift/tree-sitter-swift-0.7.4.crate",
+            .hash = "N-V-__8AAAVWcQFS1gx72yDEFj4QTDiMxkaqd7Rz07-C952A",
+        },
+        .tree_sitter_php = .{
+            .url = "https://static.crates.io/crates/tree-sitter-php/tree-sitter-php-0.25.2.crate",
+            .hash = "N-V-__8AAH2e7QDv1w7Td8MLBVDc8YNLyggWXtTH6krT9MGI",
+        },
+        .tree_sitter_nix = .{
+            .url = "https://static.crates.io/crates/tree-sitter-nix/tree-sitter-nix-0.3.0.crate",
+            .hash = "N-V-__8AAIziCgDpLMkHhH-ROghr9-KrLeZ1p2lVMJALMMqL",
+        },
+        .tree_sitter_scala = .{
+            .url = "https://static.crates.io/crates/tree-sitter-scala/tree-sitter-scala-0.26.15.crate",
+            .hash = "N-V-__8AAMMN8QFz3tk_vIGt3C-GEGcI_PNUfm8mPusKqrpe",
+        },
+        .tree_sitter_dart = .{
+            .url = "https://static.crates.io/crates/tree-sitter-dart/tree-sitter-dart-0.3.0.crate",
+            .hash = "N-V-__8AAJMznABg6LCSMtWXo-rfXYIQ4tkMAOKzgMnwKvWr",
+        },
+        .tree_sitter_r = .{
+            .url = "https://static.crates.io/crates/tree-sitter-r/tree-sitter-r-1.3.0.crate",
+            .hash = "N-V-__8AALsTQQDqKRlrCihXMh4cBS7LZViWslZnUN4bywNL",
+        },
+        .tree_sitter_haskell = .{
+            .url = "https://static.crates.io/crates/tree-sitter-haskell/tree-sitter-haskell-0.24.1.crate",
+            .hash = "N-V-__8AALK3OQGhcze8HcKPXxKXqGxT8fNhqKTheMoKYAoW",
+        },
+        .tree_sitter_elixir = .{
+            .url = "https://static.crates.io/crates/tree-sitter-elixir/tree-sitter-elixir-0.3.5.crate",
+            .hash = "N-V-__8AAADyyAAIh1gf8Of9Jy5UXbBDeX1qrwmgM2mH4rj6",
+        },
         // SQLite: the amalgamation rusqlite's `bundled` feature compiles, from the same crate.
         .libsqlite3_sys = .{
             .url = "https://static.crates.io/crates/libsqlite3-sys/libsqlite3-sys-0.38.2.crate",
