@@ -147,6 +147,9 @@ const Grammar = struct {
     tags: bool,
     src: []const u8 = "src",
     extra_queries: []const ExtraQuery = &.{},
+    /// `tree-sitter-kotlin`'s scanner calls `memcpy` with a null source and zero length on
+    /// an empty stack, which UBSan rejects on Linux.
+    no_sanitize: bool = false,
 };
 
 const grammars = [_]Grammar{
@@ -178,7 +181,7 @@ const grammars = [_]Grammar{
     .{ .name = "yaml", .dep = "tree_sitter_yaml", .scanner = true, .tags = false },
     .{ .name = "ruby", .dep = "tree_sitter_ruby", .scanner = true, .tags = false },
     .{ .name = "c_sharp", .dep = "tree_sitter_c_sharp", .scanner = true, .tags = false },
-    .{ .name = "kotlin", .dep = "tree_sitter_kotlin", .scanner = true, .tags = false },
+    .{ .name = "kotlin", .dep = "tree_sitter_kotlin", .scanner = true, .tags = false, .no_sanitize = true },
     .{ .name = "swift", .dep = "tree_sitter_swift", .scanner = true, .tags = false },
     .{ .name = "php", .dep = "tree_sitter_php", .scanner = true, .tags = false, .src = "php/src" },
     .{ .name = "nix", .dep = "tree_sitter_nix", .scanner = true, .tags = false },
@@ -240,7 +243,7 @@ fn treeSitter(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         gm.addCSourceFiles(.{
             .root = dep.path(g.src),
             .files = if (g.scanner) &.{ "parser.c", "scanner.c" } else &.{"parser.c"},
-            .flags = &.{"-std=c11"},
+            .flags = if (g.no_sanitize) &.{ "-std=c11", "-fno-sanitize=undefined" } else &.{"-std=c11"},
         });
         libs.append(b.allocator, glib) catch @panic("OOM");
         for ([_][]const u8{ "highlights", "tags" }) |kind| {
