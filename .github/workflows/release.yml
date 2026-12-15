@@ -26,7 +26,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v31
-      # Explicit target: native would link Nix's glibc and store loader path.
       - run: nix develop --command zig build -Doptimize=ReleaseFast -Dtarget=${{ matrix.zig_target }}
       - run: tar -czf pb-${{ matrix.target }}.tar.gz -C zig-out/bin pb
       - uses: actions/upload-artifact@v4
