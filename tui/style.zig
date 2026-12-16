@@ -19,7 +19,7 @@ pub const Color = union(enum) {
             .default => .default,
             .ansi => |n| .{ .ansi = n },
             .ansi256 => |n| .{ .ansi256 = n },
-            .rgb => |rgb| .{ .rgb = rgb },
+            .rgb => |v| .{ .rgb = v },
         };
     }
 };
@@ -75,6 +75,10 @@ fn fgOnly(n: u8) CellStyle {
 
 fn fgBg(f: u8, b: u8, attrs: CellAttrs) CellStyle {
     return .{ .fg = .{ .ansi = f }, .bg = .{ .ansi = b }, .attrs = attrs };
+}
+
+fn rgb(r: u8, g: u8, b: u8) Color {
+    return .{ .rgb = .{ r, g, b } };
 }
 
 /// The terminal hardware cursor's shape (`DECSCUSR`).
@@ -152,6 +156,10 @@ pub const Theme = struct {
     picker_detail: CellStyle = fgOnly(8),
     popup: CellStyle = .{ .bg = .{ .ansi = 0 } },
     popup_border: CellStyle = fgOnly(8),
+    tab_bar: CellStyle = .{ .fg = .{ .ansi = 7 }, .bg = .{ .ansi = 0 } },
+    tab_active: CellStyle = .{ .fg = .{ .ansi = 0 }, .bg = .{ .ansi = 7 }, .attrs = bold },
+    tab_inactive: CellStyle = fgOnly(8),
+    breadcrumb: CellStyle = fgOnly(8),
     indicator_busy: CellStyle = fgOnly(3),
     indicator_error: CellStyle = fgOnly(1),
     /// Whether a line shows its diagnostic's message after its text.
@@ -169,7 +177,70 @@ pub const Theme = struct {
         .picker = .{},
         .picker_selected = .{ .attrs = bold },
         .popup = .{},
+        .tab_bar = .{},
+        .tab_active = .{ .attrs = bold },
+        .tab_inactive = .{},
+        .breadcrumb = .{},
         .diagnostic_text = false,
+    };
+
+    /// Zed's One Light look: a near-white editor, light gray tabs and completion panes, and
+    /// the One Light syntax colors.
+    pub const zed: Theme = .{
+        .text = .{ .fg = rgb(0x24, 0x25, 0x29), .bg = rgb(0xfa, 0xfa, 0xfa) },
+        .gutter = .{ .fg = rgb(0x9a, 0x9b, 0xa0) },
+        .gutter_active = .{ .fg = rgb(0x24, 0x25, 0x29), .attrs = bold },
+        .eof_tilde = .{ .fg = rgb(0xc4, 0xc5, 0xc9) },
+        .cursorline = .{ .bg = rgb(0xef, 0xef, 0xf0) },
+        .selection_primary = .{ .fg = rgb(0x24, 0x25, 0x29), .bg = rgb(0xcf, 0xe0, 0xff) },
+        .selection_secondary = .{ .bg = rgb(0xdd, 0xdd, 0xe0) },
+        .cursor_secondary = .{ .attrs = .{ .reverse = true } },
+        .statusline = .{ .fg = rgb(0x5e, 0x5e, 0x61), .bg = rgb(0xfa, 0xfa, 0xfa) },
+        .statusline_normal = .{ .fg = rgb(0x5c, 0x79, 0xdd), .attrs = bold },
+        .statusline_select = .{ .fg = rgb(0xa2, 0x4b, 0xa7), .attrs = bold },
+        .statusline_insert = .{ .fg = rgb(0x3c, 0x82, 0xb4), .attrs = bold },
+        .statusline_error = .{ .fg = rgb(0xd0, 0x62, 0x53), .attrs = bold },
+        .statusline_path = .{ .fg = rgb(0x9a, 0x9b, 0xa0) },
+        .statusline_title = .{ .fg = rgb(0x24, 0x25, 0x29), .attrs = bold },
+        .statusline_dirty = .{ .fg = rgb(0xa3, 0x88, 0x2f) },
+        .statusline_info = .{ .fg = rgb(0x9a, 0x9b, 0xa0) },
+        .statusline_position = .{ .fg = rgb(0x5e, 0x5e, 0x61) },
+        .prompt = .{ .fg = rgb(0x5c, 0x79, 0xdd), .attrs = bold },
+        .keyword = .{ .fg = rgb(0xa2, 0x4b, 0xa7) },
+        .function = .{ .fg = rgb(0x5c, 0x79, 0xdd) },
+        .type_name = .{ .fg = rgb(0x3c, 0x82, 0xb4) },
+        .string = .{ .fg = rgb(0x4d, 0x8c, 0x3f) },
+        .number = .{ .fg = rgb(0xb4, 0x99, 0x50) },
+        .comment = .{ .fg = rgb(0x7c, 0x7e, 0x85) },
+        .constant = .{ .fg = rgb(0xb4, 0x99, 0x50) },
+        .operator = .{ .fg = rgb(0x5e, 0x5e, 0x61) },
+        .variable = .{ .fg = rgb(0xd0, 0x62, 0x53) },
+        .property = .{ .fg = rgb(0xd0, 0x62, 0x53) },
+        .attribute = .{ .fg = rgb(0xa3, 0x88, 0x2f) },
+        .punctuation = .{ .fg = rgb(0x5e, 0x5e, 0x61) },
+        .diagnostic_error = .{ .fg = rgb(0xd0, 0x62, 0x53), .attrs = underlined },
+        .diagnostic_warning = .{ .fg = rgb(0xa3, 0x88, 0x2f), .attrs = underlined },
+        .diagnostic_info = .{ .fg = rgb(0x5c, 0x79, 0xdd), .attrs = underlined },
+        .diagnostic_hint = .{ .fg = rgb(0x7c, 0x7e, 0x85), .attrs = underlined },
+        .diagnostic_text_error = .{ .fg = rgb(0xd0, 0x62, 0x53), .bg = rgb(0xfa, 0xee, 0xec) },
+        .diagnostic_text_warning = .{ .fg = rgb(0xa3, 0x88, 0x2f), .bg = rgb(0xfa, 0xf2, 0xe7) },
+        .diagnostic_text_info = .{ .fg = rgb(0x5c, 0x79, 0xdd), .bg = rgb(0xec, 0xf1, 0xfb) },
+        .diagnostic_text_hint = .{ .fg = rgb(0x7c, 0x7e, 0x85), .bg = rgb(0xef, 0xef, 0xf1) },
+        .picker = .{ .fg = rgb(0x24, 0x25, 0x29), .bg = rgb(0xeb, 0xeb, 0xec) },
+        .picker_border = .{ .fg = rgb(0xd0, 0xd1, 0xd3) },
+        .picker_title = .{ .fg = rgb(0x2b, 0x2c, 0x30), .attrs = bold },
+        .picker_selected = .{ .bg = rgb(0xca, 0xca, 0xca) },
+        .picker_match = .{ .fg = rgb(0x5c, 0x79, 0xdd) },
+        .picker_dir = .{ .fg = rgb(0x6e, 0x6e, 0x70) },
+        .picker_detail = .{ .fg = rgb(0x6e, 0x6e, 0x70) },
+        .popup = .{ .fg = rgb(0x2b, 0x2c, 0x30), .bg = rgb(0xeb, 0xeb, 0xec) },
+        .popup_border = .{ .fg = rgb(0xd0, 0xd1, 0xd3) },
+        .tab_bar = .{ .fg = rgb(0x6e, 0x6e, 0x70), .bg = rgb(0xeb, 0xeb, 0xec) },
+        .tab_active = .{ .fg = rgb(0x2b, 0x2c, 0x30), .bg = rgb(0xfa, 0xfa, 0xfa) },
+        .tab_inactive = .{ .fg = rgb(0x6e, 0x6e, 0x70), .bg = rgb(0xeb, 0xeb, 0xec) },
+        .breadcrumb = .{ .fg = rgb(0x5e, 0x5e, 0x61), .bg = rgb(0xfa, 0xfa, 0xfa) },
+        .indicator_busy = .{ .fg = rgb(0xa3, 0x88, 0x2f) },
+        .indicator_error = .{ .fg = rgb(0xd0, 0x62, 0x53) },
     };
 
     /// The preset the server names (Quiet by default) with its overrides laid over it.
@@ -177,6 +248,7 @@ pub const Theme = struct {
         var theme: Theme = switch (spec.preset orelse .quiet) {
             .quiet => .{},
             .bare => bare,
+            .zed => zed,
         };
         if (spec.diagnostic_text) |on| theme.diagnostic_text = on;
         inline for (@typeInfo(Theme).@"struct".field_names) |name| {

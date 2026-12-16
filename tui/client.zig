@@ -40,6 +40,9 @@ const Overlay = struct {
     status_message: ?[]const u8 = null,
     picker: ?view.PickerView = null,
     popup: ?view.PopupView = null,
+    completion: ?view.CompletionView = null,
+    tabs: []const view.TabView = &.{},
+    breadcrumb: ?[]const u8 = null,
     indicators: []const view.StatusIndicator = &.{},
 };
 
@@ -122,6 +125,9 @@ pub const ClientViewState = struct {
             .status_message = diff.status_message,
             .picker = diff.picker,
             .popup = diff.popup,
+            .completion = diff.completion,
+            .tabs = diff.tabs,
+            .breadcrumb = diff.breadcrumb,
             .indicators = diff.indicators,
         });
         errdefer clone.free(Overlay, s.gpa, overlay);
@@ -172,10 +178,26 @@ pub const ClientViewState = struct {
         var grid: ScreenGrid = try .init(s.gpa, w, h);
         errdefer grid.deinit();
 
-        const ed_rows = layout.editorRowsFor(h, s.layout.statusline);
+        const ed_rows = layout.editorRowsForLayout(w, h, s.layout);
+        const header_rows = layout.headerRowsFor(w, h, s.layout);
         const gutter_w = layout.gutterWidthFor(s.viewport.total_lines, w, s.layout.line_numbers);
         const text_w = layout.textAreaWidthFor(s.viewport.total_lines, w, s.layout.line_numbers);
         const tab_size: u32 = @max(s.layout.tab_width, 1);
+
+        grid.fillRect(0, 0, w, h, theme.text);
+        var header_row: u16 = 0;
+        if (header_rows > 0) {
+            if (s.layout.tab_bar) {
+                try renderTabBar(&grid, header_row, s.overlay.tabs, theme);
+                header_row += 1;
+            }
+            if (s.layout.breadcrumb) {
+                try renderBreadcrumb(&grid, header_row, s.overlay.breadcrumb orelse s.displayTitle(), theme);
+                header_row += 1;
+            }
+        }
+        const top_row = header_row;
+        const ed_end = top_row +| ed_rows;
 
         const primary = s.primarySelection();
         const primary_line: ?u32 = if (primary) |p| p.cursor.line else null;
@@ -187,9 +209,9 @@ pub const ClientViewState = struct {
 
         const cursorline_on = !theme.cursorline.eql(.{});
 
-        var screen_row: u16 = 0;
+        var screen_row: u16 = top_row;
         for (s.visible_lines.items, 0..) |*line, vis_idx| {
-            if (screen_row >= ed_rows) break;
+            if (screen_row >= ed_end) break;
             const logical_line = s.viewport.top_line +% @as(u32, @truncate(vis_idx));
             const wrapped = try layout.wrapLine(s.gpa, line.text, text_w, tab_size);
             defer wrapped.deinit(s.gpa);
@@ -201,14 +223,13 @@ pub const ClientViewState = struct {
 
             for (wrapped.rows, 0..) |row, sub_row| {
                 if (sub_row < skip_rows) continue;
-                if (screen_row >= ed_rows) break;
+                if (screen_row >= ed_end) break;
                 if (on_cursorline) grid.fillRect(screen_row, gutter_w, text_w, 1, base);
 
                 // 1. The line number gutter, colored by the line's worst diagnostic.
                 if (gutter_w > 0) {
-                    var g_style = if (primary_line == logical_line) theme.gutter_active else theme.gutter;
+                    var g_style = over(base, if (primary_line == logical_line) theme.gutter_active else theme.gutter);
                     if (line.gutter) |sev| g_style.fg = theme.diagnostic(sev).fg;
-                    if (on_cursorline) g_style = over(theme.cursorline, g_style);
                     if (sub_row == 0) {
                         const display_num = if (s.layout.relative_line_numbers and primary_line != null and primary_line.? != logical_line)
                             @max(logical_line, primary_line.?) - @min(logical_line, primary_line.?)
@@ -237,8 +258,18 @@ pub const ClientViewState = struct {
                         if (!st.eql(base)) try grid.putGrapheme(screen_row, eol_col, " ", 1, st);
                     }
                     if (theme.diagnostic_text) if (line.diagnostic) |d| {
-                        const at = eol_col +| 3;
-                        if (at +| 4 < w) _ = try writeTruncatedText(&grid, screen_row, at, w - at, d.message, over(base, theme.diagnosticText(d.severity)));
+                        const dst = over(base, theme.diagnosticText(d.severity));
+                        if (dst.bg != .default) {
+                            const at = eol_col +| 2;
+                            if (at +| 4 < w) {
+                                _ = try writeClippedText(&grid, screen_row, at, 1, " ", dst);
+                                const tw = try writeTruncatedText(&grid, screen_row, at + 1, w -| at -| 2, d.message, dst);
+                                if (at + 1 + tw < w) try grid.putGrapheme(screen_row, at + 1 + tw, " ", 1, dst);
+                            }
+                        } else {
+                            const at = eol_col +| 3;
+                            if (at +| 4 < w) _ = try writeTruncatedText(&grid, screen_row, at, w - at, d.message, dst);
+                        }
                     };
                 }
 
@@ -253,8 +284,9 @@ pub const ClientViewState = struct {
         }
 
         // Rows past the end of the document.
-        while (screen_row < ed_rows) : (screen_row += 1) {
-            try grid.putGrapheme(screen_row, 0, "~", 1, theme.eof_tilde);
+        const tilde_st = over(theme.text, theme.eof_tilde);
+        while (screen_row < ed_end) : (screen_row += 1) {
+            try grid.putGrapheme(screen_row, 0, "~", 1, tilde_st);
         }
 
         grid.cursor_shape = if (s.mode == .insert) .bar else .block;
@@ -268,45 +300,45 @@ pub const ClientViewState = struct {
             if (prompt_active) try renderCompletions(&grid, s.overlay.prompt.?, input_col, h - 1, theme);
         }
 
-        if (s.overlay.popup) |popup| try s.renderPopup(&grid, popup, ed_rows, gutter_w, text_w, theme);
-        if (s.overlay.picker) |picker| try renderPicker(&grid, picker, ed_rows, theme, s.syntax_colors);
+        if (s.overlay.completion) |comp| try s.renderCompletion(&grid, comp, top_row, ed_rows, gutter_w, text_w, theme);
+        if (s.overlay.popup) |popup| try s.renderPopup(&grid, popup, top_row, ed_rows, gutter_w, text_w, theme);
+        if (s.overlay.picker) |picker| try renderPicker(&grid, picker, ed_rows, theme, s.syntax_colors, top_row);
         return grid;
+    }
+
+    /// The anchor's visual row (relative to the editor top) and column, when its line is
+    /// on screen.
+    fn anchorPosition(s: *const ClientViewState, anchor: TextPoint, ed_rows: u16, text_w: u16) ?struct { row: u16, col: u16 } {
+        if (anchor.line < s.viewport.top_line) return null;
+        const target: u32 = anchor.line - s.viewport.top_line;
+        if (target >= s.visible_lines.items.len) return null;
+        const tab_size: u32 = @max(s.layout.tab_width, 1);
+        var row: u32 = 0;
+        var i: u32 = 0;
+        while (i < target) : (i += 1) {
+            const n = layout.visualRowCount(s.visible_lines.items[i].text, text_w, tab_size);
+            const skip: u32 = if (i == 0) s.viewport.sub_line_row_offset else 0;
+            row +|= n -| skip;
+        }
+        const line = s.visible_lines.items[target];
+        const pos = layout.byteColToVisualPos(line.text, anchor.column_byte, text_w, tab_size);
+        const skip: u32 = if (target == 0) s.viewport.sub_line_row_offset else 0;
+        if (pos.row < skip or row + (pos.row - skip) >= ed_rows) return null;
+        return .{ .row = @intCast(row + (pos.row - skip)), .col = pos.col };
     }
 
     /// A hover box under the anchor, or over it when there is no room below, in a thin
     /// border starting at the anchor's column. It never covers the anchor's own row: on a
     /// short view it shrinks to fit one side, and if not even one line fits, it is skipped.
     /// Anchors outside the visible rows are skipped.
-    fn renderPopup(s: *const ClientViewState, grid: *ScreenGrid, popup: view.PopupView, ed_rows: u16, gutter_w: u16, text_w: u16, theme: *const Theme) Allocator.Error!void {
+    fn renderPopup(s: *const ClientViewState, grid: *ScreenGrid, popup: view.PopupView, top_row: u16, ed_rows: u16, gutter_w: u16, text_w: u16, theme: *const Theme) Allocator.Error!void {
         const w = grid.width;
         if (popup.lines.len == 0 or w < 6 or ed_rows < 4) return;
         var rows: u16 = @min(@as(u16, @truncate(popup.lines.len)), ed_rows -| 3, 12);
         var widest: u16 = 0;
         for (popup.lines) |l| widest = @max(widest, @as(u16, @truncate(width.strWidth(l, width.tab_width))));
         const box_w = @min(widest +| 4, @max(w -| gutter_w, 6), 84);
-        // The anchor's visual row on screen and its column, when its line is on screen
-        // (the box starts one cell left of it, so the text lines up with the anchor).
-        const tab_size: u32 = @max(s.layout.tab_width, 1);
-        var anchor_pos: ?struct { row: u16, col: u16 } = null;
-        if (popup.anchor.line >= s.viewport.top_line) {
-            const target: u32 = popup.anchor.line - s.viewport.top_line;
-            if (target < s.visible_lines.items.len) {
-                var row: u32 = 0;
-                var i: u32 = 0;
-                while (i < target) : (i += 1) {
-                    const n = layout.visualRowCount(s.visible_lines.items[i].text, text_w, tab_size);
-                    const skip: u32 = if (i == 0) s.viewport.sub_line_row_offset else 0;
-                    row +|= n -| skip;
-                }
-                const line = s.visible_lines.items[target];
-                const pos = layout.byteColToVisualPos(line.text, popup.anchor.column_byte, text_w, tab_size);
-                const skip: u32 = if (target == 0) s.viewport.sub_line_row_offset else 0;
-                if (pos.row >= skip and row + (pos.row - skip) < ed_rows) {
-                    anchor_pos = .{ .row = @intCast(row + (pos.row - skip)), .col = pos.col };
-                }
-            }
-        }
-        const anchor = anchor_pos orelse return;
+        const anchor = s.anchorPosition(popup.anchor, ed_rows, text_w) orelse return;
         const anchor_row = anchor.row;
         const anchor_col = anchor.col;
         // Below the anchor when the whole box fits there, else above it; never over the
@@ -328,11 +360,119 @@ pub const ClientViewState = struct {
         }
         const left = @min((gutter_w + anchor_col) -| 2, w -| box_w);
         const st = theme.popup;
-        try drawBox(grid, top, left, box_w, rows + 2, st, over(st, theme.popup_border));
+        try drawBox(grid, top_row + top, left, box_w, rows + 2, st, over(st, theme.popup_border));
         for (popup.lines[0..rows], 0..) |line, i| {
-            _ = try writeTruncatedText(grid, top + 1 + @as(u16, @intCast(i)), left + 2, box_w -| 4, line, st);
+            _ = try writeTruncatedText(grid, top_row + top + 1 + @as(u16, @intCast(i)), left + 2, box_w -| 4, line, st);
         }
     }
+
+    /// The code completion menu below the cursor: the selected row is filled, labels are
+    /// blue, details right-aligned, and the selected entry's documentation sits in a second
+    /// pane to the right when there is room.
+    fn renderCompletion(s: *const ClientViewState, grid: *ScreenGrid, comp: view.CompletionView, top_row: u16, ed_rows: u16, gutter_w: u16, text_w: u16, theme: *const Theme) Allocator.Error!void {
+        const w = grid.width;
+        if (comp.items.len == 0 or !layout.completionFits(w, grid.height, s.layout)) return;
+        const anchor = s.anchorPosition(comp.anchor, ed_rows, text_w) orelse return;
+        const selected: usize = @min(@as(usize, comp.selected), comp.items.len - 1);
+        var label_w: u16 = 0;
+        var detail_w: u16 = 0;
+        for (comp.items) |it| {
+            label_w = @max(label_w, @as(u16, @truncate(width.strWidth(it.label, width.tab_width))));
+            detail_w = @max(detail_w, @as(u16, @truncate(width.strWidth(it.detail, width.tab_width))));
+        }
+        const max_comp_w: u16 = @min(w -| 2, 72);
+        var comp_w: u16 = @min(label_w +| detail_w +| 5, max_comp_w);
+        comp_w = @max(comp_w, @min(@as(u16, 22), max_comp_w));
+        const doc_text = comp.items[selected].documentation;
+        var show_doc = doc_text.len > 0 and w >= 72;
+        var doc_w: u16 = 0;
+        var doc_inner: u16 = 0;
+        var doc_line_count: u16 = 0;
+        if (show_doc) {
+            comp_w = @min(comp_w, w -| 3 -| 22);
+            comp_w = @max(comp_w, @min(@as(u16, 20), max_comp_w));
+            doc_w = @min(@as(u16, 34), w -| comp_w -| 3);
+            if (doc_w < 18) {
+                show_doc = false;
+            } else {
+                doc_inner = doc_w -| 4;
+                var it: WrapIter = .{ .text = doc_text, .max_w = doc_inner };
+                while (it.next() != null) doc_line_count += 1;
+                if (doc_line_count == 0) show_doc = false;
+            }
+        }
+        var rows: u16 = @min(@as(u16, @truncate(comp.items.len)), 6);
+        const box_h = rows + 2;
+        const below_room = ed_rows -| (anchor.row + 1);
+        var top: u16 = undefined;
+        if (box_h <= below_room) {
+            top = anchor.row + 1;
+        } else if (box_h <= anchor.row) {
+            top = anchor.row - box_h;
+        } else if (below_room >= 3) {
+            rows = @min(rows, below_room - 2);
+            top = anchor.row + 1;
+        } else if (anchor.row >= 3) {
+            rows = @min(rows, anchor.row - 2);
+            top = anchor.row - (rows + 2);
+        } else {
+            // A tiny editor can leave no room clear of the cursor's row: fit it inside the
+            // text area, over that row if needed, so the menu the server keys control is visible.
+            rows = @min(rows, ed_rows -| 2);
+            top = 0;
+        }
+        if (rows == 0) return;
+        const first: u32 = if (selected >= rows) @intCast(selected + 1 - rows) else 0;
+
+        var left = @min((gutter_w + anchor.col) -| 3, w -| comp_w);
+        if (show_doc) {
+            const max_left = w -| comp_w -| 1 -| doc_w;
+            left = @min(left, max_left);
+        }
+        const fill = theme.picker;
+        const border = over(fill, theme.picker_border);
+        const box_top = top_row + top;
+        try drawBox(grid, box_top, left, comp_w, rows + 2, fill, border);
+
+        var i: u16 = 0;
+        while (i < rows) : (i += 1) {
+            const ix = first + i;
+            if (ix >= comp.items.len) break;
+            const item = comp.items[ix];
+            const row = box_top + 1 + i;
+            const is_sel = ix == selected;
+            const row_st = if (is_sel) over(fill, theme.picker_selected) else fill;
+            grid.fillRect(row, left + 1, comp_w -| 2, 1, row_st);
+            const inner_w = comp_w -| 4;
+            _ = try writeTruncatedText(grid, row, left + 2, inner_w, item.label, over(row_st, theme.picker_match));
+            if (detail_w > 0 and item.detail.len > 0) {
+                const lw = @min(label_w, inner_w);
+                const max_detail = inner_w -| lw -| 1;
+                if (max_detail > 0) {
+                    const full = @as(u16, @truncate(width.strWidth(item.detail, width.tab_width)));
+                    const dw = @min(full, max_detail);
+                    const d_left = left + comp_w - 2 - dw;
+                    _ = try writeTruncatedText(grid, row, d_left, dw, item.detail, over(row_st, theme.picker_detail));
+                }
+            }
+        }
+
+        if (show_doc) {
+            const pop_fill = theme.popup;
+            const docs_h = @min(doc_line_count +| 2, rows +| 2);
+            if (doc_line_count > 0 and doc_w >= 4) {
+                const doc_left = left + comp_w + 1;
+                try drawBox(grid, box_top, doc_left, doc_w, docs_h, pop_fill, over(pop_fill, theme.popup_border));
+                var it: WrapIter = .{ .text = doc_text, .max_w = doc_inner };
+                var line_ix: u16 = 0;
+                while (line_ix + 2 < docs_h) : (line_ix += 1) {
+                    const line = it.next() orelse break;
+                    _ = try writeClippedText(grid, box_top + 1 + line_ix, doc_left + 2, doc_inner, line, pop_fill);
+                }
+            }
+        }
+    }
+
     /// Whether `sel` covers more than one cluster of its line (a one-cluster selection is
     /// just the cursor).
     fn selectionSpansMultipleCells(s: *const ClientViewState, sel: ViewSelection) bool {
@@ -569,6 +709,111 @@ pub const ClientViewState = struct {
     }
 };
 
+/// Greedy word wrapping for the documentation pane.
+const WrapIter = struct {
+    text: []const u8,
+    max_w: u16,
+    pos: usize = 0,
+
+    fn next(it: *WrapIter) ?[]const u8 {
+        while (it.pos < it.text.len and (it.text[it.pos] == ' ' or it.text[it.pos] == '\t')) it.pos += 1;
+        if (it.pos >= it.text.len) return null;
+        const start = it.pos;
+        var i = start;
+        var w: u16 = 0;
+        var first = true;
+        var prev_end = start;
+        while (i < it.text.len) {
+            const word_start = i;
+            var word_w: u16 = 0;
+            while (i < it.text.len and it.text[i] != ' ' and it.text[i] != '\t') {
+                const g = grapheme.decode(it.text[i..]);
+                word_w +|= @intCast(width.strWidth(it.text[i .. i + g.len], width.tab_width));
+                i += g.len;
+            }
+            if (first) {
+                if (word_w > it.max_w) {
+                    var k = word_start;
+                    var kw: u16 = 0;
+                    while (k < i) {
+                        const g = grapheme.decode(it.text[k..]);
+                        const gw: u16 = @intCast(width.strWidth(it.text[k .. k + g.len], width.tab_width));
+                        if (kw > 0 and kw +| gw > it.max_w) break;
+                        kw +|= gw;
+                        k += g.len;
+                    }
+                    it.pos = k;
+                    return it.text[word_start..k];
+                }
+                w = word_w;
+                first = false;
+            } else if (w + 1 + word_w <= it.max_w) {
+                w += 1 + word_w;
+            } else {
+                it.pos = word_start;
+                return std.mem.trimEnd(u8, it.text[start..prev_end], " \t");
+            }
+            const word_end = i;
+            var j = i;
+            while (j < it.text.len and (it.text[j] == ' ' or it.text[j] == '\t')) j += 1;
+            if (j >= it.text.len) {
+                it.pos = it.text.len;
+                return std.mem.trimEnd(u8, it.text[start..word_end], " \t");
+            }
+            prev_end = word_end;
+            i = j;
+        }
+        it.pos = it.text.len;
+        return std.mem.trimEnd(u8, it.text[start..i], " \t");
+    }
+};
+
+/// The tab strip at the top: the active tab sits on the editor's background, the others on
+/// the bar, each with a close mark and a dirty mark when needed. The active tab is kept in
+/// view on narrow terminals.
+fn renderTabBar(grid: *ScreenGrid, row: u16, tabs: []const view.TabView, theme: *const Theme) Allocator.Error!void {
+    const w = grid.width;
+    const bar = theme.tab_bar;
+    grid.fillRect(row, 0, w, 1, bar);
+    if (tabs.len == 0) return;
+    const tabWidth = struct {
+        fn f(tab: view.TabView) u16 {
+            return @as(u16, @truncate(width.strWidth(tab.title, width.tab_width))) + 4; // " title × "
+        }
+    }.f;
+    var active_ix: usize = 0;
+    for (tabs, 0..) |tab, ix| if (tab.active) {
+        active_ix = ix;
+        break;
+    };
+    var first: usize = 0;
+    while (first < active_ix) : (first += 1) {
+        var total: u16 = 1;
+        for (tabs[first..]) |tab| total +|= tabWidth(tab);
+        if (total <= w) break;
+    }
+    var x: u16 = 1;
+    for (tabs[first..]) |tab| {
+        const tw: u16 = @truncate(width.strWidth(tab.title, width.tab_width));
+        const seg_w = tw + 4;
+        if (x >= w) break;
+        const st = if (tab.active) theme.tab_active else theme.tab_inactive;
+        grid.fillRect(row, x, @min(seg_w, w - x), 1, st);
+        _ = try writeClippedText(grid, row, x + 1, w -| (x + 1), tab.title, st);
+        const mark: []const u8 = if (tab.active) (if (tab.dirty) " ● " else " × ") else (if (tab.dirty) " ● " else "   ");
+        if (x + 1 + tw < w) _ = try writeClippedText(grid, row, x + 1 + tw, w -| (x + 1 + tw), mark, st);
+        x +|= seg_w;
+    }
+}
+
+/// The path row under the tabs.
+fn renderBreadcrumb(grid: *ScreenGrid, row: u16, label: []const u8, theme: *const Theme) Allocator.Error!void {
+    const w = grid.width;
+    const st = theme.breadcrumb;
+    grid.fillRect(row, 0, w, 1, st);
+    if (w > 2) _ = try writeTruncatedText(grid, row, 1, w - 2, label, st);
+}
+
 /// What the `:` prompt could complete to, in a box standing on the prompt row with its
 /// labels under the input.
 fn renderCompletions(grid: *ScreenGrid, p: view.PromptView, input_col: u16, prompt_row: u16, theme: *const Theme) Allocator.Error!void {
@@ -699,7 +944,7 @@ fn writePath(grid: *ScreenGrid, row: u16, col: u16, max_w: u16, label: []const u
 /// The floating picker: a thin box with the title and count on its top edge, the query
 /// line over a rule, and the rows around the selection, their matches highlighted. On a
 /// wide enough screen, what the selected item points at shows on the right.
-fn renderPicker(grid: *ScreenGrid, picker: view.PickerView, ed_rows: u16, theme: *const Theme, syntax_colors: bool) Allocator.Error!void {
+fn renderPicker(grid: *ScreenGrid, picker: view.PickerView, ed_rows: u16, theme: *const Theme, syntax_colors: bool, top_row: u16) Allocator.Error!void {
     const w = grid.width;
     if (w < 12 or ed_rows < 5) return;
     const preview = if (w >= 70) picker.preview else null;
@@ -708,7 +953,7 @@ fn renderPicker(grid: *ScreenGrid, picker: view.PickerView, ed_rows: u16, theme:
     const item_rows = @min(@max(@as(u16, @truncate(picker.items.len)), 1), ed_rows -| 4);
     // A preview keeps the box tall enough to read, whatever the list's length.
     const height = if (preview != null) @max(item_rows + 4, @min(ed_rows, layout.picker_preview_rows + 2)) else item_rows + 4;
-    const top = (ed_rows -| height) / 3;
+    const top = top_row + (ed_rows -| height) / 3;
     const bottom = top + height - 1;
     // The list's right edge: the box's, or the rule before the preview.
     const list_right = if (preview != null) left + @max(box_w * 2 / 5, 30) else left + box_w - 1;
@@ -1292,4 +1537,116 @@ test "set_clipboard is written to the terminal as OSC 52" {
     var w: Writer = .fixed(&buf);
     try TuiClient.writeOsc52(&w, "hi ✓");
     try testing.expectEqualStrings("\x1b]52;c;aGkg4pyT\x07", w.buffered());
+}
+
+test "the Zed tabs, breadcrumb and completion panes draw on the grid" {
+    const gpa = testing.allocator;
+    var s: ClientViewState = .initEmpty(gpa, @fromBackingInt(@intCast(1)), @fromBackingInt(@intCast(1)), .{ .width = 84, .height = 24 });
+    defer s.deinit();
+    s.layout = .{
+        .line_numbers = true,
+        .relative_line_numbers = false,
+        .statusline = true,
+        .tab_width = 4,
+        .tab_bar = true,
+        .breadcrumb = true,
+    };
+    const lines: []const view.VisibleLine = &.{
+        .{ .text = "cursor.se", .spans = &.{}, .diagnostic = .{ .severity = .warning, .message = "unused import: `SumTree`" } },
+        .{ .text = "    }", .spans = &.{} },
+        .{ .text = "    cursor.seek()", .spans = &.{} },
+    };
+    const items: []const view.CompletionItem = &.{
+        .{ .label = "seek", .detail = "fn(&mut self, &D, Bias) → bool", .documentation = "Moves the cursor to the first item at or past target. Returns whether an item matched it exactly." },
+        .{ .label = "seek_forward", .detail = "fn(&mut self, &D, Bias) → bool" },
+        .{ .label = "search_forward", .detail = "fn(&mut self, F) → bool" },
+        .{ .label = "search_backward", .detail = "fn(&mut self, F) → bool" },
+        .{ .label = "slice", .detail = "fn(&mut self, &D, Bias) → SumTree" },
+    };
+    const tabs: []const view.TabView = &.{
+        .{ .title = "movement.rs", .active = true },
+        .{ .title = "lib.rs", .active = false, .dirty = true },
+    };
+    var vp = s.viewport;
+    vp.total_lines = 3;
+    const diff: view.ViewDiff = .{
+        .view_id = @fromBackingInt(@intCast(1)),
+        .document_id = @fromBackingInt(@intCast(1)),
+        .revision = 1,
+        .ack_seq = 0,
+        .is_full = true,
+        .viewport = vp,
+        .mode = .insert,
+        .dirty = false,
+        .title = "movement.rs",
+        .line_ops = &.{.{ .splice = .{ .index = 0, .delete_count = 0, .insert = lines } }},
+        .selections = &.{.{ .start = .{ .line = 0, .column_byte = 9 }, .end = .{ .line = 0, .column_byte = 9 }, .cursor = .{ .line = 0, .column_byte = 9 }, .is_primary = true }},
+        .completion = .{ .anchor = .{ .line = 0, .column_byte = 9 }, .items = items, .selected = 0 },
+        .tabs = tabs,
+        .breadcrumb = "crates/editor/src/movement.rs",
+    };
+    try s.applyDiff(diff);
+    var grid = try s.renderGrid(&Theme.zed);
+    defer grid.deinit();
+    var out: Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try grid.writeFramedSnapshot(&out.writer);
+    const snap = out.written();
+    try testing.expect(std.mem.indexOf(u8, snap, "movement.rs ×") != null);
+    try testing.expect(std.mem.indexOf(u8, snap, "lib.rs ●") != null);
+    try testing.expect(std.mem.indexOf(u8, snap, "crates/editor/src/movement.rs") != null);
+    try testing.expect(std.mem.indexOf(u8, snap, "seek") != null);
+    try testing.expect(std.mem.indexOf(u8, snap, "search_backward") != null);
+    try testing.expect(std.mem.indexOf(u8, snap, "Moves the cursor") != null);
+    try testing.expect(std.mem.indexOf(u8, snap, "unused import: `SumTree`") != null);
+    try testing.expectEqual(Theme.zed.diagnostic_text_warning.bg, grid.cell(2, 15).?.style.bg);
+    // The selected row is filled with the selection color and the labels are blue.
+    var found = false;
+    for (0..grid.height) |r| for (0..grid.width) |c| {
+        const cell = grid.cell(@intCast(r), @intCast(c)).?;
+        if (cell.text()) |txt| if (std.mem.eql(u8, txt, "s")) {
+            // First "s" of the selected "seek" in the completion box.
+            if (std.meta.eql(cell.style.bg, Theme.zed.picker_selected.bg) and std.meta.eql(cell.style.fg, Theme.zed.picker_match.fg)) found = true;
+        };
+    };
+    try testing.expect(found);
+    try testing.expectEqual(style_mod.Color{ .rgb = .{ 0xeb, 0xeb, 0xec } }, grid.cell(0, 0).?.style.bg);
+    try testing.expectEqual(style_mod.Color{ .rgb = .{ 0xfa, 0xfa, 0xfa } }, grid.cell(0, 2).?.style.bg);
+}
+
+test "a cramped completion menu still draws inside the text area" {
+    const gpa = testing.allocator;
+    var s: ClientViewState = .initEmpty(gpa, @fromBackingInt(@intCast(1)), @fromBackingInt(@intCast(1)), .{ .width = 20, .height = 5 });
+    defer s.deinit();
+    const lines: []const view.VisibleLine = &.{
+        .{ .text = "one()", .spans = &.{} },
+        .{ .text = "se", .spans = &.{} },
+    };
+    const items: []const view.CompletionItem = &.{
+        .{ .label = "seek", .detail = "fn() -> bool" },
+        .{ .label = "slice", .detail = "fn() -> SumTree" },
+    };
+    var vp = s.viewport;
+    vp.total_lines = 2;
+    const diff: view.ViewDiff = .{
+        .view_id = @fromBackingInt(@intCast(1)),
+        .document_id = @fromBackingInt(@intCast(1)),
+        .revision = 1,
+        .ack_seq = 0,
+        .is_full = true,
+        .viewport = vp,
+        .mode = .insert,
+        .dirty = false,
+        .title = "a.rs",
+        .line_ops = &.{.{ .splice = .{ .index = 0, .delete_count = 0, .insert = lines } }},
+        .selections = &.{.{ .start = .{ .line = 1, .column_byte = 0 }, .end = .{ .line = 1, .column_byte = 2 }, .cursor = .{ .line = 1, .column_byte = 2 }, .is_primary = true }},
+        .completion = .{ .anchor = .{ .line = 1, .column_byte = 0 }, .items = items, .selected = 0 },
+    };
+    try s.applyDiff(diff);
+    var grid = try s.renderGrid(&Theme.zed);
+    defer grid.deinit();
+    var out: Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try grid.writeFramedSnapshot(&out.writer);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "seek") != null);
 }

@@ -1,6 +1,7 @@
 -- Gruvbox: warm, low-contrast colors after the gruvbox palette.
 return {
     theme = {
+        preset = "quiet",
         syntax_colors = true,
         text = "#ebdbb2",
         gutter = "#7c6f64",

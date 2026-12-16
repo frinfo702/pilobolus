@@ -102,6 +102,12 @@ test "navigation answers in byte points" {
     const hover = try ok([]const []const u8, fx.lsp.hover(a, pb, at));
     try t.expectEqual(3, hover.len);
     try t.expectEqualStrings("fn éhelper", hover[1]);
+    const completions = try ok([]manager.CompletionItem, fx.lsp.completion(a, pb, at));
+    try t.expectEqual(5, completions.len);
+    try t.expectEqualStrings("seek", completions[0].label);
+    try t.expectEqualStrings("seek", completions[0].insert_text);
+    try t.expectEqualStrings("fn(&mut self, &D, Bias) → bool", completions[0].detail);
+    try t.expect(completions[0].documentation.len > 0);
     const symbols = try ok([]manager.Symbol, fx.lsp.documentSymbols(a, pa));
     try t.expectEqual(2, symbols.len);
     try t.expectEqualStrings("éhelper", symbols[0].name);

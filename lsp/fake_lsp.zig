@@ -284,7 +284,7 @@ pub fn main(init: std.process.Init) !void {
                 fake.hang_on = gpa.dupe(u8, w.string) catch oom();
             };
             result = .{ .json = std.fmt.allocPrint(arena,
-                \\{{"capabilities":{{"positionEncoding":"{s}","textDocumentSync":{{"openClose":true,"change":2,"save":{{"includeText":false}}}},"definitionProvider":true,"referencesProvider":true,"hoverProvider":true,"documentSymbolProvider":true,"workspaceSymbolProvider":true,"documentFormattingProvider":true}},"serverInfo":{{"name":"pb-fake-lsp"}}}}
+                \\{{"capabilities":{{"positionEncoding":"{s}","textDocumentSync":{{"openClose":true,"change":2,"save":{{"includeText":false}}}},"definitionProvider":true,"referencesProvider":true,"hoverProvider":true,"completionProvider":{{}},"documentSymbolProvider":true,"workspaceSymbolProvider":true,"documentFormattingProvider":true}},"serverInfo":{{"name":"pb-fake-lsp"}}}}
             , .{if (fake.utf8) "utf-8" else "utf-16"}) catch oom() };
         } else if (std.mem.eql(u8, method, "initialized")) {
             fake.send(.{ .jsonrpc = "2.0", .method = "window/logMessage", .params = .{ .type = 3, .message = "fake ready" } });
@@ -330,6 +330,16 @@ pub fn main(init: std.process.Init) !void {
             result = .{ .value = if (fake.docs.get(str(get(params, "uri")))) |d| .{ .string = d.items } else null };
         } else if (std.mem.eql(u8, method, "fake/config")) {
             result = .{ .json = fake.config orelse "null" };
+        } else if (std.mem.eql(u8, method, "textDocument/completion")) {
+            // The same five entries as the Zed completion reference, so the TUI tests and
+            // manual checks have a stable answer.
+            result = .{ .json =
+                \\[{"label":"seek","detail":"fn(&mut self, &D, Bias) → bool","documentation":"Moves the cursor to the first item at or past target. Returns whether an item matched it exactly.","insertText":"seek"},
+                \\{"label":"seek_forward","detail":"fn(&mut self, &D, Bias) → bool","documentation":"Moves the cursor forward to the first item at or past target.","insertText":"seek_forward"},
+                \\{"label":"search_forward","detail":"fn(&mut self, F) → bool","documentation":"Moves the cursor to the next match of the search.","insertText":"search_forward"},
+                \\{"label":"search_backward","detail":"fn(&mut self, F) → bool","documentation":"Moves the cursor to the previous match of the search.","insertText":"search_backward"},
+                \\{"label":"slice","detail":"fn(&mut self, &D, Bias) → SumTree","documentation":"Returns the items in the given range.","insertText":"slice"}]
+            };
         } else if (std.mem.eql(u8, method, "textDocument/definition") or std.mem.eql(u8, method, "textDocument/references") or std.mem.eql(u8, method, "textDocument/hover")) {
             const uri = str(get(get(params, "textDocument"), "uri"));
             const word = fake.wordAt(arena, uri, get(params, "position"));

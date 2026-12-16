@@ -7,7 +7,8 @@ have.
 
 | File | Look |
 | --- | --- |
-| `quiet.lua` | The default, written out key by key. Start here to make your own. |
+| `zed.lua` | The default: a light editor after Zed's One Light theme, with tabs and a breadcrumb. |
+| `quiet.lua` | Quiet's ANSI look, written out key by key. Start here to make your own. |
 | `bare.lua` | Quiet's layout with nothing filled in: no bars, no boxes, no current-line band. |
 | `midnight.lua` | Cool blues and violets on your terminal's dark background. |
 | `gruvbox.lua` | Warm, low-contrast palette after gruvbox. |
@@ -16,8 +17,9 @@ have.
 
 A theme is three layers, each laid over the one before:
 
-1. **`preset`**: `"quiet"` (the default) or `"bare"`. Both have the same layout.
-   Bare drops the filled surfaces and the diagnostic messages after lines.
+1. **`preset`**: `"zed"` (the default), `"quiet"` or `"bare"`. Zed's light surfaces
+   and One Light colors sit over the same layout; Bare drops the filled surfaces and
+   the diagnostic messages after lines.
 2. **`palette`**: names for your colors. Any color in the theme can use a
    palette name, so changing one entry recolors everything that uses it. A
    palette name can shadow a built-in one: `red = "#f38ba8"` changes every
@@ -71,6 +73,7 @@ Without one (as in Bare) it is colored text on the bar.
 | Theme | `preset`, `palette`, `syntax_colors` (false turns syntax coloring off), `diagnostic_text` (false hides the messages after lines) |
 | Editor | `text`, `gutter`, `gutter_active`, `eof_tilde`, `cursorline`, `selection_primary`, `selection_secondary`, `cursor_secondary` |
 | Statusline | `statusline`, `statusline_normal`, `statusline_select`, `statusline_insert`, `statusline_error`, `statusline_path` (the directory), `statusline_title` (the file name), `statusline_dirty`, `statusline_info`, `statusline_position`, `prompt`, `indicator_busy`, `indicator_error` |
+| Tabs | `tab_bar`, `tab_active`, `tab_inactive`, `breadcrumb` |
 | Diagnostics | `diagnostic_error`, `diagnostic_warning`, `diagnostic_info`, `diagnostic_hint` (the mark under the text, and the line number's color); `diagnostic_text_error`, `diagnostic_text_warning`, `diagnostic_text_info`, `diagnostic_text_hint` (the message after the line) |
 | Pickers | `picker`, `picker_border`, `picker_title`, `picker_selected`, `picker_match`, `picker_dir`, `picker_detail` |
 | Popups | `popup`, `popup_border` |

@@ -198,10 +198,17 @@ pub const NavKind = enum { definition, type_definition, implementation, referenc
 pub const ViewRequest = union(enum) {
     query: Q.Query,
     hover: struct { path: []const u8, line: u32, col: u32 },
+    completion: struct { path: []const u8, line: u32, col: u32 },
     /// The workspace's files, for the file picker.
     files,
     /// `textDocument/formatting` for a document.
     format: struct { path: []const u8, tab_size: u32, insert_spaces: bool },
+};
+
+/// Completion entries from `textDocument/completion`, or why there are none.
+pub const CompletionAnswer = union(enum) {
+    items: []const lsp_manager.CompletionItem,
+    err: []const u8,
 };
 
 /// The answer to a `ViewRequest`. A query's reply or a hover's lines, or why there is none;
@@ -226,6 +233,7 @@ pub const FormatAnswer = union(enum) {
 pub const ViewAnswer = union(enum) {
     reply: Answer,
     hover: HoverAnswer,
+    completion: CompletionAnswer,
     files: FilesAnswer,
     format: FormatAnswer,
 };
@@ -423,6 +431,10 @@ pub const Services = struct {
             .hover => |h| {
                 const lines = c.hover(h.path, h.line, h.col) catch return .{ .hover = .{ .err = c.why } };
                 return .{ .hover = .{ .lines = lines } };
+            },
+            .completion => |comp| {
+                const items = c.completion(comp.path, comp.line, comp.col) catch return .{ .completion = .{ .err = c.why } };
+                return .{ .completion = .{ .items = items } };
             },
             .files => {
                 const paths = c.files() catch return .{ .files = .{ .err = c.why } };
@@ -906,6 +918,18 @@ const Call = struct {
             return c.fail("no language server for {s}", .{path});
         return switch (res) {
             .ok => |edits| edits,
+            .err => |e| c.fail("{s}", .{e}),
+        };
+    }
+
+    /// Completion entries at a position from the language server.
+    fn completion(c: *Call, path: []const u8, line: u32, col: u32) Error![]const lsp_manager.CompletionItem {
+        const abs = c.s.absolute(c.a, path);
+        const manager = c.s.lspManager() orelse return c.fail("no language server configured", .{});
+        const res = manager.completion(c.a, abs, .{ .row = line, .column = col }) orelse
+            return c.fail("no language server for {s}", .{path});
+        return switch (res) {
+            .ok => |items| items,
             .err => |e| c.fail("{s}", .{e}),
         };
     }

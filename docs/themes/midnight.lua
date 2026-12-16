@@ -1,6 +1,7 @@
 -- Midnight: cool blues and violets on the terminal's dark background.
 return {
     theme = {
+        preset = "quiet",
         syntax_colors = true,
         text = "#d7dce2",
         gutter = "#5c6773",

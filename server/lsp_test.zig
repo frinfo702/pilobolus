@@ -263,3 +263,123 @@ test "without a manager every language-server query says so" {
     const answer = sx.lspRaw(arena_state.allocator(), "/x/a.rs", "textDocument/hover", .null);
     try t.expectEqualStrings("no language servers are enabled", answer.err);
 }
+
+test "typing in insert mode shows completions and Enter accepts the selected one" {
+    const fx = try Fixture.create();
+    defer fx.destroy();
+    fx.server.config.lsp_specs = &fx.spec;
+    fx.server.config.tab_bar = true;
+    fx.server.config.breadcrumb = true;
+    const path = fx.path("a.rs");
+    var o = fx.server.handle(.{ .attach_view = .{ .document = path, .size = .{ .width = 80, .height = 24 } } });
+    const v = o.attached_view.?;
+    o.deinit();
+    const doc_id = fx.server.viewDocument(v).?;
+    {
+        const syncs = fx.server.takeLspSync();
+        fx.manager.sync(syncs);
+        gpa.free(syncs);
+    }
+    const keys = try input.parseKeyNotation(gpa, "icursor.se");
+    defer gpa.free(keys);
+    for (keys, 1..) |ev, seq| {
+        var step = fx.server.handle(.{ .input = .{ .view_id = v, .seq = seq, .event = .{ .key = ev } } });
+        defer step.deinit();
+        for (step.jobs.items) |job| switch (job) {
+            .view => |j| {
+                var arena_state: std.heap.ArenaAllocator = .init(gpa);
+                defer arena_state.deinit();
+                const answer = fx.services.runViewRequest(arena_state.allocator(), &j.request, &j.ctx);
+                var done: server_.Outcome = .init(gpa);
+                defer done.deinit();
+                fx.server.finishViewQuery(&done, j.view, j.token, answer);
+            },
+            else => {},
+        };
+        const syncs = fx.server.takeLspSync();
+        if (syncs.len > 0) fx.manager.sync(syncs);
+        gpa.free(syncs);
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const diff = fx.server.fullViewDiff(a, v).?;
+    try t.expectEqualStrings("cursor.sepub fn one() {}\n", fx.server.document(doc_id).?.snapshot().text(a));
+    try t.expectEqual(@as(usize, 1), diff.tabs.len);
+    try t.expect(diff.tabs[0].active);
+    try t.expectEqualStrings("a.rs", diff.tabs[0].title);
+    try t.expectEqualStrings("a.rs", diff.breadcrumb.?);
+    const completion = diff.completion orelse return error.MissingCompletion;
+    try t.expectEqual(@as(usize, 5), completion.items.len);
+    try t.expectEqual(@as(u32, 0), completion.selected);
+    try t.expectEqualStrings("seek", completion.items[0].label);
+    try t.expect(completion.items[0].documentation.len > 0);
+
+    // Down moves the selection and Enter replaces the word under the cursor.
+    try sendKeys(fx, v, "<down><ret>");
+    try t.expectEqualStrings("cursor.seek_forwardpub fn one() {}\n", fx.server.document(doc_id).?.snapshot().text(a));
+    const after = fx.server.fullViewDiff(a, v).?;
+    try t.expect(after.completion == null);
+}
+
+test "a completion answer after leaving insert mode is dropped" {
+    const fx = try Fixture.create();
+    defer fx.destroy();
+    fx.server.config.lsp_specs = &fx.spec;
+    const path = fx.path("a.rs");
+    var attached = fx.server.handle(.{ .attach_view = .{ .document = path, .size = .{ .width = 80, .height = 24 } } });
+    const v = attached.attached_view.?;
+    attached.deinit();
+    {
+        const syncs = fx.server.takeLspSync();
+        fx.manager.sync(syncs);
+        gpa.free(syncs);
+    }
+    const keys = try input.parseKeyNotation(gpa, "is");
+    defer gpa.free(keys);
+    var pending: server_.Outcome = .init(gpa);
+    defer pending.deinit();
+    for (keys, 1..) |ev, seq| {
+        var step = fx.server.handle(.{ .input = .{ .view_id = v, .seq = seq, .event = .{ .key = ev } } });
+        if (step.jobs.items.len > 0) {
+            if (pending.jobs.items.len > 0) pending.deinit();
+            pending = step;
+        } else {
+            step.deinit();
+        }
+    }
+    try t.expect(pending.jobs.items.len > 0);
+    const job = pending.jobs.items[0].view;
+    // Leave insert mode before the answer arrives: the request is cancelled with the menu.
+    try sendKeys(fx, v, "<esc>");
+    try t.expect(fx.server.views.get(v).?.nav.pending == null);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try t.expect(fx.server.fullViewDiff(a, v).?.completion == null);
+    const answer = fx.services.runViewRequest(a, &job.request, &job.ctx);
+    var done: server_.Outcome = .init(gpa);
+    defer done.deinit();
+    fx.server.finishViewQuery(&done, job.view, job.token, answer);
+    try t.expect(fx.server.fullViewDiff(a, v).?.completion == null);
+}
+
+test "a view too small for the completion menu requests none" {
+    const fx = try Fixture.create();
+    defer fx.destroy();
+    fx.server.config.lsp_specs = &fx.spec;
+    const path = fx.path("a.rs");
+    var attached = fx.server.handle(.{ .attach_view = .{ .document = path, .size = .{ .width = 15, .height = 24 } } });
+    const v = attached.attached_view.?;
+    attached.deinit();
+    const keys = try input.parseKeyNotation(gpa, "is");
+    defer gpa.free(keys);
+    for (keys, 1..) |ev, seq| {
+        var step = fx.server.handle(.{ .input = .{ .view_id = v, .seq = seq, .event = .{ .key = ev } } });
+        defer step.deinit();
+        try t.expectEqual(@as(usize, 0), step.jobs.items.len);
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    try t.expect(fx.server.fullViewDiff(arena_state.allocator(), v).?.completion == null);
+}

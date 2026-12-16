@@ -38,7 +38,7 @@ pub fn compute(
 ) Snapshot {
     const rope = doc.rope();
     const total_lines = rope.maxPoint().row + 1;
-    const ed_rows = layout.editorRowsFor(size.height, opts.statusline);
+    const ed_rows = layout.editorRowsForLayout(size.width, size.height, opts);
     const text_w = layout.textAreaWidthFor(total_lines, size.width, opts.line_numbers);
     const tab_size: u32 = @max(opts.tab_width, 1);
 

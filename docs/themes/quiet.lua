@@ -1,6 +1,7 @@
--- Quiet: the default look, written out. Every theme key is here with its default value,
--- so this file is a template: change the palette to recolor everything that uses a name,
--- or change any one style. Keys you delete keep these defaults.
+-- Quiet: filled surfaces in the terminal's own ANSI colors, written out. Every theme key
+-- is here with the quiet preset's value, so this file is a template: change the palette to
+-- recolor everything that uses a name, or change any one style. Keys you delete keep these
+-- defaults.
 --
 -- The defaults only name the terminal's 16 ANSI colors, so Quiet follows whatever color
 -- scheme the terminal has. Swap the palette for "#rrggbb" values to pin the colors down.
@@ -71,6 +72,12 @@ return {
         -- Hover and other popups.
         popup = { bg = "surface" },
         popup_border = "muted",
+
+        -- The tab strip and the path row under it.
+        tab_bar = { fg = "bar_text", bg = "surface" },
+        tab_active = { fg = "black", bg = "bar_text", bold = true },
+        tab_inactive = "muted",
+        breadcrumb = "muted",
 
         -- Syntax.
         keyword = "magenta",
