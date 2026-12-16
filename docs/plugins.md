@@ -19,6 +19,8 @@ pb plugin list                         # list installed plugins and their permis
 pb plugin remove <id>                  # remove an installed plugin
 ```
 
+In a local checkout, `scripts/dev plugin install official-plugins/zig` runs the same CLI in your normal user environment, and `scripts/dev plugin list` shows what is installed. Restart the dev server with `scripts/dev run` to load a newly installed plugin.
+
 Official plugins live under [`official-plugins/`](../official-plugins/README.md), each with build and install instructions; the catalog table there lists the available language servers and the languages they bind to. LSP tool plugins are per tool (for example `clangd` or `basedpyright`), not per language; select the tool for each language in `init.lua`. The `zig` reference plugin registers the `zig` language and its `zls` server directly. The built-in defaults for Rust, Lua and Python can be overridden there.
 
 ### `init.lua` Configuration

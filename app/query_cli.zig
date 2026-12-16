@@ -346,6 +346,8 @@ pub const Env = struct {
     /// Where index directories live (`index/paths.zig`'s `cacheBase`).
     cache_base: []const u8,
     xdg_runtime_dir: ?[]const u8 = null,
+    /// `PB_SOCKET`: the workspace socket when `--socket` is not given.
+    socket: ?[]const u8 = null,
 };
 
 /// `pb query …` with `args` after `query`: prints to `out` (errors to `err`) and returns
@@ -372,8 +374,8 @@ fn execOrFail(arena: Allocator, gpa: Allocator, io: Io, args: []const []const u8
     };
     const app_paths = @import("paths.zig");
     const root = app_paths.detectWorkspaceRoot(arena, io, cwd) catch |e| return diag.fail(arena, "find the workspace of {s}: {t}", .{ cwd, e });
-    const socket = q.socket orelse app_paths.defaultSocketPath(arena, io, root, env.xdg_runtime_dir) catch |e|
-        return diag.fail(arena, "find the server's socket: {t}", .{e});
+    const socket = q.socket orelse env.socket orelse (app_paths.defaultSocketPath(arena, io, root, env.xdg_runtime_dir) catch |e|
+        return diag.fail(arena, "find the server's socket: {t}", .{e}));
     const answered = try run(arena, gpa, io, socket, root, env.cache_base, q.query, diag);
     const n = try writeReply(out, answered.reply, q.json, cwd);
     try out.flush();

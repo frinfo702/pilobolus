@@ -36,8 +36,9 @@ const usage =
     \\`update` replaces this binary with the latest release. Running servers keep their
     \\version until they restart: `pb server stop`, then `pb`.
     \\
-    \\The server reads init.lua (--config, or the file under
+    \\The server reads init.lua (--config, PB_CONFIG, or the file under
     \\XDG_CONFIG_HOME), applying its theme, keymap and settings. It logs to stderr.
+    \\PB_SOCKET names the workspace's socket when --socket is not given.
     \\
     \\KEYBINDINGS:
     \\    Ctrl+S   Save current file
@@ -108,6 +109,12 @@ fn parseArgs(argv: []const [:0]const u8, why: *ArgError) error{InvalidArgs}!?Arg
     return a;
 }
 
+/// A non-empty environment variable, or null.
+fn envValue(env: *const std.process.Environ.Map, name: []const u8) ?[]const u8 {
+    const value = env.get(name) orelse return null;
+    return if (value.len > 0) value else null;
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
     const io = init.io;
@@ -137,9 +144,13 @@ pub fn main(init: std.process.Init) !u8 {
     defer gpa.free(cwd);
     const root = try paths.detectWorkspaceRoot(gpa, io, cwd);
     defer gpa.free(root);
-    const socket = if (args.socket) |s| try gpa.dupe(u8, s) else try paths.defaultSocketPath(gpa, io, root, init.environ_map.get("XDG_RUNTIME_DIR"));
+    const socket = if (args.socket orelse envValue(init.environ_map, "PB_SOCKET")) |s|
+        try gpa.dupe(u8, s)
+    else
+        try paths.defaultSocketPath(gpa, io, root, init.environ_map.get("XDG_RUNTIME_DIR"));
     defer gpa.free(socket);
-    if (args.server) return runServer(gpa, io, socket, root, args.config, init.environ_map);
+    const config = args.config orelse envValue(init.environ_map, "PB_CONFIG");
+    if (args.server) return runServer(gpa, io, socket, root, config, init.environ_map);
     if (args.log_path) {
         const log = try paths.serverLogPath(gpa, socket);
         defer gpa.free(log);
@@ -152,7 +163,7 @@ pub fn main(init: std.process.Init) !u8 {
     const server_exe = args.server_exe orelse init.environ_map.get("PB_SERVER_EXE") orelse self_exe;
 
     // Connect before raw mode, so startup errors print normally.
-    const stream = connectOrSpawn(gpa, io, socket, args.config, server_exe) catch |err| {
+    const stream = connectOrSpawn(gpa, io, socket, config, server_exe) catch |err| {
         std.log.err("cannot reach a server at {s}: {t}", .{ socket, err });
         return 1;
     };
@@ -197,6 +208,7 @@ fn queryMain(init: std.process.Init, args: []const [:0]const u8) !u8 {
     return pb.app.query_cli.exec(arena, init.gpa, io, plain, cwd, .{
         .cache_base = cache_base,
         .xdg_runtime_dir = init.environ_map.get("XDG_RUNTIME_DIR"),
+        .socket = envValue(init.environ_map, "PB_SOCKET"),
     }, &out.interface, &err.interface);
 }
 
@@ -258,7 +270,10 @@ fn serverMain(init: std.process.Init, args: []const [:0]const u8) !u8 {
     defer gpa.free(cwd);
     const root = try paths.detectWorkspaceRoot(gpa, io, cwd);
     defer gpa.free(root);
-    const socket = if (socket_arg) |s| try gpa.dupe(u8, s) else try paths.defaultSocketPath(gpa, io, root, init.environ_map.get("XDG_RUNTIME_DIR"));
+    const socket = if (socket_arg orelse envValue(init.environ_map, "PB_SOCKET")) |s|
+        try gpa.dupe(u8, s)
+    else
+        try paths.defaultSocketPath(gpa, io, root, init.environ_map.get("XDG_RUNTIME_DIR"));
     defer gpa.free(socket);
     var out = Io.File.stdout().writerStreaming(io, &.{});
 
@@ -521,12 +536,16 @@ fn captureMain(init: std.process.Init, args: []const [:0]const u8, mode: Capture
     defer gpa.free(cwd);
     const root = try paths.detectWorkspaceRoot(gpa, io, cwd);
     defer gpa.free(root);
-    const socket = if (socket_arg) |s| try gpa.dupe(u8, s) else try paths.defaultSocketPath(gpa, io, root, init.environ_map.get("XDG_RUNTIME_DIR"));
+    const socket = if (socket_arg orelse envValue(init.environ_map, "PB_SOCKET")) |s|
+        try gpa.dupe(u8, s)
+    else
+        try paths.defaultSocketPath(gpa, io, root, init.environ_map.get("XDG_RUNTIME_DIR"));
     defer gpa.free(socket);
+    const server_config = config orelse envValue(init.environ_map, "PB_CONFIG");
     const self_exe = try std.process.executablePathAlloc(io, gpa);
     defer gpa.free(self_exe);
     const server_exe = server_exe_arg orelse init.environ_map.get("PB_SERVER_EXE") orelse self_exe;
-    var sink = pb.shell.sink.Sink.connect(gpa, io, socket, config, server_exe);
+    var sink = pb.shell.sink.Sink.connect(gpa, io, socket, server_config, server_exe);
     defer sink.close();
     if (mode == .run) return pb.shell.run.run(gpa, io, command, &sink);
     const runtime_dir = try std.fs.path.resolve(gpa, &.{ cwd, std.fs.path.dirname(socket) orelse "/tmp" });

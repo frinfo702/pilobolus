@@ -1,3 +1,3 @@
--- Local development config. The dev shell and `scripts/dev` set XDG_CONFIG_HOME
--- to .pb/config, so `pb` reads this file instead of ~/.config/pilobolus/init.lua.
+-- Local development config. `scripts/dev` sets PB_CONFIG to this file so `pb`
+-- reads it without changing XDG_CONFIG_HOME or any other user directory.
 return {}

@@ -35,14 +35,18 @@ zig build run -- [file]   # attach to the workspace's server, starting it when n
 
 For local development, `scripts/dev build` builds `zig-out/bin/pb`, `scripts/dev run [file]`
 rebuilds, restarts the dev server and runs the client, and `scripts/dev stop` stops the dev
-server. `scripts/dev` keeps `init.lua`, the socket, the index and plugins under `.pb/` and
-treats the repository root as the workspace, separate from your global
-`~/.config/pilobolus/init.lua` and workspace servers. Edit `.pb/config/pilobolus/init.lua`
-for development settings.
+server. `scripts/dev` keeps only the dev config under `.pb/config/pilobolus/init.lua` and
+the dev socket and log under `.pb/`, passed with `PB_CONFIG` and `PB_SOCKET`; plugins, cache
+and data use your normal user directories. Edit `.pb/config/pilobolus/init.lua` for
+development settings. `scripts/dev plugin <args>` runs the same `pb plugin` CLI, so
+`scripts/dev plugin install official-plugins/zig` installs into the normal plugin directory;
+restart with `scripts/dev run` after installing. Build an official plugin's `plugin.wasm`
+first when it is missing (`official-plugins/README.md`).
 
 `pb` starts its own binary as `pb --server` when no server listens on the workspace's socket.
-`--socket` and `--config` choose another socket or `init.lua`; `PB_SERVER_EXE` or `--server-exe`
-chooses another server binary for tests.
+`--socket` and `--config` choose another socket or `init.lua`; `PB_SOCKET` and `PB_CONFIG`
+do the same when those options are not given, and `PB_SERVER_EXE` or `--server-exe` chooses
+another server binary for tests.
 
 ## Commands
 

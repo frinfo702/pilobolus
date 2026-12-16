@@ -1071,7 +1071,11 @@ pub fn resolveServers(c: *Config) []sup.ServerSpec {
 
 /// Where `init.lua` lives when `--config` does not name it.
 pub fn configPath(gpa: Allocator, io: Io, explicit: ?[]const u8, env: *const std.process.Environ.Map) Allocator.Error![]u8 {
-    if (explicit) |p| {
+    const chosen = explicit orelse blk: {
+        const env_path = env.get("PB_CONFIG") orelse break :blk null;
+        break :blk if (env_path.len > 0) env_path else null;
+    };
+    if (chosen) |p| {
         if (std.fs.path.isAbsolute(p)) return gpa.dupe(u8, p);
         const cwd = Io.Dir.cwd().realPathFileAlloc(io, ".", gpa) catch return gpa.dupe(u8, p);
         defer gpa.free(cwd);
@@ -1439,7 +1443,7 @@ test "the built-in servers, the user's choices and lsp.enabled" {
     try t.expectEqual(@as(usize, 0), disabled.tools.len);
 }
 
-test "the config file's path follows --config, XDG_HOME, then HOME" {
+test "the config file's path follows --config, PB_CONFIG, XDG_HOME, then HOME" {
     var env: std.process.Environ.Map = .init(t.allocator);
     defer env.deinit();
     const io = t.io;
@@ -1457,6 +1461,14 @@ test "the config file's path follows --config, XDG_HOME, then HOME" {
     const xdg = try configPath(t.allocator, io, null, &env);
     defer t.allocator.free(xdg);
     try t.expectEqualStrings("/x/pilobolus/init.lua", xdg);
+    try env.put("PB_CONFIG", "/pb/dev.lua");
+    const from_env = try configPath(t.allocator, io, null, &env);
+    defer t.allocator.free(from_env);
+    try t.expectEqualStrings("/pb/dev.lua", from_env);
+    // An explicit option beats the environment.
+    const from_arg = try configPath(t.allocator, io, "/etc/pb.lua", &env);
+    defer t.allocator.free(from_arg);
+    try t.expectEqualStrings("/etc/pb.lua", from_arg);
 
     // A missing file loads the defaults.
     var why: []const u8 = "";
