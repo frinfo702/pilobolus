@@ -3,6 +3,7 @@
 //! `--server-exe` names another) when none is running.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const posix = std.posix;
@@ -175,6 +176,7 @@ pub fn main(init: std.process.Init) !u8 {
     var client_session: Session = undefined;
     try client_session.init(gpa, io, stream);
     defer client_session.deinit();
+    if (builtin.mode == .debug) client_session.client.setNotice(pb.tui.client.debug_build_notice);
 
     const raw = terminal.RawTerminal.enter() catch |err| {
         std.log.err("stdin is not a terminal: {t}", .{err});

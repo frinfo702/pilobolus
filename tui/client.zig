@@ -46,6 +46,9 @@ const Overlay = struct {
     indicators: []const view.StatusIndicator = &.{},
 };
 
+/// Shown in the statusline until the first input event (a debug build only; null otherwise).
+pub const debug_build_notice = "! You're running a debug build. Performance will be degraded.";
+
 /// The view as the client knows it from the diffs so far. Owns everything it holds.
 pub const ClientViewState = struct {
     gpa: Allocator,
@@ -59,6 +62,8 @@ pub const ClientViewState = struct {
     title: []const u8 = "",
     visible_lines: std.ArrayList(view.VisibleLine) = .empty,
     overlay: Overlay = .{},
+    /// A transient client-side notice shown in the statusline until the first input.
+    notice: ?[]const u8 = null,
     layout: layout.LayoutOptions = .default,
     syntax_colors: bool = true,
     /// The last error the server reported, until the next diff or save.
@@ -570,6 +575,8 @@ pub const ClientViewState = struct {
             @truncate(width.strWidth(err, tab_size) + "error: ".len)
         else if (s.overlay.status_message) |m|
             @truncate(width.strWidth(m, tab_size))
+        else if (s.notice) |notice|
+            @truncate(width.strWidth(notice, tab_size) + 2)
         else
             @truncate(width.strWidth(s.displayTitle(), tab_size) + 2);
         const rem = w -| col;
@@ -618,6 +625,8 @@ pub const ClientViewState = struct {
             _ = try writeTruncatedText(grid, row, col, avail, text.written(), over(bar, theme.statusline_error));
         } else if (s.overlay.status_message) |m| {
             _ = try writeTruncatedText(grid, row, col, avail, m, bar);
+        } else if (s.notice) |notice| {
+            _ = try writeTruncatedText(grid, row, col, avail, notice, over(bar, theme.indicator_busy));
         } else {
             // `dir/` dim, the name bold, then the dirty and read-only marks.
             var marks_w: u16 = 0;
@@ -1184,6 +1193,8 @@ pub const TuiClient = struct {
     renderer: AnsiRenderer,
     /// Reused across frames so each redraw does not allocate a fresh cell grid.
     grid: ?ScreenGrid = null,
+    /// A transient client-side statusline notice.
+    notice: ?[]const u8 = null,
     theme: Theme = .{},
     layout: layout.LayoutOptions = .default,
     syntax_colors: bool = true,
@@ -1231,6 +1242,11 @@ pub const TuiClient = struct {
         try c.send(.{ .attach_view = .{ .document = document, .size = size } });
     }
 
+    pub fn setNotice(c: *TuiClient, message: ?[]const u8) void {
+        c.notice = message;
+        if (c.view_state) |*s| s.notice = message;
+    }
+
     /// Decodes terminal input and handles each event.
     pub fn onStdin(c: *TuiClient, bytes: []const u8) !Action {
         for (try c.decoder.feedComplete(bytes)) |item| switch (item) {
@@ -1242,6 +1258,7 @@ pub const TuiClient = struct {
 
     /// `Ctrl+Q` quits and `Ctrl+S` saves; everything else goes to the server.
     pub fn onInputEvent(c: *TuiClient, event: InputEvent) !Action {
+        if (c.notice != null) c.setNotice(null);
         if (event == .key and event.key.modifiers.ctrl and event.key.code == .char) {
             switch (event.key.code.char.cp) {
                 'q' => {
@@ -1308,6 +1325,7 @@ pub const TuiClient = struct {
         var s: ClientViewState = .initEmpty(c.gpa, view_id, document_id, size);
         s.layout = c.layout;
         s.syntax_colors = c.syntax_colors;
+        s.notice = c.notice;
         return s;
     }
 
@@ -1628,6 +1646,19 @@ test "the Zed tabs, breadcrumb and completion panes draw on the grid" {
     try testing.expect(found);
     try testing.expectEqual(style_mod.Color{ .rgb = .{ 0xeb, 0xeb, 0xec } }, grid.cell(0, 0).?.style.bg);
     try testing.expectEqual(style_mod.Color{ .rgb = .{ 0xfa, 0xfa, 0xfa } }, grid.cell(0, 2).?.style.bg);
+}
+
+test "a debug-build notice shows in the statusline" {
+    const gpa = testing.allocator;
+    var s: ClientViewState = .initEmpty(gpa, @fromBackingInt(@intCast(1)), @fromBackingInt(@intCast(1)), .{ .width = 80, .height = 4 });
+    defer s.deinit();
+    s.notice = debug_build_notice;
+    var grid = try s.renderGrid(&Theme.zed);
+    defer grid.deinit();
+    var out: Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try grid.writeFramedSnapshot(&out.writer);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "running a debug build") != null);
 }
 
 test "a cramped completion menu still draws inside the text area" {
