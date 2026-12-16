@@ -170,7 +170,6 @@ pub const Picker = struct {
             .live = live,
         };
         p.setEntries(entries);
-        p.refilter();
         return p;
     }
 
