@@ -608,7 +608,7 @@ const Session = struct {
             .{ .fd = 0, .events = posix.POLL.IN, .revents = 0 },
             .{ .fd = s.stream.socket.handle, .events = posix.POLL.IN, .revents = 0 },
         };
-        var buf: [4096]u8 = undefined;
+        var buf: [64 * 1024]u8 = undefined;
         while (true) {
             // Wake every 50 ms to notice a resize, as the Rust client does.
             _ = try posix.poll(&fds, 50);
@@ -636,9 +636,11 @@ const Session = struct {
     fn handleFrames(s: *Session) !pb.tui.client.Action {
         var pos: usize = 0;
         defer {
-            const rest = s.inbox.items[pos..];
-            std.mem.copyForwards(u8, s.inbox.items[0..rest.len], rest);
-            s.inbox.shrinkRetainingCapacity(rest.len);
+            if (pos > 0) {
+                const rest = s.inbox.items[pos..];
+                if (rest.len > 0) std.mem.copyForwards(u8, s.inbox.items[0..rest.len], rest);
+                s.inbox.shrinkRetainingCapacity(rest.len);
+            }
         }
         while (s.inbox.items.len - pos >= 4) {
             const len = std.mem.readInt(u32, s.inbox.items[pos..][0..4], .little);
