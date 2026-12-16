@@ -176,7 +176,7 @@ pub fn main(init: std.process.Init) !u8 {
     var client_session: Session = undefined;
     try client_session.init(gpa, io, stream);
     defer client_session.deinit();
-    if (builtin.mode == .debug) client_session.client.setNotice(pb.tui.client.debug_build_notice);
+    if (builtin.mode == .debug) client_session.client.notice = pb.tui.client.debug_build_notice;
 
     const raw = terminal.RawTerminal.enter() catch |err| {
         std.log.err("stdin is not a terminal: {t}", .{err});
@@ -640,7 +640,7 @@ const Session = struct {
         defer {
             if (pos > 0) {
                 const rest = s.inbox.items[pos..];
-                if (rest.len > 0) std.mem.copyForwards(u8, s.inbox.items[0..rest.len], rest);
+                std.mem.copyForwards(u8, s.inbox.items[0..rest.len], rest);
                 s.inbox.shrinkRetainingCapacity(rest.len);
             }
         }

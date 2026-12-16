@@ -46,7 +46,7 @@ const Overlay = struct {
     indicators: []const view.StatusIndicator = &.{},
 };
 
-/// Shown in the statusline until the first input event (a debug build only; null otherwise).
+/// Shown in the statusline of a debug build until the first input event.
 pub const debug_build_notice = "! You're running a debug build. Performance will be degraded.";
 
 /// The view as the client knows it from the diffs so far. Owns everything it holds.
@@ -1242,11 +1242,6 @@ pub const TuiClient = struct {
         try c.send(.{ .attach_view = .{ .document = document, .size = size } });
     }
 
-    pub fn setNotice(c: *TuiClient, message: ?[]const u8) void {
-        c.notice = message;
-        if (c.view_state) |*s| s.notice = message;
-    }
-
     /// Decodes terminal input and handles each event.
     pub fn onStdin(c: *TuiClient, bytes: []const u8) !Action {
         for (try c.decoder.feedComplete(bytes)) |item| switch (item) {
@@ -1258,7 +1253,7 @@ pub const TuiClient = struct {
 
     /// `Ctrl+Q` quits and `Ctrl+S` saves; everything else goes to the server.
     pub fn onInputEvent(c: *TuiClient, event: InputEvent) !Action {
-        if (c.notice != null) c.setNotice(null);
+        c.notice = null;
         if (event == .key and event.key.modifiers.ctrl and event.key.code == .char) {
             switch (event.key.code.char.cp) {
                 'q' => {
@@ -1316,6 +1311,7 @@ pub const TuiClient = struct {
     fn render(c: *TuiClient, force_full: bool, out: *Writer) !Action {
         if (c.grid == null) c.grid = try .init(c.gpa, 1, 1);
         const grid = &c.grid.?;
+        c.view_state.?.notice = c.notice;
         try c.view_state.?.renderGridInto(grid, &c.theme);
         try c.renderer.renderFrame(grid, force_full, out);
         return .rendered;
@@ -1325,7 +1321,6 @@ pub const TuiClient = struct {
         var s: ClientViewState = .initEmpty(c.gpa, view_id, document_id, size);
         s.layout = c.layout;
         s.syntax_colors = c.syntax_colors;
-        s.notice = c.notice;
         return s;
     }
 
