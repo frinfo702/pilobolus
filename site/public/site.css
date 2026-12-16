@@ -1499,10 +1499,6 @@ a {
     gap: 18px;
   }
 
-  .header-meta .header-version {
-    display: none;
-  }
-
   .files-pane {
     display: none;
   }
