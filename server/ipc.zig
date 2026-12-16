@@ -25,6 +25,7 @@ const SyntaxJob = server_.SyntaxJob;
 const watcher = @import("watcher.zig");
 const config_mod = @import("config.zig");
 const services_ = @import("services.zig");
+const scan = @import("../index/scan.zig");
 const Services = services_.Services;
 const QueryJob = server_.QueryJob;
 const events = protocol.events;
@@ -1133,7 +1134,15 @@ pub const SocketServer = struct {
         defer w.deinit();
         // The index follows the workspace only when it was enabled (and has a root).
         if (s.services) |sv| {
-            if (sv.index_enabled) w.workspace = sv.root;
+            if (sv.index_enabled) {
+                w.workspace = sv.root;
+                if (sv.root) |root| {
+                    w.rules = scan.IgnoreRules.init(gpa, s.io, root, s.server.config.index_exclude, sv.global_gitignore) catch |e| blk: {
+                        log.warn("cannot load workspace ignore rules for watching: {t}; only hidden directories are skipped", .{e});
+                        break :blk null;
+                    };
+                }
+            }
         }
         if (w.workspace) |root| w.followDirTree(root);
         const inbox = &s.watch_inbox.?;
@@ -1254,10 +1263,14 @@ const Watching = struct {
     /// Merge outside writes into open documents (`external.watch`); the workspace watch
     /// alone still tells the index.
     merge_open_files: bool = true,
+    /// The index's ignore rules, so watching skips build/cache directories instead of
+    /// following every directory under the workspace.
+    rules: ?scan.IgnoreRules = null,
     batch_started: Io.Timestamp = undefined,
 
     fn deinit(w: *Watching) void {
         const gpa = w.s.gpa;
+        if (w.rules) |*r| r.deinit();
         for (w.dirs.items) |d| gpa.free(d);
         w.dirs.deinit(gpa);
         for (w.pending.keys()) |p| gpa.free(p);
@@ -1268,26 +1281,41 @@ const Watching = struct {
         w.backend.deinit(gpa);
     }
 
-    /// The index follows every directory under the root from now on; `.git` is skipped,
-    /// since the index is never told of the paths under it.
-    fn followDirTree(w: *Watching, dir: []const u8) void {
-        if (hasGitComponent(dir)) return;
+    /// Follows the directories under `start` that the index does not ignore, for the
+    /// index; hidden/ignored directories and `.git` are skipped.
+    fn followDirTree(w: *Watching, start: []const u8) void {
+        const gpa = w.s.gpa;
+        if (hasGitComponent(start)) return;
         if (w.watched_ws.count() >= max_workspace_dirs) return;
-        if (!isDir(w.s.io, dir)) return;
-        w.watchWorkspaceDir(dir);
-        var d = Io.Dir.openDirAbsolute(w.s.io, dir, .{ .iterate = true }) catch return;
-        defer d.close(w.s.io);
-        var it = d.walk(w.s.gpa) catch return;
-        defer it.deinit();
-        while (it.next(w.s.io) catch null) |entry| {
-            if (entry.kind != .directory) continue;
-            const full = std.fs.path.join(w.s.gpa, &.{ dir, entry.path }) catch oom();
-            defer w.s.gpa.free(full);
-            if (hasGitComponent(full)) continue;
+        if (w.workspace) |root| if (!std.mem.eql(u8, start, root)) {
+            if (w.rules) |*rules| if (rules.isIgnored(start, true)) return;
+        };
+        if (!isDir(w.s.io, start)) return;
+        var stack: std.ArrayList([]u8) = .empty;
+        defer {
+            for (stack.items) |p| gpa.free(p);
+            stack.deinit(gpa);
+        }
+        stack.append(gpa, gpa.dupe(u8, start) catch oom()) catch oom();
+        while (stack.pop()) |dir| {
+            defer gpa.free(dir);
             if (w.watched_ws.count() >= max_workspace_dirs) return;
-            if (w.watched_ws.contains(full)) continue;
-            if (!isDir(w.s.io, full)) continue;
-            w.watchWorkspaceDir(full);
+            w.watchWorkspaceDir(dir);
+            var d = Io.Dir.openDirAbsolute(w.s.io, dir, .{ .iterate = true }) catch continue;
+            defer d.close(w.s.io);
+            var it = d.iterate();
+            while (it.next(w.s.io) catch null) |entry| {
+                if (entry.kind != .directory) continue;
+                if (std.mem.eql(u8, entry.name, ".git")) continue;
+                if (w.watched_ws.count() >= max_workspace_dirs) return;
+                const full = std.fs.path.join(gpa, &.{ dir, entry.name }) catch oom();
+                const ignored = if (w.rules) |*rules| rules.isIgnored(full, true) else entry.name[0] == '.';
+                if (ignored or w.watched_ws.contains(full) or !isDir(w.s.io, full)) {
+                    gpa.free(full);
+                    continue;
+                }
+                stack.append(gpa, full) catch oom();
+            }
         }
     }
 
@@ -1320,6 +1348,7 @@ const Watching = struct {
         if (w.watched_ws.contains(path)) return;
         if (!std.mem.startsWith(u8, path, root)) return;
         if (path.len > root.len and path[root.len] != '/') return;
+        if (w.rules) |*rules| if (rules.isIgnored(path, true)) return;
         if (!isDir(w.s.io, path)) return;
         w.followDirTree(path);
         w.queueTreeFiles(path);
@@ -1340,6 +1369,7 @@ const Watching = struct {
             defer gpa.free(full);
             if (w.watched_ws.contains(full)) continue;
             if (hasGitComponent(full)) continue;
+            if (w.rules) |*rules| if (rules.isIgnored(full, true)) continue;
             w.followDirTree(full);
             // The files are there already; the watch on the directory is too late for them.
             w.queueTreeFiles(full);
@@ -1356,6 +1386,10 @@ const Watching = struct {
         while (it.next(w.s.io) catch null) |entry| {
             if (entry.kind != .file) continue;
             const full = std.fs.path.join(gpa, &.{ dir, entry.path }) catch oom();
+            if (w.rules) |*rules| if (rules.isIgnored(full, false)) {
+                gpa.free(full);
+                continue;
+            };
             w.addPending(full);
         }
     }

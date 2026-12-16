@@ -49,6 +49,8 @@ const Kqueue = struct {
     kq: posix.fd_t,
     /// What each open descriptor follows, by descriptor.
     watches: std.AutoHashMapUnmanaged(posix.fd_t, Watch) = .empty,
+    /// Directory watches by path, so adding one does not scan every watch.
+    dir_paths: std.StringHashMapUnmanaged(posix.fd_t) = .empty,
 
     const Watch = struct {
         /// Owned.
@@ -67,6 +69,7 @@ const Kqueue = struct {
     }
 
     pub fn deinit(k: *Kqueue, gpa: Allocator) void {
+        k.dir_paths.deinit(gpa);
         var it = k.watches.iterator();
         while (it.next()) |e| {
             _ = c.close(e.key_ptr.*);
@@ -96,18 +99,26 @@ const Kqueue = struct {
         };
         var none: [0]c.Kevent = undefined;
         if (c.kevent(k.kq, @ptrCast(&change), 1, &none, 0, null) < 0) return error.CannotWatch;
-        try k.watches.put(gpa, f, .{ .path = try gpa.dupe(u8, path), .dir = dir });
+        const stored = try gpa.dupe(u8, path);
+        errdefer gpa.free(stored);
+        try k.watches.put(gpa, f, .{ .path = stored, .dir = dir });
+        if (dir == null) {
+            k.dir_paths.put(gpa, stored, f) catch |e| {
+                _ = k.watches.remove(f);
+                return e;
+            };
+        }
     }
 
     pub fn addDir(k: *Kqueue, gpa: Allocator, dir: []const u8) !void {
-        if (k.dirWatch(dir) != null) return;
+        if (k.dir_paths.contains(dir)) return;
         try k.follow(gpa, dir, null);
     }
 
     fn dirWatch(k: *const Kqueue, dir: []const u8) ?[]const u8 {
-        var it = k.watches.valueIterator();
-        while (it.next()) |w| if (w.dir == null and std.mem.eql(u8, w.path, dir)) return w.path;
-        return null;
+        const fd_ = k.dir_paths.get(dir) orelse return null;
+        const w = k.watches.get(fd_) orelse return null;
+        return w.path;
     }
 
     /// Stops following `dir` and, when `files_too`, its files.
@@ -130,6 +141,7 @@ const Kqueue = struct {
         for (doomed.items) |f| {
             const w = k.watches.fetchRemove(f).?.value;
             _ = c.close(f);
+            if (w.dir == null) _ = k.dir_paths.remove(w.path);
             gpa.free(w.path);
         }
     }
