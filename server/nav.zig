@@ -169,28 +169,42 @@ pub const Picker = struct {
             .title = gpa.dupe(u8, title) catch oom(),
             .live = live,
         };
-        for (entries) |e| {
-            p.entries.append(gpa, .{
-                .label = gpa.dupe(u8, e.label) catch oom(),
-                .detail = gpa.dupe(u8, e.detail) catch oom(),
-                .loc = .{ .path = gpa.dupe(u8, e.loc.path) catch oom(), .line = e.loc.line, .col = e.loc.col },
-                .doc = e.doc,
-                .item_id = if (e.item_id) |id| gpa.dupe(u8, id) catch oom() else null,
-            }) catch oom();
-        }
+        p.setEntries(entries);
         p.refilter();
         return p;
     }
 
-    pub fn deinit(p: *Picker) void {
-        p.gpa.free(p.title);
-        p.query.deinit(p.gpa);
+    fn clearEntries(p: *Picker) void {
         for (p.entries.items) |e| {
             p.gpa.free(e.label);
             p.gpa.free(e.detail);
             p.gpa.free(e.loc.path);
             if (e.item_id) |id| p.gpa.free(id);
         }
+        p.entries.clearRetainingCapacity();
+    }
+
+    /// Replaces the entries, keeping the query and cursor (a picker still loading can
+    /// already be typed into), then filters them.
+    pub fn setEntries(p: *Picker, entries: []const PickerEntry) void {
+        p.clearEntries();
+        for (entries) |e| {
+            p.entries.append(p.gpa, .{
+                .label = p.gpa.dupe(u8, e.label) catch oom(),
+                .detail = p.gpa.dupe(u8, e.detail) catch oom(),
+                .loc = .{ .path = p.gpa.dupe(u8, e.loc.path) catch oom(), .line = e.loc.line, .col = e.loc.col },
+                .doc = e.doc,
+                .item_id = if (e.item_id) |id| p.gpa.dupe(u8, id) catch oom() else null,
+            }) catch oom();
+        }
+        p.loading = false;
+        p.refilter();
+    }
+
+    pub fn deinit(p: *Picker) void {
+        p.gpa.free(p.title);
+        p.query.deinit(p.gpa);
+        p.clearEntries();
         p.entries.deinit(p.gpa);
         p.visible.deinit(p.gpa);
         p.setPreview(null);

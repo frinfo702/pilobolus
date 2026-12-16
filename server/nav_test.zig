@@ -275,7 +275,8 @@ test "an answer the view moved on from is dropped" {
     var o2 = try sendKeys(ws, v, "<space>s");
     defer o2.deinit();
     var done = try answer(ws, .{ .view = job });
-    done.deinit();
+    defer done.deinit();
+    try t.expectEqual(@as(usize, 0), done.broadcasts.items.len);
     const v_session = ws.server.views.get(v).?;
     try t.expect(v_session.nav.pending != null);
     try t.expect(v_session.nav.picker == null);
@@ -322,6 +323,36 @@ test "the file picker lists the workspace and returns to an open file where it w
     const lib = ws.server.diskWatchTarget(ws.path("src/lib.rs")).?.document_id;
     try t.expectEqual(lib, ws.server.viewDocument(v).?);
     try t.expectEqual(@as(u32, 2), cursorOf(ws, v).line);
+}
+
+test "the file picker opens loading and accepts the query before the files arrive" {
+    const ws = try Ws.create();
+    defer ws.destroy();
+    const v = try attach(ws, "src/lib.rs");
+
+    var o = try sendKeys(ws, v, "<space>f");
+    defer o.deinit();
+    try t.expectEqual(@as(usize, 1), o.jobs.items.len);
+    const opened = viewOf(&o).picker.?;
+    try t.expectEqualStrings("files", opened.title);
+    try t.expect(opened.loading);
+    try t.expectEqual(@as(usize, 0), opened.items.len);
+
+    // While the list is still being gathered, typing edits the picker's query.
+    var typed = try sendKeys(ws, v, "li");
+    defer typed.deinit();
+    try t.expectEqual(@as(usize, 0), typed.jobs.items.len);
+    const loading = viewOf(&typed).picker.?;
+    try t.expect(loading.loading);
+    try t.expectEqualStrings("li", loading.query);
+
+    var done = try answer(ws, o.jobs.items[0]);
+    defer done.deinit();
+    const filled = viewOf(&done).picker.?;
+    try t.expect(!filled.loading);
+    try t.expectEqualStrings("li", filled.query);
+    try t.expectEqual(@as(u32, 1), filled.total);
+    try t.expectEqualStrings("src/lib.rs", filled.items[0].label);
 }
 
 test "the file picker walks the workspace without an index" {

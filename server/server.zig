@@ -1754,10 +1754,15 @@ pub const Server = struct {
         o.jobs.append(o.arena(), .{ .view = job }) catch oom();
     }
 
-    /// Asks for the workspace's files; the picker opens when they arrive.
+    /// Asks for the workspace's files. The picker opens at once in its loading state so the
+    /// user can type the query while the list is gathered; the answer fills it in.
     fn requestFiles(s: *Server, o: *Outcome, v: *ViewSession) void {
         if (s.workspace_root == null) return s.setStatus(v, "no workspace root", .{});
         const token = s.nextToken(o, v, .files);
+        if (v.nav.picker) |*old| old.deinit();
+        v.nav.picker = nav.Picker.init(s.gpa, "files", null, &.{});
+        v.nav.picker.?.loading = true;
+        v.nav.picker.?.token = token;
         const job = s.viewJob(token, v.id, .files);
         o.jobs.append(o.arena(), .{ .view = job }) catch oom();
     }
@@ -1772,8 +1777,18 @@ pub const Server = struct {
             const abs = std.fs.path.join(arena, &.{ root, rel }) catch oom();
             e.* = .{ .label = rel, .detail = "", .loc = .{ .path = abs, .line = 0, .col = 0 }, .doc = s.path_index.get(abs) };
         }
-        if (v.nav.picker) |*old| old.deinit();
-        v.nav.picker = nav.Picker.init(s.gpa, "files", null, entries);
+        std.debug.assert(v.nav.picker != null and v.nav.picker.?.loading);
+        var p = &v.nav.picker.?;
+        p.token = 0;
+        p.setEntries(entries);
+    }
+
+    fn clearPendingNav(s: *Server, v: *ViewSession, token: u64) void {
+        if (v.nav.pending) |*p| {
+            if (p.token != token) return;
+            p.kind.deinit(s.gpa);
+            v.nav.pending = null;
+        }
     }
 
     fn openBufferPicker(s: *Server, o: *Outcome, v: *ViewSession) void {
@@ -2050,18 +2065,29 @@ pub const Server = struct {
                     },
                     else => {},
                 },
-                .files => switch (answer) {
-                    .files => |f| switch (f) {
-                        .paths => |paths| {
-                            if (paths.len == 0) s.setStatus(v, "no files", .{}) else s.openFilePicker(o, v, paths);
-                            changed = true;
+                .files => {
+                    const waiting = v.nav.picker != null and v.nav.picker.?.loading and v.nav.picker.?.token == token;
+                    switch (answer) {
+                        .files => |f| switch (f) {
+                            .paths => |paths| if (waiting) {
+                                if (paths.len == 0) {
+                                    var picker = v.nav.picker.?;
+                                    v.nav.picker = null;
+                                    picker.deinit();
+                                    s.setStatus(v, "no files", .{});
+                                } else s.openFilePicker(o, v, paths);
+                                changed = true;
+                            },
+                            .err => |e| if (waiting) {
+                                var picker = v.nav.picker.?;
+                                v.nav.picker = null;
+                                picker.deinit();
+                                s.setStatus(v, "{s}", .{e});
+                                changed = true;
+                            },
                         },
-                        .err => |e| {
-                            s.setStatus(v, "{s}", .{e});
-                            changed = true;
-                        },
-                    },
-                    else => {},
+                        else => {},
+                    }
                 },
                 .document_symbols => switch (answer) {
                     .reply => |r| switch (r) {
@@ -2262,12 +2288,14 @@ pub const Server = struct {
             }
         }
         if (action == .close) {
+            s.clearPendingNav(v, v.nav.picker.?.token);
             var picker = v.nav.picker.?;
             v.nav.picker = null;
             picker.deinit();
         }
         if (action == .accept) {
             const loc = action.accept;
+            s.clearPendingNav(v, v.nav.picker.?.token);
             var picker = v.nav.picker.?;
             v.nav.picker = null;
             picker.deinit();
@@ -2275,6 +2303,7 @@ pub const Server = struct {
             gpa.free(loc.path);
         }
         if (action == .switch_doc) {
+            s.clearPendingNav(v, v.nav.picker.?.token);
             var picker = v.nav.picker.?;
             v.nav.picker = null;
             picker.deinit();
@@ -2288,6 +2317,7 @@ pub const Server = struct {
                 gpa.free(ps.plugin_id);
                 gpa.free(ps.item_id);
             }
+            s.clearPendingNav(v, v.nav.picker.?.token);
             var picker = v.nav.picker.?;
             v.nav.picker = null;
             picker.deinit();
