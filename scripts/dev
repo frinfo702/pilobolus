@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+pb="$root/zig-out/bin/pb"
+
+run_pb() {
+  XDG_CONFIG_HOME="$root/.pb/config" \
+    XDG_CACHE_HOME="$root/.pb/cache" \
+    XDG_DATA_HOME="$root/.pb/data" \
+    XDG_RUNTIME_DIR="$root/.pb/run" \
+    "$pb" "$@"
+}
+
+usage() {
+  cat <<'EOF'
+usage: scripts/dev <command> [args...]
+
+  build [zig build args...]  build zig-out/bin/pb
+  run [pb args...]           build, restart the dev server, then run zig-out/bin/pb
+  stop                       stop the workspace's dev server
+
+All commands use the repository root as the workspace.
+EOF
+}
+
+cmd="${1:-}"
+if [ $# -gt 0 ]; then shift; fi
+
+case "$cmd" in
+  build)
+    cd "$root"
+    exec zig build "$@"
+    ;;
+  run)
+    cd "$root"
+    zig build
+    if run_pb server status >/dev/null 2>&1; then
+      run_pb server stop
+    fi
+    run_pb "$@"
+    ;;
+  stop)
+    cd "$root"
+    run_pb server stop "$@"
+    ;;
+  -h | --help)
+    usage
+    ;;
+  "")
+    usage >&2
+    exit 2
+    ;;
+  *)
+    echo "scripts/dev: unknown command: $cmd" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

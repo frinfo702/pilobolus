@@ -16,3 +16,9 @@
 
 # Built official plugin binaries
 /official-plugins/*/plugin.wasm
+
+# Local dev state (only the dev config under .pb/config is tracked)
+/.pb/*
+!/.pb/config/
+/.pb/config/*
+!/.pb/config/pilobolus/

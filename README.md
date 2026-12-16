@@ -33,6 +33,13 @@ zig build                 # zig-out/bin/pb
 zig build run -- [file]   # attach to the workspace's server, starting it when needed
 ```
 
+For local development, `scripts/dev build` builds `zig-out/bin/pb`, `scripts/dev run [file]`
+rebuilds, restarts the dev server and runs the client, and `scripts/dev stop` stops the dev
+server. `scripts/dev` keeps `init.lua`, the socket, the index and plugins under `.pb/` and
+treats the repository root as the workspace, separate from your global
+`~/.config/pilobolus/init.lua` and workspace servers. Edit `.pb/config/pilobolus/init.lua`
+for development settings.
+
 `pb` starts its own binary as `pb --server` when no server listens on the workspace's socket.
 `--socket` and `--config` choose another socket or `init.lua`; `PB_SERVER_EXE` or `--server-exe`
 chooses another server binary for tests.
