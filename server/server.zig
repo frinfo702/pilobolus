@@ -1427,7 +1427,8 @@ pub const Server = struct {
         const token = s.nextToken(o, v, .{ .completion = .{
             .doc_id = v.document_id,
             .version = m.doc.snapshot().version.clone(gpa) catch oom(),
-            .anchor = .{ .line = point.row, .column_byte = point.column },
+            // At the word's start, as Helix and VS Code do, so the menu stays put while typing.
+            .anchor = .{ .line = point.row, .column_byte = point.column - @as(u32, @intCast(word_len)) },
         } });
         const job = s.viewJob(token, v.id, .{ .completion = .{ .path = path, .line = point.row, .col = point.column } });
         o.jobs.append(o.arena(), .{ .view = job }) catch oom();
