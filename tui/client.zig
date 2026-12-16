@@ -371,7 +371,7 @@ pub const ClientViewState = struct {
     /// pane to the right when there is room.
     fn renderCompletion(s: *const ClientViewState, grid: *ScreenGrid, comp: view.CompletionView, top_row: u16, ed_rows: u16, gutter_w: u16, text_w: u16, theme: *const Theme) Allocator.Error!void {
         const w = grid.width;
-        if (comp.items.len == 0 or w < 16 or ed_rows < 4) return;
+        if (comp.items.len == 0 or !layout.completionFits(w, grid.height, s.layout)) return;
         const anchor = s.anchorPosition(comp.anchor, ed_rows, text_w) orelse return;
         const selected: usize = @min(@as(usize, comp.selected), comp.items.len - 1);
         var label_w: u16 = 0;
@@ -415,7 +415,12 @@ pub const ClientViewState = struct {
         } else if (anchor.row >= 3) {
             rows = @min(rows, anchor.row - 2);
             top = anchor.row - (rows + 2);
-        } else return;
+        } else {
+            // A tiny editor can leave no room clear of the cursor's row: fit it inside the
+            // text area, over that row if needed, so the menu the server keys control is visible.
+            rows = @min(rows, ed_rows -| 2);
+            top = 0;
+        }
         if (rows == 0) return;
         const first: u32 = if (selected >= rows) @intCast(selected + 1 - rows) else 0;
 
@@ -1607,4 +1612,41 @@ test "the Zed tabs, breadcrumb and completion panes draw on the grid" {
     try testing.expect(found);
     try testing.expectEqual(style_mod.Color{ .rgb = .{ 0xeb, 0xeb, 0xec } }, grid.cell(0, 0).?.style.bg);
     try testing.expectEqual(style_mod.Color{ .rgb = .{ 0xfa, 0xfa, 0xfa } }, grid.cell(0, 2).?.style.bg);
+}
+
+test "a cramped completion menu still draws inside the text area" {
+    const gpa = testing.allocator;
+    var s: ClientViewState = .initEmpty(gpa, @fromBackingInt(@intCast(1)), @fromBackingInt(@intCast(1)), .{ .width = 20, .height = 5 });
+    defer s.deinit();
+    const lines: []const view.VisibleLine = &.{
+        .{ .text = "one()", .spans = &.{} },
+        .{ .text = "se", .spans = &.{} },
+    };
+    const items: []const view.CompletionItem = &.{
+        .{ .label = "seek", .detail = "fn() -> bool" },
+        .{ .label = "slice", .detail = "fn() -> SumTree" },
+    };
+    var vp = s.viewport;
+    vp.total_lines = 2;
+    const diff: view.ViewDiff = .{
+        .view_id = @fromBackingInt(@intCast(1)),
+        .document_id = @fromBackingInt(@intCast(1)),
+        .revision = 1,
+        .ack_seq = 0,
+        .is_full = true,
+        .viewport = vp,
+        .mode = .insert,
+        .dirty = false,
+        .title = "a.rs",
+        .line_ops = &.{.{ .splice = .{ .index = 0, .delete_count = 0, .insert = lines } }},
+        .selections = &.{.{ .start = .{ .line = 1, .column_byte = 0 }, .end = .{ .line = 1, .column_byte = 2 }, .cursor = .{ .line = 1, .column_byte = 2 }, .is_primary = true }},
+        .completion = .{ .anchor = .{ .line = 1, .column_byte = 0 }, .items = items, .selected = 0 },
+    };
+    try s.applyDiff(diff);
+    var grid = try s.renderGrid(&Theme.zed);
+    defer grid.deinit();
+    var out: Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try grid.writeFramedSnapshot(&out.writer);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "seek") != null);
 }

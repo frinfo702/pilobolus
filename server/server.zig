@@ -1253,6 +1253,7 @@ pub const Server = struct {
             switch (s.config.keymap.lookup(dialect, mode, v.keys_pending.items)) {
                 .command => |line| {
                     v.keys_pending.clearRetainingCapacity();
+                    s.clearCompletion(v);
                     return s.executeCommandPrompt(o, view_id, line);
                 },
                 .prefix => return s.replyViewDiff(o, view_id),
@@ -1364,6 +1365,13 @@ pub const Server = struct {
     fn clearCompletion(s: *Server, v: *ViewSession) void {
         if (v.completion) |*c| c.deinit(s.gpa);
         v.completion = null;
+        if (v.nav.pending) |*p| switch (p.kind) {
+            .completion => {
+                p.kind.deinit(s.gpa);
+                v.nav.pending = null;
+            },
+            else => {},
+        };
     }
 
     /// The bytes of `point`'s line before `point`, allocated in `gpa`.
@@ -1406,7 +1414,7 @@ pub const Server = struct {
             s.clearCompletion(v);
             return;
         };
-        if (s.config.lsp_specs.len == 0) {
+        if (s.config.lsp_specs.len == 0 or !layout.completionFits(v.size.width, v.size.height, s.config.layoutOptions())) {
             s.clearCompletion(v);
             return;
         }
@@ -1424,12 +1432,14 @@ pub const Server = struct {
             s.clearCompletion(v);
             return;
         }
-        const token = s.nextToken(o, v, .{ .completion = .{
-            .doc_id = v.document_id,
-            .version = m.doc.snapshot().version.clone(gpa) catch oom(),
-            // At the word's start, as Helix and VS Code do, so the menu stays put while typing.
-            .anchor = .{ .line = point.row, .column_byte = point.column - @as(u32, @intCast(word_len)) },
-        } });
+        const token = s.nextToken(o, v, .{
+            .completion = .{
+                .doc_id = v.document_id,
+                .version = m.doc.snapshot().version.clone(gpa) catch oom(),
+                // At the word's start, as Helix and VS Code do, so the menu stays put while typing.
+                .anchor = .{ .line = point.row, .column_byte = point.column - @as(u32, @intCast(word_len)) },
+            },
+        });
         const job = s.viewJob(token, v.id, .{ .completion = .{ .path = path, .line = point.row, .col = point.column } });
         o.jobs.append(o.arena(), .{ .view = job }) catch oom();
     }
@@ -1979,7 +1989,7 @@ pub const Server = struct {
                 .completion => |req| switch (answer) {
                     .completion => |ca| {
                         const cur = s.documents.get(req.doc_id);
-                        if (v.document_id == req.doc_id and cur != null and cur.?.doc.snapshot().version.eql(&req.version)) {
+                        if (v.document_id == req.doc_id and v.dialect.mode() == .insert and cur != null and cur.?.doc.snapshot().version.eql(&req.version)) {
                             switch (ca) {
                                 .items => |items| {
                                     s.clearCompletion(v);

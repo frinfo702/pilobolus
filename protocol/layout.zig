@@ -5,8 +5,9 @@ const std = @import("std");
 const grapheme = @import("../unicode/grapheme.zig");
 const width = @import("width.zig");
 
-/// Layout settings the server sends the client (`ClientConfigSpec.layout`). Every field
-/// is required on the wire, as in Rust; `default` is what the server uses unconfigured.
+/// Layout settings the server sends the client (`ClientConfigSpec.layout`). The optional
+/// chrome flags may be absent on the wire and take their defaults; `default` is what the
+/// server uses unconfigured.
 pub const LayoutOptions = struct {
     line_numbers: bool,
     relative_line_numbers: bool,
@@ -61,6 +62,12 @@ pub fn editorRowsForLayout(viewport_width: u16, viewport_height: u16, opts: Layo
     const header = headerRowsFor(viewport_width, viewport_height, opts);
     const status: u16 = if (hasStatuslineFor(viewport_height, opts.statusline)) 1 else 0;
     return @max(viewport_height -| header -| status, 1);
+}
+
+/// Whether a completion menu fits on the screen: wide enough for its box and with room for
+/// at least one item row plus borders in the text area. The server and client share this.
+pub fn completionFits(viewport_width: u16, viewport_height: u16, opts: LayoutOptions) bool {
+    return viewport_width >= 16 and editorRowsForLayout(viewport_width, viewport_height, opts) >= 4;
 }
 
 /// Whether the bottom row is a statusline.
@@ -336,6 +343,10 @@ test "header rows count only on a normal terminal and leave room for text" {
         .tab_bar = false,
         .breadcrumb = true,
     }));
+    try testing.expect(completionFits(16, 24, .default));
+    try testing.expect(!completionFits(15, 24, .default));
+    try testing.expect(!completionFits(80, 4, .default));
+    try testing.expect(completionFits(80, 5, .default));
 }
 
 test "wrapping matches the Rust rows, cells and cursor positions" {

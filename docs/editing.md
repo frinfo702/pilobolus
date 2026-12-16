@@ -6,7 +6,7 @@ dialects; `keymap` in `init.lua` can bind any of them to keys.
 While you type a command name after `:`, a list above the prompt shows the commands it
 could be. `Tab` puts the next one in the prompt and `Shift-Tab` the previous one.
 
-In insert mode, typing an identifier (or `.`) asks the file's language server for
+In insert mode, typing an identifier (or `.` or `:`) asks the file's language server for
 completions. The menu opens below the cursor with the selected entry's documentation beside
 it: `Up` and `Down` choose an entry, `Enter` or `Tab` inserts it over the word being typed,
 and `Escape` closes the menu without leaving insert mode.
