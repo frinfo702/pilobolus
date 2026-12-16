@@ -1659,23 +1659,48 @@ pub const Server = struct {
                 return .{ .row = p.row, .column = @min(p.column, r.lineLen(p.row)) };
             }
         }.at;
-        for (m.diagnostics.items) |old| s.gpa.free(old.message);
-        m.diagnostics.clearRetainingCapacity();
-        for (d.items) |di| {
+        // Anchor and sort the new diagnostics in the outcome arena first, so identical
+        // republishes from a language server cost no view updates.
+        const fresh = a.alloc(lsp_sync.StoredDiagnostic, d.items.len) catch oom();
+        for (fresh, d.items) |*dst, di| {
             const first_line = di.message[0 .. std.mem.indexOfScalar(u8, di.message, '\n') orelse di.message.len];
-            m.diagnostics.append(s.gpa, .{
+            dst.* = .{
                 .start = basis.anchorAfter(rope.pointToOffset(clamp(rope, di.start))),
                 .end = basis.anchorBefore(rope.pointToOffset(clamp(rope, di.end))),
                 .severity = di.severity,
-                .message = s.gpa.dupe(u8, chars.trimWhitespace(first_line)) catch oom(),
-            }) catch oom();
+                .message = chars.trimWhitespace(first_line),
+            };
         }
         // Least severe first: the client draws later marks over earlier ones.
-        std.mem.sort(lsp_sync.StoredDiagnostic, m.diagnostics.items, {}, struct {
-            fn lessThan(_: void, x: lsp_sync.StoredDiagnostic, y: lsp_sync.StoredDiagnostic) bool {
+        const lessThan = struct {
+            fn f(_: void, x: lsp_sync.StoredDiagnostic, y: lsp_sync.StoredDiagnostic) bool {
                 return @backingInt(x.severity) > @backingInt(y.severity);
             }
-        }.lessThan);
+        }.f;
+        std.mem.sort(lsp_sync.StoredDiagnostic, fresh, {}, lessThan);
+        var same = fresh.len == m.diagnostics.items.len;
+        if (same) for (fresh, m.diagnostics.items) |new, old| {
+            if (new.severity != old.severity or !std.mem.eql(u8, new.message, old.message) or
+                !current.canResolve(&new.start) or !current.canResolve(&new.end) or
+                !current.canResolve(&old.start) or !current.canResolve(&old.end) or
+                current.offsetForAnchor(&new.start) != current.offsetForAnchor(&old.start) or
+                current.offsetForAnchor(&new.end) != current.offsetForAnchor(&old.end))
+            {
+                same = false;
+                break;
+            }
+        };
+        if (same) return event;
+        for (m.diagnostics.items) |old| s.gpa.free(old.message);
+        m.diagnostics.clearRetainingCapacity();
+        for (fresh) |new| {
+            m.diagnostics.append(s.gpa, .{
+                .start = new.start,
+                .end = new.end,
+                .severity = new.severity,
+                .message = s.gpa.dupe(u8, new.message) catch oom(),
+            }) catch oom();
+        }
         for (s.views.values()) |v| {
             if (v.document_id != doc_id) continue;
             if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
@@ -1935,11 +1960,12 @@ pub const Server = struct {
     }
 
     /// Takes the answer to a view's request. Answers to requests the view has moved on from
-    /// are dropped.
+    /// are dropped, and a dropped or no-op answer sends no view diff.
     pub fn finishViewQuery(s: *Server, o: *Outcome, view_id: ViewId, token: u64, answer: services.ViewAnswer) void {
         const v = s.views.get(view_id) orelse return;
         const gpa = s.gpa;
         const arena = o.arena();
+        var changed = false;
         if (v.nav.picker != null and v.nav.picker.?.token == token and v.nav.picker.?.live != null) {
             const symbols = v.nav.picker.?.live == .symbols;
             const p = &v.nav.picker.?;
@@ -1955,6 +1981,7 @@ pub const Server = struct {
                         p.entries.clearRetainingCapacity();
                         for (qr.hits) |h| p.entries.append(gpa, ownEntry(gpa, s.entryFor(arena, h, symbols))) catch oom();
                         p.refilter();
+                        changed = true;
                     },
                     .err => |e| {
                         for (p.entries.items) |e2| {
@@ -1965,6 +1992,7 @@ pub const Server = struct {
                         p.entries.clearRetainingCapacity();
                         p.refilter();
                         s.setStatus(v, "{s}", .{e});
+                        changed = true;
                     },
                 },
                 else => {},
@@ -1981,8 +2009,12 @@ pub const Server = struct {
                             const owned = gpa.alloc([]const u8, lines.len) catch oom();
                             for (owned, lines) |*o2, l| o2.* = gpa.dupe(u8, l) catch oom();
                             v.nav.popup = .{ .anchor = at, .lines = owned };
+                            changed = true;
                         },
-                        .err => |e| s.setStatus(v, "{s}", .{e}),
+                        .err => |e| {
+                            s.setStatus(v, "{s}", .{e});
+                            changed = true;
+                        },
                     },
                     else => {},
                 },
@@ -1992,6 +2024,7 @@ pub const Server = struct {
                         if (v.document_id == req.doc_id and v.dialect.mode() == .insert and cur != null and cur.?.doc.snapshot().version.eql(&req.version)) {
                             switch (ca) {
                                 .items => |items| {
+                                    const had = v.completion != null;
                                     s.clearCompletion(v);
                                     if (items.len > 0) {
                                         const owned = gpa.alloc(CompletionItem, items.len) catch oom();
@@ -2002,9 +2035,16 @@ pub const Server = struct {
                                             .insert_text = gpa.dupe(u8, it.insert_text) catch oom(),
                                         };
                                         v.completion = .{ .anchor = req.anchor, .items = owned, .selected = 0 };
+                                        changed = true;
+                                    } else {
+                                        changed = had;
                                     }
                                 },
-                                .err => s.clearCompletion(v),
+                                .err => {
+                                    const had = v.completion != null;
+                                    s.clearCompletion(v);
+                                    changed = had;
+                                },
                             }
                         }
                     },
@@ -2012,8 +2052,14 @@ pub const Server = struct {
                 },
                 .files => switch (answer) {
                     .files => |f| switch (f) {
-                        .paths => |paths| if (paths.len == 0) s.setStatus(v, "no files", .{}) else s.openFilePicker(o, v, paths),
-                        .err => |e| s.setStatus(v, "{s}", .{e}),
+                        .paths => |paths| {
+                            if (paths.len == 0) s.setStatus(v, "no files", .{}) else s.openFilePicker(o, v, paths);
+                            changed = true;
+                        },
+                        .err => |e| {
+                            s.setStatus(v, "{s}", .{e});
+                            changed = true;
+                        },
                     },
                     else => {},
                 },
@@ -2028,8 +2074,12 @@ pub const Server = struct {
                                 if (v.nav.picker) |*p| p.deinit();
                                 v.nav.picker = nav.Picker.init(gpa, "document symbols", null, entries);
                             }
+                            changed = true;
                         },
-                        .err => |e| s.setStatus(v, "{s}", .{e}),
+                        .err => |e| {
+                            s.setStatus(v, "{s}", .{e});
+                            changed = true;
+                        },
                     },
                     else => {},
                 },
@@ -2047,20 +2097,28 @@ pub const Server = struct {
                                     } else |err| {
                                         s.setStatus(v, "format failed: {t}", .{err});
                                     }
+                                    changed = true;
                                 }
                             }
                         },
-                        .err => |e| s.setStatus(v, "{s}", .{e}),
+                        .err => |e| {
+                            s.setStatus(v, "{s}", .{e});
+                            changed = true;
+                        },
                     },
                     else => {},
                 },
                 .goto => |cmd| switch (answer) {
                     .reply => |r| switch (r) {
                         .reply => |qr| switch (qr.hits.len) {
-                            0 => s.setStatus(v, "no {s} found", .{nav.titleFor(cmd)}),
+                            0 => {
+                                s.setStatus(v, "no {s} found", .{nav.titleFor(cmd)});
+                                changed = true;
+                            },
                             1 => {
                                 const e = s.entryFor(arena, qr.hits[0], false);
                                 s.jumpToLocation(o, v, e.loc);
+                                changed = true;
                             },
                             else => |n| {
                                 const entries = arena.alloc(nav.PickerEntry, qr.hits.len) catch oom();
@@ -2068,16 +2126,19 @@ pub const Server = struct {
                                 const title = std.fmt.allocPrint(arena, "{s} ({d})", .{ nav.titleFor(cmd), n }) catch oom();
                                 if (v.nav.picker) |*p| p.deinit();
                                 v.nav.picker = nav.Picker.init(gpa, title, null, entries);
+                                changed = true;
                             },
                         },
-                        .err => |e| s.setStatus(v, "{s}", .{e}),
+                        .err => |e| {
+                            s.setStatus(v, "{s}", .{e});
+                            changed = true;
+                        },
                     },
                     else => {},
                 },
             }
         };
-        // The answer changed the view: send it its diff.
-        if (s.buildViewDiff(o, view_id)) |diff| o.broadcast(view_id, .{ .view_update = diff });
+        if (changed) if (s.buildViewDiff(o, view_id)) |diff| o.broadcast(view_id, .{ .view_update = diff });
     }
 
     /// A picker entry for `hit`, with the strings taken from `arena`.

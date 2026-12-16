@@ -4,6 +4,7 @@ const std = @import("std");
 const t = std.testing;
 const protocol = @import("../protocol/root.zig");
 const input = protocol.input;
+const sup = @import("../lsp/supervisor.zig");
 const server_ = @import("server.zig");
 const Server = server_.Server;
 const Outcome = server_.Outcome;
@@ -423,6 +424,28 @@ test "diagnostics are anchored in the text and drawn in the view" {
     try t.expectEqual(@as(usize, 0), lines[0].marks.len);
     try t.expectEqual(@as(usize, 1), lines[1].marks.len);
     try t.expectEqual(@as(u32, 4), lines[1].marks[0].start_byte);
+}
+
+test "republishing the same diagnostics broadcasts nothing" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const path = try d.path("a.rs");
+    defer t.allocator.free(path);
+    try writeFile(path, "let bad = 1;\n");
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    _ = try attach(&s, path);
+    const items = [_]sup.Diagnostic{
+        .{ .start = .{ .row = 0, .column = 4 }, .end = .{ .row = 0, .column = 7 }, .severity = .@"error", .message = "bad name" },
+    };
+    var first: Outcome = .init(t.allocator);
+    defer first.deinit();
+    _ = s.setDiagnostics(&first, "rust", .{ .path = path, .basis = null, .items = &items });
+    try t.expectEqual(@as(usize, 1), first.broadcasts.items.len);
+    var again: Outcome = .init(t.allocator);
+    defer again.deinit();
+    _ = s.setDiagnostics(&again, "rust", .{ .path = path, .basis = null, .items = &items });
+    try t.expectEqual(@as(usize, 0), again.broadcasts.items.len);
 }
 
 test "a line shows its most severe diagnostic's first line, and the view counts them" {
