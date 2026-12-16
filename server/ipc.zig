@@ -960,8 +960,9 @@ pub const SocketServer = struct {
             if (last.len > 0) s.gpa.free(@constCast(last));
         }
         // The 250 ms sleep doubles as the shutdown check; while nothing is busy the update
-        // itself runs only every 2 s.
+        // itself runs only every 2 s, but the transition out of busy is seen at once.
         var tick: usize = 0;
+        var was_busy = false;
         while (!s.shutting_down.load(.acquire)) {
             tick += 1;
             var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
@@ -972,7 +973,7 @@ pub const SocketServer = struct {
                 busy = true;
                 break;
             };
-            if (!busy and tick % 8 != 1) {
+            if (!busy and !was_busy and tick % 8 != 1) {
                 Io.sleep(s.io, .fromMilliseconds(250), .awake) catch break;
                 continue;
             }
@@ -1000,6 +1001,7 @@ pub const SocketServer = struct {
                 s.deliver(&o);
                 s.server_mutex.unlock(s.io);
             }
+            was_busy = busy;
             Io.sleep(s.io, .fromMilliseconds(250), .awake) catch break;
         }
     }
