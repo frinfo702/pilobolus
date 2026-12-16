@@ -1288,11 +1288,6 @@ const Watching = struct {
     fn followDirTree(w: *Watching, start: []const u8) void {
         const gpa = w.s.gpa;
         if (hasGitComponent(start)) return;
-        if (w.watched_ws.count() >= max_workspace_dirs) return;
-        if (w.workspace) |root| if (!std.mem.eql(u8, start, root)) {
-            if (w.rules) |*rules| if (rules.isIgnored(start, true)) return;
-        };
-        if (!isDir(w.s.io, start)) return;
         var stack: std.ArrayList([]u8) = .empty;
         defer {
             for (stack.items) |p| gpa.free(p);
@@ -1308,11 +1303,10 @@ const Watching = struct {
             var it = d.iterate();
             while (it.next(w.s.io) catch null) |entry| {
                 if (entry.kind != .directory) continue;
-                if (std.mem.eql(u8, entry.name, ".git")) continue;
                 if (w.watched_ws.count() >= max_workspace_dirs) return;
                 const full = std.fs.path.join(gpa, &.{ dir, entry.name }) catch oom();
                 const ignored = if (w.rules) |*rules| rules.isIgnored(full, true) else entry.name[0] == '.';
-                if (ignored or w.watched_ws.contains(full) or !isDir(w.s.io, full)) {
+                if (ignored or w.watched_ws.contains(full)) {
                     gpa.free(full);
                     continue;
                 }

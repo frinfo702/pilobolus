@@ -99,15 +99,11 @@ const Kqueue = struct {
         };
         var none: [0]c.Kevent = undefined;
         if (c.kevent(k.kq, @ptrCast(&change), 1, &none, 0, null) < 0) return error.CannotWatch;
+        try k.watches.ensureUnusedCapacity(gpa, 1);
+        try k.dir_paths.ensureUnusedCapacity(gpa, 1);
         const stored = try gpa.dupe(u8, path);
-        errdefer gpa.free(stored);
-        try k.watches.put(gpa, f, .{ .path = stored, .dir = dir });
-        if (dir == null) {
-            k.dir_paths.put(gpa, stored, f) catch |e| {
-                _ = k.watches.remove(f);
-                return e;
-            };
-        }
+        k.watches.putAssumeCapacity(f, .{ .path = stored, .dir = dir });
+        if (dir == null) k.dir_paths.putAssumeCapacity(stored, f);
     }
 
     pub fn addDir(k: *Kqueue, gpa: Allocator, dir: []const u8) !void {
@@ -116,9 +112,7 @@ const Kqueue = struct {
     }
 
     fn dirWatch(k: *const Kqueue, dir: []const u8) ?[]const u8 {
-        const fd_ = k.dir_paths.get(dir) orelse return null;
-        const w = k.watches.get(fd_) orelse return null;
-        return w.path;
+        return k.dir_paths.getKey(dir);
     }
 
     /// Stops following `dir` and, when `files_too`, its files.
