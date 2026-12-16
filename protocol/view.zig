@@ -130,6 +130,10 @@ pub const ThemeWireSpec = struct {
     picker_detail: ?WireCellStyle = null,
     popup: ?WireCellStyle = null,
     popup_border: ?WireCellStyle = null,
+    tab_bar: ?WireCellStyle = null,
+    tab_active: ?WireCellStyle = null,
+    tab_inactive: ?WireCellStyle = null,
+    breadcrumb: ?WireCellStyle = null,
     indicator_busy: ?WireCellStyle = null,
     indicator_error: ?WireCellStyle = null,
 
@@ -142,6 +146,8 @@ pub const ThemePreset = enum {
     quiet,
     /// The same layout with no filled surfaces: text on the terminal's background.
     bare,
+    /// Light surfaces and the palette of Zed's One Light theme.
+    zed,
 
     pub const serde: wire.Options = .{ .case = .lower };
 };
@@ -254,6 +260,27 @@ pub const PopupView = struct {
     lines: []const []const u8,
 };
 
+/// One completion entry: its label, signature and documentation.
+pub const CompletionItem = struct {
+    label: []const u8,
+    detail: []const u8 = "",
+    documentation: []const u8 = "",
+};
+
+/// The code completion menu anchored at the cursor.
+pub const CompletionView = struct {
+    anchor: TextPoint,
+    items: []const CompletionItem,
+    selected: u32 = 0,
+};
+
+/// A tab in the top strip.
+pub const TabView = struct {
+    title: []const u8,
+    active: bool,
+    dirty: bool = false,
+};
+
 pub const IndicatorLevel = enum {
     normal,
     busy,
@@ -298,13 +325,16 @@ pub const ViewDiff = struct {
     status_message: ?[]const u8 = null,
     picker: ?PickerView = null,
     popup: ?PopupView = null,
+    completion: ?CompletionView = null,
+    tabs: []const TabView = &.{},
+    breadcrumb: ?[]const u8 = null,
     indicators: []const StatusIndicator = &.{},
     read_only: bool = false,
     /// The document's diagnostic counts; null when it has none.
     diagnostics: ?DiagnosticCounts = null,
 
     pub const serde: wire.Options = .{
-        .skip_if_empty = &.{ "prompt", "status_message", "picker", "popup", "indicators", "diagnostics" },
+        .skip_if_empty = &.{ "prompt", "status_message", "picker", "popup", "completion", "tabs", "breadcrumb", "indicators", "diagnostics" },
     };
 };
 

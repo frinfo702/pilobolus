@@ -275,6 +275,9 @@ pub const Config = struct {
     line_numbers: bool = true,
     relative_line_numbers: bool = false,
     statusline: bool = true,
+    /// The tab strip across the top and the path row under it.
+    tab_bar: bool = true,
+    breadcrumb: bool = true,
     /// Pickers show what the selected item points at.
     picker_preview: bool = true,
     watch: bool = true,
@@ -294,7 +297,7 @@ pub const Config = struct {
     capture_enabled: bool = true,
     capture_max_records: u32 = 1000,
     capture_max_bytes: u64 = 64 << 20,
-    theme: Theme = .{},
+    theme: Theme = .{ .styles = .{ .preset = .zed } },
     keymap: Keymap = .{},
     plugins_enabled: bool = true,
     plugins: std.StringArrayHashMapUnmanaged(PluginSpec) = .empty,
@@ -718,10 +721,12 @@ fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
     }
     if (try p.table(root, "ui")) {
         defer vm.pop(1);
-        try p.checkKeys(-1, &.{ "line_numbers", "relative_line_numbers", "statusline", "picker_preview" });
+        try p.checkKeys(-1, &.{ "line_numbers", "relative_line_numbers", "statusline", "tab_bar", "breadcrumb", "picker_preview" });
         try p.boolean(-1, "line_numbers", &c.line_numbers);
         try p.boolean(-1, "relative_line_numbers", &c.relative_line_numbers);
         try p.boolean(-1, "statusline", &c.statusline);
+        try p.boolean(-1, "tab_bar", &c.tab_bar);
+        try p.boolean(-1, "breadcrumb", &c.breadcrumb);
         try p.boolean(-1, "picker_preview", &c.picker_preview);
     }
     if (try p.table(root, "external")) {
@@ -843,9 +848,9 @@ fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
         if (!vm.isNil(-1)) {
             var len: usize = 0;
             const name = vm.string(-1, &len) orelse
-                return p.fail("`theme.preset` must be \"quiet\" or \"bare\", got {s}", .{p.typeNameAt(-1)});
+                return p.fail("`theme.preset` must be \"quiet\", \"bare\" or \"zed\", got {s}", .{p.typeNameAt(-1)});
             styles.preset = std.meta.stringToEnum(view.ThemePreset, name) orelse
-                return p.fail("`theme.preset` must be \"quiet\" or \"bare\", got \"{s}\"", .{name});
+                return p.fail("`theme.preset` must be \"quiet\", \"bare\" or \"zed\", got \"{s}\"", .{name});
         }
         vm.pop(1);
         if (try p.table(-1, "palette")) {
@@ -1155,9 +1160,12 @@ test "defaults, a dialect, and the editor, syntax and ui sections" {
     try t.expect(d.line_numbers);
     try t.expect(!d.relative_line_numbers);
     try t.expect(d.statusline);
+    try t.expect(d.tab_bar);
+    try t.expect(d.breadcrumb);
+    try t.expectEqual(view.ThemePreset.zed, d.theme.styles.preset.?);
 
     d.deinit();
-    d = try evalOk("return { dialect = 'vim', editor = { tab_width = 8, insert_spaces = false, auto_indent = false, clipboard = 'osc52' }, syntax = { highlight = false }, ui = { line_numbers = false, relative_line_numbers = true, statusline = false } }");
+    d = try evalOk("return { dialect = 'vim', editor = { tab_width = 8, insert_spaces = false, auto_indent = false, clipboard = 'osc52' }, syntax = { highlight = false }, ui = { line_numbers = false, relative_line_numbers = true, statusline = false, tab_bar = false, breadcrumb = false } }");
     defer d.deinit();
     try t.expectEqual(Dialect.vim, d.dialect);
     try t.expectEqual(@as(u8, 8), d.tab_width);
@@ -1169,6 +1177,8 @@ test "defaults, a dialect, and the editor, syntax and ui sections" {
     try t.expect(!d.line_numbers);
     try t.expect(d.relative_line_numbers);
     try t.expect(!d.statusline);
+    try t.expect(!d.tab_bar);
+    try t.expect(!d.breadcrumb);
 
     try expectRejected("return { editor = { tab_width = 99 } }", "1..=16");
     try expectRejected("return { editor = { tab_width = 0 } }", "1..=16");
@@ -1500,7 +1510,7 @@ test "a config file is read, evaluated and validated" {
 }
 
 test "the theme presets under docs/ are valid configs" {
-    for ([_][]const u8{ "docs/themes/quiet.lua", "docs/themes/bare.lua", "docs/themes/midnight.lua", "docs/themes/gruvbox.lua" }) |path| {
+    for ([_][]const u8{ "docs/themes/zed.lua", "docs/themes/quiet.lua", "docs/themes/bare.lua", "docs/themes/midnight.lua", "docs/themes/gruvbox.lua" }) |path| {
         const source = std.Io.Dir.cwd().readFileAlloc(t.io, path, t.allocator, .unlimited) catch continue;
         defer t.allocator.free(source);
         var why: []const u8 = "";
@@ -1515,7 +1525,7 @@ test "the theme presets under docs/ are valid configs" {
     }
 }
 
-test "docs/themes/quiet.lua spells out the default theme and bare.lua the bare preset" {
+test "docs/themes/quiet.lua spells out the quiet preset and bare.lua the bare preset" {
     const ClientTheme = @import("../tui/style.zig").Theme;
     const cases = [_]struct { path: []const u8, want: ClientTheme }{
         .{ .path = "docs/themes/quiet.lua", .want = .{} },

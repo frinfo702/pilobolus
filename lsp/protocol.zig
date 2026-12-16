@@ -88,6 +88,10 @@ pub const client_capabilities = .{
         .references = Empty{},
         .documentSymbol = .{ .hierarchicalDocumentSymbolSupport = true },
         .hover = .{ .contentFormat = .{ "plaintext", "markdown" } },
+        .completion = .{ .completionItem = .{
+            .snippetSupport = false,
+            .documentationFormat = .{ "plaintext", "markdown" },
+        } },
     },
     .workspace = .{
         .configuration = true,
@@ -191,6 +195,99 @@ fn appendHoverText(arena: Allocator, out: *std.ArrayList(u8), c: Value) void {
         },
         else => {},
     }
+}
+
+/// One completion entry, with everything the client shows and inserts.
+pub const CompletionItem = struct {
+    label: []const u8,
+    detail: []const u8 = "",
+    insert_text: []const u8,
+    documentation: []const u8 = "",
+};
+
+/// At most this many completion entries are kept from one answer.
+pub const max_completion_items = 64;
+
+/// Reads a `textDocument/completion` answer, either a `CompletionList` or a bare array.
+/// Allocated in `arena`.
+pub fn completionItems(arena: Allocator, value: Value) []CompletionItem {
+    const list = switch (value) {
+        .array => |a| a,
+        .object => |o| switch (o.get("items") orelse return &.{}) {
+            .array => |a| a,
+            else => return &.{},
+        },
+        else => return &.{},
+    };
+    var out: std.ArrayList(CompletionItem) = .empty;
+    for (list.items) |item| {
+        if (out.items.len == max_completion_items) break;
+        if (item != .object) continue;
+        const label = switch (field(item, "label") orelse continue) {
+            .string => |s| s,
+            else => continue,
+        };
+        var detail: []const u8 = switch (field(item, "detail") orelse Value.null) {
+            .string => |s| s,
+            else => "",
+        };
+        if (detail.len == 0) if (field(item, "labelDetails")) |ld| {
+            if (field(ld, "detail")) |d| if (d == .string) {
+                detail = d.string;
+            };
+            if (field(ld, "description")) |d| if (d == .string and d.string.len > 0) {
+                detail = if (detail.len == 0)
+                    d.string
+                else
+                    std.fmt.allocPrint(arena, "{s} {s}", .{ detail, d.string }) catch oom();
+            };
+        };
+        const insert_text: []const u8 = blk: {
+            if (field(item, "textEdit")) |te| if (field(te, "newText")) |nt| if (nt == .string) {
+                break :blk nt.string;
+            };
+            if (field(item, "insertText")) |it| if (it == .string) {
+                break :blk it.string;
+            };
+            break :blk label;
+        };
+        const documentation: []const u8 = blk: {
+            const doc = field(item, "documentation") orelse break :blk "";
+            const raw: []const u8 = switch (doc) {
+                .string => |s| s,
+                .object => |o| switch (o.get("value") orelse break :blk "") {
+                    .string => |s| s,
+                    else => break :blk "",
+                },
+                else => break :blk "",
+            };
+            break :blk oneLine(arena, raw);
+        };
+        out.append(arena, .{
+            .label = arena.dupe(u8, label) catch oom(),
+            .detail = arena.dupe(u8, detail) catch oom(),
+            .insert_text = arena.dupe(u8, insert_text) catch oom(),
+            .documentation = documentation,
+        }) catch oom();
+    }
+    return out.items;
+}
+
+/// `text` with runs of whitespace collapsed to one space, without the ends.
+fn oneLine(arena: Allocator, source: []const u8) []const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var pending_space = false;
+    for (source) |c| switch (c) {
+        ' ', '\t', '\r', '\n' => if (out.items.len > 0) {
+            pending_space = true;
+        },
+        else => {
+            if (pending_space) out.append(arena, ' ') catch oom();
+            pending_space = false;
+            out.append(arena, c) catch oom();
+        },
+    };
+    return out.items;
 }
 
 /// An LSP `SymbolKind` as the index names kinds.
@@ -381,6 +478,31 @@ test "the client's capabilities are JSON" {
     try t.expectEqual(0, v.object.get("workspace").?.object.get("symbol").?.object.count());
     try t.expectEqual(0, v.object.get("textDocument").?.object.get("references").?.object.count());
     try t.expectEqual(0, v.object.get("window").?.object.get("showMessage").?.object.count());
+}
+
+test "completion answers become items with details, inserts and one-line docs" {
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const items = completionItems(a, parse(a,
+        \\{"isIncomplete":false,"items":[
+        \\{"label":"seek","detail":"fn(&mut self) -> bool","documentation":{"kind":"markdown","value":"Moves the cursor\n  to the item."}},
+        \\{"label":"slice","labelDetails":{"detail":"fn()","description":"Cursor"},"insertText":"slice_it"}
+        \\]}
+    ));
+    try t.expectEqual(2, items.len);
+    try t.expectEqualStrings("seek", items[0].label);
+    try t.expectEqualStrings("fn(&mut self) -> bool", items[0].detail);
+    try t.expectEqualStrings("seek", items[0].insert_text);
+    try t.expectEqualStrings("Moves the cursor to the item.", items[0].documentation);
+    try t.expectEqualStrings("slice", items[1].label);
+    try t.expectEqualStrings("fn() Cursor", items[1].detail);
+    try t.expectEqualStrings("slice_it", items[1].insert_text);
+    // A textEdit's newText wins, and a bare array works too.
+    const bare = completionItems(a, parse(a, "[{\"label\":\"a\",\"textEdit\":{\"newText\":\"alpha\"}}]"));
+    try t.expectEqual(1, bare.len);
+    try t.expectEqualStrings("alpha", bare[0].insert_text);
+    try t.expectEqual(0, completionItems(a, .null).len);
 }
 
 test "a whole-text change has no range" {

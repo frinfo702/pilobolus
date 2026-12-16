@@ -56,6 +56,9 @@ pub const TextEdit = struct {
     new_text: []const u8,
 };
 
+/// One completion entry, as `textDocument/completion` described it.
+pub const CompletionItem = protocol.CompletionItem;
+
 /// An answer, or why there is none.
 pub fn Result(comptime T: type) type {
     return union(enum) { ok: T, err: []const u8 };
@@ -207,6 +210,24 @@ pub const Manager = struct {
                 const out = a.alloc([]const u8, lines.len) catch oom();
                 for (out, lines) |*o, l| o.* = a.dupe(u8, l) catch oom();
                 return out;
+            }
+        });
+    }
+
+    /// `textDocument/completion` at a byte point, in `arena`.
+    pub fn completion(m: *Manager, arena: Allocator, path: []const u8, point: Point) ?Result([]CompletionItem) {
+        const slot = m.slotForPath(path) orelse return null;
+        var context: std.json.ObjectMap = .empty;
+        context.put(arena, "triggerKind", .{ .integer = 1 }) catch oom();
+        var extra: std.json.ObjectMap = .empty;
+        extra.put(arena, "context", .{ .object = context }) catch oom();
+        return m.ask([]protocol.CompletionItem, arena, slot, "textDocument/completion", .{ .at = .{
+            .path = path,
+            .point = point,
+            .extra = .{ .object = extra },
+        } }, struct {
+            fn of(_: *Manager, a: Allocator, _: usize, v: Value) []protocol.CompletionItem {
+                return protocol.completionItems(a, v);
             }
         });
     }

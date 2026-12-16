@@ -409,12 +409,16 @@ pub const PendingNav = union(enum) {
     document_symbols,
     files,
     hover: TextPoint,
+    /// The cursor and document version a completion request was made for; stale answers
+    /// are dropped.
+    completion: struct { doc_id: DocumentId, version: clock.Global, anchor: TextPoint },
     /// Document and version snapshot at `:format` request time; stale edits are discarded.
     format: struct { doc_id: DocumentId, version: clock.Global },
 
     pub fn deinit(k: *PendingNav, gpa: Allocator) void {
         switch (k.*) {
             .format => |*f| f.version.deinit(gpa),
+            .completion => |*c| c.version.deinit(gpa),
             else => {},
         }
     }

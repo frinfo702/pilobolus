@@ -12,19 +12,55 @@ pub const LayoutOptions = struct {
     relative_line_numbers: bool,
     statusline: bool,
     tab_width: u8,
+    /// The tab strip across the top, when the terminal is large enough.
+    tab_bar: bool = false,
+    /// The path row under the tabs, when the terminal is large enough.
+    breadcrumb: bool = false,
 
     pub const default: LayoutOptions = .{
         .line_numbers = true,
         .relative_line_numbers = false,
         .statusline = true,
         .tab_width = @intCast(width.tab_width),
+        .tab_bar = false,
+        .breadcrumb = false,
     };
+
+    /// Writes the new chrome flags only when enabled, so layouts without them keep the old
+    /// wire shape.
+    pub fn serdeWrite(l: LayoutOptions, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("{{\"line_numbers\":{},\"relative_line_numbers\":{},\"statusline\":{},\"tab_width\":{d}", .{
+            l.line_numbers, l.relative_line_numbers, l.statusline, l.tab_width,
+        });
+        if (l.tab_bar) try w.writeAll(",\"tab_bar\":true");
+        if (l.breadcrumb) try w.writeAll(",\"breadcrumb\":true");
+        try w.writeByte('}');
+    }
 };
 
 /// Rows for text: all of them, less the bottom one when a statusline fits (height ≥ 2).
 pub fn editorRowsFor(viewport_height: u16, statusline: bool) u16 {
     if (statusline and viewport_height >= 2) return viewport_height - 1;
     return @max(viewport_height, 1);
+}
+
+/// The tab strip and breadcrumb only fit on a normal-sized terminal; tiny views keep every
+/// row for text.
+pub fn hasChromeFor(viewport_width: u16, viewport_height: u16) bool {
+    return viewport_width >= 40 and viewport_height >= 12;
+}
+
+/// Header rows above the text: the tab strip and breadcrumb.
+pub fn headerRowsFor(viewport_width: u16, viewport_height: u16, opts: LayoutOptions) u16 {
+    if (!hasChromeFor(viewport_width, viewport_height)) return 0;
+    return @as(u16, @intFromBool(opts.tab_bar)) + @as(u16, @intFromBool(opts.breadcrumb));
+}
+
+/// Rows for text with the full layout: less the header and statusline rows.
+pub fn editorRowsForLayout(viewport_width: u16, viewport_height: u16, opts: LayoutOptions) u16 {
+    const header = headerRowsFor(viewport_width, viewport_height, opts);
+    const status: u16 = if (hasStatuslineFor(viewport_height, opts.statusline)) 1 else 0;
+    return @max(viewport_height -| header -| status, 1);
 }
 
 /// Whether the bottom row is a statusline.
@@ -276,6 +312,30 @@ const testdata = @import("../testdata.zig");
 
 fn int(comptime T: type, v: std.json.Value) T {
     return @intCast(v.integer);
+}
+
+test "header rows count only on a normal terminal and leave room for text" {
+    const opts: LayoutOptions = .{
+        .line_numbers = true,
+        .relative_line_numbers = false,
+        .statusline = true,
+        .tab_width = 4,
+        .tab_bar = true,
+        .breadcrumb = true,
+    };
+    try testing.expectEqual(@as(u16, 2), headerRowsFor(80, 24, opts));
+    try testing.expectEqual(@as(u16, 21), editorRowsForLayout(80, 24, opts));
+    // Tiny views keep every text row and drop the chrome.
+    try testing.expectEqual(@as(u16, 0), headerRowsFor(20, 6, opts));
+    try testing.expectEqual(@as(u16, 5), editorRowsForLayout(20, 6, opts));
+    try testing.expectEqual(@as(u16, 1), headerRowsFor(80, 24, .{
+        .line_numbers = true,
+        .relative_line_numbers = false,
+        .statusline = true,
+        .tab_width = 4,
+        .tab_bar = false,
+        .breadcrumb = true,
+    }));
 }
 
 test "wrapping matches the Rust rows, cells and cursor positions" {

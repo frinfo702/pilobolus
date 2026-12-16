@@ -70,6 +70,8 @@ pub const Config = struct {
     line_numbers: bool = true,
     relative_line_numbers: bool = false,
     statusline: bool = true,
+    tab_bar: bool = false,
+    breadcrumb: bool = false,
     /// Pickers show what the selected item points at (`ui.picker_preview`).
     picker_preview: bool = true,
     syntax_colors: bool = true,
@@ -110,6 +112,8 @@ pub const Config = struct {
             .relative_line_numbers = c.relative_line_numbers,
             .statusline = c.statusline,
             .tab_width = c.tab_width,
+            .tab_bar = c.tab_bar,
+            .breadcrumb = c.breadcrumb,
         };
     }
 
@@ -222,6 +226,31 @@ const Sent = struct {
     title: []u8,
 };
 
+/// One completion entry the server keeps, including what accepting it inserts.
+const CompletionItem = struct {
+    label: []const u8,
+    detail: []const u8,
+    documentation: []const u8,
+    insert_text: []const u8,
+};
+
+/// The code completion menu a view is showing. Owns its strings.
+const Completion = struct {
+    anchor: view_.TextPoint,
+    items: []CompletionItem,
+    selected: u32 = 0,
+
+    fn deinit(c: *Completion, gpa: Allocator) void {
+        for (c.items) |it| {
+            gpa.free(it.label);
+            gpa.free(it.detail);
+            gpa.free(it.documentation);
+            gpa.free(it.insert_text);
+        }
+        gpa.free(c.items);
+    }
+};
+
 const ViewSession = struct {
     id: ViewId,
     document_id: DocumentId,
@@ -234,6 +263,7 @@ const ViewSession = struct {
     ack_seq: u64 = 0,
     sent: ?Sent = null,
     prompt: ?Prompt = null,
+    completion: ?Completion = null,
     nav: nav.NavState,
     /// Keys typed that may start a `keymap` binding.
     keys_pending: std.ArrayList(input.KeyEvent) = .empty,
@@ -586,6 +616,7 @@ pub const Server = struct {
         v.dialect.deinit(gpa);
         if (v.sent) |sent| freeSent(gpa, sent);
         if (v.prompt) |*p| p.deinit(gpa);
+        if (v.completion) |*c| c.deinit(gpa);
         v.nav.deinit();
         v.keys_pending.deinit(gpa);
         if (v.status_message) |m| gpa.free(m);
@@ -1194,6 +1225,23 @@ pub const Server = struct {
         }
         if (v.nav.picker != null) return s.handlePickerInput(o, v, event);
         if (v.prompt != null) return s.handlePromptInput(o, v, event);
+        if (v.completion != null and event == .key) {
+            switch (event.key.code) {
+                .up, .down => {
+                    if (v.completion) |*c| if (c.items.len > 0) {
+                        const n: u32 = @intCast(c.items.len);
+                        c.selected = if (event.key.code == .up) (c.selected + n - 1) % n else (c.selected + 1) % n;
+                    };
+                    return s.replyViewDiff(o, view_id);
+                },
+                .escape => {
+                    s.clearCompletion(v);
+                    return s.replyViewDiff(o, view_id);
+                },
+                .enter, .tab => return s.acceptCompletion(o, v),
+                else => {},
+            }
+        }
         if (keymap and event == .key and !v.dialect.hasPendingInput()) {
             const mode: server_config.Keymap.Mode = switch (v.dialect.mode()) {
                 .normal => .normal,
@@ -1229,6 +1277,7 @@ pub const Server = struct {
                     else => null,
                 };
                 if (kind) |k| {
+                    s.clearCompletion(v);
                     v.prompt = .{ .kind = k };
                     return s.replyViewDiff(o, view_id);
                 }
@@ -1301,10 +1350,123 @@ pub const Server = struct {
         const doc_changed = !m.doc.snapshot().version.eql(&before_version) or m.doc.isDirty() != before_dirty;
         for (navs.items) |n| s.runNav(o, v, m, n);
         if (prompt_request) |r| s.openPrompt(v, m, r);
+        if (v.prompt != null or v.nav.picker != null) {
+            s.clearCompletion(v);
+        } else {
+            s.refreshCompletion(o, v, m, event, doc_changed);
+        }
 
         const diff = s.buildViewDiff(o, view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
         o.reply(.{ .view_update = diff });
         if (doc_changed) s.broadcastsForOtherViews(o, doc_id, view_id);
+    }
+
+    fn clearCompletion(s: *Server, v: *ViewSession) void {
+        if (v.completion) |*c| c.deinit(s.gpa);
+        v.completion = null;
+    }
+
+    /// The bytes of `point`'s line before `point`, allocated in `gpa`.
+    fn linePrefix(gpa: Allocator, rope: *const rope_mod.Rope, point: rope_types.Point) []u8 {
+        var buf: std.ArrayList(u8) = .empty;
+        const start = rope.pointToOffset(.{ .row = point.row, .column = 0 });
+        const end = rope.pointToOffset(point);
+        var chunks = rope.chunksInRange(start, end);
+        while (chunks.next()) |chunk| buf.appendSlice(gpa, chunk) catch oom();
+        return buf.toOwnedSlice(gpa) catch oom();
+    }
+
+    /// The byte length of the identifier-like suffix of `text`.
+    fn wordSuffixLen(text: []const u8) usize {
+        var i = text.len;
+        while (i > 0) {
+            const c = text[i - 1];
+            if (c >= 0x80 or std.ascii.isAlphanumeric(c) or c == '_') {
+                i -= 1;
+            } else break;
+        }
+        return text.len - i;
+    }
+
+    /// Requests completions while typing in insert mode, or closes a stale menu.
+    fn refreshCompletion(s: *Server, o: *Outcome, v: *ViewSession, m: *ManagedDocument, event: input.InputEvent, doc_changed: bool) void {
+        const typing = switch (event) {
+            .paste => |text| text.len > 0,
+            .key => |key| switch (key.code) {
+                .backspace, .delete => true,
+                .char => |c| !key.modifiers.ctrl and !key.modifiers.alt and c.cp >= 0x20,
+                else => false,
+            },
+        };
+        if (v.dialect.mode() != .insert or m.read_only or !doc_changed or !typing) {
+            s.clearCompletion(v);
+            return;
+        }
+        const path = m.path orelse {
+            s.clearCompletion(v);
+            return;
+        };
+        if (s.config.lsp_specs.len == 0) {
+            s.clearCompletion(v);
+            return;
+        }
+        const gpa = s.gpa;
+        var sel = m.doc.selectionsFor(&v.ctx);
+        defer sel.deinit(gpa);
+        const rope = m.doc.rope();
+        const point = rope.offsetToPoint(sel.primary().cursor(rope));
+        const prefix = linePrefix(gpa, rope, point);
+        defer gpa.free(prefix);
+        const word_len = wordSuffixLen(prefix);
+        const before_word = if (word_len < prefix.len) prefix[prefix.len - word_len - 1] else 0;
+        const trigger = word_len > 0 or before_word == '.' or before_word == ':';
+        if (!trigger) {
+            s.clearCompletion(v);
+            return;
+        }
+        const token = s.nextToken(o, v, .{ .completion = .{
+            .doc_id = v.document_id,
+            .version = m.doc.snapshot().version.clone(gpa) catch oom(),
+            .anchor = .{ .line = point.row, .column_byte = point.column },
+        } });
+        const job = s.viewJob(token, v.id, .{ .completion = .{ .path = path, .line = point.row, .col = point.column } });
+        o.jobs.append(o.arena(), .{ .view = job }) catch oom();
+    }
+
+    /// Applies the selected completion entry over the word before the cursor.
+    fn acceptCompletion(s: *Server, o: *Outcome, v: *ViewSession) void {
+        const gpa = s.gpa;
+        const completion = if (v.completion) |c| c else return;
+        const m = s.documents.get(v.document_id) orelse {
+            s.clearCompletion(v);
+            return s.replyViewDiff(o, v.id);
+        };
+        if (completion.items.len == 0) {
+            s.clearCompletion(v);
+            return s.replyViewDiff(o, v.id);
+        }
+        const item = completion.items[@min(completion.selected, completion.items.len - 1)];
+        var sel = m.doc.selectionsFor(&v.ctx);
+        defer sel.deinit(gpa);
+        const rope = m.doc.rope();
+        const point = rope.offsetToPoint(sel.primary().cursor(rope));
+        const prefix = linePrefix(gpa, rope, point);
+        defer gpa.free(prefix);
+        // shortcut: the word before the cursor is replaced with insert_text; a server's
+        // textEdit range and additionalTextEdits are ignored until snippet edits are needed.
+        const remove_len: u32 = @intCast(wordSuffixLen(prefix));
+        const start_point: rope_types.Point = .{ .row = point.row, .column = point.column -| remove_len };
+        const start_off = rope.pointToOffset(start_point);
+        const edit: Document.PointEdit = .{ .start = start_point, .end = point, .new_text = item.insert_text };
+        _ = m.doc.applyPointEditsFor(&v.ctx, &.{edit}) catch {
+            s.clearCompletion(v);
+            return s.replyViewDiff(o, v.id);
+        };
+        m.doc.setCursorFor(&v.ctx, start_off + item.insert_text.len);
+        s.clearCompletion(v);
+        const diff = s.buildViewDiff(o, v.id) orelse return;
+        o.reply(.{ .view_update = diff });
+        s.broadcastsForOtherViews(o, v.document_id, v.id);
     }
 
     /// Before a paste from `+` or `*`, takes the system clipboard into that register, unless
@@ -1416,6 +1578,11 @@ pub const Server = struct {
                 .path = a.dupe(u8, h.path) catch oom(),
                 .line = h.line,
                 .col = h.col,
+            } },
+            .completion => |comp| job.request = .{ .completion = .{
+                .path = a.dupe(u8, comp.path) catch oom(),
+                .line = comp.line,
+                .col = comp.col,
             } },
             .format => |f| job.request = .{ .format = .{
                 .path = a.dupe(u8, f.path) catch oom(),
@@ -1805,6 +1972,30 @@ pub const Server = struct {
                             v.nav.popup = .{ .anchor = at, .lines = owned };
                         },
                         .err => |e| s.setStatus(v, "{s}", .{e}),
+                    },
+                    else => {},
+                },
+                .completion => |req| switch (answer) {
+                    .completion => |ca| {
+                        const cur = s.documents.get(req.doc_id);
+                        if (v.document_id == req.doc_id and cur != null and cur.?.doc.snapshot().version.eql(&req.version)) {
+                            switch (ca) {
+                                .items => |items| {
+                                    s.clearCompletion(v);
+                                    if (items.len > 0) {
+                                        const owned = gpa.alloc(CompletionItem, items.len) catch oom();
+                                        for (owned, items) |*dst, it| dst.* = .{
+                                            .label = gpa.dupe(u8, it.label) catch oom(),
+                                            .detail = gpa.dupe(u8, it.detail) catch oom(),
+                                            .documentation = gpa.dupe(u8, it.documentation) catch oom(),
+                                            .insert_text = gpa.dupe(u8, it.insert_text) catch oom(),
+                                        };
+                                        v.completion = .{ .anchor = req.anchor, .items = owned, .selected = 0 };
+                                    }
+                                },
+                                .err => s.clearCompletion(v),
+                            }
+                        }
                     },
                     else => {},
                 },
@@ -2901,6 +3092,30 @@ pub const Server = struct {
         return c;
     }
 
+    /// The open buffers as tabs, with `active` highlighted.
+    fn tabsFor(s: *const Server, arena: Allocator, active: DocumentId) []const view_.TabView {
+        var out: std.ArrayList(view_.TabView) = .empty;
+        for (s.documents.keys(), s.documents.values()) |id, dm| {
+            if (s.isCaptureDoc(id)) continue;
+            out.append(arena, .{
+                .title = arena.dupe(u8, dm.title) catch oom(),
+                .active = id == active,
+                .dirty = dm.doc.isDirty(),
+            }) catch oom();
+        }
+        return out.items;
+    }
+
+    fn completionView(arena: Allocator, c: *const Completion) view_.CompletionView {
+        const items = arena.alloc(view_.CompletionItem, c.items.len) catch oom();
+        for (items, c.items) |*dst, it| dst.* = .{
+            .label = it.label,
+            .detail = it.detail,
+            .documentation = it.documentation,
+        };
+        return .{ .anchor = c.anchor, .items = items, .selected = c.selected };
+    }
+
     fn viewDiffOf(
         s: *const Server,
         arena: Allocator,
@@ -2912,6 +3127,7 @@ pub const Server = struct {
         title: ?[]const u8,
         ops: []const view_.LinePatchOp,
     ) ViewDiff {
+        const chrome = layout.hasChromeFor(v.size.width, v.size.height);
         return .{
             .view_id = v.id,
             .document_id = m.id,
@@ -2942,6 +3158,12 @@ pub const Server = struct {
                 .anchor = pop.anchor,
                 .lines = clone.clone([]const []const u8, arena, pop.lines) catch oom(),
             } else null,
+            .completion = if (v.completion) |*c| completionView(arena, c) else null,
+            .tabs = if (chrome and s.config.tab_bar) s.tabsFor(arena, v.document_id) else &.{},
+            .breadcrumb = if (chrome and s.config.breadcrumb)
+                (if (m.path) |p| s.displayPath(arena, p) else m.title)
+            else
+                null,
             .indicators = s.allIndicators(arena),
             .read_only = m.read_only,
             .diagnostics = diagnosticCounts(m),

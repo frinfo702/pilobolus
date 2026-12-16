@@ -366,6 +366,8 @@ fn runServer(gpa: Allocator, io: Io, socket: []const u8, root: []const u8, confi
         .relative_line_numbers = c.relative_line_numbers,
         .picker_preview = c.picker_preview,
         .statusline = c.statusline,
+        .tab_bar = c.tab_bar,
+        .breadcrumb = c.breadcrumb,
         .syntax_colors = c.theme.syntax_colors,
         .theme = c.theme.styles,
         .watch = c.watch,
