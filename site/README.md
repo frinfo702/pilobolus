@@ -3,10 +3,13 @@
 The official Pilobolus website, built with [Remix](https://remix.run) as an experiment. It has
 two parts:
 
+- **Landing** (`/`) — the marketing page: the install command, an overview of the workspace model,
+  and links into the docs and extensions, with a faint textile pattern drawn behind the footer.
+
 - **Docs** (`/docs`, `/docs/:slug`) — `/docs` is the manual introduction with the install command,
   a grouped sidebar and search; the reference pages are the markdown files in `../docs` rendered
   at request time, with previous/next links. Editing a doc in `../docs` updates the page without
-  touching the site. `/` redirects to `/docs`.
+  touching the site.
 
 - **Extensions** (`/extensions`, `/extensions/:id`) — official plugins read from
   `../official-plugins/*/plugin.toml` and `README.md`, with text search and LSP/command filters.
@@ -56,8 +59,10 @@ the directory (`pb plugin install official-plugins/zig`) keeps the `plugin.toml`
 - `app/routes.ts` — route contract (`/`, `/docs`, `/docs/:slug`, `/extensions`, `/extensions/:id`, `/plugins/:id/plugin.wasm`).
 - `app/actions/controller.tsx` — route handlers; also owns the asset route.
 - `app/actions/document.tsx` — HTML shell, fonts and stylesheet.
-- `app/actions/public/copy-button.tsx` — hydrated copy button for install commands.
+- `app/actions/public/copy-button.tsx`, `app/actions/public/landing-pattern.tsx` — client entries:
+  the hydrated copy button for install commands and the faded pattern canvas on the home page.
 - `app/data/docs.ts`, `app/data/plugins.ts` — read and render repository markdown and plugin metadata.
-- `app/pages/` — page components (docs, marketplace, extension detail, not found).
-- `app/ui/chrome.tsx` — header and footer.
-- `public/site.css`, `public/favicon.svg` — static assets.
+- `app/pages/` — page components (home, docs, marketplace, extension detail, not found).
+- `app/ui/chrome.tsx` — header and footer for the docs and extensions pages.
+- `public/site.css`, `public/landing.css`, `public/favicon.svg` — static assets; `landing.css` holds
+  the home page styles.

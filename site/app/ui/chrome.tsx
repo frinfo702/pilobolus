@@ -15,7 +15,7 @@ export function SiteHeader(handle: Handle<{ active?: ActiveNav }>) {
     return (
       <header class="site-header">
         <div class="container header-inner">
-          <a class="wordmark" href={routes.docs.href()}>
+          <a class="wordmark" href={routes.home.href()}>
             pilobolus
           </a>
           <nav class="site-nav" aria-label="Primary">
@@ -47,7 +47,7 @@ export function SiteFooter() {
     <footer class="site-footer">
       <div class="container footer-grid">
         <div class="footer-brand">
-          <a class="wordmark" href={routes.docs.href()}>
+          <a class="wordmark" href={routes.home.href()}>
             pilobolus
           </a>
           <p>A terminal editor with a headless workspace server, written in Zig.</p>

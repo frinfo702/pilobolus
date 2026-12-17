@@ -52,6 +52,7 @@ async function exportPage(path: string, filePath: string): Promise<string> {
 }
 
 const htmlPages: string[] = []
+htmlPages.push(await exportPage(siteHref('/'), 'index.html'))
 htmlPages.push(await exportPage(siteHref('/docs'), 'docs/index.html'))
 for (const doc of DOCS) {
   htmlPages.push(
@@ -84,13 +85,6 @@ for (const plugin of plugins) {
     console.warn(`Skipping plugin binary: GET ${path} returned ${response.status}`)
   }
 }
-
-const docsTarget = `${siteHref('/docs')}/`
-const escapedTarget = docsTarget.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;')
-await writeDist(
-  'index.html',
-  `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="0; url=${escapedTarget}"><link rel="canonical" href="${escapedTarget}"><title>Pilobolus</title><script>location.replace(${JSON.stringify(docsTarget)})</script></head><body><a href="${escapedTarget}">Documentation</a></body></html>`,
-)
 
 const pendingAssets = new Set<string>()
 const assetUrlPattern = new RegExp(`${escapeRegExp(assetPrefix)}[^\\s"'<>\\\\]+`, 'g')

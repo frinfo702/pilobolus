@@ -40,7 +40,6 @@ export function MarketplacePage(
           <section class="page-head">
             <div class="container page-head-row">
               <div>
-                <p class="eyebrow">Official catalog</p>
                 <h1>Extensions</h1>
                 <p class="lede">
                   Languages, themes and tools for Pilobolus, packaged as sandboxed WebAssembly.
