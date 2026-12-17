@@ -3089,7 +3089,8 @@ pub const Server = struct {
 
     /// Brings the picker's preview to its selected entry: the lines around the place it
     /// names, from the open buffer when there is one, else from the start of the file on
-    /// disk (read again only when the selection moves to another entry).
+    /// disk (read again only when the selection moves to another entry or the number of
+    /// lines the preview shows changes with the view's size).
     /// With nothing to show (still loading, or no match) the preview is empty rather than
     /// gone, so the picker keeps its shape.
     fn refreshPickerPreview(s: *Server, p: *nav.Picker, view_rows: u16) void {
@@ -3097,11 +3098,11 @@ pub const Server = struct {
         const gpa = s.gpa;
         const e = (if (p.loading) null else p.current()) orelse
             return p.setPreview(.{ .key_path = gpa.dupe(u8, "") catch oom(), .key_line = 0 });
-        if (p.preview) |*pv| if (pv.isDiskPreviewOf(e)) return;
         // As many lines as the box beside the list has rows (the client's `renderPicker`).
         const box_rows = @max(@as(u32, layout.picker_preview_rows), @as(u32, @intCast(p.listRows())) + 2);
         const rows: u32 = @max(@min(view_rows, box_rows), 1);
-        var pv: nav.Picker.Preview = .{ .key_path = gpa.dupe(u8, e.loc.path) catch oom(), .key_line = e.loc.line };
+        if (p.preview) |*pv| if (pv.isDiskPreviewOf(e, rows)) return;
+        var pv: nav.Picker.Preview = .{ .key_path = gpa.dupe(u8, e.loc.path) catch oom(), .key_line = e.loc.line, .rows = rows };
         const open = if (e.doc orelse s.path_index.get(e.loc.path)) |id| s.documents.get(id) else null;
         if (open) |m| {
             nav.previewRope(&pv, gpa, m.doc.rope(), e.loc.line, rows);

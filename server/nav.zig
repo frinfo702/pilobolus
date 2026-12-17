@@ -139,6 +139,8 @@ pub const Picker = struct {
         /// Read from disk: kept while the selection stays on the entry. A preview of an
         /// open buffer is built afresh, so it follows the buffer's edits.
         from_disk: bool = false,
+        /// The most lines it was built to show: a taller box needs it built again.
+        rows: u32 = 0,
         first_line: u32 = 0,
         lines: []const []const u8 = &.{},
         /// Syntax spans per line, parallel to `lines`.
@@ -147,9 +149,10 @@ pub const Picker = struct {
         /// A string literal.
         message: ?[]const u8 = null,
 
-        /// Whether this is a disk preview of `e`, still good to show.
-        pub fn isDiskPreviewOf(pv: *const Preview, e: *const PickerEntry) bool {
-            return pv.from_disk and e.doc == null and pv.key_line == e.loc.line and std.mem.eql(u8, pv.key_path, e.loc.path);
+        /// Whether this is a disk preview of `e`, still good to show in `rows` lines.
+        pub fn isDiskPreviewOf(pv: *const Preview, e: *const PickerEntry, rows: u32) bool {
+            return pv.from_disk and e.doc == null and pv.rows == rows and pv.key_line == e.loc.line and
+                std.mem.eql(u8, pv.key_path, e.loc.path);
         }
 
         pub fn deinit(pv: *Preview, gpa: Allocator) void {

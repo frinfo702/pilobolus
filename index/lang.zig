@@ -469,6 +469,45 @@ test "rust tags keep methods once and include consts" {
     try t.expectEqualStrings("util", out.imports[1].module);
 }
 
+test "go tags name top-level variables and constants, grouped or not, and no locals" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var reg: LanguageRegistry = .builtin(t.allocator);
+    defer reg.deinit();
+    var scratch: Scratch = .init(t.allocator);
+    defer scratch.deinit();
+    const go = reg.forPath("a.go").?;
+    const src =
+        \\package main
+        \\
+        \\var single = 1
+        \\var (
+        \\    a int
+        \\    b, c = 2, 3
+        \\)
+        \\const (
+        \\    X = 1
+        \\    Y
+        \\)
+        \\const Z = 4
+        \\
+        \\func f() {
+        \\    var local = 1
+        \\    const lc = 2
+        \\    var (
+        \\        grouped int
+        \\    )
+        \\    _, _ = local, grouped
+        \\}
+        \\
+    ;
+    const out = go.extract(arena.allocator(), &scratch, src);
+    try t.expectEqualStrings(
+        "main:module single:constant a:constant b:constant c:constant X:constant Y:constant Z:constant f:function ",
+        try names(arena.allocator(), out.defs),
+    );
+}
+
 /// Fails unless `cases` has one for each built-in language (with an imports query, when
 /// `imports`), so that a language added later cannot go untested.
 fn expectEveryLanguage(reg: *const LanguageRegistry, comptime Case: type, cases: []const Case, imports: bool) !void {

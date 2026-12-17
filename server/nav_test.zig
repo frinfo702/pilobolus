@@ -400,6 +400,32 @@ test "the picker previews the selected file: an open buffer as edited, others fr
     try t.expectEqual(@as(usize, 7), second.lines.len);
 }
 
+test "a disk preview is read again when the view grows taller" {
+    const ws = try Ws.create();
+    defer ws.destroy();
+    var long: std.ArrayList(u8) = .empty;
+    defer long.deinit(gpa);
+    for (0..40) |i| try long.print(gpa, "line {d}\n", .{i});
+    // geo.rs, the first entry, is not open: its preview comes from disk.
+    ws.write("src/geo.rs", long.items);
+    const v = try attach(ws, "src/lib.rs");
+
+    var o = try sendKeys(ws, v, "<space>f");
+    defer o.deinit();
+    var done = try answer(ws, o.jobs.items[0]);
+    defer done.deinit();
+    const before = viewOf(&done).picker.?.preview.?;
+    try t.expectEqualStrings("line 0", before.lines[0]);
+    // A 10-row view shows no more than 10 lines of it.
+    try t.expect(before.lines.len <= 10);
+
+    var grown = ws.server.handle(.{ .resize = .{ .view_id = v, .size = .{ .width = 80, .height = 40 } } });
+    defer grown.deinit();
+    const after = viewOf(&grown).picker.?.preview.?;
+    try t.expect(after.lines.len > before.lines.len);
+    try t.expectEqualStrings("line 0", after.lines[0]);
+}
+
 test "the picker previews a result around its line" {
     const ws = try Ws.create();
     defer ws.destroy();

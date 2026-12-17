@@ -107,14 +107,18 @@ pub fn extractFile(gpa: Allocator, scratch: *Scratch, registry: *const lang.Lang
     const l = registry.forPath(rel) orelse return data;
     data.lang = l.name;
     data.tags = l.extract(arena, &scratch.tags, bytes);
-    const imports = arena.alloc(ImportKey, data.tags.imports.len) catch oom();
-    for (data.tags.imports, imports) |imp, *out| out.* = .{
-        .module = imp.module,
-        .key = importKey(arena, l.name, imp.module),
-        .stem = relativeStem(arena, rel, l.name, imp.module, imp.relative),
-        .line = imp.line,
-    };
-    data.imports = imports;
+    var imports: std.ArrayList(ImportKey) = .empty;
+    imports.ensureTotalCapacity(arena, data.tags.imports.len) catch oom();
+    for (data.tags.imports) |imp| {
+        const stem = relativeStem(arena, rel, l.name, imp.module, imp.relative);
+        for (importKeys(arena, l.name, imp.module)) |key| imports.append(arena, .{
+            .module = imp.module,
+            .key = key,
+            .stem = stem,
+            .line = imp.line,
+        }) catch oom();
+    }
+    data.imports = imports.items;
     return data;
 }
 
@@ -190,15 +194,118 @@ fn rustImportKey(gpa: Allocator, m: []const u8) []u8 {
     return std.mem.replaceOwned(u8, gpa, rest, "::", ".") catch oom();
 }
 
-/// The query captures the whole declaration: `import a.b.{C, D}` -> `a.b`, `a.b._` -> `a.b`.
+/// The keys of an import as written, allocated in `gpa`: one, except for a Scala import
+/// naming several modules (`import a.b.{C, D}` -> `a.b.C`, `a.b.D`).
+pub fn importKeys(gpa: Allocator, language: []const u8, module: []const u8) []const []const u8 {
+    if (syntax.LanguageId.fromName(language)) |id| if (id == .scala) return scalaImportKeys(gpa, module);
+    const one = gpa.alloc([]const u8, 1) catch oom();
+    one[0] = importKey(gpa, language, module);
+    return one;
+}
+
+/// One path of a Scala import: `a.b.C`, `a.b._` -> `a.b`, `a.b.C as D` -> `a.b.C`. A
+/// whole declaration (the query captures it) gives its first path, selectors aside.
 fn scalaImportKey(gpa: Allocator, m: []const u8) []u8 {
-    var rest = if (std.mem.startsWith(u8, m, "import")) chars.trimWhitespace(m["import".len..]) else m;
-    if (std.mem.indexOfAny(u8, rest, "{, ")) |i| rest = rest[0..i];
-    while (rest.len > 0 and (rest[rest.len - 1] == '.' or std.mem.endsWith(u8, rest, "._") or std.mem.endsWith(u8, rest, ".*"))) {
-        const cut: usize = if (rest[rest.len - 1] == '.') 1 else 2;
-        rest = rest[0 .. rest.len - cut];
+    var rest = if (std.mem.startsWith(u8, m, "import")) chars.trimWhitespace(m["import".len..]) else chars.trimWhitespace(m);
+    if (std.mem.indexOfAny(u8, rest, "{, \t\r\n")) |i| rest = rest[0..i];
+    while (rest.len > 0) {
+        if (rest[rest.len - 1] == '.') {
+            rest = rest[0 .. rest.len - 1];
+            continue;
+        }
+        const dot = std.mem.lastIndexOfScalar(u8, rest, '.') orelse break;
+        if (!isScalaWildcard(rest[dot + 1 ..])) break;
+        rest = rest[0..dot];
     }
     return gpa.dupe(u8, rest) catch oom();
+}
+
+/// Selectors that import a package's members rather than a module of it.
+fn isScalaWildcard(name: []const u8) bool {
+    return std.mem.eql(u8, name, "_") or std.mem.eql(u8, name, "*") or std.mem.eql(u8, name, "given");
+}
+
+/// Every module a Scala import declaration names, as `resolveImport` matches them against
+/// files: `import a.b.{C, D => E, _}, x.Y` -> `a.b.C`, `a.b.D`, `a.b`, `x.Y`.
+fn scalaImportKeys(gpa: Allocator, m: []const u8) []const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    const decl = if (std.mem.startsWith(u8, m, "import")) m["import".len..] else m;
+    // Paths are separated by the commas outside braces.
+    var paths: ScalaCommaIterator = .{ .s = decl };
+    while (paths.next()) |path| scalaPathKeys(gpa, &out, path);
+    return out.toOwnedSlice(gpa) catch oom();
+}
+
+/// The parts of `s` between its commas outside `{}`, `[]` and `()`, so that
+/// `given Conversion[Int, String]` stays one selector.
+const ScalaCommaIterator = struct {
+    s: []const u8,
+    start: usize = 0,
+    done: bool = false,
+
+    fn next(it: *ScalaCommaIterator) ?[]const u8 {
+        if (it.done) return null;
+        var depth: usize = 0;
+        for (it.s[it.start..], it.start..) |ch, i| switch (ch) {
+            '{', '[', '(' => depth += 1,
+            '}', ']', ')' => depth -|= 1,
+            ',' => if (depth == 0) {
+                const part = it.s[it.start..i];
+                it.start = i + 1;
+                return part;
+            },
+            else => {},
+        };
+        it.done = true;
+        return it.s[it.start..];
+    }
+};
+
+/// The keys of one path of a Scala import, appended to `out` unless already there:
+/// `a.b.{C, D => E, given}` -> `a.b.C`, `a.b.D`, `a.b`.
+fn scalaPathKeys(gpa: Allocator, out: *std.ArrayList([]const u8), path: []const u8) void {
+    const p = chars.trimWhitespace(path);
+    const open = std.mem.indexOfScalar(u8, p, '{') orelse return appendKey(gpa, out, scalaImportKey(gpa, p));
+    const prefix = std.mem.trimEnd(u8, chars.trimWhitespace(p[0..open]), ".");
+    const close = std.mem.lastIndexOfScalar(u8, p, '}') orelse p.len;
+    var selectors: ScalaCommaIterator = .{ .s = p[open + 1 .. @max(close, open + 1)] };
+    while (selectors.next()) |raw| {
+        const sel = chars.trimWhitespace(raw);
+        // `C => D`, `C as D` and `given Ord[Int]` are named by their first word.
+        const name_end = std.mem.indexOfAny(u8, sel, " \t\r\n=") orelse sel.len;
+        const name = sel[0..name_end];
+        if (name.len == 0) continue;
+        // `C => _` and `C as _` leave `C` out of the import.
+        if (isScalaExclusion(sel[name_end..])) continue;
+        const key = if (isScalaWildcard(name))
+            gpa.dupe(u8, prefix) catch oom()
+        else if (prefix.len == 0)
+            gpa.dupe(u8, name) catch oom()
+        else
+            std.fmt.allocPrint(gpa, "{s}.{s}", .{ prefix, name }) catch oom();
+        appendKey(gpa, out, key);
+    }
+}
+
+/// Whether what follows a selector's name renames it to `_`: ` => _` or ` as _`.
+fn isScalaExclusion(rest: []const u8) bool {
+    const r = chars.trimWhitespace(rest);
+    const target = if (std.mem.startsWith(u8, r, "=>"))
+        r[2..]
+    else if (std.mem.startsWith(u8, r, "as") and r.len > 2 and std.ascii.isWhitespace(r[2]))
+        r[2..]
+    else
+        return false;
+    return std.mem.eql(u8, chars.trimWhitespace(target), "_");
+}
+
+/// Appends `key` (owned) to `out` unless it is empty or already there.
+fn appendKey(gpa: Allocator, out: *std.ArrayList([]const u8), key: []u8) void {
+    const dup = for (out.items) |k| {
+        if (std.mem.eql(u8, k, key)) break true;
+    } else false;
+    if (dup or key.len == 0) return gpa.free(key);
+    out.append(gpa, key) catch oom();
 }
 
 /// Module names as file names: `MyApp.HTTPClient` -> `my_app.http_client`, as Elixir's
@@ -344,6 +451,40 @@ test "import keys for the other languages" {
         defer gpa.free(k);
         try t.expectEqualStrings(c[2], k);
     }
+}
+
+test "a Scala import has a key per module it names" {
+    const gpa = t.allocator;
+    const Case = struct { []const u8, []const []const u8 };
+    const cases = [_]Case{
+        .{ "import a.b.{C, D}", &.{ "a.b.C", "a.b.D" } },
+        .{ "import a.b.{C => X, D as Y, _}", &.{ "a.b.C", "a.b.D", "a.b" } },
+        .{ "import a.b.{\n  C,\n  given Ordering[Int],\n  C\n}", &.{ "a.b.C", "a.b" } },
+        .{ "import a.b.C, x.y.{Z, *}", &.{ "a.b.C", "x.y.Z", "x.y" } },
+        .{ "import a.b.C as D", &.{"a.b.C"} },
+        .{ "import com.foo._", &.{"com.foo"} },
+        .{ "import com.foo.given", &.{"com.foo"} },
+        .{ "import a.b.{given Conversion[Int, String]}", &.{"a.b"} },
+        .{ "import a.b.{C, given Conversion[Int, (String, Long)], D}", &.{ "a.b.C", "a.b", "a.b.D" } },
+        .{ "import a.b.{C => _, D as _, E => F, _}", &.{ "a.b.E", "a.b" } },
+        .{ "import a.b.{C=>_}", &.{} },
+    };
+    for (cases) |c| {
+        const keys = importKeys(gpa, "scala", c[0]);
+        defer {
+            for (keys) |k| gpa.free(k);
+            gpa.free(keys);
+        }
+        try t.expectEqual(c[1].len, keys.len);
+        for (c[1], keys) |want, got| try t.expectEqualStrings(want, got);
+    }
+    const one = importKeys(gpa, "rust", "crate::geo::shape::{Circle, Square}");
+    defer {
+        for (one) |k| gpa.free(k);
+        gpa.free(one);
+    }
+    try t.expectEqual(1, one.len);
+    try t.expectEqualStrings("geo.shape", one[0]);
 }
 
 test "relative imports resolve against the importer directory" {

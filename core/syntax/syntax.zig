@@ -390,11 +390,13 @@ const typescript_tags_query = queries.typescript_tags ++ "\n" ++
 ;
 
 /// Package, variables and constants; the upstream query captures those names without a
-/// definition role.
+/// definition role. Only top-level declarations, single or grouped (`var ( ... )`): those
+/// inside a function are locals.
 const go_tags_query = queries.go_tags ++ "\n" ++
-    \\(package_clause (package_identifier) @name) @definition.module
-    \\(var_declaration (var_spec name: (identifier) @name)) @definition.constant
-    \\(const_declaration (const_spec name: (identifier) @name)) @definition.constant
+    \\(source_file (package_clause (package_identifier) @name) @definition.module)
+    \\(source_file (var_declaration (var_spec name: (identifier) @name) @definition.constant))
+    \\(source_file (var_declaration (var_spec_list (var_spec name: (identifier) @name) @definition.constant)))
+    \\(source_file (const_declaration (const_spec name: (identifier) @name) @definition.constant))
 ;
 
 /// Every attribute binding is a constant unless the upstream function pattern already

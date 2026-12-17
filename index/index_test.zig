@@ -206,6 +206,32 @@ test "relative imports of other languages resolve" {
     try t.expectEqualStrings("web/main.ts", dir_back[0].from);
 }
 
+test "a Scala import of several selectors resolves to each of them, both ways" {
+    var ws = try Ws.init();
+    defer ws.deinit();
+    _ = ws.write("src/app/Main.scala", "import a.b.{C, D => E}\nimport a.b._\n");
+    _ = ws.write("src/a/b/C.scala", "package a.b\nclass C\n");
+    _ = ws.write("src/a/b/D.scala", "package a.b\nclass D\n");
+    const idx = try ws.open();
+    defer idx.close();
+    const h = idx.handle();
+    const a = ws.arena;
+
+    const deps = try query.deps(h, a, "src/app/Main.scala", .imports, &none);
+    var to: std.ArrayList([]const u8) = .empty;
+    for (deps) |d| if (d.line == 0) for (d.to) |p| try to.append(a, p);
+    try t.expectEqual(2, to.items.len);
+    try t.expectEqualStrings("src/a/b/C.scala", to.items[0]);
+    try t.expectEqualStrings("src/a/b/D.scala", to.items[1]);
+
+    for ([_][]const u8{ "src/a/b/C.scala", "src/a/b/D.scala" }) |rel| {
+        const back = try query.deps(h, a, rel, .importers, &none);
+        try t.expectEqual(1, back.len);
+        try t.expectEqualStrings("src/app/Main.scala", back[0].from);
+        try t.expectEqual(0, back[0].line);
+    }
+}
+
 test "relative imports of dotfiles resolve both ways" {
     var ws = try Ws.init();
     defer ws.deinit();
