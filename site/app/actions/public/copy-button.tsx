@@ -36,16 +36,16 @@ export const CopyButton = clientEntry(
           })}
         >
           <svg class="copy-icon" viewBox="0 0 16 16" aria-hidden="true">
-            {state === 'copied' ? (
+            <g class="copy-icon-idle">
+              <rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.5" />
+              <path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5" />
+            </g>
+            <g class="copy-icon-copied">
               <path d="m3.5 8.5 3 3 6-7" />
-            ) : state === 'failed' ? (
+            </g>
+            <g class="copy-icon-failed">
               <path d="m4.5 4.5 7 7m0-7-7 7" />
-            ) : (
-              <>
-                <rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.5" />
-                <path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5" />
-              </>
-            )}
+            </g>
           </svg>
         </button>
       )

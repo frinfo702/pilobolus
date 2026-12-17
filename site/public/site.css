@@ -301,6 +301,23 @@ a {
   stroke-linejoin: round;
 }
 
+.copy-icon > g {
+  opacity: 0;
+  transform: scale(0.9);
+  transform-box: view-box;
+  transform-origin: center;
+  transition:
+    opacity 150ms var(--ease-out),
+    transform 150ms var(--ease-out);
+}
+
+.copy-btn[data-state='idle'] .copy-icon-idle,
+.copy-btn[data-state='copied'] .copy-icon-copied,
+.copy-btn[data-state='failed'] .copy-icon-failed {
+  opacity: 1;
+  transform: none;
+}
+
 .copy-btn:active {
   transform: scale(0.96);
 }
@@ -468,13 +485,6 @@ a {
   width: 6px;
   height: 12px;
   background: var(--night-ink);
-  animation: blink 1.2s steps(1) infinite;
-}
-
-@keyframes blink {
-  50% {
-    opacity: 0;
-  }
 }
 
 .file-row {
@@ -1076,7 +1086,12 @@ a {
   text-decoration: none;
   transition:
     color 150ms var(--ease),
-    background-color 150ms var(--ease);
+    background-color 150ms var(--ease),
+    transform 160ms var(--ease-out);
+}
+
+.filter-tab:active {
+  transform: scale(0.97);
 }
 
 .filter-tab[data-active] {
@@ -1688,7 +1703,8 @@ a {
 
   .btn:active,
   .copy-btn:active,
-  .search-submit:active {
+  .search-submit:active,
+  .filter-tab:active {
     transform: none;
   }
 }

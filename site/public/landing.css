@@ -175,10 +175,6 @@ html:has(.landing) {
   animation-delay: 100ms;
 }
 
-.landing-hero-copy > :nth-child(4) {
-  animation-delay: 170ms;
-}
-
 /* ---------- Sections ---------- */
 
 .landing-section {
