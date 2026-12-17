@@ -320,8 +320,10 @@ test "outside writes to open files reach their views" {
 /// whole tree for it.
 const IndexedServer = struct {
     tmp: t.TmpDir,
-    root_buf: [96]u8,
-    cache_buf: [128]u8,
+    /// The workspace root and the index cache base: absolute, so as long as the checkout's
+    /// path, and borrowed by the server and the services.
+    root_path: ?[:0]u8 = null,
+    cache_path: ?[:0]u8 = null,
     socket_buf: [96]u8,
     registry: lang.LanguageRegistry,
     svcs: services.Services,
@@ -333,8 +335,6 @@ const IndexedServer = struct {
         const is = try t.allocator.create(IndexedServer);
         is.* = .{
             .tmp = t.tmpDir(.{}),
-            .root_buf = undefined,
-            .cache_buf = undefined,
             .socket_buf = undefined,
             .registry = .builtin(t.allocator),
             .svcs = .init(t.allocator, t.io, null, &is.registry),
@@ -344,22 +344,17 @@ const IndexedServer = struct {
         const base = try is.tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
         defer t.allocator.free(base);
 
-        const ws_root = try std.fmt.allocPrintSentinel(t.allocator, "{s}/ws", .{base}, 0);
-        defer t.allocator.free(ws_root);
-        @memcpy(is.root_buf[0..ws_root.len], ws_root);
-        is.root_buf[ws_root.len] = 0;
+        is.root_path = try std.fmt.allocPrintSentinel(t.allocator, "{s}/ws", .{base}, 0);
         try Io.Dir.cwd().createDirPath(t.io, is.root());
         try is.tmp.dir.writeFile(t.io, .{ .sub_path = "ws/seed.rs", .data = "pub fn seeded() {}\n" });
 
         // The services borrow the cache base, so it lives in the struct.
         const cache = try std.fmt.allocPrintSentinel(t.allocator, "{s}/cache", .{base}, 0);
-        defer t.allocator.free(cache);
-        @memcpy(is.cache_buf[0..cache.len], cache);
-        is.cache_buf[cache.len] = 0;
-        try Io.Dir.cwd().createDirPath(t.io, is.cache_buf[0..cache.len]);
+        is.cache_path = cache;
+        try Io.Dir.cwd().createDirPath(t.io, cache);
 
         is.svcs.root = is.root();
-        is.svcs.cache_base = is.cache_buf[0..cache.len];
+        is.svcs.cache_base = cache;
         is.server.setWorkspaceRoot(is.root());
 
         const sock = try std.fmt.allocPrintSentinel(t.allocator, ".zig-cache/tmp/{s}/pb.sock", .{&is.tmp.sub_path}, 0);
@@ -372,7 +367,7 @@ const IndexedServer = struct {
     }
 
     fn root(is: *IndexedServer) []const u8 {
-        return is.root_buf[0 .. std.mem.indexOfScalar(u8, &is.root_buf, 0) orelse is.root_buf.len];
+        return is.root_path.?;
     }
 
     fn socketPath(is: *IndexedServer) []const u8 {
@@ -392,6 +387,9 @@ const IndexedServer = struct {
         is.svcs.deinit();
         is.registry.deinit();
         is.tmp.cleanup();
+        // Freed after the server and the services, which borrowed them.
+        if (is.root_path) |p| t.allocator.free(p);
+        if (is.cache_path) |p| t.allocator.free(p);
         t.allocator.destroy(is);
     }
 };
