@@ -17,6 +17,7 @@ const WireColor = view.WireColor;
 const WireCellStyle = view.WireCellStyle;
 const Value = std.json.Value;
 const oom = @import("../sum_tree/sum_tree.zig").oom;
+const trust = @import("project_trust.zig");
 
 pub const memory_limit_bytes: usize = 16 * 1024 * 1024;
 pub const instruction_limit: u64 = 1_000_000;
@@ -301,6 +302,9 @@ pub const Config = struct {
     keymap: Keymap = .{},
     plugins_enabled: bool = true,
     plugins: std.StringArrayHashMapUnmanaged(PluginSpec) = .empty,
+    /// `project_config = true`: the workspace's `.pilobolus/init.lua`, once trusted, is merged
+    /// over this config. Only the user's own config can turn it on.
+    project_config: bool = false,
     /// JSON values (`init_options`, `settings`) live here.
     json: std.heap.ArenaAllocator,
     /// Sections accepted but not applied yet, reported once each.
@@ -352,34 +356,181 @@ pub const Config = struct {
 pub const EvalError = error{ Config, OutOfMemory };
 
 pub fn eval(gpa: Allocator, source: []const u8, why: *[]const u8) EvalError!Config {
+    return evalLayers(gpa, .{ .source = source }, null, why);
+}
+
+/// One config file to evaluate: its source and the chunk name its Lua errors carry.
+pub const Layer = struct {
+    source: []const u8,
+    chunk_name: [*:0]const u8 = "@init.lua",
+};
+
+/// Evaluates `base`, merges what `over` returns on top of it (`mergeTables`), and validates
+/// the result. Each file runs in a sandboxed VM of its own, so `over` cannot see `base`'s
+/// globals. Only `base` decides `project_config`; `over` setting it is ignored with a warning.
+pub fn evalLayers(gpa: Allocator, base: Layer, over: ?Layer, why: *[]const u8) EvalError!Config {
     why.* = "";
+    var vm = try sandboxedVm(gpa, why);
+    defer vm.deinit();
+    try runLayer(&vm, base, "lua config error", why);
+
+    var ignored_project_config = false;
+    if (over) |o| {
+        var ovm = try sandboxedVm(gpa, why);
+        defer ovm.deinit();
+        try runLayer(&ovm, o, "lua project config error", why);
+        defer ovm.pop(1);
+        switch (lua.lua_type(ovm.L, -1)) {
+            lua.tnil => {},
+            lua.ttable => {
+                switch (lua.lua_type(vm.L, -1)) {
+                    lua.tnil => {
+                        vm.pop(1);
+                        lua.lua_createtable(vm.L, 0, 0);
+                    },
+                    lua.ttable => {},
+                    else => return failMsg(gpa, why, "config must return a table, got {s}", .{typeName(&vm, -1)}),
+                }
+                // The project may not turn project configs on or off; drop the key.
+                ovm.getfield(-1, "project_config");
+                ignored_project_config = !ovm.isNil(-1);
+                ovm.pop(1);
+                if (ignored_project_config) {
+                    lua.lua_pushnil(ovm.L);
+                    lua.lua_setfield(ovm.L, -2, "project_config");
+                }
+                try mergeTables(gpa, &vm, -1, &ovm, -1, 0, why);
+            },
+            else => return failMsg(gpa, why, "project config must return a table, got {s}", .{typeName(&ovm, -1)}),
+        }
+    }
+
+    var c: Config = .init(gpa);
+    errdefer c.deinit();
+    defer vm.pop(1);
+    switch (lua.lua_type(vm.L, -1)) {
+        lua.tnil => {},
+        lua.ttable => try parse(&c, &vm, why),
+        else => return failMsg(gpa, why, "config must return a table, got {s}", .{typeName(&vm, -1)}),
+    }
+    if (ignored_project_config) {
+        const w = std.fmt.allocPrint(gpa, "`project_config` in the project config is ignored: only your own config can set it", .{}) catch oom();
+        c.warnings.append(gpa, w) catch oom();
+    }
+    return c;
+}
+
+fn sandboxedVm(gpa: Allocator, why: *[]const u8) EvalError!lua.Vm {
     var vm = lua.Vm.init(gpa, memory_limit_bytes, instruction_limit) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Lua => return failMsg(gpa, why, "failed to initialize sandboxed Lua VM", .{}),
     };
-    defer vm.deinit();
     vm.sandbox();
     vm.installPb();
-    vm.eval(source) catch {
-        const text = vm.errorText(gpa);
-        defer gpa.free(text);
-        return failMsg(gpa, why, "lua config error: {s}", .{text});
-    };
+    return vm;
+}
 
-    var c: Config = .init(gpa);
-    errdefer c.deinit();
-    // The result is on top; a nil result means the config went through `pb.setup`.
+/// Runs `layer` and leaves its config on the stack: what it returns, or the table it gave
+/// `pb.setup` when it returns nothing.
+fn runLayer(vm: *lua.Vm, layer: Layer, comptime what: []const u8, why: *[]const u8) error{Config}!void {
+    vm.evalChunk(layer.source, layer.chunk_name) catch {
+        const text = vm.errorText(vm.gpa);
+        defer vm.gpa.free(text);
+        return failMsg(vm.gpa, why, what ++ ": {s}", .{text});
+    };
     if (vm.isNil(-1)) {
         vm.pop(1);
         vm.pushPbConfig();
+        // Leaves `pb.config` alone on top, as a returned table would be.
+        lua.lua_rotate(vm.L, -2, 1);
+        vm.pop(1);
     }
-    defer vm.pop(1);
-    switch (lua.lua_type(vm.L, -1)) {
-        lua.tnil => return c,
-        lua.ttable => try parse(&c, &vm, why),
-        else => return failMsg(gpa, why, "config must return a table, got {s}", .{typeName(&vm, -1)}),
+}
+
+/// How deep `mergeTables` follows nested tables; deeper (or cyclic) ones are rejected.
+const max_merge_depth = 32;
+
+/// Merges the table at `src_idx` of `src` into the table at `dst_idx` of `dst`, changing
+/// only the keys `src` sets: where both sides hold a table of named fields, it recurses;
+/// anything else (a scalar, or a list such as `args` or `index.exclude`) replaces `dst`'s
+/// value whole. A list is a non-empty table whose keys are exactly 1..n, so `{}` over a list
+/// empties it. Values must be plain data: tables, strings, numbers or booleans.
+fn mergeTables(gpa: Allocator, dst: *lua.Vm, dst_idx: c_int, src: *lua.Vm, src_idx: c_int, depth: usize, why: *[]const u8) error{Config}!void {
+    if (depth >= max_merge_depth) return failMsg(gpa, why, "project config nests tables too deeply", .{});
+    if (lua.lua_checkstack(dst.L, 8) == 0 or lua.lua_checkstack(src.L, 8) == 0)
+        return failMsg(gpa, why, "project config nests tables too deeply", .{});
+    const d = lua.lua_absindex(dst.L, dst_idx);
+    const s = lua.lua_absindex(src.L, src_idx);
+    lua.lua_pushnil(src.L);
+    while (lua.lua_next(src.L, s) != 0) {
+        defer src.pop(1);
+        try copyScalar(gpa, src, -2, dst, why);
+        if (lua.lua_type(src.L, -1) == lua.ttable) {
+            lua.lua_pushvalue(dst.L, -1);
+            _ = lua.lua_rawget(dst.L, d);
+            if (lua.lua_type(dst.L, -1) == lua.ttable and !isList(src, -1) and !isList(dst, -1)) {
+                defer dst.pop(2);
+                try mergeTables(gpa, dst, -1, src, -1, depth + 1, why);
+                continue;
+            }
+            dst.pop(1);
+        }
+        try copyValue(gpa, src, -1, dst, depth, why);
+        lua.lua_rawset(dst.L, d);
     }
-    return c;
+}
+
+/// Pushes onto `dst` a deep copy of the value at `idx` of `src`.
+fn copyValue(gpa: Allocator, src: *lua.Vm, idx: c_int, dst: *lua.Vm, depth: usize, why: *[]const u8) error{Config}!void {
+    if (lua.lua_type(src.L, idx) != lua.ttable) return copyScalar(gpa, src, idx, dst, why);
+    if (depth >= max_merge_depth) return failMsg(gpa, why, "project config nests tables too deeply", .{});
+    if (lua.lua_checkstack(dst.L, 8) == 0 or lua.lua_checkstack(src.L, 8) == 0)
+        return failMsg(gpa, why, "project config nests tables too deeply", .{});
+    const s = lua.lua_absindex(src.L, idx);
+    lua.lua_createtable(dst.L, 0, 0);
+    const d = lua.lua_gettop(dst.L);
+    lua.lua_pushnil(src.L);
+    while (lua.lua_next(src.L, s) != 0) {
+        defer src.pop(1);
+        try copyScalar(gpa, src, -2, dst, why);
+        try copyValue(gpa, src, -1, dst, depth + 1, why);
+        lua.lua_rawset(dst.L, d);
+    }
+}
+
+/// Pushes onto `dst` the string, number or boolean at `idx` of `src`.
+fn copyScalar(gpa: Allocator, src: *lua.Vm, idx: c_int, dst: *lua.Vm, why: *[]const u8) error{Config}!void {
+    switch (lua.lua_type(src.L, idx)) {
+        lua.tstring => {
+            var len: usize = 0;
+            const p = lua.lua_tolstring(src.L, idx, &len).?;
+            _ = lua.lua_pushlstring(dst.L, p, len);
+        },
+        lua.tnumber => if (src.integer(idx)) |n|
+            lua.lua_pushinteger(dst.L, n)
+        else
+            lua.lua_pushnumber(dst.L, src.number(idx).?),
+        lua.tboolean => lua.lua_pushboolean(dst.L, @intFromBool(src.boolean(idx))),
+        else => return failMsg(gpa, why, "project config values must be tables, strings, numbers or booleans, got {s}", .{typeName(src, idx)}),
+    }
+}
+
+/// Whether the table at `idx` is a non-empty list: its keys are exactly 1..n.
+fn isList(vm: *lua.Vm, idx: c_int) bool {
+    const t_idx = lua.lua_absindex(vm.L, idx);
+    const n = lua.lua_rawlen(vm.L, t_idx);
+    if (n == 0) return false;
+    var count: usize = 0;
+    lua.lua_pushnil(vm.L);
+    while (lua.lua_next(vm.L, t_idx) != 0) {
+        vm.pop(1);
+        count += 1;
+        if (lua.lua_type(vm.L, -1) != lua.tnumber or vm.integer(-1) == null) {
+            vm.pop(1);
+            return false;
+        }
+    }
+    return count == n;
 }
 
 fn failMsg(gpa: Allocator, why: *[]const u8, comptime fmt: []const u8, args: anytype) error{Config} {
@@ -684,8 +835,9 @@ fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
     const root = lua.lua_absindex(vm.L, -1);
     try p.checkKeys(root, &.{
         "dialect", "editor",  "syntax", "ui",     "external", "index",
-        "lsp",     "capture", "theme",  "keymap", "plugins",
+        "lsp",     "capture", "theme",  "keymap", "plugins",  "project_config",
     });
+    try p.boolean(root, "project_config", &c.project_config);
 
     vm.getfield(root, "dialect");
     if (!vm.isNil(-1)) {
@@ -1099,29 +1251,145 @@ pub fn configPath(gpa: Allocator, io: Io, explicit: ?[]const u8, env: *const std
     return std.fs.path.join(gpa, &.{ base, "pilobolus", "init.lua" });
 }
 
-/// A loaded config: the validated one, where it came from, and whether the file was there.
+/// Where a workspace keeps its project config, relative to the workspace root.
+pub const project_config_path = ".pilobolus/init.lua";
+
+/// The project config's part in a loaded config.
+pub const ProjectStatus = enum {
+    /// The workspace has no project config (or none was looked for).
+    none,
+    /// There is one, but the user's config does not set `project_config = true`.
+    disabled,
+    /// Trusted and merged over the user's config.
+    applied,
+    /// Never reviewed: not applied until the user trusts it.
+    untrusted,
+    /// Reviewed with other content: not applied until the user trusts this content.
+    changed,
+    /// The user declined this content.
+    denied,
+    /// Trusted, but it could not be read or evaluated; `Project.err` says why and the user's
+    /// config is used alone.
+    failed,
+    /// Neither `XDG_STATE_HOME` nor `HOME` is set, so no decision can be looked up.
+    no_state_dir,
+};
+
+pub const Project = struct {
+    status: ProjectStatus = .none,
+    /// `<root>/.pilobolus/init.lua` when the workspace has one (owned).
+    path: ?[]u8 = null,
+    /// The content's digest, the key of its trust decision, when `path` was read.
+    digest: ?trust.Digest = null,
+    /// Why a trusted project config was not applied (owned), with `status == .failed`.
+    err: ?[]u8 = null,
+
+    pub fn deinit(p: *Project, gpa: Allocator) void {
+        if (p.path) |x| gpa.free(x);
+        if (p.err) |x| gpa.free(x);
+        p.* = undefined;
+    }
+};
+
+/// A loaded config: the validated one, where it came from, whether the file was there, and
+/// what became of the workspace's project config.
 pub const Loaded = struct {
     config: Config,
     path: []u8,
     from_file: bool,
+    project: Project = .{},
+
+    pub fn deinit(l: *Loaded, gpa: Allocator) void {
+        gpa.free(l.path);
+        l.config.deinit();
+        l.project.deinit(gpa);
+        l.* = undefined;
+    }
 };
 
 /// Reads and evaluates the config file; a missing file is the default config, as Rust's
 /// loader has it. On failure `why` is an owned message.
-pub fn load(gpa: Allocator, io: Io, explicit: ?[]const u8, env: *const std.process.Environ.Map, why: *[]const u8) error{ Config, OutOfMemory }!Loaded {
+///
+/// With `project_root`, and `project_config = true` in that config, the workspace's
+/// `.pilobolus/init.lua` is merged over it when the user has trusted its current content
+/// (`project_trust`). This never asks: an unreviewed, changed or declined project config is
+/// left out, and `Loaded.project` says so. A trusted one that fails is left out too, with
+/// the reason in `Loaded.project.err`, so it cannot keep the editor from starting.
+pub fn load(gpa: Allocator, io: Io, explicit: ?[]const u8, env: *const std.process.Environ.Map, project_root: ?[]const u8, why: *[]const u8) error{ Config, OutOfMemory }!Loaded {
     why.* = "";
     const path = configPath(gpa, io, explicit, env) catch oom();
+    var loaded: Loaded = .{ .config = undefined, .path = path, .from_file = false };
     errdefer gpa.free(path);
     const source = Io.Dir.cwd().readFileAlloc(io, path, gpa, .unlimited) catch |e| switch (e) {
-        error.FileNotFound => return .{ .config = .init(gpa), .path = path, .from_file = false },
+        error.FileNotFound => null,
         else => {
             why.* = std.fmt.allocPrint(gpa, "failed to read {s}: {t}", .{ path, e }) catch oom();
             return error.Config;
         },
     };
-    defer gpa.free(source);
-    const c = try eval(gpa, source, why);
-    return .{ .config = c, .path = path, .from_file = true };
+    defer if (source) |s| gpa.free(s);
+    loaded.from_file = source != null;
+    loaded.config = if (source) |s| try eval(gpa, s, why) else .init(gpa);
+    const root = project_root orelse return loaded;
+    errdefer loaded.project.deinit(gpa);
+    errdefer loaded.config.deinit();
+
+    const project_path = try std.fs.path.join(gpa, &.{ root, project_config_path });
+    loaded.project.path = project_path;
+    const project_source = Io.Dir.cwd().readFileAlloc(io, project_path, gpa, .limited(16 << 20)) catch |e| switch (e) {
+        error.FileNotFound, error.NotDir => {
+            gpa.free(project_path);
+            loaded.project.path = null;
+            return loaded;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            if (!loaded.config.project_config) {
+                loaded.project.status = .disabled;
+                return loaded;
+            }
+            loaded.project.status = .failed;
+            loaded.project.err = std.fmt.allocPrint(gpa, "failed to read {s}: {t}", .{ project_path, e }) catch oom();
+            return loaded;
+        },
+    };
+    defer gpa.free(project_source);
+    if (!loaded.config.project_config) {
+        loaded.project.status = .disabled;
+        return loaded;
+    }
+    const digest = trust.digest(project_source);
+    loaded.project.digest = digest;
+    const state_dir = try trust.stateDir(gpa, env) orelse {
+        loaded.project.status = .no_state_dir;
+        return loaded;
+    };
+    defer gpa.free(state_dir);
+    loaded.project.status = switch (trust.lookup(gpa, io, state_dir, project_path, &digest)) {
+        .new => .untrusted,
+        .changed => .changed,
+        .denied => .denied,
+        .trusted => .applied,
+    };
+    if (loaded.project.status != .applied) return loaded;
+
+    const chunk_name = std.fmt.allocPrintSentinel(gpa, "@{s}", .{project_path}, 0) catch oom();
+    defer gpa.free(chunk_name);
+    var project_why: []const u8 = "";
+    const merged = evalLayers(gpa, .{ .source = source orelse "" }, .{
+        .source = project_source,
+        .chunk_name = chunk_name,
+    }, &project_why) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Config => {
+            loaded.project.status = .failed;
+            loaded.project.err = @constCast(project_why);
+            return loaded;
+        },
+    };
+    loaded.config.deinit();
+    loaded.config = merged;
+    return loaded;
 }
 
 const t = std.testing;
@@ -1482,7 +1750,7 @@ test "the config file's path follows --config, PB_CONFIG, XDG_HOME, then HOME" {
 
     // A missing file loads the defaults.
     var why: []const u8 = "";
-    const missing = try load(t.allocator, io, "/nonexistent/pb-init.lua", &env, &why);
+    const missing = try load(t.allocator, io, "/nonexistent/pb-init.lua", &env, null, &why);
     defer t.allocator.free(missing.path);
     var mc = missing.config;
     defer mc.deinit();
@@ -1499,7 +1767,7 @@ test "a config file is read, evaluated and validated" {
     var env: std.process.Environ.Map = .init(t.allocator);
     defer env.deinit();
     var why: []const u8 = "";
-    const loaded = try load(t.allocator, t.io, path, &env, &why);
+    const loaded = try load(t.allocator, t.io, path, &env, null, &why);
     defer t.allocator.free(loaded.path);
     var cfg = loaded.config;
     defer cfg.deinit();
@@ -1507,6 +1775,164 @@ test "a config file is read, evaluated and validated" {
     try t.expectEqualStrings(path, loaded.path);
     try t.expectEqual(Dialect.vim, cfg.dialect);
     try t.expectEqual(@as(u32, 7), cfg.capture_max_records);
+}
+
+fn evalMergedOk(base: []const u8, over: []const u8) !Config {
+    var why: []const u8 = "";
+    return evalLayers(t.allocator, .{ .source = base }, .{ .source = over, .chunk_name = "@.pilobolus/init.lua" }, &why) catch |e| {
+        std.debug.print("config error: {s}\n", .{why});
+        t.allocator.free(why);
+        return e;
+    };
+}
+
+fn expectMergeRejected(base: []const u8, over: []const u8, want: []const u8) !void {
+    var why: []const u8 = "";
+    const result = evalLayers(t.allocator, .{ .source = base }, .{ .source = over, .chunk_name = "@.pilobolus/init.lua" }, &why);
+    defer t.allocator.free(why);
+    if (result) |cfg| {
+        var c = cfg;
+        c.deinit();
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    if (std.mem.indexOf(u8, why, want) == null) {
+        std.debug.print("unexpected error: {s}\n", .{why});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a project config overrides only the fields it sets" {
+    var c = try evalMergedOk(
+        \\return {
+        \\  project_config = true,
+        \\  dialect = 'vim',
+        \\  editor = { tab_width = 8, insert_spaces = false },
+        \\  ui = { line_numbers = false },
+        \\  index = { exclude = { 'a', 'b', 'c' } },
+        \\  lsp = { servers = { rust = { command = 'ra', args = { '--x', '--y' } } } },
+        \\}
+    ,
+        \\return {
+        \\  editor = { tab_width = 2 },
+        \\  index = { exclude = { 'z' } },
+        \\  lsp = { servers = { rust = { args = { '--z' } }, lua = { command = 'luals' } } },
+        \\}
+    );
+    defer c.deinit();
+    // Overridden.
+    try t.expectEqual(@as(u8, 2), c.tab_width);
+    // Kept: siblings of an overridden field, and sections the project leaves alone.
+    try t.expect(!c.insert_spaces);
+    try t.expectEqual(Dialect.vim, c.dialect);
+    try t.expect(!c.line_numbers);
+    try t.expect(c.project_config);
+    // Lists are replaced whole, not merged item by item.
+    try t.expectEqual(@as(usize, 1), c.index_exclude.len);
+    try t.expectEqualStrings("z", c.index_exclude[0]);
+    const rust = c.lsp_servers.get("rust").?;
+    try t.expectEqualStrings("ra", rust.command.?);
+    try t.expectEqual(@as(usize, 1), rust.args.len);
+    try t.expectEqualStrings("--z", rust.args[0]);
+    try t.expectEqualStrings("luals", c.lsp_servers.get("lua").?.command.?);
+}
+
+test "project config merging: pb.setup, empty lists, and what a project may not do" {
+    {
+        // Both sides may go through `pb.setup`; a nil user config is the defaults.
+        var c = try evalMergedOk("pb.setup({ editor = { tab_width = 8, auto_indent = false } })", "pb.setup({ editor = { tab_width = 3 } })");
+        defer c.deinit();
+        try t.expectEqual(@as(u8, 3), c.tab_width);
+        try t.expect(!c.auto_indent);
+    }
+    {
+        var c = try evalMergedOk("", "return { dialect = 'vim' }");
+        defer c.deinit();
+        try t.expectEqual(Dialect.vim, c.dialect);
+    }
+    {
+        // An empty table over a list empties it; over a section it changes nothing.
+        var c = try evalMergedOk("return { index = { exclude = { 'a' } }, ui = { statusline = false } }", "return { index = { exclude = {} }, ui = {} }");
+        defer c.deinit();
+        try t.expectEqual(@as(usize, 0), c.index_exclude.len);
+        try t.expect(!c.statusline);
+    }
+    {
+        // The project cannot turn project configs off (or on).
+        var c = try evalMergedOk("return { project_config = true }", "return { project_config = false, editor = { tab_width = 2 } }");
+        defer c.deinit();
+        try t.expect(c.project_config);
+        try t.expectEqual(@as(u8, 2), c.tab_width);
+        try t.expectEqual(@as(usize, 1), c.warnings.items.len);
+    }
+    {
+        // It runs in a VM of its own: the user config's globals are not there.
+        var c = try evalMergedOk("secret = 'x'; return {}", "return { dialect = secret and 'vim' or 'helix' }");
+        defer c.deinit();
+        try t.expectEqual(Dialect.helix, c.dialect);
+    }
+    // The merged result is validated like any config, and errors name the project file.
+    try expectMergeRejected("return {}", "return { editor = { tab_width = 'wide' } }", "tab_width");
+    try expectMergeRejected("return {}", "return { bogus = 1 }", "unknown field");
+    try expectMergeRejected("return {}", "error('boom')", ".pilobolus/init.lua:1: boom");
+    try expectMergeRejected("return {}", "return 3", "project config must return a table");
+    try expectMergeRejected("return {}", "return { keymap = { f = function() end } }", "got function");
+    try expectMergeRejected("return {}", "local t = {}; t.t = t; return { ui = t }", "too deeply");
+}
+
+test "load merges a trusted project config and leaves others out" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "ws/.pilobolus");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "user.lua", .data = "return { project_config = true, dialect = 'vim', editor = { tab_width = 8 } }" });
+    const project = "return { editor = { tab_width = 2 } }";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "ws/.pilobolus/init.lua", .data = project });
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(base);
+    const user = try std.fs.path.join(t.allocator, &.{ base, "user.lua" });
+    defer t.allocator.free(user);
+    const root = try std.fs.path.join(t.allocator, &.{ base, "ws" });
+    defer t.allocator.free(root);
+    const state = try std.fs.path.join(t.allocator, &.{ base, "state" });
+    defer t.allocator.free(state);
+    var env: std.process.Environ.Map = .init(t.allocator);
+    defer env.deinit();
+    try env.put("XDG_STATE_HOME", state);
+    var why: []const u8 = "";
+
+    {
+        var l = try load(t.allocator, t.io, user, &env, root, &why);
+        defer l.deinit(t.allocator);
+        try t.expectEqual(ProjectStatus.untrusted, l.project.status);
+        try t.expectEqual(@as(u8, 8), l.config.tab_width);
+    }
+    const project_path = try std.fs.path.join(t.allocator, &.{ root, project_config_path });
+    defer t.allocator.free(project_path);
+    const state_dir = try std.fs.path.join(t.allocator, &.{ state, "pilobolus" });
+    defer t.allocator.free(state_dir);
+    try trust.record(t.allocator, t.io, state_dir, project_path, &trust.digest(project), .trusted);
+    {
+        var l = try load(t.allocator, t.io, user, &env, root, &why);
+        defer l.deinit(t.allocator);
+        try t.expectEqual(ProjectStatus.applied, l.project.status);
+        try t.expectEqual(@as(u8, 2), l.config.tab_width);
+        try t.expectEqual(Dialect.vim, l.config.dialect);
+    }
+    // Without `project_config = true` the project config is not even looked up.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "user.lua", .data = "return { editor = { tab_width = 8 } }" });
+    {
+        var l = try load(t.allocator, t.io, user, &env, root, &why);
+        defer l.deinit(t.allocator);
+        try t.expectEqual(ProjectStatus.disabled, l.project.status);
+        try t.expectEqual(@as(u8, 8), l.config.tab_width);
+    }
+    // No project config at all.
+    try tmp.dir.deleteFile(t.io, "ws/.pilobolus/init.lua");
+    {
+        var l = try load(t.allocator, t.io, user, &env, root, &why);
+        defer l.deinit(t.allocator);
+        try t.expectEqual(ProjectStatus.none, l.project.status);
+        try t.expectEqual(null, l.project.path);
+    }
 }
 
 test "the theme presets under docs/ are valid configs" {

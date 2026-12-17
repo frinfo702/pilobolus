@@ -54,6 +54,9 @@ pub extern fn lua_next(L: ?*State, idx: c_int) c_int;
 pub extern fn lua_createtable(L: ?*State, narr: c_int, nrec: c_int) void;
 pub extern fn lua_pushnil(L: ?*State) void;
 pub extern fn lua_pushnumber(L: ?*State, n: Number) void;
+pub extern fn lua_pushinteger(L: ?*State, n: Integer) void;
+pub extern fn lua_checkstack(L: ?*State, n: c_int) c_int;
+pub extern fn lua_rotate(L: ?*State, idx: c_int, n: c_int) void;
 pub extern fn lua_pushboolean(L: ?*State, b: c_int) void;
 pub extern fn lua_pushlstring(L: ?*State, s: [*]const u8, len: usize) ?[*]const u8;
 pub extern fn lua_pushcclosure(L: ?*State, f: CFn, n: c_int) void;
@@ -166,7 +169,12 @@ pub const Vm = struct {
     /// Loads `source` as the chunk `init.lua` and runs it with one result, which stays on
     /// the stack. On `error.Lua` the error message is on the stack instead.
     pub fn eval(v: *Vm, source: []const u8) Error!void {
-        if (luaL_loadbufferx(v.L, source.ptr, source.len, "@init.lua", null) != ok) return error.Lua;
+        return v.evalChunk(source, "@init.lua");
+    }
+
+    /// `eval` with the chunk named `name` in error messages (`@` + a file name).
+    pub fn evalChunk(v: *Vm, source: []const u8, name: [*:0]const u8) Error!void {
+        if (luaL_loadbufferx(v.L, source.ptr, source.len, name, null) != ok) return error.Lua;
         if (lua_pcallk(v.L, 0, 1, 0, null, null) != ok) return error.Lua;
     }
 
