@@ -9,11 +9,18 @@ function get(path: string) {
 }
 
 describe('site routes', () => {
-  it('GET / redirects to the docs index', async () => {
+  it('GET / renders the landing page', async () => {
     let response = await get(routes.home.href())
 
-    assert.equal(response.status, 302)
-    assert.equal(response.headers.get('Location'), '/docs')
+    assert.equal(response.status, 200)
+    let html = await response.text()
+    assert.match(html, /<h1 class="visually-hidden">Pilobolus<\/h1>/)
+    assert.match(html, /class="landing-pattern"/)
+    assert.match(html, /data-landing-pattern/)
+    assert.match(html, /href="\/landing\.css"/)
+    assert.match(html, /href="\/docs"/)
+    assert.match(html, /href="\/extensions"/)
+    assert.match(html, /class="copy-btn"/)
   })
 
   it('GET /docs lists every guide', async () => {

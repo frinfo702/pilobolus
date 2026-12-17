@@ -1,6 +1,5 @@
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
-import { redirect } from 'remix/response/redirect'
 import { createController } from 'remix/router'
 
 import { assets } from '../assets.ts'
@@ -8,6 +7,7 @@ import { repoRoot, renderDoc } from '../data/docs.ts'
 import { findPlugin, listPlugins, pluginKind } from '../data/plugins.ts'
 import { DocPage, DocsIndexPage } from '../pages/docs.tsx'
 import { ExtensionPage } from '../pages/extension.tsx'
+import { HomePage } from '../pages/home.tsx'
 import { MarketplacePage } from '../pages/marketplace.tsx'
 import { NotFoundPage } from '../pages/not-found.tsx'
 import { routes } from '../routes.ts'
@@ -17,8 +17,8 @@ export default createController(routes, {
     async assets(context) {
       return (await assets.fetch(context.request)) ?? new Response('Not Found', { status: 404 })
     },
-    home() {
-      return redirect(routes.docs.href())
+    home(context) {
+      return context.render(<HomePage />)
     },
     async docs(context) {
       let query = new URL(context.request.url).searchParams.get('q') ?? ''
