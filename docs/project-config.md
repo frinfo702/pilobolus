@@ -32,14 +32,17 @@ pb: this workspace has a project config: /work/app/.pilobolus/init.lua
 Trust it? [y]es, [n]o, [v]iew:
 ```
 
-`v` prints the file and asks again. `y` trusts this content; `n` (or Enter) declines it, and you
+`v` prints the file and asks again. The file is not trusted yet, so its control characters
+(escape sequences, carriage returns, bidirectional overrides) are shown as `\x1b` or `\u{202e}`
+instead of being sent to your terminal. `y` trusts this content; `n` (or Enter) declines it, and you
 are not asked again until the file changes. Any change to the file means the content is no
 longer trusted, so it is left out until you trust the new content.
 
 Decisions are recorded with the file's path and the SHA-256 of its content in
 `$XDG_STATE_HOME/pilobolus/trusted-configs.json` (by default
-`~/.local/state/pilobolus/trusted-configs.json`). Delete an entry, or the file, to be asked
-again.
+`~/.local/state/pilobolus/trusted-configs.json`). Writers take turns on
+`trusted-configs.json.lock`, so decisions made at once in different workspaces are all kept.
+Delete an entry, or the file, to be asked again.
 
 The question is asked only on a terminal. The server, `pb run` and `pb shell` never ask: they
 use the project config only when it is already trusted, and otherwise leave it out and say why

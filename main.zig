@@ -345,16 +345,19 @@ fn serverMain(init: std.process.Init, args: []const [:0]const u8) !u8 {
 
 /// Says in the server log what became of the workspace's project config.
 fn logProjectConfig(p: *const pb.server.config.Project) void {
-    const path = p.path orelse return;
+    const trust = pb.server.project_trust;
+    // The path and the error can carry text from the workspace; keep it off the log reader's
+    // terminal.
+    const path = trust.printable(p.path orelse return);
     switch (p.status) {
         .none => {},
-        .disabled => std.log.info("ignoring {s}: `project_config` is not on in your config", .{path}),
-        .applied => std.log.info("project configuration from {s}", .{path}),
-        .untrusted => std.log.warn("ignoring {s}: it has not been trusted; run pb in the workspace to review it", .{path}),
-        .changed => std.log.warn("ignoring {s}: it changed since it was trusted; run pb in the workspace to review it", .{path}),
-        .denied => std.log.info("ignoring {s}: you declined it", .{path}),
-        .failed => std.log.err("ignoring {s}: {s}", .{ path, p.err orelse "failed" }),
-        .no_state_dir => std.log.warn("ignoring {s}: no state directory (set HOME or XDG_STATE_HOME) to record trust in", .{path}),
+        .disabled => std.log.info("ignoring {f}: `project_config` is not on in your config", .{path}),
+        .applied => std.log.info("project configuration from {f}", .{path}),
+        .untrusted => std.log.warn("ignoring {f}: it has not been trusted; run pb in the workspace to review it", .{path}),
+        .changed => std.log.warn("ignoring {f}: it changed since it was trusted; run pb in the workspace to review it", .{path}),
+        .denied => std.log.info("ignoring {f}: you declined it", .{path}),
+        .failed => std.log.err("ignoring {f}: {f}", .{ path, trust.printable(p.err orelse "failed") }),
+        .no_state_dir => std.log.warn("ignoring {f}: no state directory (set HOME or XDG_STATE_HOME) to record trust in", .{path}),
     }
 }
 

@@ -368,6 +368,10 @@ pub const Layer = struct {
 /// Evaluates `base`, merges what `over` returns on top of it (`mergeTables`), and validates
 /// the result. Each file runs in a sandboxed VM of its own, so `over` cannot see `base`'s
 /// globals. Only `base` decides `project_config`; `over` setting it is ignored with a warning.
+///
+/// Everything that touches a layer's values after it ran happens inside `Vm.protect`, with raw
+/// table access: a metamethod's `error`, or running out of the memory budget while copying,
+/// comes back as a config error instead of aborting in Lua's panic handler.
 pub fn evalLayers(gpa: Allocator, base: Layer, over: ?Layer, why: *[]const u8) EvalError!Config {
     why.* = "";
     var vm = try sandboxedVm(gpa, why);
@@ -379,7 +383,6 @@ pub fn evalLayers(gpa: Allocator, base: Layer, over: ?Layer, why: *[]const u8) E
         var ovm = try sandboxedVm(gpa, why);
         defer ovm.deinit();
         try runLayer(&ovm, o, "lua project config error", why);
-        defer ovm.pop(1);
         switch (lua.lua_type(ovm.L, -1)) {
             lua.tnil => {},
             lua.ttable => {
@@ -391,15 +394,8 @@ pub fn evalLayers(gpa: Allocator, base: Layer, over: ?Layer, why: *[]const u8) E
                     lua.ttable => {},
                     else => return failMsg(gpa, why, "config must return a table, got {s}", .{typeName(&vm, -1)}),
                 }
-                // The project may not turn project configs on or off; drop the key.
-                ovm.getfield(-1, "project_config");
-                ignored_project_config = !ovm.isNil(-1);
-                ovm.pop(1);
-                if (ignored_project_config) {
-                    lua.lua_pushnil(ovm.L);
-                    lua.lua_setfield(ovm.L, -2, "project_config");
-                }
-                try mergeTables(gpa, &vm, -1, &ovm, -1, 0, why);
+                ignored_project_config = try dropProjectConfigKey(&ovm, why);
+                try mergeProtected(gpa, &vm, &ovm, why);
             },
             else => return failMsg(gpa, why, "project config must return a table, got {s}", .{typeName(&ovm, -1)}),
         }
@@ -433,18 +429,105 @@ fn sandboxedVm(gpa: Allocator, why: *[]const u8) EvalError!lua.Vm {
 /// Runs `layer` and leaves its config on the stack: what it returns, or the table it gave
 /// `pb.setup` when it returns nothing.
 fn runLayer(vm: *lua.Vm, layer: Layer, comptime what: []const u8, why: *[]const u8) error{Config}!void {
-    vm.evalChunk(layer.source, layer.chunk_name) catch {
-        const text = vm.errorText(vm.gpa);
-        defer vm.gpa.free(text);
-        return failMsg(vm.gpa, why, what ++ ": {s}", .{text});
-    };
+    vm.evalChunk(layer.source, layer.chunk_name) catch return luaFail(vm, what, why);
     if (vm.isNil(-1)) {
-        vm.pop(1);
-        vm.pushPbConfig();
-        // Leaves `pb.config` alone on top, as a returned table would be.
-        lua.lua_rotate(vm.L, -2, 1);
-        vm.pop(1);
+        const top = lua.lua_gettop(vm.L);
+        vm.protect(pushPbConfigRaw, null, 1, 1) catch {
+            defer lua.lua_settop(vm.L, top - 1);
+            return luaFail(vm, what, why);
+        };
     }
+}
+
+/// Fails with the Lua error message on top of `vm`'s stack.
+fn luaFail(vm: *lua.Vm, comptime what: []const u8, why: *[]const u8) error{Config} {
+    const text = if (lua.lua_type(vm.L, -1) == lua.tstring) vm.errorText(vm.gpa) else vm.gpa.dupe(u8, "stack overflow") catch oom();
+    defer vm.gpa.free(text);
+    return failMsg(vm.gpa, why, what ++ ": {s}", .{text});
+}
+
+/// (protected) `pb.config` read raw, so a metatable on the globals or on `pb` has no say;
+/// nil when `pb` is no longer a table.
+fn pushPbConfigRaw(L: ?*lua.State) callconv(.c) c_int {
+    lua.pushGlobals(L);
+    _ = lua.lua_pushlstring(L, "pb", 2);
+    if (lua.lua_rawget(L, -2) != lua.ttable) {
+        lua.lua_pushnil(L);
+        return 1;
+    }
+    _ = lua.lua_pushlstring(L, "config", 6);
+    _ = lua.lua_rawget(L, -2);
+    return 1;
+}
+
+/// Removes `project_config` from the project table on top of `ovm`, raw, and says whether
+/// it was there.
+fn dropProjectConfigKey(ovm: *lua.Vm, why: *[]const u8) error{Config}!bool {
+    var found = false;
+    const top = lua.lua_gettop(ovm.L);
+    lua.lua_pushvalue(ovm.L, -1);
+    ovm.protect(dropProjectConfigKeyRaw, &found, 1, 0) catch {
+        defer lua.lua_settop(ovm.L, top);
+        return luaFail(ovm, "lua project config error", why);
+    };
+    return found;
+}
+
+/// (protected) Arguments: `*bool`, the table.
+fn dropProjectConfigKeyRaw(L: ?*lua.State) callconv(.c) c_int {
+    const found: *bool = @ptrCast(@alignCast(lua.lua_touserdata(L, 1).?));
+    _ = lua.lua_pushlstring(L, "project_config", "project_config".len);
+    found.* = lua.lua_rawget(L, 2) != lua.tnil;
+    lua.lua_settop(L, 2);
+    if (found.*) {
+        _ = lua.lua_pushlstring(L, "project_config", "project_config".len);
+        lua.lua_pushnil(L);
+        lua.lua_rawset(L, 2);
+    }
+    return 0;
+}
+
+/// Memory the merge leaves free in the base VM for `parse`, which only interns field names
+/// and so stays well inside it.
+const parse_reserve_bytes = 256 * 1024;
+
+const MergeCtx = struct {
+    gpa: Allocator,
+    dst: *lua.Vm,
+    src: *lua.Vm,
+    why: *[]const u8,
+    failed: bool = false,
+};
+
+/// Merges the project table on top of `ovm` into the table on top of `vm`. The copy happens
+/// in `vm` under `Vm.protect` and must leave `parse_reserve_bytes` of its budget free: running
+/// short is a config error, not an abort.
+fn mergeProtected(gpa: Allocator, vm: *lua.Vm, ovm: *lua.Vm, why: *[]const u8) error{Config}!void {
+    const top = lua.lua_gettop(vm.L);
+    const src_top = lua.lua_gettop(ovm.L);
+    // The merge may stop part way through; `ovm`'s stack is put back either way.
+    defer lua.lua_settop(ovm.L, src_top);
+    const limit = vm.budget.limit;
+    vm.budget.limit = limit -| parse_reserve_bytes;
+    defer vm.budget.limit = limit;
+
+    var ctx: MergeCtx = .{ .gpa = gpa, .dst = vm, .src = ovm, .why = why };
+    lua.lua_pushvalue(vm.L, -1);
+    vm.protect(mergeRaw, &ctx, 1, 0) catch {
+        defer lua.lua_settop(vm.L, top);
+        // `mergeRaw` does not raise after setting `why`, so this is Lua's own error.
+        return luaFail(vm, "merging the project config failed", why);
+    };
+    if (ctx.failed) return error.Config;
+}
+
+/// (protected) Arguments: `*MergeCtx`, the base table.
+fn mergeRaw(L: ?*lua.State) callconv(.c) c_int {
+    const ctx: *MergeCtx = @ptrCast(@alignCast(lua.lua_touserdata(L, 1).?));
+    mergeTables(ctx.gpa, ctx.dst, 2, ctx.src, -1, 0, ctx.why) catch {
+        ctx.failed = true;
+    };
+    return 0;
 }
 
 /// How deep `mergeTables` follows nested tables; deeper (or cyclic) ones are rejected.
@@ -1793,6 +1876,7 @@ fn expectMergeRejected(base: []const u8, over: []const u8, want: []const u8) !vo
     if (result) |cfg| {
         var c = cfg;
         c.deinit();
+        std.debug.print("accepted, want an error with: {s}\n", .{want});
         return error.TestUnexpectedResult;
     } else |_| {}
     if (std.mem.indexOf(u8, why, want) == null) {
@@ -1877,6 +1961,64 @@ test "project config merging: pb.setup, empty lists, and what a project may not 
     try expectMergeRejected("return {}", "return 3", "project config must return a table");
     try expectMergeRejected("return {}", "return { keymap = { f = function() end } }", "got function");
     try expectMergeRejected("return {}", "local t = {}; t.t = t; return { ui = t }", "too deeply");
+}
+
+test "a project config's metamethods do not run while it is merged" {
+    {
+        // __index and __newindex that raise: reading and dropping keys is raw, so neither runs.
+        var c = try evalMergedOk("return { project_config = true }",
+            \\local boom = { __index = function() error('index') end, __newindex = function() error('newindex') end }
+            \\return setmetatable({
+            \\  project_config = false,
+            \\  editor = setmetatable({ tab_width = 2 }, boom),
+            \\}, boom)
+        );
+        defer c.deinit();
+        try t.expectEqual(@as(u8, 2), c.tab_width);
+        try t.expect(c.project_config);
+    }
+    {
+        // A key only an __index would supply is not in the table.
+        var c = try evalMergedOk("return { project_config = true }", "return setmetatable({}, { __index = { project_config = false, dialect = 'vim' } })");
+        defer c.deinit();
+        try t.expect(c.project_config);
+        try t.expectEqual(Dialect.helix, c.dialect);
+        try t.expectEqual(@as(usize, 0), c.warnings.items.len);
+    }
+    {
+        // pb.setup's table is read raw too, after the project replaced pb.
+        var c = try evalMergedOk("return {}", "pb.setup({ dialect = 'vim' }); setmetatable(pb, { __index = function() error('pb') end })");
+        defer c.deinit();
+        try t.expectEqual(Dialect.vim, c.dialect);
+    }
+    {
+        var c = try evalMergedOk("return {}", "pb = setmetatable({}, { __index = function() error('pb') end })");
+        defer c.deinit();
+        try t.expectEqual(Dialect.helix, c.dialect);
+    }
+}
+
+test "a merge past the memory limit is a config error" {
+    // Each side fits on its own (about 9 MiB of 16), built from small strings so that no
+    // single allocation is large; copying the project's values into the user's VM does not fit.
+    const base =
+        \\big = {}
+        \\for i = 1, 9 * 1024 do big[i] = string.rep('x', 1000) .. i end
+        \\return { project_config = true }
+    ;
+    const over =
+        \\local t = {}
+        \\for i = 1, 9 * 1024 do t[i] = string.rep('y', 1000) .. i end
+        \\return { index = { exclude = t } }
+    ;
+    // The memory error comes from the merge, not from either file.
+    try expectMergeRejected(base, over, "merging the project config failed: not enough memory");
+    // Each side alone is no problem.
+    var alone = try evalMergedOk("return {}", over);
+    alone.deinit();
+    var c = try evalMergedOk(base, "return { editor = { tab_width = 2 } }");
+    defer c.deinit();
+    try t.expectEqual(@as(u8, 2), c.tab_width);
 }
 
 test "load merges a trusted project config and leaves others out" {

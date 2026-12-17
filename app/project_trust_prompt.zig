@@ -46,12 +46,12 @@ pub fn review(
     switch (project.status) {
         .none, .disabled, .applied, .denied => return .nothing,
         .failed => {
-            try out.print("pb: ignoring {s}: {s}\n", .{ path, project.err orelse "failed" });
+            try out.print("pb: ignoring {f}: {f}\n", .{ trust.printable(path), trust.printable(project.err orelse "failed") });
             try out.flush();
             return .nothing;
         },
         .no_state_dir => {
-            try out.print("pb: ignoring {s}: set HOME or XDG_STATE_HOME so pb can record whether you trust it\n", .{path});
+            try out.print("pb: ignoring {f}: set HOME or XDG_STATE_HOME so pb can record whether you trust it\n", .{trust.printable(path)});
             try out.flush();
             return .nothing;
         },
@@ -61,7 +61,7 @@ pub fn review(
     // What is shown, and so trusted, is what is read here; if the file changes before the
     // server reads it, its digest no longer matches and it is asked about again.
     const source = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(16 << 20)) catch |e| {
-        try out.print("pb: cannot read {s}: {t}\n", .{ path, e });
+        try out.print("pb: cannot read {f}: {t}\n", .{ trust.printable(path), e });
         try out.flush();
         return .nothing;
     };
@@ -71,12 +71,12 @@ pub fn review(
     defer gpa.free(state_dir);
 
     try out.print(
-        \\pb: this workspace has a project config: {s}
+        \\pb: this workspace has a project config: {f}
         \\    {s}
         \\    Once trusted, it is merged over your config whenever pb runs here. It can change any
         \\    setting, including the commands pb starts as language servers.
         \\
-    , .{ path, if (project.status == .changed)
+    , .{ trust.printable(path), if (project.status == .changed)
         "It changed since you last reviewed it."
     else
         "You have not reviewed it yet." });
@@ -99,20 +99,21 @@ pub fn review(
         if (eqlAny(answer, &.{ "y", "Y", "yes", "Yes", "YES" })) break .trusted;
         if (eqlAny(answer, &.{ "n", "N", "no", "No", "NO", "" })) break .denied;
         if (eqlAny(answer, &.{ "v", "V", "view", "View" })) {
-            try out.print("----- {s} -----\n", .{path});
-            try out.writeAll(source);
+            // The file is not trusted yet: control characters are shown, not sent.
+            try out.print("----- {f} -----\n", .{trust.printable(path)});
+            try out.print("{f}", .{trust.printableText(source)});
             if (source.len > 0 and source[source.len - 1] != '\n') try out.writeAll("\n");
             try out.writeAll("-----\n");
         }
     };
 
     trust.record(gpa, io, state_dir, path, &digest, decision) catch |e| {
-        try out.print("pb: cannot record the decision under {s}: {t}\n", .{ state_dir, e });
+        try out.print("pb: cannot record the decision under {f}: {t}\n", .{ trust.printable(state_dir), e });
         try out.flush();
         return if (decision == .trusted) .skipped else .denied;
     };
     if (decision == .denied) {
-        try out.print("pb: not using {s}; you will be asked again if it changes\n", .{path});
+        try out.print("pb: not using {f}; you will be asked again if it changes\n", .{trust.printable(path)});
         try out.flush();
         return .denied;
     }
@@ -127,7 +128,7 @@ pub fn review(
     };
     defer check.deinit(gpa);
     if (check.project.status == .failed) {
-        try out.print("pb: trusted, but it cannot be applied: {s}\n", .{check.project.err orelse "failed"});
+        try out.print("pb: trusted, but it cannot be applied: {f}\n", .{trust.printable(check.project.err orelse "failed")});
     }
     try out.flush();
     return .trusted;
@@ -240,6 +241,19 @@ test "a new project config is asked about once, and again after it changes" {
     const store = try Io.Dir.cwd().readFileAlloc(t.io, store_path, t.allocator, .unlimited);
     defer t.allocator.free(store);
     try t.expect(std.mem.indexOf(u8, store, "ws/.pilobolus/init.lua") != null);
+}
+
+test "viewing a project config shows its control characters instead of sending them" {
+    var f = try Fixture.init("return { project_config = true }", "-- \x1b[2J\x1b]52;c;aGk=\x07\x1b]0;title\x07\r\nreturn {}\n");
+    defer f.deinit();
+    var out: Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    try t.expectEqual(Outcome.denied, try f.run("v\nn\n", &out));
+    try t.expect(std.mem.indexOf(u8, out.written(), "-- \\x1b[2J\\x1b]52;c;aGk=\\x07\\x1b]0;title\\x07\\x0d\nreturn {}\n") != null);
+    // Nothing that reached the terminal can start a sequence or rewrite a line.
+    for (out.written()) |b| {
+        try t.expect(b != 0x1b and b != 0x07 and b != '\r');
+    }
 }
 
 test "nothing is asked unless the user config turns project configs on" {

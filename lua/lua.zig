@@ -57,6 +57,8 @@ pub extern fn lua_pushnumber(L: ?*State, n: Number) void;
 pub extern fn lua_pushinteger(L: ?*State, n: Integer) void;
 pub extern fn lua_checkstack(L: ?*State, n: c_int) c_int;
 pub extern fn lua_rotate(L: ?*State, idx: c_int, n: c_int) void;
+pub extern fn lua_pushlightuserdata(L: ?*State, p: ?*anyopaque) void;
+pub extern fn lua_touserdata(L: ?*State, idx: c_int) ?*anyopaque;
 pub extern fn lua_pushboolean(L: ?*State, b: c_int) void;
 pub extern fn lua_pushlstring(L: ?*State, s: [*]const u8, len: usize) ?[*]const u8;
 pub extern fn lua_pushcclosure(L: ?*State, f: CFn, n: c_int) void;
@@ -176,6 +178,21 @@ pub const Vm = struct {
     pub fn evalChunk(v: *Vm, source: []const u8, name: [*:0]const u8) Error!void {
         if (luaL_loadbufferx(v.L, source.ptr, source.len, name, null) != ok) return error.Lua;
         if (lua_pcallk(v.L, 0, 1, 0, null, null) != ok) return error.Lua;
+    }
+
+    /// Calls `f` under `pcall` with `ctx` (light userdata) as its first argument and the
+    /// `nargs` values on top of the stack after it, which it consumes; `nresults` results stay
+    /// on the stack. Anything Lua raises inside, running out of the memory budget or an
+    /// `error`, unwinds to here as `error.Lua` with the message on the stack, instead of
+    /// reaching Lua's panic handler. `f` must keep no Zig resources across Lua calls that may
+    /// raise, since unwinding skips its frames.
+    pub fn protect(v: *Vm, f: CFn, ctx: ?*anyopaque, nargs: c_int, nresults: c_int) Error!void {
+        // Neither push allocates: a C function without upvalues is a light value.
+        if (lua_checkstack(v.L, 2) == 0) return error.Lua;
+        lua_pushcclosure(v.L, f, 0);
+        lua_pushlightuserdata(v.L, ctx);
+        lua_rotate(v.L, -(nargs + 2), 2);
+        if (lua_pcallk(v.L, nargs + 1, nresults, 0, null, null) != ok) return error.Lua;
     }
 
     /// The string at `idx`, or null.
