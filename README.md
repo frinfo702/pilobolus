@@ -66,7 +66,9 @@ Files, buffers, search and replace, indentation and the system clipboard are des
 [docs/editing.md](docs/editing.md). Captured commands go to the read-only `*capture*` buffer
 (`:output`); see [docs/capture.md](docs/capture.md). Configuration lives in `init.lua` (see
 [docs/themes](docs/themes) for complete examples): dialect, editor and syntax settings, the
-index, language servers, capture limits, theme, keymap and outside-write behavior.
+index, language servers, capture limits, theme, keymap and outside-write behavior. With
+`project_config = true` there, a workspace's `.pilobolus/init.lua` is merged over it once you
+trust it; see [docs/project-config.md](docs/project-config.md).
 
 ## Test
 

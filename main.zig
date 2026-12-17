@@ -163,6 +163,9 @@ pub fn main(init: std.process.Init) !u8 {
     defer gpa.free(self_exe);
     const server_exe = args.server_exe orelse init.environ_map.get("PB_SERVER_EXE") orelse self_exe;
 
+    // Ask about an unreviewed project config while the terminal is still in cooked mode.
+    try reviewProjectConfig(gpa, io, config, init.environ_map, root, socket);
+
     // Connect before raw mode, so startup errors print normally.
     const stream = connectOrSpawn(gpa, io, socket, config, server_exe) catch |err| {
         std.log.err("cannot reach a server at {s}: {t}", .{ socket, err });
@@ -194,6 +197,27 @@ pub fn main(init: std.process.Init) !u8 {
         return err;
     };
     return 0;
+}
+
+/// Asks whether to trust the workspace's `.pilobolus/init.lua` when it is new or changed and
+/// `project_config` is on; only on a terminal, since nobody could answer otherwise (the
+/// server then leaves it out and logs why).
+fn reviewProjectConfig(gpa: Allocator, io: Io, config: ?[]const u8, env: *const std.process.Environ.Map, root: []const u8, socket: []const u8) !void {
+    const stdin = Io.File.stdin();
+    const stderr = Io.File.stderr();
+    if (!(stdin.isTty(io) catch false) or !(stderr.isTty(io) catch false)) return;
+    var in_buf: [256]u8 = undefined;
+    var in = stdin.readerStreaming(io, &in_buf);
+    var out_buf: [4096]u8 = undefined;
+    var out = stderr.writerStreaming(io, &out_buf);
+    const outcome = try pb.app.project_trust_prompt.review(gpa, io, config, env, root, &in.interface, &out.interface);
+    if (outcome != .trusted and outcome != .denied) return;
+    // A server already running read its config when it started.
+    const addr: Io.net.UnixAddress = Io.net.UnixAddress.init(socket) catch return;
+    const running = addr.connect(io) catch return;
+    running.close(io);
+    try out.interface.writeAll("pb: the server already running here keeps its configuration; run `pb server stop` and start pb again to use the new one\n");
+    try out.interface.flush();
 }
 
 /// `pb query …`: exits 0 with results, 1 without, 2 on errors.
@@ -319,10 +343,28 @@ fn serverMain(init: std.process.Init, args: []const [:0]const u8) !u8 {
     return 0;
 }
 
+/// Says in the server log what became of the workspace's project config.
+fn logProjectConfig(p: *const pb.server.config.Project) void {
+    const trust = pb.server.project_trust;
+    // The path and the error can carry text from the workspace; keep it off the log reader's
+    // terminal.
+    const path = trust.printable(p.path orelse return);
+    switch (p.status) {
+        .none => {},
+        .disabled => std.log.info("ignoring {f}: `project_config` is not on in your config", .{path}),
+        .applied => std.log.info("project configuration from {f}", .{path}),
+        .untrusted => std.log.warn("ignoring {f}: it has not been trusted; run pb in the workspace to review it", .{path}),
+        .changed => std.log.warn("ignoring {f}: it changed since it was trusted; run pb in the workspace to review it", .{path}),
+        .denied => std.log.info("ignoring {f}: you declined it", .{path}),
+        .failed => std.log.err("ignoring {f}: {f}", .{ path, trust.printable(p.err orelse "failed") }),
+        .no_state_dir => std.log.warn("ignoring {f}: no state directory (set HOME or XDG_STATE_HOME) to record trust in", .{path}),
+    }
+}
+
 /// Serves the workspace at `root` on `socket` until a client shuts the server down.
 fn runServer(gpa: Allocator, io: Io, socket: []const u8, root: []const u8, config_arg: ?[]const u8, env: *const std.process.Environ.Map) !u8 {
     var why: []const u8 = "";
-    var loaded = pb.server.config.load(gpa, io, config_arg, env, &why) catch |e| switch (e) {
+    var loaded = pb.server.config.load(gpa, io, config_arg, env, root, &why) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Config => {
             defer gpa.free(why);
@@ -330,16 +372,14 @@ fn runServer(gpa: Allocator, io: Io, socket: []const u8, root: []const u8, confi
             return 1;
         },
     };
-    defer {
-        gpa.free(loaded.path);
-        loaded.config.deinit();
-    }
+    defer loaded.deinit(gpa);
     const c = &loaded.config;
     if (loaded.from_file) {
         std.log.info("configuration from {s}", .{loaded.path});
     } else if (config_arg != null) {
         std.log.warn("no configuration at {s}; using the defaults", .{loaded.path});
     }
+    logProjectConfig(&loaded.project);
     for (c.warnings.items) |w| std.log.warn("{s}", .{w});
 
     var registry: pb.index.lang.LanguageRegistry = .builtin(gpa);

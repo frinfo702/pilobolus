@@ -11,6 +11,7 @@ pub const ipc = @import("ipc.zig");
 pub const watcher = @import("watcher.zig");
 pub const services = @import("services.zig");
 pub const config = @import("config.zig");
+pub const project_trust = @import("project_trust.zig");
 pub const lang_registry = @import("lang_registry.zig");
 pub const Server = server.Server;
 pub const Outcome = server.Outcome;
