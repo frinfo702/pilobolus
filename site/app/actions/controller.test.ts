@@ -48,6 +48,21 @@ describe('site routes', () => {
     assert.match(html, /class="table-wrap"/)
   })
 
+  it('GET /docs/api-coverage renders the checklist marks', async () => {
+    let response = await get(routes.doc.href({ slug: 'api-coverage' }))
+
+    assert.equal(response.status, 200)
+    let html = await response.text()
+    assert.match(html, /<h2 id="neovim">/)
+    assert.match(html, /<h3 id="buffers">/)
+    assert.match(html, /<li class="task-item" data-status="supported">[^<]*<span class="task-mark"[^>]*><\/span><code>nvim_get_current_buf<\/code>/)
+    assert.match(html, /data-status="partial"><span class="task-mark"[^>]*><\/span><code>nvim_set_current_buf<\/code>/)
+    assert.match(html, /data-status="missing"><span class="task-mark"[^>]*><\/span><code>nvim_list_bufs<\/code>/)
+    assert.doesNotMatch(html, /type="checkbox"|\[~\]/)
+    assert.doesNotMatch(html, /<!--(?! rmx:)/)
+    assert.match(html, /<footer[\s\S]*href="\/docs\/api-coverage">API coverage<\/a>/)
+  })
+
   it('GET /docs/unknown returns a 404 page', async () => {
     let response = await get(routes.doc.href({ slug: 'nope' }))
 

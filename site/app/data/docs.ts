@@ -39,6 +39,12 @@ export const DOCS: DocMeta[] = [
     file: 'docs/plugins.md',
   },
   {
+    slug: 'api-coverage',
+    title: 'API coverage',
+    blurb: 'Neovim and Helix (Steel) extension APIs against the Plugin API.',
+    file: 'docs/coverage.md',
+  },
+  {
     slug: 'editing',
     title: 'Editing reference',
     blurb: 'Key bindings and editor options for both dialects.',
@@ -73,7 +79,11 @@ export async function renderDoc(slug: string): Promise<RenderedDoc | undefined> 
 
   const markdown = await readFile(resolve(repoRoot, meta.file), 'utf8')
   // The page renders its own h1 from the doc metadata.
-  const rawHtml = await marked.parse(markdown.replace(/^# .*\n+/, ''))
+  let rawHtml = await marked.parse(markdown.replace(/^# .*\n+/, ''))
+
+  // Notes for doc authors stay in the source file. Comments inside code blocks
+  // are already escaped (&lt;!--), so this only removes real HTML comments.
+  rawHtml = rawHtml.replace(/<!--[\s\S]*?-->\n?/g, '')
 
   const toc: TocItem[] = []
   const usedIds = new Map<string, number>()
@@ -94,6 +104,16 @@ export async function renderDoc(slug: string): Promise<RenderedDoc | undefined> 
     const mapped = mapMarkdownLink(path)
     return `href="${mapped}${hash ? `#${hash}` : ''}"`
   })
+
+  // Checklist items: [x] supported, [~] partial, [ ] missing.
+  html = html.replace(
+    /<li>(?:<input checked="" disabled="" type="checkbox">|<input disabled="" type="checkbox">|\[~\])\s*/g,
+    (match) => {
+      const status = match.includes('checked') ? 'supported' : match.includes('[~]') ? 'partial' : 'missing'
+      const label = status[0].toUpperCase() + status.slice(1)
+      return `<li class="task-item" data-status="${status}"><span class="task-mark" role="img" aria-label="${label}"></span>`
+    },
+  )
 
   // Wide tables scroll on narrow screens instead of pushing the page sideways.
   html = html.replace(/<table>/g, '<div class="table-wrap"><table>')
