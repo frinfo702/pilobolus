@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const oom = @import("../sum_tree/sum_tree.zig").oom;
 const chars = @import("../unicode/chars.zig");
 const lang = @import("lang.zig");
+const syntax = @import("../core/syntax/syntax.zig");
 const trigram = @import("trigram.zig");
 
 /// Files up to this size get tags, imports and trigrams.
@@ -106,14 +107,18 @@ pub fn extractFile(gpa: Allocator, scratch: *Scratch, registry: *const lang.Lang
     const l = registry.forPath(rel) orelse return data;
     data.lang = l.name;
     data.tags = l.extract(arena, &scratch.tags, bytes);
-    const imports = arena.alloc(ImportKey, data.tags.imports.len) catch oom();
-    for (data.tags.imports, imports) |imp, *out| out.* = .{
-        .module = imp.module,
-        .key = importKey(arena, l.name, imp.module),
-        .stem = relativeStem(arena, rel, l.name, imp.module, imp.relative),
-        .line = imp.line,
-    };
-    data.imports = imports;
+    var imports: std.ArrayList(ImportKey) = .empty;
+    imports.ensureTotalCapacity(arena, data.tags.imports.len) catch oom();
+    for (data.tags.imports) |imp| {
+        const stem = relativeStem(arena, rel, l.name, imp.module, imp.relative);
+        for (importKeys(arena, l.name, imp.module)) |key| imports.append(arena, .{
+            .module = imp.module,
+            .key = key,
+            .stem = stem,
+            .line = imp.line,
+        }) catch oom();
+    }
+    data.imports = imports.items;
     return data;
 }
 
@@ -145,29 +150,204 @@ pub fn dottedPath(gpa: Allocator, rel: []const u8) []u8 {
 }
 
 /// Normalizes an import as written into a dotted key: `crate::a::b::{C, D}` -> `a.b`,
-/// `pkg.mod` stays, a Lua `pkg/mod` -> `pkg.mod`, a Python `..x` -> `x`.
+/// `pkg.mod` stays, a Lua `pkg/mod` -> `pkg.mod`, a Python `..x` -> `x`, a path such as
+/// `../lib/util.js` -> `lib.util`.
 pub fn importKey(gpa: Allocator, language: []const u8, module: []const u8) []u8 {
     const m = chars.trimWhitespace(module);
-    if (std.mem.eql(u8, language, "rust")) {
-        var rest = m[0 .. std.mem.indexOf(u8, m, " as ") orelse m.len];
-        rest = rest[0 .. std.mem.indexOf(u8, rest, "::{") orelse rest.len];
-        while (std.mem.endsWith(u8, rest, "::*")) rest = rest[0 .. rest.len - 3];
-        while (std.mem.startsWith(u8, rest, "::")) rest = rest[2..];
-        outer: while (true) {
-            for ([_][]const u8{ "crate::", "self::", "super::" }) |prefix| {
-                if (std.mem.startsWith(u8, rest, prefix)) {
-                    rest = rest[prefix.len..];
-                    continue :outer;
-                }
+    const id = syntax.LanguageId.fromName(language) orelse return dotted(gpa, trimPathPrefix(m));
+    return switch (id) {
+        .rust => rustImportKey(gpa, m),
+        .python => gpa.dupe(u8, std.mem.trimStart(u8, m, ".")) catch oom(),
+        .lua => dotted(gpa, m),
+        .scala => scalaImportKey(gpa, m),
+        .elixir => elixirImportKey(gpa, m),
+        .javascript, .typescript, .tsx => dotted(gpa, trimPathPrefix(stripSuffix(m, &js_extensions))),
+        .zig => dotted(gpa, trimPathPrefix(stripSuffix(m, &.{ ".zig", ".zon" }))),
+        .c, .cpp => dotted(gpa, trimPathPrefix(stripPathExtension(
+            if (m.len >= 2 and m[0] == '<' and m[m.len - 1] == '>') m[1 .. m.len - 1] else m,
+        ))),
+        .dart => dotted(gpa, trimPathPrefix(stripPathExtension(
+            if (std.mem.startsWith(u8, m, "package:")) m["package:".len..] else m,
+        ))),
+        .css, .html, .bash, .php, .nix, .r, .ruby => dotted(gpa, trimPathPrefix(stripPathExtension(m))),
+        else => dotted(gpa, trimPathPrefix(m)),
+    };
+}
+
+/// Not every dotted name ends in an extension (`lodash.debounce`), so only these are cut.
+const js_extensions = [_][]const u8{ ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts" };
+
+fn rustImportKey(gpa: Allocator, m: []const u8) []u8 {
+    var rest = m[0 .. std.mem.indexOf(u8, m, " as ") orelse m.len];
+    rest = rest[0 .. std.mem.indexOf(u8, rest, "::{") orelse rest.len];
+    while (std.mem.endsWith(u8, rest, "::*")) rest = rest[0 .. rest.len - 3];
+    while (std.mem.startsWith(u8, rest, "::")) rest = rest[2..];
+    outer: while (true) {
+        for ([_][]const u8{ "crate::", "self::", "super::" }) |prefix| {
+            if (std.mem.startsWith(u8, rest, prefix)) {
+                rest = rest[prefix.len..];
+                continue :outer;
             }
-            break;
         }
-        return std.mem.replaceOwned(u8, gpa, rest, "::", ".") catch oom();
+        break;
     }
-    if (std.mem.eql(u8, language, "python")) return gpa.dupe(u8, std.mem.trimStart(u8, m, ".")) catch oom();
-    const out = gpa.dupe(u8, m) catch oom();
+    return std.mem.replaceOwned(u8, gpa, rest, "::", ".") catch oom();
+}
+
+/// The keys of an import as written, allocated in `gpa`: one, except for a Scala import
+/// naming several modules (`import a.b.{C, D}` -> `a.b.C`, `a.b.D`).
+pub fn importKeys(gpa: Allocator, language: []const u8, module: []const u8) []const []const u8 {
+    if (syntax.LanguageId.fromName(language)) |id| if (id == .scala) return scalaImportKeys(gpa, module);
+    const one = gpa.alloc([]const u8, 1) catch oom();
+    one[0] = importKey(gpa, language, module);
+    return one;
+}
+
+/// One path of a Scala import: `a.b.C`, `a.b._` -> `a.b`, `a.b.C as D` -> `a.b.C`. A
+/// whole declaration (the query captures it) gives its first path, selectors aside.
+fn scalaImportKey(gpa: Allocator, m: []const u8) []u8 {
+    var rest = if (std.mem.startsWith(u8, m, "import")) chars.trimWhitespace(m["import".len..]) else chars.trimWhitespace(m);
+    if (std.mem.indexOfAny(u8, rest, "{, \t\r\n")) |i| rest = rest[0..i];
+    while (rest.len > 0) {
+        if (rest[rest.len - 1] == '.') {
+            rest = rest[0 .. rest.len - 1];
+            continue;
+        }
+        const dot = std.mem.lastIndexOfScalar(u8, rest, '.') orelse break;
+        if (!isScalaWildcard(rest[dot + 1 ..])) break;
+        rest = rest[0..dot];
+    }
+    return gpa.dupe(u8, rest) catch oom();
+}
+
+/// Selectors that import a package's members rather than a module of it.
+fn isScalaWildcard(name: []const u8) bool {
+    return std.mem.eql(u8, name, "_") or std.mem.eql(u8, name, "*") or std.mem.eql(u8, name, "given");
+}
+
+/// Every module a Scala import declaration names, as `resolveImport` matches them against
+/// files: `import a.b.{C, D => E, _}, x.Y` -> `a.b.C`, `a.b.D`, `a.b`, `x.Y`.
+fn scalaImportKeys(gpa: Allocator, m: []const u8) []const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    const decl = if (std.mem.startsWith(u8, m, "import")) m["import".len..] else m;
+    // Paths are separated by the commas outside braces.
+    var paths: ScalaCommaIterator = .{ .s = decl };
+    while (paths.next()) |path| scalaPathKeys(gpa, &out, path);
+    return out.toOwnedSlice(gpa) catch oom();
+}
+
+/// The parts of `s` between its commas outside `{}`, `[]` and `()`, so that
+/// `given Conversion[Int, String]` stays one selector.
+const ScalaCommaIterator = struct {
+    s: []const u8,
+    start: usize = 0,
+    done: bool = false,
+
+    fn next(it: *ScalaCommaIterator) ?[]const u8 {
+        if (it.done) return null;
+        var depth: usize = 0;
+        for (it.s[it.start..], it.start..) |ch, i| switch (ch) {
+            '{', '[', '(' => depth += 1,
+            '}', ']', ')' => depth -|= 1,
+            ',' => if (depth == 0) {
+                const part = it.s[it.start..i];
+                it.start = i + 1;
+                return part;
+            },
+            else => {},
+        };
+        it.done = true;
+        return it.s[it.start..];
+    }
+};
+
+/// The keys of one path of a Scala import, appended to `out` unless already there:
+/// `a.b.{C, D => E, given}` -> `a.b.C`, `a.b.D`, `a.b`.
+fn scalaPathKeys(gpa: Allocator, out: *std.ArrayList([]const u8), path: []const u8) void {
+    const p = chars.trimWhitespace(path);
+    const open = std.mem.indexOfScalar(u8, p, '{') orelse return appendKey(gpa, out, scalaImportKey(gpa, p));
+    const prefix = std.mem.trimEnd(u8, chars.trimWhitespace(p[0..open]), ".");
+    const close = std.mem.lastIndexOfScalar(u8, p, '}') orelse p.len;
+    var selectors: ScalaCommaIterator = .{ .s = p[open + 1 .. @max(close, open + 1)] };
+    while (selectors.next()) |raw| {
+        const sel = chars.trimWhitespace(raw);
+        // `C => D`, `C as D` and `given Ord[Int]` are named by their first word.
+        const name_end = std.mem.indexOfAny(u8, sel, " \t\r\n=") orelse sel.len;
+        const name = sel[0..name_end];
+        if (name.len == 0) continue;
+        // `C => _` and `C as _` leave `C` out of the import.
+        if (isScalaExclusion(sel[name_end..])) continue;
+        const key = if (isScalaWildcard(name))
+            gpa.dupe(u8, prefix) catch oom()
+        else if (prefix.len == 0)
+            gpa.dupe(u8, name) catch oom()
+        else
+            std.fmt.allocPrint(gpa, "{s}.{s}", .{ prefix, name }) catch oom();
+        appendKey(gpa, out, key);
+    }
+}
+
+/// Whether what follows a selector's name renames it to `_`: ` => _` or ` as _`.
+fn isScalaExclusion(rest: []const u8) bool {
+    const r = chars.trimWhitespace(rest);
+    const target = if (std.mem.startsWith(u8, r, "=>"))
+        r[2..]
+    else if (std.mem.startsWith(u8, r, "as") and r.len > 2 and std.ascii.isWhitespace(r[2]))
+        r[2..]
+    else
+        return false;
+    return std.mem.eql(u8, chars.trimWhitespace(target), "_");
+}
+
+/// Appends `key` (owned) to `out` unless it is empty or already there.
+fn appendKey(gpa: Allocator, out: *std.ArrayList([]const u8), key: []u8) void {
+    const dup = for (out.items) |k| {
+        if (std.mem.eql(u8, k, key)) break true;
+    } else false;
+    if (dup or key.len == 0) return gpa.free(key);
+    out.append(gpa, key) catch oom();
+}
+
+/// Module names as file names: `MyApp.HTTPClient` -> `my_app.http_client`, as Elixir's
+/// `Macro.underscore` does.
+fn elixirImportKey(gpa: Allocator, m: []const u8) []u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (m, 0..) |c, i| {
+        if (std.ascii.isUpper(c)) {
+            const boundary = i > 0 and m[i - 1] != '.' and
+                (!std.ascii.isUpper(m[i - 1]) or (i + 1 < m.len and std.ascii.isLower(m[i + 1])));
+            if (boundary) out.append(gpa, '_') catch oom();
+            out.append(gpa, std.ascii.toLower(c)) catch oom();
+        } else out.append(gpa, c) catch oom();
+    }
+    return out.toOwnedSlice(gpa) catch oom();
+}
+
+/// `s` with `/` and `\` turned into `.`.
+fn dotted(gpa: Allocator, s: []const u8) []u8 {
+    const out = gpa.dupe(u8, s) catch oom();
     std.mem.replaceScalar(u8, out, '/', '.');
+    std.mem.replaceScalar(u8, out, '\\', '.');
     return out;
+}
+
+/// A path without its leading `./`, `../` and `/`: the key is matched against the end of
+/// a file's dotted path.
+fn trimPathPrefix(s: []const u8) []const u8 {
+    return std.mem.trimStart(u8, s, "./\\");
+}
+
+fn stripSuffix(s: []const u8, suffixes: []const []const u8) []const u8 {
+    for (suffixes) |suffix| if (std.mem.endsWith(u8, s, suffix)) return s[0 .. s.len - suffix.len];
+    return s;
+}
+
+/// `s` without the extension of its last path part; a dotfile such as `.env` has none.
+fn stripPathExtension(s: []const u8) []const u8 {
+    const base = if (std.mem.lastIndexOfScalar(u8, s, '/')) |i| i + 1 else 0;
+    const dot = std.mem.lastIndexOfScalar(u8, s, '.') orelse return s;
+    if (dot <= base or dot + 1 == s.len) return s;
+    return s[0..dot];
 }
 
 /// For an import that names a file next to the importer (Rust `mod x;`, Python
@@ -194,7 +374,31 @@ pub fn relativeStem(gpa: Allocator, rel: []const u8, language: []const u8, modul
         }
         return out;
     }
-    return null;
+    if (!relative) return null;
+    var parts: std.ArrayList([]const u8) = .empty;
+    defer parts.deinit(gpa);
+    var base = std.mem.tokenizeScalar(u8, dir, '/');
+    while (base.next()) |part| parts.append(gpa, part) catch oom();
+    var it = std.mem.tokenizeScalar(u8, module, '/');
+    while (it.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
+        if (std.mem.eql(u8, part, "..")) {
+            if (parts.items.len == 0) return null;
+            _ = parts.pop();
+        } else parts.append(gpa, part) catch oom();
+    }
+    if (parts.items.len == 0) return null;
+    const last = &parts.items[parts.items.len - 1];
+    last.* = stripPathExtension(last.*);
+    return std.mem.join(gpa, "/", parts.items) catch oom();
+}
+
+/// The stem a JS/TS import of a directory also names (`./components` ->
+/// `components/index`), or null for other importers.
+pub fn indexStem(gpa: Allocator, importer: []const u8, stem: []const u8) ?[]u8 {
+    const id = syntax.LanguageId.fromPath(importer) orelse return null;
+    if (id != .javascript and id != .typescript and id != .tsx) return null;
+    return std.mem.concat(gpa, u8, &.{ stem, "/index" }) catch oom();
 }
 
 /// `base` followed by the non-empty `.`/`/`-separated parts of `tail`, joined by `/`.
@@ -211,15 +415,102 @@ fn joinModule(gpa: Allocator, base: []const u8, tail: []const u8) []u8 {
 
 /// `rel` without its extension, and without a package entry file name (`src/geo/mod.rs`,
 /// `src/geo.rs` -> `src/geo`; `pkg/__init__.py` -> `pkg`). A slice of `rel`.
+/// The extension is cut as `relativeStem` cuts it, so the two match: a dotfile keeps its
+/// name (`a/x/.hidden`).
 pub fn moduleStem(rel: []const u8) []const u8 {
-    const no_ext = if (std.mem.lastIndexOfScalar(u8, rel, '.')) |dot|
-        (if (std.mem.indexOfScalar(u8, rel[dot + 1 ..], '/') == null) rel[0..dot] else rel)
-    else
-        rel;
-    return stripEntrySuffix(no_ext);
+    return stripEntrySuffix(stripPathExtension(rel));
 }
 
 const t = std.testing;
+
+test "import keys for the other languages" {
+    const gpa = t.allocator;
+    const cases = [_][3][]const u8{
+        .{ "scala", "import scala.util.{Try, Success}", "scala.util" },
+        .{ "scala", "import com.foo._", "com.foo" },
+        .{ "php", "Foo\\Bar", "Foo.Bar" },
+        .{ "c", "<stdio.h>", "stdio" },
+        .{ "cpp", "local/foo.hpp", "local.foo" },
+        .{ "dart", "package:foo/bar.dart", "foo.bar" },
+        .{ "zig", "sub/bar.zig", "sub.bar" },
+        .{ "javascript", "pkg/sub", "pkg.sub" },
+        .{ "javascript", "../bar/baz.js", "bar.baz" },
+        .{ "css", "./base/reset.css", "base.reset" },
+        .{ "elixir", "Foo.Bar", "foo.bar" },
+        .{ "elixir", "GenServer", "gen_server" },
+        .{ "elixir", "MyApp.HTTPClient", "my_app.http_client" },
+        .{ "zig", "std", "std" },
+        .{ "zig", "../build.zig.zon", "build.zig" },
+        .{ "shellscript", "./lib/util.sh", "lib.util" },
+        .{ "typescriptreact", "./App.tsx", "App" },
+        .{ "ruby", "./helper.rb", "helper" },
+        .{ "haskell", "Data.List", "Data.List" },
+    };
+    for (cases) |c| {
+        const k = importKey(gpa, c[0], c[1]);
+        defer gpa.free(k);
+        try t.expectEqualStrings(c[2], k);
+    }
+}
+
+test "a Scala import has a key per module it names" {
+    const gpa = t.allocator;
+    const Case = struct { []const u8, []const []const u8 };
+    const cases = [_]Case{
+        .{ "import a.b.{C, D}", &.{ "a.b.C", "a.b.D" } },
+        .{ "import a.b.{C => X, D as Y, _}", &.{ "a.b.C", "a.b.D", "a.b" } },
+        .{ "import a.b.{\n  C,\n  given Ordering[Int],\n  C\n}", &.{ "a.b.C", "a.b" } },
+        .{ "import a.b.C, x.y.{Z, *}", &.{ "a.b.C", "x.y.Z", "x.y" } },
+        .{ "import a.b.C as D", &.{"a.b.C"} },
+        .{ "import com.foo._", &.{"com.foo"} },
+        .{ "import com.foo.given", &.{"com.foo"} },
+        .{ "import a.b.{given Conversion[Int, String]}", &.{"a.b"} },
+        .{ "import a.b.{C, given Conversion[Int, (String, Long)], D}", &.{ "a.b.C", "a.b", "a.b.D" } },
+        .{ "import a.b.{C => _, D as _, E => F, _}", &.{ "a.b.E", "a.b" } },
+        .{ "import a.b.{C=>_}", &.{} },
+    };
+    for (cases) |c| {
+        const keys = importKeys(gpa, "scala", c[0]);
+        defer {
+            for (keys) |k| gpa.free(k);
+            gpa.free(keys);
+        }
+        try t.expectEqual(c[1].len, keys.len);
+        for (c[1], keys) |want, got| try t.expectEqualStrings(want, got);
+    }
+    const one = importKeys(gpa, "rust", "crate::geo::shape::{Circle, Square}");
+    defer {
+        for (one) |k| gpa.free(k);
+        gpa.free(one);
+    }
+    try t.expectEqual(1, one.len);
+    try t.expectEqualStrings("geo.shape", one[0]);
+}
+
+test "relative imports resolve against the importer directory" {
+    const gpa = t.allocator;
+    const cases = [_][4][]const u8{
+        .{ "javascript", "src/a/main.js", "./util.js", "src/a/util" },
+        .{ "javascript", "src/a/main.js", "../lib/x", "src/lib/x" },
+        .{ "css", "styles/app.css", "theme.css", "styles/theme" },
+        .{ "c", "src/main.c", "local/foo.h", "src/local/foo" },
+        .{ "php", "src/index.php", "./lib/util.php", "src/lib/util" },
+        .{ "nix", "a/main.nix", "./util.nix", "a/util" },
+        .{ "dart", "lib/a/main.dart", "../shared/x.dart", "lib/shared/x" },
+        .{ "bash", "scripts/run.sh", "./lib.sh", "scripts/lib" },
+        .{ "zig", "src/main.zig", "../build.zig", "build" },
+        .{ "css", "a/b.css", "x/.hidden", "a/x/.hidden" },
+    };
+    for (cases) |c| {
+        const got = relativeStem(gpa, c[1], c[0], c[2], true) orelse {
+            std.debug.print("{s} {s}: no stem\n", .{ c[0], c[2] });
+            return error.TestUnexpectedResult;
+        };
+        defer gpa.free(got);
+        try t.expectEqualStrings(c[3], got);
+    }
+    try t.expectEqual(null, relativeStem(gpa, "a/main.js", "javascript", "../../out", true));
+}
 
 test "keys and module paths" {
     const gpa = t.allocator;
@@ -250,4 +541,6 @@ test "keys and module paths" {
     try t.expectEqualStrings("src/geo", moduleStem("src/geo/mod.rs"));
     try t.expectEqualStrings("pkg", moduleStem("pkg/__init__.py"));
     try t.expectEqualStrings("a.d/b", moduleStem("a.d/b"));
+    try t.expectEqualStrings("a/x/.hidden", moduleStem("a/x/.hidden"));
+    try t.expectEqualStrings("a/x/.env", moduleStem("a/x/.env.sh"));
 }

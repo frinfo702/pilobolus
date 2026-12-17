@@ -290,16 +290,41 @@ pub const LanguageRegistry = struct {
         return .{ .gpa = gpa };
     }
 
-    /// Rust, Lua and Python: every built-in language that has a tags query.
+    /// Every built-in language, with the extensions `LanguageId.fromPath` knows except
+    /// `jsonl`: each of its lines is a top-level object, so every key would be a symbol.
     pub fn builtin(gpa: Allocator) LanguageRegistry {
         var reg: LanguageRegistry = .init(gpa);
         for (syntax.LanguageId.all) |id| {
-            const tags_query = id.tagsQuery() orelse continue;
+            const tags_query = id.tagsQuery();
             const extensions: []const []const u8 = switch (id) {
                 .rust => &.{"rs"},
                 .lua => &.{"lua"},
+                .toml => &.{"toml"},
+                .json => &.{"json"},
                 .python => &.{ "py", "pyi" },
-                else => continue,
+                .zig => &.{ "zig", "zon" },
+                .javascript => &.{ "js", "jsx", "mjs", "cjs" },
+                .typescript => &.{ "ts", "mts", "cts" },
+                .tsx => &.{"tsx"},
+                .go => &.{"go"},
+                .c => &.{ "c", "h" },
+                .cpp => &.{ "cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "h++" },
+                .csharp => &.{"cs"},
+                .java => &.{"java"},
+                .bash => &.{ "sh", "bash", "zsh" },
+                .html => &.{ "html", "htm" },
+                .css => &.{"css"},
+                .yaml => &.{ "yaml", "yml" },
+                .ruby => &.{"rb"},
+                .kotlin => &.{ "kt", "kts" },
+                .swift => &.{"swift"},
+                .php => &.{ "php", "phtml" },
+                .nix => &.{"nix"},
+                .scala => &.{ "scala", "sc" },
+                .dart => &.{"dart"},
+                .r => &.{"r"},
+                .haskell => &.{"hs"},
+                .elixir => &.{ "ex", "exs" },
             };
             // Built-in queries are checked by the syntax tests.
             reg.register(.{
@@ -442,6 +467,239 @@ test "rust tags keep methods once and include consts" {
     try t.expectEqual(2, out.imports.len);
     try t.expectEqualStrings("crate::geo::Shape", out.imports[0].module);
     try t.expectEqualStrings("util", out.imports[1].module);
+}
+
+test "go tags name top-level variables and constants, grouped or not, and no locals" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var reg: LanguageRegistry = .builtin(t.allocator);
+    defer reg.deinit();
+    var scratch: Scratch = .init(t.allocator);
+    defer scratch.deinit();
+    const go = reg.forPath("a.go").?;
+    const src =
+        \\package main
+        \\
+        \\var single = 1
+        \\var (
+        \\    a int
+        \\    b, c = 2, 3
+        \\)
+        \\const (
+        \\    X = 1
+        \\    Y
+        \\)
+        \\const Z = 4
+        \\
+        \\func f() {
+        \\    var local = 1
+        \\    const lc = 2
+        \\    var (
+        \\        grouped int
+        \\    )
+        \\    _, _ = local, grouped
+        \\}
+        \\
+    ;
+    const out = go.extract(arena.allocator(), &scratch, src);
+    try t.expectEqualStrings(
+        "main:module single:constant a:constant b:constant c:constant X:constant Y:constant Z:constant f:function ",
+        try names(arena.allocator(), out.defs),
+    );
+}
+
+/// Fails unless `cases` has one for each built-in language (with an imports query, when
+/// `imports`), so that a language added later cannot go untested.
+fn expectEveryLanguage(reg: *const LanguageRegistry, comptime Case: type, cases: []const Case, imports: bool) !void {
+    var missing = false;
+    for (syntax.LanguageId.all) |id| {
+        if (imports and id.importsQuery() == null) continue;
+        const covered = for (cases) |c| {
+            const l = reg.forPath(c.path) orelse continue;
+            if (std.mem.eql(u8, l.name, id.name())) break true;
+        } else false;
+        if (!covered) {
+            std.debug.print("no case for {s}\n", .{id.name()});
+            missing = true;
+        }
+    }
+    if (missing) return error.TestUnexpectedResult;
+}
+
+test "every built-in language extracts definitions" {
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    var reg: LanguageRegistry = .builtin(t.allocator);
+    defer reg.deinit();
+    var scratch: Scratch = .init(t.allocator);
+    defer scratch.deinit();
+
+    const Case = struct {
+        path: []const u8,
+        src: []const u8,
+        name: []const u8,
+        kind: SymbolKind,
+    };
+    const cases = [_]Case{
+        .{ .path = "a.rs", .src = "fn f() {}\n", .name = "f", .kind = .function },
+        .{ .path = "a.lua", .src = "function f() end\n", .name = "f", .kind = .function },
+        .{ .path = "a.toml", .src = "key = 1\n", .name = "key", .kind = .constant },
+        .{ .path = "a.json", .src = "{\"key\": 1}\n", .name = "key", .kind = .constant },
+        .{ .path = "a.py", .src = "def f():\n    pass\n", .name = "f", .kind = .function },
+        .{ .path = "a.zig", .src = "fn f() void {}\n", .name = "f", .kind = .function },
+        .{ .path = "a.js", .src = "function f() {}\n", .name = "f", .kind = .function },
+        .{ .path = "a.ts", .src = "class C { m() {} }\nfunction f(): void {}\n", .name = "C", .kind = .class },
+        .{ .path = "a.ts", .src = "class C { m() {} }\nfunction f(): void {}\n", .name = "f", .kind = .function },
+        .{ .path = "a.tsx", .src = "function App() { return <div />; }\n", .name = "App", .kind = .function },
+        .{ .path = "a.go", .src = "package main\nfunc f() {}\n", .name = "f", .kind = .function },
+        .{ .path = "a.c", .src = "int f(void) { return 0; }\n", .name = "f", .kind = .function },
+        .{ .path = "a.cpp", .src = "class C { void m(); };\nint f() { return 0; }\n", .name = "C", .kind = .class },
+        .{ .path = "a.cs", .src = "class C { void M() {} }\n", .name = "C", .kind = .class },
+        .{ .path = "a.java", .src = "class C { void m() {} }\n", .name = "C", .kind = .class },
+        .{ .path = "a.sh", .src = "foo() { echo hi; }\n", .name = "foo", .kind = .function },
+        .{ .path = "a.html", .src = "<div id=\"app\"></div>\n", .name = "app", .kind = .constant },
+        .{ .path = "a.css", .src = ".card { color: red; }\n", .name = "card", .kind = .class },
+        .{ .path = "a.yaml", .src = "name: app\n", .name = "name", .kind = .constant },
+        .{ .path = "a.rb", .src = "class Foo\n  def bar; end\nend\n", .name = "Foo", .kind = .class },
+        .{ .path = "a.kt", .src = "class Foo { fun bar() {} }\n", .name = "Foo", .kind = .class },
+        .{ .path = "a.swift", .src = "class Foo { func bar() {} }\n", .name = "Foo", .kind = .class },
+        .{ .path = "a.php", .src = "<?php\nclass Foo { function bar() {} }\n", .name = "Foo", .kind = .class },
+        .{ .path = "a.nix", .src = "{ foo = x: x; bar = 1; }\n", .name = "foo", .kind = .function },
+        .{ .path = "a.scala", .src = "class Foo { def bar(): Int = 1 }\n", .name = "Foo", .kind = .class },
+        .{ .path = "a.dart", .src = "class Foo { void bar() {} }\n", .name = "Foo", .kind = .class },
+        .{ .path = "a.r", .src = "f <- function(x) x\n", .name = "f", .kind = .function },
+        .{ .path = "a.hs", .src = "foo x = x\n", .name = "foo", .kind = .function },
+        .{ .path = "a.ex", .src = "defmodule Foo do\n  def bar(x), do: x\nend\n", .name = "Foo", .kind = .module },
+    };
+    try expectEveryLanguage(&reg, Case, &cases, false);
+    for (cases) |c| {
+        const lang = reg.forPath(c.path) orelse {
+            std.debug.print("no language for {s}\n", .{c.path});
+            return error.TestUnexpectedResult;
+        };
+        const out = lang.extract(arena_state.allocator(), &scratch, c.src);
+        var found = false;
+        for (out.defs) |d| {
+            if (std.mem.eql(u8, d.name, c.name) and d.kind == c.kind) found = true;
+        }
+        if (!found) {
+            std.debug.print("{s}: missing {s}:{s} in {any}\n", .{ c.path, c.name, c.kind.name(), out.defs });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "every built-in language extracts imports" {
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    var reg: LanguageRegistry = .builtin(t.allocator);
+    defer reg.deinit();
+    var scratch: Scratch = .init(t.allocator);
+    defer scratch.deinit();
+
+    const Case = struct {
+        path: []const u8,
+        src: []const u8,
+        module: []const u8,
+        relative: bool,
+    };
+    const cases = [_]Case{
+        .{ .path = "a.rs", .src = "mod util;\n", .module = "util", .relative = true },
+        .{ .path = "a.lua", .src = "require(\"pb.util\")\n", .module = "pb.util", .relative = false },
+        .{ .path = "a.py", .src = "from .rel import x\n", .module = ".rel", .relative = false },
+        .{ .path = "a.zig", .src = "const x = @import(\"sub/bar.zig\");\n", .module = "sub/bar.zig", .relative = true },
+        .{ .path = "a.zig", .src = "const std = @import(\"std\");\n", .module = "std", .relative = false },
+        .{ .path = "a.js", .src = "import x from \"./foo\";\n", .module = "./foo", .relative = true },
+        .{ .path = "a.ts", .src = "import x from \"pkg/sub\";\n", .module = "pkg/sub", .relative = false },
+        .{ .path = "a.tsx", .src = "import x from \"../bar\";\n", .module = "../bar", .relative = true },
+        .{ .path = "a.go", .src = "package main\nimport \"net/http\"\n", .module = "net/http", .relative = false },
+        .{ .path = "a.c", .src = "#include \"local/foo.h\"\n", .module = "local/foo.h", .relative = true },
+        .{ .path = "a.cpp", .src = "#include <vector>\n", .module = "<vector>", .relative = false },
+        .{ .path = "a.cs", .src = "using System.Collections.Generic;\n", .module = "System.Collections.Generic", .relative = false },
+        .{ .path = "a.java", .src = "import java.util.List;\n", .module = "java.util.List", .relative = false },
+        .{ .path = "a.sh", .src = "source ./lib/util.sh\n", .module = "./lib/util.sh", .relative = true },
+        .{ .path = "a.sh", .src = "source \"./lib/util.sh\"\n", .module = "./lib/util.sh", .relative = true },
+        .{ .path = "a.sh", .src = ". \"lib/env.sh\"\n", .module = "lib/env.sh", .relative = false },
+        .{ .path = "a.html", .src = "<script src=\"js/app.js\"></script>\n", .module = "js/app.js", .relative = true },
+        .{ .path = "a.css", .src = "@import \"theme.css\";\n", .module = "theme.css", .relative = true },
+        .{ .path = "a.rb", .src = "require_relative \"./helper\"\n", .module = "./helper", .relative = true },
+        .{ .path = "a.kt", .src = "import kotlin.math.max\n", .module = "kotlin.math.max", .relative = false },
+        .{ .path = "a.swift", .src = "import Foundation\n", .module = "Foundation", .relative = false },
+        .{ .path = "a.php", .src = "<?php\nuse Foo\\Bar;\nrequire './lib/util.php';\n", .module = "Foo\\Bar", .relative = false },
+        .{ .path = "a.nix", .src = "let x = import ./foo.nix; in x\n", .module = "./foo.nix", .relative = true },
+        .{ .path = "a.scala", .src = "import scala.util.{Try, Success}\n", .module = "import scala.util.{Try, Success}", .relative = false },
+        .{ .path = "a.dart", .src = "import 'package:foo/bar.dart';\n", .module = "package:foo/bar.dart", .relative = false },
+        .{ .path = "a.r", .src = "source(\"R/util.R\")\n", .module = "R/util.R", .relative = true },
+        .{ .path = "a.hs", .src = "import Data.List (sort)\n", .module = "Data.List", .relative = false },
+        .{ .path = "a.ex", .src = "defmodule Foo do\n  import Bar.Baz\nend\n", .module = "Bar.Baz", .relative = false },
+    };
+    try expectEveryLanguage(&reg, Case, &cases, true);
+    for (cases) |c| {
+        const lang = reg.forPath(c.path) orelse return error.TestUnexpectedResult;
+        const out = lang.extract(arena_state.allocator(), &scratch, c.src);
+        var found = false;
+        for (out.imports) |imp| {
+            if (std.mem.eql(u8, imp.module, c.module) and imp.relative == c.relative) found = true;
+        }
+        if (!found) {
+            std.debug.print("{s}: missing {s} (relative={}) in {any}\n", .{ c.path, c.module, c.relative, out.imports });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "locals, nested keys and URLs are left out" {
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    var reg: LanguageRegistry = .builtin(t.allocator);
+    defer reg.deinit();
+    var scratch: Scratch = .init(t.allocator);
+    defer scratch.deinit();
+
+    const Case = struct { path: []const u8, src: []const u8, kept: []const u8, dropped: []const u8 };
+    const cases = [_]Case{
+        .{ .path = "a.zig", .src = "const top = 1;\nconst S = struct { const inner = 2; };\nfn f() void { const local = 3; _ = local; }\n", .kept = "inner", .dropped = "local" },
+        .{ .path = "a.zig", .src = "const top = 1;\ntest \"t\" { const Case = struct {}; _ = Case; }\n", .kept = "top", .dropped = "Case" },
+        .{ .path = "a.sh", .src = "export TOP=1\nf() { local x=1; y=2; }\nfor i in 1; do :; done\n", .kept = "TOP", .dropped = "y" },
+        .{ .path = "a.sh", .src = "TOP=1\nfor i in 1; do :; done\n", .kept = "TOP", .dropped = "i" },
+        .{ .path = "a.kt", .src = "val top = 1\nfun f() { val local = 2 }\n", .kept = "top", .dropped = "local" },
+        .{ .path = "a.json", .src = "{\"top\": {\"nested\": 1}}\n", .kept = "top", .dropped = "nested" },
+        .{ .path = "a.yaml", .src = "top:\n  nested: 1\n", .kept = "top", .dropped = "nested" },
+        .{ .path = "a.toml", .src = "top = 1\n[deps]\nserde = \"1\"\n", .kept = "deps", .dropped = "serde" },
+        .{ .path = "a.toml", .src = "top = { inline = 1 }\n", .kept = "top", .dropped = "inline" },
+    };
+    for (cases) |c| {
+        const out = reg.forPath(c.path).?.extract(arena_state.allocator(), &scratch, c.src);
+        var kept = false;
+        for (out.defs) |d| {
+            if (std.mem.eql(u8, d.name, c.kept)) kept = true;
+            if (std.mem.eql(u8, d.name, c.dropped)) {
+                std.debug.print("{s}: {s} should not be a definition\n", .{ c.path, c.dropped });
+                return error.TestUnexpectedResult;
+            }
+        }
+        if (!kept) {
+            std.debug.print("{s}: missing {s} in {any}\n", .{ c.path, c.kept, out.defs });
+            return error.TestUnexpectedResult;
+        }
+    }
+    try t.expectEqual(null, reg.forPath("a.jsonl"));
+
+    const html = reg.forPath("a.html").?.extract(arena_state.allocator(), &scratch,
+        \\<script src="https://cdn.example.com/x.js"></script>
+        \\<link rel="stylesheet" href="/static/site.css">
+        \\<script src="app.js"></script>
+        \\
+    );
+    try t.expectEqual(1, html.imports.len);
+    try t.expectEqualStrings("app.js", html.imports[0].module);
+    const css = reg.forPath("a.css").?.extract(arena_state.allocator(), &scratch,
+        \\@import url("https://fonts.example.com/a.css");
+        \\@import "theme.css";
+        \\
+    );
+    try t.expectEqual(1, css.imports.len);
+    try t.expectEqualStrings("theme.css", css.imports[0].module);
 }
 
 test "registering a language adds its extensions" {

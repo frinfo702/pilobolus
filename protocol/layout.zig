@@ -75,8 +75,8 @@ pub fn hasStatuslineFor(viewport_height: u16, statusline: bool) bool {
     return statusline and viewport_height >= 2;
 }
 
-/// Lines a picker preview shows at most: the server sends no more, and the client's picker
-/// is tall enough for them when the screen allows.
+/// Lines a picker preview shows at least when the screen allows: the client's picker is
+/// tall enough for them, and the server sends more only to fill a taller list's height.
 pub const picker_preview_rows: u16 = 16;
 
 /// Width of the line-number gutter (digits plus one space), or 0 when line numbers are off

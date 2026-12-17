@@ -162,14 +162,38 @@ pub const LanguageId = enum {
     }
 
     /// The `tags.scm` query: `@definition.*` / `@reference.*` captures around a `@name`.
-    /// Null for languages without symbols (TOML, JSON). Rust's upstream query leaves out
-    /// constants, statics and trait method signatures, so a few patterns are appended.
-    pub fn tagsQuery(l: LanguageId) ?[]const u8 {
+    /// Rust's upstream query leaves out constants, statics and trait method signatures, so
+    /// a few patterns are appended.
+    pub fn tagsQuery(l: LanguageId) []const u8 {
         return switch (l) {
             .rust => rust_tags_query,
             .lua => queries.lua_tags,
+            .toml => queries.toml_tags,
+            .json => queries.json_tags,
             .python => python_tags_query,
-            else => null,
+            .zig => queries.zig_tags,
+            .javascript => queries.javascript_tags,
+            .typescript => typescript_tags_query,
+            .tsx => typescript_tags_query,
+            .go => go_tags_query,
+            .c => queries.c_tags,
+            .cpp => queries.cpp_tags,
+            .csharp => queries.c_sharp_tags,
+            .java => queries.java_tags,
+            .bash => queries.bash_tags,
+            .html => queries.html_tags,
+            .css => queries.css_tags,
+            .yaml => queries.yaml_tags,
+            .ruby => queries.ruby_tags,
+            .kotlin => queries.kotlin_tags,
+            .swift => queries.swift_tags,
+            .php => queries.php_tags,
+            .nix => nix_tags_query,
+            .scala => queries.scala_tags,
+            .dart => queries.dart_tags,
+            .r => queries.r_tags,
+            .haskell => queries.haskell_tags,
+            .elixir => queries.elixir_tags,
         };
     }
 
@@ -182,7 +206,31 @@ pub const LanguageId = enum {
             .rust => rust_imports_query,
             .lua => lua_imports_query,
             .python => python_imports_query,
-            else => null,
+            .toml => null,
+            .json => null,
+            .zig => queries.zig_imports,
+            .javascript => queries.javascript_imports,
+            .typescript => queries.typescript_imports,
+            .tsx => queries.tsx_imports,
+            .go => queries.go_imports,
+            .c => queries.c_imports,
+            .cpp => queries.cpp_imports,
+            .csharp => queries.c_sharp_imports,
+            .java => queries.java_imports,
+            .bash => queries.bash_imports,
+            .html => queries.html_imports,
+            .css => queries.css_imports,
+            .yaml => null,
+            .ruby => queries.ruby_imports,
+            .kotlin => queries.kotlin_imports,
+            .swift => queries.swift_imports,
+            .php => queries.php_imports,
+            .nix => queries.nix_imports,
+            .scala => queries.scala_imports,
+            .dart => queries.dart_imports,
+            .r => queries.r_imports,
+            .haskell => queries.haskell_imports,
+            .elixir => queries.elixir_imports,
         };
     }
 
@@ -325,6 +373,37 @@ const python_tags_query =
     \\    (decorated_definition definition: (function_definition name: (identifier) @name) @definition.method)))
     \\
 ++ "\n" ++ queries.python_tags;
+
+/// Functions, classes, methods, enums and type aliases; the upstream query only names
+/// signatures and interfaces.
+const typescript_tags_query = queries.typescript_tags ++ "\n" ++
+    \\(class_declaration name: (type_identifier) @name) @definition.class
+    \\(method_definition name: (property_identifier) @name) @definition.method
+    \\(function_declaration name: (identifier) @name) @definition.function
+    \\(generator_function_declaration name: (identifier) @name) @definition.function
+    \\(enum_declaration name: (identifier) @name) @definition.class
+    \\(type_alias_declaration name: (type_identifier) @name) @definition.class
+    \\(lexical_declaration
+    \\  (variable_declarator name: (identifier) @name value: (arrow_function))) @definition.function
+    \\(variable_declaration
+    \\  (variable_declarator name: (identifier) @name value: (arrow_function))) @definition.function
+;
+
+/// Package, variables and constants; the upstream query captures those names without a
+/// definition role. Only top-level declarations, single or grouped (`var ( ... )`): those
+/// inside a function are locals.
+const go_tags_query = queries.go_tags ++ "\n" ++
+    \\(source_file (package_clause (package_identifier) @name) @definition.module)
+    \\(source_file (var_declaration (var_spec name: (identifier) @name) @definition.constant))
+    \\(source_file (var_declaration (var_spec_list (var_spec name: (identifier) @name) @definition.constant)))
+    \\(source_file (const_declaration (const_spec name: (identifier) @name) @definition.constant))
+;
+
+/// Every attribute binding is a constant unless the upstream function pattern already
+/// names it.
+const nix_tags_query = queries.nix_tags ++ "\n" ++
+    \\(binding attrpath: (attrpath attr: (identifier) @name)) @definition.constant
+;
 
 const rust_imports_query =
     \\

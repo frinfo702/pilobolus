@@ -25,8 +25,8 @@ const DocumentId = view.DocumentId;
 const TextPoint = view.TextPoint;
 const NavCommand = command.NavCommand;
 
-/// Rows of picker items sent to the client.
-pub const PICKER_ROWS: usize = 12;
+/// Rows of picker items shown at most, unless `ui.picker_rows` says otherwise.
+pub const default_picker_rows: u16 = 20;
 
 /// A place to jump to. `path` is owned by the holder.
 pub const Location = struct {
@@ -117,6 +117,9 @@ pub const Picker = struct {
     visible: std.ArrayList(usize) = .empty,
     selected: usize = 0,
     scroll: usize = 0,
+    /// Rows of items shown at most: `ui.picker_rows`, cut to what the view has room for
+    /// (`setRows`).
+    rows: usize = default_picker_rows,
     loading: bool = false,
     token: u64 = 0,
     /// The selected entry's preview, kept while the selection stays on it.
@@ -136,6 +139,8 @@ pub const Picker = struct {
         /// Read from disk: kept while the selection stays on the entry. A preview of an
         /// open buffer is built afresh, so it follows the buffer's edits.
         from_disk: bool = false,
+        /// The most lines it was built to show: a taller box needs it built again.
+        rows: u32 = 0,
         first_line: u32 = 0,
         lines: []const []const u8 = &.{},
         /// Syntax spans per line, parallel to `lines`.
@@ -144,9 +149,10 @@ pub const Picker = struct {
         /// A string literal.
         message: ?[]const u8 = null,
 
-        /// Whether this is a disk preview of `e`, still good to show.
-        pub fn isDiskPreviewOf(pv: *const Preview, e: *const PickerEntry) bool {
-            return pv.from_disk and e.doc == null and pv.key_line == e.loc.line and std.mem.eql(u8, pv.key_path, e.loc.path);
+        /// Whether this is a disk preview of `e`, still good to show in `rows` lines.
+        pub fn isDiskPreviewOf(pv: *const Preview, e: *const PickerEntry, rows: u32) bool {
+            return pv.from_disk and e.doc == null and pv.rows == rows and pv.key_line == e.loc.line and
+                std.mem.eql(u8, pv.key_path, e.loc.path);
         }
 
         pub fn deinit(pv: *Preview, gpa: Allocator) void {
@@ -249,9 +255,23 @@ pub const Picker = struct {
         p.selected = @intCast(@mod(@as(i64, @intCast(p.selected)) + d, @as(i64, @intCast(n))));
         if (p.selected < p.scroll) {
             p.scroll = p.selected;
-        } else if (p.selected >= p.scroll + PICKER_ROWS) {
-            p.scroll = p.selected + 1 - PICKER_ROWS;
+        } else if (p.selected >= p.scroll + p.rows) {
+            p.scroll = p.selected + 1 - p.rows;
         }
+    }
+
+    /// Shows at most `rows` items, keeping the selection in sight.
+    pub fn setRows(p: *Picker, rows: usize) void {
+        p.rows = @max(rows, 1);
+        if (p.selected >= p.scroll + p.rows) p.scroll = p.selected + 1 - p.rows;
+    }
+
+    /// The rows the list takes: all of `rows` while a live picker asks the index again or
+    /// the entries are still loading, else as many as there are entries, so that what the
+    /// query filters out (all of it, even) leaves the box as it was.
+    pub fn listRows(p: *const Picker) usize {
+        if (p.live != null or p.loading) return p.rows;
+        return @min(p.rows, @max(p.entries.items.len, 1));
     }
 
     pub fn current(p: *const Picker) ?*const PickerEntry {
@@ -262,7 +282,7 @@ pub const Picker = struct {
     /// The picker the client is sent, allocated in `arena`.
     pub fn toView(p: *const Picker, arena: Allocator) view.PickerView {
         const first = @min(p.scroll, p.visible.items.len);
-        const last = @min(first + PICKER_ROWS, p.visible.items.len);
+        const last = @min(first + p.rows, p.visible.items.len);
         const items = arena.alloc(view.PickerItem, last - first) catch oom();
         for (items, p.visible.items[first..last]) |*o, i| {
             const e = p.entries.items[i];
@@ -276,6 +296,7 @@ pub const Picker = struct {
             .offset = @intCast(p.scroll),
             .selected = @intCast(p.selected),
             .total = @intCast(p.visible.items.len),
+            .rows = @intCast(p.listRows()),
             .loading = p.loading,
             .preview = if (p.preview) |pv| .{
                 .first_line = pv.first_line,

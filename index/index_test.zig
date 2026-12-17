@@ -164,6 +164,105 @@ test "symbols, definitions, references, grep and deps" {
     try t.expect(status.db_bytes > 0);
 }
 
+test "relative imports of other languages resolve" {
+    var ws = try Ws.init();
+    defer ws.deinit();
+    _ = ws.write("web/app.js", "import x from \"./util.js\";\n");
+    _ = ws.write("web/util.js", "export const x = 1;\n");
+    _ = ws.write("styles/main.css", "@import \"./theme.css\";\n");
+    _ = ws.write("styles/theme.css", "body {}\n");
+    _ = ws.write("src/main.zig", "const util = @import(\"zutil.zig\");\n");
+    _ = ws.write("src/zutil.zig", "pub fn f() void {}\n");
+    _ = ws.write("other/zutil.zig", "pub fn g() void {}\n");
+    _ = ws.write("web/main.ts", "import { C } from \"./components\";\n");
+    _ = ws.write("web/components/index.ts", "export const C = 1;\n");
+    const idx = try ws.open();
+    defer idx.close();
+    const h = idx.handle();
+    const a = ws.arena;
+
+    const js = try query.deps(h, a, "web/app.js", .imports, &none);
+    try t.expectEqual(1, js.len);
+    try t.expectEqualStrings("web/util.js", js[0].to[0]);
+    const js_back = try query.deps(h, a, "web/util.js", .importers, &none);
+    try t.expectEqual(1, js_back.len);
+    try t.expectEqualStrings("web/app.js", js_back[0].from);
+
+    const css = try query.deps(h, a, "styles/main.css", .imports, &none);
+    try t.expectEqual(1, css.len);
+    try t.expectEqualStrings("styles/theme.css", css[0].to[0]);
+
+    const zig = try query.deps(h, a, "src/main.zig", .imports, &none);
+    try t.expectEqual(1, zig.len);
+    try t.expectEqual(1, zig[0].to.len);
+    try t.expectEqualStrings("src/zutil.zig", zig[0].to[0]);
+
+    const dir = try query.deps(h, a, "web/main.ts", .imports, &none);
+    try t.expectEqual(1, dir.len);
+    try t.expectEqual(1, dir[0].to.len);
+    try t.expectEqualStrings("web/components/index.ts", dir[0].to[0]);
+    const dir_back = try query.deps(h, a, "web/components/index.ts", .importers, &none);
+    try t.expectEqual(1, dir_back.len);
+    try t.expectEqualStrings("web/main.ts", dir_back[0].from);
+}
+
+test "a Scala import of several selectors resolves to each of them, both ways" {
+    var ws = try Ws.init();
+    defer ws.deinit();
+    _ = ws.write("src/app/Main.scala", "import a.b.{C, D => E}\nimport a.b._\n");
+    _ = ws.write("src/a/b/C.scala", "package a.b\nclass C\n");
+    _ = ws.write("src/a/b/D.scala", "package a.b\nclass D\n");
+    const idx = try ws.open();
+    defer idx.close();
+    const h = idx.handle();
+    const a = ws.arena;
+
+    const deps = try query.deps(h, a, "src/app/Main.scala", .imports, &none);
+    var to: std.ArrayList([]const u8) = .empty;
+    for (deps) |d| if (d.line == 0) for (d.to) |p| try to.append(a, p);
+    try t.expectEqual(2, to.items.len);
+    try t.expectEqualStrings("src/a/b/C.scala", to.items[0]);
+    try t.expectEqualStrings("src/a/b/D.scala", to.items[1]);
+
+    for ([_][]const u8{ "src/a/b/C.scala", "src/a/b/D.scala" }) |rel| {
+        const back = try query.deps(h, a, rel, .importers, &none);
+        try t.expectEqual(1, back.len);
+        try t.expectEqualStrings("src/app/Main.scala", back[0].from);
+        try t.expectEqual(0, back[0].line);
+    }
+}
+
+test "relative imports of dotfiles resolve both ways" {
+    var ws = try Ws.init();
+    defer ws.deinit();
+    // Hidden files are indexed only when an ignore file lets them in.
+    _ = ws.write(".ignore", "!.env.sh\n!.hidden\n");
+    _ = ws.write("scripts/run.sh", "source \"./.env.sh\"\n");
+    _ = ws.write("scripts/.env.sh", "X=1\n");
+    _ = ws.write("a/b.css", "@import \"x/.hidden\";\n");
+    _ = ws.write("a/x/.hidden", "body {}\n");
+    const idx = try ws.open();
+    defer idx.close();
+    const h = idx.handle();
+    const a = ws.arena;
+
+    const sh = try query.deps(h, a, "scripts/run.sh", .imports, &none);
+    try t.expectEqual(1, sh.len);
+    try t.expectEqual(1, sh[0].to.len);
+    try t.expectEqualStrings("scripts/.env.sh", sh[0].to[0]);
+    const sh_back = try query.deps(h, a, "scripts/.env.sh", .importers, &none);
+    try t.expectEqual(1, sh_back.len);
+    try t.expectEqualStrings("scripts/run.sh", sh_back[0].from);
+
+    const css = try query.deps(h, a, "a/b.css", .imports, &none);
+    try t.expectEqual(1, css.len);
+    try t.expectEqual(1, css[0].to.len);
+    try t.expectEqualStrings("a/x/.hidden", css[0].to[0]);
+    const css_back = try query.deps(h, a, "a/x/.hidden", .importers, &none);
+    try t.expectEqual(1, css_back.len);
+    try t.expectEqualStrings("a/b.css", css_back[0].from);
+}
+
 test "changes on disk apply incrementally" {
     var ws = try Ws.init();
     defer ws.deinit();

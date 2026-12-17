@@ -38,6 +38,10 @@ is open shows as edited; other files are read from disk, up to their first 256 K
 The lines are syntax-highlighted when the file's language is one the editor knows.
 `ui = { picker_preview = false }` in `init.lua` turns the preview off.
 
+Pickers list up to 20 items at once (fewer on a short terminal); `ui = { picker_rows = 30 }`
+in `init.lua` changes that. The box keeps its size while the query narrows the list, even
+when nothing matches.
+
 On terminals at least 40 columns wide and 12 rows tall, open buffers appear as tabs across
 the top, with the current file's path on the breadcrumb row beneath it; switching buffers
 highlights their tab. `ui = { tab_bar = false, breadcrumb = false }` in `init.lua` hides

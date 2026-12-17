@@ -590,7 +590,13 @@ pub fn deps(h: Handle, arena: Allocator, rel: []const u8, direction: DepDirectio
             while (it.next()) |p| parts.append(arena, p) catch oom();
             const keys = arena.alloc([]const u8, parts.items.len) catch oom();
             for (keys, 0..) |*k, i| k.* = std.mem.join(arena, ".", parts.items[i..]) catch oom();
-            for (try r.importers(arena, keys, extract.moduleStem(rel))) |row| {
+            const stem = extract.moduleStem(rel);
+            var rows: std.ArrayList(store.ImportRow) = .empty;
+            rows.appendSlice(arena, try r.importers(arena, keys, stem)) catch oom();
+            // A JS/TS import of `./dir` names `dir/index.*`; `resolveImport` decides which.
+            if (std.mem.endsWith(u8, stem, "/index"))
+                rows.appendSlice(arena, try r.importers(arena, &.{}, stem[0 .. stem.len - "/index".len])) catch oom();
+            for (rows.items) |row| {
                 if (overlay.contains(row.path)) continue;
                 const to = try resolveImport(r, arena, row);
                 if (contains(to, rel)) out.append(arena, .{ .from = row.path, .line = row.line, .module = row.module, .to = to, .generation = generation }) catch oom();
@@ -624,16 +630,23 @@ fn sortPaths(xs: [][]const u8) void {
     }.lessThan);
 }
 
+/// Files other than `importer` whose module stem is `stem`.
+fn appendWithStem(r: *const store.Reader, arena: Allocator, found: *std.ArrayList([]const u8), stem: []const u8, importer: []const u8) !void {
+    const last = stem[if (std.mem.lastIndexOfScalar(u8, stem, '/')) |i| i + 1 else 0..];
+    for (try r.filesWithModule(arena, last)) |p| {
+        if (std.mem.eql(u8, extract.moduleStem(p), stem) and !std.mem.eql(u8, p, importer)) found.append(arena, p) catch oom();
+    }
+}
+
 /// Files an import resolves to: for a relative import, the files whose module stem is the one
-/// recorded; else files whose dotted path ends with the longest prefix of its key that names
-/// a file.
+/// recorded (or, from JS/TS, that stem's `index` file when there is none); else files whose
+/// dotted path ends with the longest prefix of its key that names a file.
 fn resolveImport(r: *const store.Reader, arena: Allocator, row: store.ImportRow) ![]const []const u8 {
     var found: std.ArrayList([]const u8) = .empty;
     if (row.target) |stem| {
-        const last = stem[if (std.mem.lastIndexOfScalar(u8, stem, '/')) |i| i + 1 else 0..];
-        for (try r.filesWithModule(arena, last)) |p| {
-            if (std.mem.eql(u8, extract.moduleStem(p), stem) and !std.mem.eql(u8, p, row.path)) found.append(arena, p) catch oom();
-        }
+        try appendWithStem(r, arena, &found, stem, row.path);
+        if (found.items.len == 0) if (extract.indexStem(arena, row.path, stem)) |index_stem|
+            try appendWithStem(r, arena, &found, index_stem, row.path);
         sortPaths(found.items);
         return found.items;
     }

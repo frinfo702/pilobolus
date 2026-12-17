@@ -971,7 +971,10 @@ fn renderPicker(grid: *ScreenGrid, picker: view.PickerView, ed_rows: u16, theme:
     const preview = if (w >= 70) picker.preview else null;
     const box_w = std.math.clamp(w -| 4, 12, @as(u16, if (preview != null) 160 else 100));
     const left = (w - box_w) / 2;
-    const item_rows = @min(@max(@as(u16, @truncate(picker.items.len)), 1), ed_rows -| 4);
+    // The rows the server reserves for the list, so the box keeps its shape as the query
+    // filters, down to no match at all.
+    const list_rows: u32 = picker.rows orelse @intCast(picker.items.len);
+    const item_rows: u16 = @intCast(@min(@max(list_rows, 1), ed_rows -| 4));
     // A preview keeps the box tall enough to read, whatever the list's length.
     const height = if (preview != null) @max(item_rows + 4, @min(ed_rows, layout.picker_preview_rows + 2)) else item_rows + 4;
     const top = top_row + (ed_rows -| height) / 3;

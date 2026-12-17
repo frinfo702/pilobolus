@@ -145,6 +145,10 @@ const Grammar = struct {
     dep: []const u8,
     scanner: bool,
     tags: bool,
+    /// A tags query from this repository, for grammars that ship none.
+    tags_path: ?[]const u8 = null,
+    /// An imports query from this repository.
+    imports_path: ?[]const u8 = null,
     src: []const u8 = "src",
     extra_queries: []const ExtraQuery = &.{},
     /// `tree-sitter-kotlin`'s scanner calls `memcpy` with a null source and zero length on
@@ -155,41 +159,42 @@ const Grammar = struct {
 const grammars = [_]Grammar{
     .{ .name = "rust", .dep = "tree_sitter_rust", .scanner = true, .tags = true },
     .{ .name = "lua", .dep = "tree_sitter_lua", .scanner = true, .tags = true },
-    .{ .name = "toml", .dep = "tree_sitter_toml_ng", .scanner = true, .tags = false },
-    .{ .name = "json", .dep = "tree_sitter_json", .scanner = false, .tags = false },
+    .{ .name = "toml", .dep = "tree_sitter_toml_ng", .scanner = true, .tags = false, .tags_path = "queries/tags/toml.scm" },
+    .{ .name = "json", .dep = "tree_sitter_json", .scanner = false, .tags = false, .tags_path = "queries/tags/json.scm" },
     .{ .name = "python", .dep = "tree_sitter_python", .scanner = true, .tags = true },
-    .{ .name = "zig", .dep = "tree_sitter_zig", .scanner = false, .tags = false },
+    .{ .name = "zig", .dep = "tree_sitter_zig", .scanner = false, .tags = false, .tags_path = "queries/tags/zig.scm", .imports_path = "queries/imports/zig.scm" },
     .{
         .name = "javascript",
         .dep = "tree_sitter_javascript",
         .scanner = true,
-        .tags = false,
+        .tags = true,
+        .imports_path = "queries/imports/javascript.scm",
         .extra_queries = &.{
             .{ .suffix = "highlights_jsx", .path = "queries/highlights-jsx.scm" },
             .{ .suffix = "highlights_params", .path = "queries/highlights-params.scm" },
         },
     },
-    .{ .name = "typescript", .dep = "tree_sitter_typescript", .scanner = true, .tags = false, .src = "typescript/src" },
-    .{ .name = "tsx", .dep = "tree_sitter_typescript", .scanner = true, .tags = false, .src = "tsx/src" },
-    .{ .name = "go", .dep = "tree_sitter_go", .scanner = false, .tags = false },
-    .{ .name = "c", .dep = "tree_sitter_c", .scanner = false, .tags = false },
-    .{ .name = "cpp", .dep = "tree_sitter_cpp", .scanner = true, .tags = false },
-    .{ .name = "java", .dep = "tree_sitter_java", .scanner = false, .tags = false },
-    .{ .name = "bash", .dep = "tree_sitter_bash", .scanner = true, .tags = false },
-    .{ .name = "html", .dep = "tree_sitter_html", .scanner = true, .tags = false },
-    .{ .name = "css", .dep = "tree_sitter_css", .scanner = true, .tags = false },
-    .{ .name = "yaml", .dep = "tree_sitter_yaml", .scanner = true, .tags = false },
-    .{ .name = "ruby", .dep = "tree_sitter_ruby", .scanner = true, .tags = false },
-    .{ .name = "c_sharp", .dep = "tree_sitter_c_sharp", .scanner = true, .tags = false },
-    .{ .name = "kotlin", .dep = "tree_sitter_kotlin", .scanner = true, .tags = false, .no_sanitize = true },
-    .{ .name = "swift", .dep = "tree_sitter_swift", .scanner = true, .tags = false },
-    .{ .name = "php", .dep = "tree_sitter_php", .scanner = true, .tags = false, .src = "php/src" },
-    .{ .name = "nix", .dep = "tree_sitter_nix", .scanner = true, .tags = false },
-    .{ .name = "scala", .dep = "tree_sitter_scala", .scanner = true, .tags = false },
-    .{ .name = "dart", .dep = "tree_sitter_dart", .scanner = true, .tags = false },
-    .{ .name = "r", .dep = "tree_sitter_r", .scanner = true, .tags = false },
-    .{ .name = "haskell", .dep = "tree_sitter_haskell", .scanner = true, .tags = false },
-    .{ .name = "elixir", .dep = "tree_sitter_elixir", .scanner = true, .tags = false },
+    .{ .name = "typescript", .dep = "tree_sitter_typescript", .scanner = true, .tags = true, .src = "typescript/src", .imports_path = "queries/imports/javascript.scm" },
+    .{ .name = "tsx", .dep = "tree_sitter_typescript", .scanner = true, .tags = true, .src = "tsx/src", .imports_path = "queries/imports/javascript.scm" },
+    .{ .name = "go", .dep = "tree_sitter_go", .scanner = false, .tags = true, .imports_path = "queries/imports/go.scm" },
+    .{ .name = "c", .dep = "tree_sitter_c", .scanner = false, .tags = true, .imports_path = "queries/imports/c.scm" },
+    .{ .name = "cpp", .dep = "tree_sitter_cpp", .scanner = true, .tags = true, .imports_path = "queries/imports/cpp.scm" },
+    .{ .name = "java", .dep = "tree_sitter_java", .scanner = false, .tags = true, .imports_path = "queries/imports/java.scm" },
+    .{ .name = "bash", .dep = "tree_sitter_bash", .scanner = true, .tags = false, .tags_path = "queries/tags/bash.scm", .imports_path = "queries/imports/bash.scm" },
+    .{ .name = "html", .dep = "tree_sitter_html", .scanner = true, .tags = false, .tags_path = "queries/tags/html.scm", .imports_path = "queries/imports/html.scm" },
+    .{ .name = "css", .dep = "tree_sitter_css", .scanner = true, .tags = false, .tags_path = "queries/tags/css.scm", .imports_path = "queries/imports/css.scm" },
+    .{ .name = "yaml", .dep = "tree_sitter_yaml", .scanner = true, .tags = false, .tags_path = "queries/tags/yaml.scm" },
+    .{ .name = "ruby", .dep = "tree_sitter_ruby", .scanner = true, .tags = false, .tags_path = "queries/tags/ruby.scm", .imports_path = "queries/imports/ruby.scm" },
+    .{ .name = "c_sharp", .dep = "tree_sitter_c_sharp", .scanner = true, .tags = true, .imports_path = "queries/imports/csharp.scm" },
+    .{ .name = "kotlin", .dep = "tree_sitter_kotlin", .scanner = true, .tags = false, .no_sanitize = true, .tags_path = "queries/tags/kotlin.scm", .imports_path = "queries/imports/kotlin.scm" },
+    .{ .name = "swift", .dep = "tree_sitter_swift", .scanner = true, .tags = true, .imports_path = "queries/imports/swift.scm" },
+    .{ .name = "php", .dep = "tree_sitter_php", .scanner = true, .tags = true, .src = "php/src", .imports_path = "queries/imports/php.scm" },
+    .{ .name = "nix", .dep = "tree_sitter_nix", .scanner = true, .tags = true, .imports_path = "queries/imports/nix.scm" },
+    .{ .name = "scala", .dep = "tree_sitter_scala", .scanner = true, .tags = true, .imports_path = "queries/imports/scala.scm" },
+    .{ .name = "dart", .dep = "tree_sitter_dart", .scanner = true, .tags = true, .imports_path = "queries/imports/dart.scm" },
+    .{ .name = "r", .dep = "tree_sitter_r", .scanner = true, .tags = true, .imports_path = "queries/imports/r.scm" },
+    .{ .name = "haskell", .dep = "tree_sitter_haskell", .scanner = true, .tags = false, .tags_path = "queries/tags/haskell.scm", .imports_path = "queries/imports/haskell.scm" },
+    .{ .name = "elixir", .dep = "tree_sitter_elixir", .scanner = true, .tags = true, .imports_path = "queries/imports/elixir.scm" },
 };
 
 const TreeSitter = struct {
@@ -251,6 +256,16 @@ fn treeSitter(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
             const file = b.fmt("{s}/{s}.scm", .{ g.name, kind });
             _ = queries.addCopyFile(dep.path(b.fmt("queries/{s}.scm", .{kind})), file);
             source.appendSlice(b.allocator, b.fmt("pub const {s}_{s} = @embedFile(\"{s}\");\n", .{ g.name, kind, file })) catch @panic("OOM");
+        }
+        if (g.tags_path) |path| {
+            const file = b.fmt("{s}/tags.scm", .{g.name});
+            _ = queries.addCopyFile(b.path(path), file);
+            source.appendSlice(b.allocator, b.fmt("pub const {s}_tags = @embedFile(\"{s}\");\n", .{ g.name, file })) catch @panic("OOM");
+        }
+        if (g.imports_path) |path| {
+            const file = b.fmt("{s}/imports.scm", .{g.name});
+            _ = queries.addCopyFile(b.path(path), file);
+            source.appendSlice(b.allocator, b.fmt("pub const {s}_imports = @embedFile(\"{s}\");\n", .{ g.name, file })) catch @panic("OOM");
         }
         for (g.extra_queries) |q| {
             const file = b.fmt("{s}/{s}.scm", .{ g.name, q.suffix });
