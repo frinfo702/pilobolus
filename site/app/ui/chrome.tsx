@@ -58,6 +58,7 @@ export function SiteFooter() {
           <a href={routes.doc.href({ slug: 'capture' })}>Command capture</a>
           <a href={routes.doc.href({ slug: 'pb-query' })}>pb query</a>
           <a href={routes.doc.href({ slug: 'plugins' })}>Wasm plugins</a>
+          <a href={routes.doc.href({ slug: 'api-coverage' })}>API coverage</a>
           <a href={routes.doc.href({ slug: 'themes' })}>Themes</a>
         </nav>
         <nav class="footer-col" aria-label="Project">
