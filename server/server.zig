@@ -74,6 +74,8 @@ pub const Config = struct {
     breadcrumb: bool = false,
     /// Pickers show what the selected item points at (`ui.picker_preview`).
     picker_preview: bool = true,
+    /// Rows of picker items shown at most (`ui.picker_rows`).
+    picker_rows: u16 = nav.default_picker_rows,
     syntax_colors: bool = true,
     /// Merge what other programs write into open files (`external.watch`).
     watch: bool = true,
@@ -2237,8 +2239,8 @@ pub const Server = struct {
                 },
                 .up => p.moveSelection(-1),
                 .down, .tab => p.moveSelection(1),
-                .page_up => p.moveSelection(-@as(isize, @intCast(nav.PICKER_ROWS))),
-                .page_down => p.moveSelection(@intCast(nav.PICKER_ROWS)),
+                .page_up => p.moveSelection(-@as(isize, @intCast(p.rows))),
+                .page_down => p.moveSelection(@intCast(p.rows)),
                 .backspace => {
                     if (p.cursor > 0) {
                         const prev = prevCharStart(p.query.items, p.cursor);
@@ -3050,7 +3052,10 @@ pub const Server = struct {
         const m = s.documents.get(v.document_id) orelse return null;
         const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, s.config.layoutOptions(), &v.scroll);
         applyDiagnostics(arena, m, v.scroll.top_line, snap);
-        if (v.nav.picker) |*p| s.refreshPickerPreview(p, v.size.height);
+        if (v.nav.picker) |*p| {
+            p.setRows(s.pickerRows(v.size.width, v.size.height));
+            s.refreshPickerPreview(p, v.size.height);
+        }
 
         v.revision += 1;
         var is_full = false;
@@ -3075,15 +3080,27 @@ pub const Server = struct {
         return s.viewDiffOf(arena, v, m, v.scroll, snap, is_full, title, ops);
     }
 
+    /// Rows of picker items a view of `width × height` shows at most: `ui.picker_rows`, cut
+    /// to what the text area holds under the picker's edges and query line.
+    fn pickerRows(s: *const Server, width: u16, height: u16) usize {
+        const ed_rows = layout.editorRowsForLayout(width, height, s.config.layoutOptions());
+        return @max(@min(s.config.picker_rows, ed_rows -| 4), 1);
+    }
+
     /// Brings the picker's preview to its selected entry: the lines around the place it
     /// names, from the open buffer when there is one, else from the start of the file on
     /// disk (read again only when the selection moves to another entry).
+    /// With nothing to show (still loading, or no match) the preview is empty rather than
+    /// gone, so the picker keeps its shape.
     fn refreshPickerPreview(s: *Server, p: *nav.Picker, view_rows: u16) void {
-        if (!s.config.picker_preview or p.loading) return p.setPreview(null);
-        const e = p.current() orelse return p.setPreview(null);
-        if (p.preview) |*pv| if (pv.isDiskPreviewOf(e)) return;
+        if (!s.config.picker_preview) return p.setPreview(null);
         const gpa = s.gpa;
-        const rows: u32 = @max(@min(view_rows, layout.picker_preview_rows), 1);
+        const e = (if (p.loading) null else p.current()) orelse
+            return p.setPreview(.{ .key_path = gpa.dupe(u8, "") catch oom(), .key_line = 0 });
+        if (p.preview) |*pv| if (pv.isDiskPreviewOf(e)) return;
+        // As many lines as the box beside the list has rows (the client's `renderPicker`).
+        const box_rows = @max(@as(u32, layout.picker_preview_rows), @as(u32, @intCast(p.listRows())) + 2);
+        const rows: u32 = @max(@min(view_rows, box_rows), 1);
         var pv: nav.Picker.Preview = .{ .key_path = gpa.dupe(u8, e.loc.path) catch oom(), .key_line = e.loc.line };
         const open = if (e.doc orelse s.path_index.get(e.loc.path)) |id| s.documents.get(id) else null;
         if (open) |m| {

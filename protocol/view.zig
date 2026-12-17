@@ -232,11 +232,15 @@ pub const PickerView = struct {
     offset: u32,
     selected: u32,
     total: u32,
+    /// Rows the list takes, whatever `items` holds: the box keeps its shape as the query
+    /// filters. Null (left out, as older servers do) sizes the list by `items`.
+    rows: ?u32 = null,
     loading: bool,
-    /// What the selected item points at.
+    /// What the selected item points at. Empty, not null, when previews are on but there is
+    /// nothing to show (no match, still loading), so the box keeps its shape.
     preview: ?PickerPreview = null,
 
-    pub const serde: wire.Options = .{ .skip_if_empty = &.{"preview"} };
+    pub const serde: wire.Options = .{ .skip_if_empty = &.{ "rows", "preview" } };
 };
 
 /// Lines of the file (or buffer) a picker item points at, around the place it names.

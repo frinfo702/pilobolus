@@ -471,6 +471,45 @@ test "a picker preview of another open buffer gets its highlights once parsed" {
     try t.expect(refreshed);
 }
 
+test "the picker keeps its shape when nothing matches" {
+    const ws = try Ws.create();
+    defer ws.destroy();
+    const v = try attach(ws, "src/lib.rs");
+    var o = try sendKeys(ws, v, "<space>f");
+    defer o.deinit();
+    var done = try answer(ws, o.jobs.items[0]);
+    defer done.deinit();
+    const before = viewOf(&done).picker.?;
+    try t.expect(before.total > 0);
+    try t.expect(before.preview != null);
+    var none = try sendKeys(ws, v, "zqzqzqzq");
+    defer none.deinit();
+    const after = viewOf(&none).picker.?;
+    try t.expectEqual(@as(u32, 0), after.total);
+    try t.expectEqual(before.rows, after.rows);
+    try t.expectEqual(@as(usize, 0), after.preview.?.lines.len);
+}
+
+test "ui.picker_rows caps the picker's rows, and so does the view's height" {
+    const ws = try Ws.create();
+    defer ws.destroy();
+    ws.server.config.picker_rows = 2;
+    const v = try attach(ws, "src/lib.rs");
+    var o = try sendKeys(ws, v, "<space>f");
+    defer o.deinit();
+    var done = try answer(ws, o.jobs.items[0]);
+    defer done.deinit();
+    const p = viewOf(&done).picker.?;
+    try t.expectEqual(@as(?u32, 2), p.rows);
+    try t.expect(p.items.len <= 2);
+
+    ws.server.config.picker_rows = 100;
+    var more = try sendKeys(ws, v, "<down>");
+    defer more.deinit();
+    // A 10-row view: 9 rows of text, less the picker's edges and query line.
+    try t.expect(viewOf(&more).picker.?.rows.? <= 5);
+}
+
 test "ui.picker_preview = false sends no preview" {
     const ws = try Ws.create();
     defer ws.destroy();

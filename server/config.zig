@@ -280,6 +280,8 @@ pub const Config = struct {
     breadcrumb: bool = true,
     /// Pickers show what the selected item points at.
     picker_preview: bool = true,
+    /// Rows of picker items shown at most (fewer when the screen is shorter).
+    picker_rows: u16 = 20,
     watch: bool = true,
     debounce_ms: u16 = 20,
     index_enabled: bool = true,
@@ -721,13 +723,14 @@ fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
     }
     if (try p.table(root, "ui")) {
         defer vm.pop(1);
-        try p.checkKeys(-1, &.{ "line_numbers", "relative_line_numbers", "statusline", "tab_bar", "breadcrumb", "picker_preview" });
+        try p.checkKeys(-1, &.{ "line_numbers", "relative_line_numbers", "statusline", "tab_bar", "breadcrumb", "picker_preview", "picker_rows" });
         try p.boolean(-1, "line_numbers", &c.line_numbers);
         try p.boolean(-1, "relative_line_numbers", &c.relative_line_numbers);
         try p.boolean(-1, "statusline", &c.statusline);
         try p.boolean(-1, "tab_bar", &c.tab_bar);
         try p.boolean(-1, "breadcrumb", &c.breadcrumb);
         try p.boolean(-1, "picker_preview", &c.picker_preview);
+        try p.int(-1, "picker_rows", 1, 500, &c.picker_rows);
     }
     if (try p.table(root, "external")) {
         defer vm.pop(1);
@@ -1539,6 +1542,15 @@ test "docs/themes/quiet.lua spells out the quiet preset and bare.lua the bare pr
         defer c.deinit();
         try t.expectEqualDeep(case.want, ClientTheme.fromWire(c.theme.styles));
     }
+}
+
+test "ui.picker_rows sets how many picker items show" {
+    var c = try evalOk("return { ui = { picker_rows = 30 } }");
+    defer c.deinit();
+    try t.expectEqual(@as(u16, 30), c.picker_rows);
+    var d = try evalOk("return {}");
+    defer d.deinit();
+    try t.expectEqual(@as(u16, 20), d.picker_rows);
 }
 
 test "ui.picker_preview turns the picker preview off" {
