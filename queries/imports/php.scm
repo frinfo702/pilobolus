@@ -1,0 +1,6 @@
+(namespace_use_declaration (namespace_use_clause (qualified_name) @import))
+(namespace_use_declaration (namespace_use_clause !alias (name) @import))
+(require_expression [(string (string_content) @import.relative) (encapsed_string (string_content) @import.relative)])
+(require_once_expression [(string (string_content) @import.relative) (encapsed_string (string_content) @import.relative)])
+(include_expression [(string (string_content) @import.relative) (encapsed_string (string_content) @import.relative)])
+(include_once_expression [(string (string_content) @import.relative) (encapsed_string (string_content) @import.relative)])
