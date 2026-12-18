@@ -126,13 +126,17 @@ describe('site routes', () => {
     assert.match(html, /<section id="themes"[^>]*><h2[^>]*>Themes<\/h2><p class="market-section-empty">/)
     assert.match(html, /href="#programming-languages"/)
 
+    // A search on the URL still renders every card, hiding the misses, so site.js can clear it.
     let found = await (await get('/extensions?q=zig')).text()
-    assert.match(found, /Zig Language Support/)
-    assert.doesNotMatch(found, /basedpyright Language Server/)
-    assert.match(found, /<section id="themes" hidden/)
+    assert.match(found, /<a href="\/extensions\/zig" data-search="[^"]*" class="plugin-card">/)
+    assert.match(found, /<a href="\/extensions\/basedpyright" data-search="[^"]*" hidden class="plugin-card">/)
+    assert.match(found, /<section id="linters" hidden/)
+    assert.match(found, /<a href="#linters" data-section="linters" hidden/)
+    assert.match(found, /<section id="programming-languages" class/)
+    assert.match(found, /<p hidden class="market-empty">/)
 
-    let empty = await get('/extensions?q=nothing-here')
-    assert.match(await empty.text(), /No extensions match/)
+    let empty = await (await get('/extensions?q=nothing-here')).text()
+    assert.match(empty, /<p class="market-empty">No extensions match/)
   })
 
   it('GET /plugins/:id/plugin.wasm rejects unknown or unsafe ids', async () => {

@@ -7,6 +7,9 @@
     const input = form?.querySelector('.side-search-input')
     const sections = Array.from(market.querySelectorAll('.market-section'))
     const empty = market.querySelector('.market-empty')
+    const navItems = new Map(
+      Array.from(market.querySelectorAll('.docs-nav [data-section]'), (item) => [item.dataset.section, item]),
+    )
 
     if (form && input) {
       const apply = () => {
@@ -20,6 +23,8 @@
           }
           // Empty categories keep their heading until a search is running.
           section.hidden = query !== '' && shown === 0
+          let navItem = navItems.get(section.id)
+          if (navItem) navItem.hidden = section.hidden
           visible += shown
         }
         if (empty) empty.hidden = query === '' || visible > 0

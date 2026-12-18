@@ -4,7 +4,7 @@ import { createController } from 'remix/router'
 
 import { assets } from '../assets.ts'
 import { repoRoot, renderDoc } from '../data/docs.ts'
-import { findPlugin, listPlugins, pluginKind } from '../data/plugins.ts'
+import { findPlugin, listPlugins } from '../data/plugins.ts'
 import { DocPage, DocsIndexPage } from '../pages/docs.tsx'
 import { ExtensionPage } from '../pages/extension.tsx'
 import { HomePage } from '../pages/home.tsx'
@@ -33,19 +33,6 @@ export default createController(routes, {
       let url = new URL(context.request.url)
       let query = (url.searchParams.get('q') ?? '').trim()
       let plugins = await listPlugins()
-
-      if (query) {
-        let needle = query.toLowerCase()
-        plugins = plugins.filter((plugin) => {
-          let summary = plugin.summaryHtml.replace(/<[^>]+>/g, ' ')
-          return [
-            plugin.manifest.name,
-            plugin.manifest.id,
-            pluginKind(plugin.manifest),
-            summary,
-          ].some((value) => value.toLowerCase().includes(needle))
-        })
-      }
 
       return context.render(<MarketplacePage plugins={plugins} query={query} />)
     },

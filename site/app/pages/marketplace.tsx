@@ -9,11 +9,19 @@ import { PageShell } from '../ui/chrome.tsx'
 export function MarketplacePage(handle: Handle<{ plugins: PluginListing[]; query?: string }>) {
   return () => {
     let { plugins, query = '' } = handle.props
-    let sections = CATEGORIES.map((category) => ({
-      category,
-      id: categoryId(category),
-      plugins: plugins.filter((plugin) => pluginCategories(plugin.manifest).includes(category)),
-    }))
+    // Every card is rendered and the ones that miss the query are hidden, so site.js can
+    // widen or clear a search that came in on the URL.
+    let needle = query.toLowerCase()
+    let matches = (plugin: PluginListing) => searchText(plugin).includes(needle)
+    let sections = CATEGORIES.map((category) => {
+      let inCategory = plugins.filter((plugin) => pluginCategories(plugin.manifest).includes(category))
+      return {
+        category,
+        id: categoryId(category),
+        plugins: inCategory,
+        hidden: query !== '' && !inCategory.some(matches),
+      }
+    })
 
     return (
       <Document
@@ -40,7 +48,13 @@ export function MarketplacePage(handle: Handle<{ plugins: PluginListing[]; query
               <nav class="docs-nav" aria-label="Extension categories">
                 <p class="side-group">Categories</p>
                 {sections.map((section) => (
-                  <a class="doc-nav-item" href={`#${section.id}`} key={section.id}>
+                  <a
+                    class="doc-nav-item"
+                    href={`#${section.id}`}
+                    data-section={section.id}
+                    hidden={section.hidden}
+                    key={section.id}
+                  >
                     {section.category}
                   </a>
                 ))}
@@ -61,14 +75,14 @@ export function MarketplacePage(handle: Handle<{ plugins: PluginListing[]; query
                 <section
                   class="market-section"
                   id={section.id}
-                  hidden={query !== '' && section.plugins.length === 0}
+                  hidden={section.hidden}
                   key={section.id}
                 >
                   <h2 class="market-heading">{section.category}</h2>
                   {section.plugins.length > 0 ? (
                     <div class="plugin-grid">
                       {section.plugins.map((plugin) => (
-                        <PluginCard key={plugin.manifest.id} plugin={plugin} />
+                        <PluginCard key={plugin.manifest.id} plugin={plugin} hidden={!matches(plugin)} />
                       ))}
                     </div>
                   ) : (
@@ -77,7 +91,7 @@ export function MarketplacePage(handle: Handle<{ plugins: PluginListing[]; query
                 </section>
               ))}
 
-              <p class="market-empty" hidden={query === '' || plugins.length > 0}>
+              <p class="market-empty" hidden={plugins.some(matches)}>
                 No extensions match this search. <a href={routes.marketplace.href()}>Clear search</a>
               </p>
             </div>
@@ -88,21 +102,25 @@ export function MarketplacePage(handle: Handle<{ plugins: PluginListing[]; query
   }
 }
 
-function PluginCard(handle: Handle<{ plugin: PluginListing }>) {
+// What a search matches against, here and in site.js (data-search).
+function searchText({ manifest, summaryHtml }: PluginListing): string {
+  return [manifest.name, manifest.id, pluginKind(manifest), summaryHtml.replace(/<[^>]+>/g, ' ')]
+    .join(' ')
+    .toLowerCase()
+}
+
+function PluginCard(handle: Handle<{ plugin: PluginListing; hidden: boolean }>) {
   return () => {
-    let { plugin } = handle.props
+    let { plugin, hidden } = handle.props
     let { manifest, summaryHtml } = plugin
-    let search = [
-      manifest.name,
-      manifest.id,
-      pluginKind(manifest),
-      summaryHtml.replace(/<[^>]+>/g, ' '),
-    ]
-      .join(' ')
-      .toLowerCase()
 
     return (
-      <a class="plugin-card" href={routes.extension.href({ id: manifest.id })} data-search={search}>
+      <a
+        class="plugin-card"
+        href={routes.extension.href({ id: manifest.id })}
+        data-search={searchText(plugin)}
+        hidden={hidden}
+      >
         <h3>{manifest.name}</h3>
         <div class="plugin-summary" innerHTML={unsafeHTML(summaryHtml)} />
       </a>
