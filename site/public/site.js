@@ -3,50 +3,32 @@
 
   const market = document.querySelector('.market-page')
   if (market) {
-    const form = market.querySelector('.search-field')
-    const input = form?.querySelector('.search-input')
-    const tabs = Array.from(market.querySelectorAll('.filter-tab'))
-    const cards = Array.from(market.querySelectorAll('.plugin-card'))
+    const form = market.querySelector('.side-search')
+    const input = form?.querySelector('.side-search-input')
+    const sections = Array.from(market.querySelectorAll('.market-section'))
     const empty = market.querySelector('.market-empty')
 
     if (form && input) {
-      let filter = params.get('filter') ?? ''
       const apply = () => {
         let query = input.value.trim().toLowerCase()
         let visible = 0
-        for (const card of cards) {
-          let kind = card.dataset.kind
-          let lsp = card.dataset.lsp === 'true'
-          let commands = card.dataset.commands === 'true'
-          let show =
-            (!query || card.dataset.search.includes(query)) &&
-            (filter === 'languages'
-              ? kind === 'Language'
-              : filter === 'lsp'
-                ? lsp
-                : filter === 'commands'
-                  ? commands
-                  : true)
-          card.hidden = !show
-          if (show) visible++
-        }
-        if (empty) empty.hidden = visible > 0
-        for (const tab of tabs) {
-          let active = (new URL(tab.href).searchParams.get('filter') ?? '') === filter
-          if (active) {
-            tab.setAttribute('data-active', '')
-            tab.setAttribute('aria-current', 'true')
-          } else {
-            tab.removeAttribute('data-active')
-            tab.removeAttribute('aria-current')
+        for (const section of sections) {
+          let shown = 0
+          for (const card of section.querySelectorAll('.plugin-card')) {
+            card.hidden = query !== '' && !card.dataset.search.includes(query)
+            if (!card.hidden) shown++
           }
+          // Empty categories keep their heading until a search is running.
+          section.hidden = query !== '' && shown === 0
+          visible += shown
         }
-        let next = new URLSearchParams()
+        if (empty) empty.hidden = query === '' || visible > 0
         let queryValue = input.value.trim()
-        if (queryValue) next.set('q', queryValue)
-        if (filter) next.set('filter', filter)
-        let search = next.toString()
-        history.replaceState(null, '', `${location.pathname}${search ? `?${search}` : ''}`)
+        history.replaceState(
+          null,
+          '',
+          `${location.pathname}${queryValue ? `?q=${encodeURIComponent(queryValue)}` : ''}${location.hash}`,
+        )
       }
 
       input.value = params.get('q') ?? input.value
@@ -55,13 +37,6 @@
         apply()
       })
       input.addEventListener('input', apply)
-      for (const tab of tabs) {
-        tab.addEventListener('click', (event) => {
-          event.preventDefault()
-          filter = new URL(tab.href).searchParams.get('filter') ?? ''
-          apply()
-        })
-      }
       apply()
     }
   }
