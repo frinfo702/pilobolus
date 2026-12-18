@@ -6,6 +6,33 @@ dialects; `keymap` in `init.lua` can bind any of them to keys.
 While you type a command name after `:`, a list above the prompt shows the commands it
 could be. `Tab` puts the next one in the prompt and `Shift-Tab` the previous one.
 
+## The space menu
+
+In normal and visual mode, `space` waits for one more key, the same in both dialects:
+
+| Key | What |
+| --- | --- |
+| `space f` | Pick a file of the workspace |
+| `space b` | Pick an open buffer |
+| `space s` / `space S` | Document / workspace symbols |
+| `space /` | Search the workspace |
+| `space k` | Hover documentation |
+| `space y` | Yank to the system clipboard (`"+y`; in Vim's normal mode it waits for a motion) |
+| `space p` / `space P` | Paste the system clipboard after / before the cursor (`"+p` / `"+P`) |
+
+`keymap` entries that start with `<space>` add to the menu, and override the entries
+above for the same key; a key they leave unbound still reaches the menu:
+
+```lua
+keymap = { vim = { normal = { ['<space>w'] = 'write', ['<space>q'] = 'quit' } } }
+```
+
+While `space` (or any keymap prefix) waits, a box in the bottom-right corner lists the
+keys that can follow and what they do. `ui = { key_hints = false }` in `init.lua` turns it
+off; it does not depend on the dialect.
+
+## Completion
+
 In insert mode, typing an identifier (or `.` or `:`) asks the file's language server for
 completions. The menu opens below the cursor with the selected entry's documentation beside
 it: `Up` and `Down` choose an entry, `Enter` or `Tab` inserts it over the word being typed,
@@ -15,8 +42,8 @@ and `Escape` closes the menu without leaving insert mode.
 
 | What | Helix | Vim / any |
 | --- | --- | --- |
-| Pick a file of the workspace | `space f` | `:files` |
-| Pick an open buffer | `space b` | `:b`, `:ls` |
+| Pick a file of the workspace | `space f` | `space f`, `:files` |
+| Pick an open buffer | `space b` | `space b`, `:b`, `:ls` |
 | Switch to a buffer by number, by name, or by a part of its name only it has | | `:b <n>`, `:b <name>` |
 | Next / previous buffer | | `:bn`, `:bp` |
 | Close the buffer (`!` drops unsaved changes) | | `:bd`, `:bd!` |
@@ -90,7 +117,7 @@ level back. A level is `tab_width` spaces, or a tab with `insert_spaces = false`
 ## System clipboard
 
 The `+` and `*` registers are the system clipboard: `"+y` and `"+p` in either dialect, and
-`space y`, `space p` and `space P` in Helix.
+`space y`, `space p` and `space P` in both.
 
 A yank into them goes to the client that typed it, which writes an OSC 52 sequence to its
 terminal; this works over SSH in terminals that support OSC 52 (in tmux, with

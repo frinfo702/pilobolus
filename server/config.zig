@@ -135,19 +135,23 @@ pub const Keymap = struct {
         };
     }
 
-    /// Looks `keys` up in `dialect`'s bindings for `mode`.
-    pub fn lookup(k: *const Keymap, dialect: Dialect, mode: Mode, keys: []const input.KeyEvent) Match {
+    /// `dialect`'s bindings for `mode`.
+    pub fn bindingsFor(k: *const Keymap, dialect: Dialect, mode: Mode) []const Binding {
         const m: *const Modes = switch (dialect) {
             .helix => &k.helix,
             .vim => &k.vim,
         };
-        const list: *const std.ArrayList(Binding) = switch (mode) {
-            .normal => &m.normal,
-            .select => &m.select,
-            .insert => &m.insert,
+        return switch (mode) {
+            .normal => m.normal.items,
+            .select => m.select.items,
+            .insert => m.insert.items,
         };
+    }
+
+    /// Looks `keys` up in `dialect`'s bindings for `mode`.
+    pub fn lookup(k: *const Keymap, dialect: Dialect, mode: Mode, keys: []const input.KeyEvent) Match {
         var prefix = false;
-        for (list.items) |b| {
+        for (k.bindingsFor(dialect, mode)) |b| {
             if (b.keys.len == keys.len and keysEql(b.keys, keys)) return .{ .command = b.command };
             if (b.keys.len > keys.len and keysEql(b.keys[0..keys.len], keys)) prefix = true;
         }
@@ -224,7 +228,7 @@ fn readKeymap(p: *Parser, modes: *Keymap.Modes, idx: c_int, dialect: []const u8)
 }
 
 /// Whether two key sequences are the same keys.
-fn keysEql(a: []const input.KeyEvent, b: []const input.KeyEvent) bool {
+pub fn keysEql(a: []const input.KeyEvent, b: []const input.KeyEvent) bool {
     if (a.len != b.len) return false;
     for (a, b) |x, y| if (!std.meta.eql(x, y)) return false;
     return true;
@@ -283,6 +287,8 @@ pub const Config = struct {
     picker_preview: bool = true,
     /// Rows of picker items shown at most (fewer when the screen is shorter).
     picker_rows: u16 = 20,
+    /// A box listing what the next key can do while a key sequence waits (after space).
+    key_hints: bool = true,
     watch: bool = true,
     debounce_ms: u16 = 20,
     index_enabled: bool = true,
@@ -958,7 +964,7 @@ fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
     }
     if (try p.table(root, "ui")) {
         defer vm.pop(1);
-        try p.checkKeys(-1, &.{ "line_numbers", "relative_line_numbers", "statusline", "tab_bar", "breadcrumb", "picker_preview", "picker_rows" });
+        try p.checkKeys(-1, &.{ "line_numbers", "relative_line_numbers", "statusline", "tab_bar", "breadcrumb", "picker_preview", "picker_rows", "key_hints" });
         try p.boolean(-1, "line_numbers", &c.line_numbers);
         try p.boolean(-1, "relative_line_numbers", &c.relative_line_numbers);
         try p.boolean(-1, "statusline", &c.statusline);
@@ -966,6 +972,7 @@ fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
         try p.boolean(-1, "breadcrumb", &c.breadcrumb);
         try p.boolean(-1, "picker_preview", &c.picker_preview);
         try p.int(-1, "picker_rows", 1, 500, &c.picker_rows);
+        try p.boolean(-1, "key_hints", &c.key_hints);
     }
     if (try p.table(root, "external")) {
         defer vm.pop(1);
@@ -2128,6 +2135,15 @@ test "ui.picker_preview turns the picker preview off" {
     var d = try evalOk("return {}");
     defer d.deinit();
     try t.expect(d.picker_preview);
+}
+
+test "ui.key_hints turns the key hints off, in either dialect" {
+    var c = try evalOk("return { dialect = 'vim', ui = { key_hints = false } }");
+    defer c.deinit();
+    try t.expect(!c.key_hints);
+    var d = try evalOk("return { dialect = 'vim' }");
+    defer d.deinit();
+    try t.expect(d.key_hints);
 }
 
 test "a non-table result is an error" {

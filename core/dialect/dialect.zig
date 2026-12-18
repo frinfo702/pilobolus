@@ -9,6 +9,9 @@ const command = @import("../command.zig");
 
 pub const HelixDialect = @import("helix.zig").HelixDialect;
 pub const VimDialect = @import("vim.zig").VimDialect;
+const common = @import("common.zig");
+pub const Menu = common.Menu;
+pub const MenuEntry = common.MenuEntry;
 
 pub const Dialect = union(command.DialectKind) {
     helix: HelixDialect,
@@ -48,6 +51,20 @@ pub const Dialect = union(command.DialectKind) {
         return switch (d.*) {
             inline else => |*v| v.hasPendingInput(),
         };
+    }
+
+    /// The menu waiting for its key (after space), for the key hints.
+    pub fn menu(d: *const Dialect) ?Menu {
+        return switch (d.*) {
+            inline else => |*v| v.menu(),
+        };
+    }
+
+    /// The menu `key` would open from where the dialect is now: what a keymap prefix
+    /// such as `<space>` falls back to when the next key binds nothing.
+    pub fn menuOpenedBy(d: *const Dialect, key: KeyEvent) ?Menu {
+        if (d.mode() == .insert or d.hasPendingInput()) return null;
+        return if (common.opensSpaceMenu(key)) common.space_menu else null;
     }
 
     /// Drops any pending sequence and returns to normal mode.
