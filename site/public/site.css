@@ -16,6 +16,8 @@
   --accent: #b7c8ff;
   --accent-soft: #1a2236;
   --accent-line: rgba(183, 200, 255, 0.4);
+  --danger: #ffa3a3;
+  --danger-soft: #2e1717;
   --night: #0f0f0f;
   --night-ink: #e4e4e1;
   --night-muted: #858582;
@@ -325,6 +327,11 @@ a {
 .copy-btn[data-state='copied'] {
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+.copy-btn[data-state='failed'] {
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 /* ---------- Editor window ---------- */
@@ -1178,7 +1185,11 @@ a {
   text-decoration: none;
   transition:
     border-color 150ms var(--ease),
-    background-color 150ms var(--ease);
+    transform 160ms var(--ease-out);
+}
+
+.plugin-card:active {
+  transform: scale(0.98);
 }
 
 .plugin-card h3 {
@@ -1748,6 +1759,25 @@ a {
   }
 }
 
+/* Touch screens: links in lists get a 44px target; desktop keeps the dense rows. */
+@media (pointer: coarse) {
+  .footer-col {
+    gap: 0;
+  }
+
+  .footer-col a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+
+  .doc-nav-item {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
@@ -1762,6 +1792,7 @@ a {
 
   .btn:active,
   .copy-btn:active,
+  .plugin-card:active,
   .search-submit:active,
   .filter-tab:active {
     transform: none;
