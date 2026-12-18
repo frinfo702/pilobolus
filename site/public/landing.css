@@ -343,6 +343,12 @@ html:has(.landing) {
   }
 }
 
+@media (pointer: coarse) {
+  .install-links a {
+    min-height: 44px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .landing-hero-copy > * {
     animation: none;
