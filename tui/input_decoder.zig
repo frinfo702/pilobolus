@@ -16,6 +16,15 @@ pub const DecodedInput = union(enum) {
     event: InputEvent,
     /// A Kitty key release (event type 3), recognized and dropped.
     ignored_release,
+    /// A mouse report, at a screen cell (0-based); the client finds the text under it.
+    mouse: Mouse,
+};
+
+/// An SGR mouse report the editor acts on: the left button pressed or dragged, or the wheel.
+pub const Mouse = struct {
+    kind: input.MouseKind,
+    row: u16,
+    col: u16,
 };
 
 const paste_end = "\x1b[201~";
@@ -201,6 +210,24 @@ pub const InputDecoder = struct {
     }
 };
 
+/// `CSI < b ; x ; y M` (a press or motion) or `… m` (a release): only the left button and
+/// the wheel are kept. Coordinates are 1-based on the wire.
+fn decodeSgrMouse(params: []const u8, press: bool) ?DecodedInput {
+    var parts = std.mem.splitScalar(u8, params, ';');
+    const b = std.fmt.parseInt(u16, parts.next() orelse return null, 10) catch return null;
+    const x = std.fmt.parseInt(u16, parts.next() orelse return null, 10) catch return null;
+    const y = std.fmt.parseInt(u16, parts.next() orelse return null, 10) catch return null;
+    if (parts.next() != null or x == 0 or y == 0 or !press) return null;
+    const kind: input.MouseKind = if (b & 64 != 0) switch (b & 3) {
+        0 => .scroll_up,
+        1 => .scroll_down,
+        else => return null,
+    } else if (b & 3 != 0)
+        return null
+    else if (b & 32 != 0) .drag else .press;
+    return .{ .mouse = .{ .kind = kind, .row = y - 1, .col = x - 1 } };
+}
+
 fn keyItem(key: KeyEvent) DecodedInput {
     return .{ .event = .{ .key = key } };
 }
@@ -258,6 +285,7 @@ fn parseModsAndEventType(part: ?[]const u8) ModsAndType {
 }
 
 fn decodeCsi(params: []const u8, final: u8) ?DecodedInput {
+    if (params.len > 0 and params[0] == '<') return if (final == 'M' or final == 'm') decodeSgrMouse(params[1..], final == 'M') else null;
     var parts = std.mem.splitScalar(u8, params, ';');
     const p0 = parts.next().?;
     const p1 = parts.next();
@@ -351,8 +379,10 @@ fn expectDecoded(bytes: []const u8, want: []const u8) !void {
         .event => |ev| switch (ev) {
             .key => |k| try out.writer.print("{f}", .{k}),
             .paste => |p| try out.writer.print("[{s}]", .{p}),
+            .mouse => unreachable,
         },
         .ignored_release => try out.writer.writeAll("(release)"),
+        .mouse => |m| try out.writer.print("(mouse {t} {d},{d})", .{ m.kind, m.row, m.col }),
     };
     try testing.expectEqualStrings(want, out.written());
 }
@@ -361,6 +391,18 @@ test "plain bytes, control keys and UTF-8" {
     try expectDecoded("a\r\t\x7f\x01\x1a日", "a<ret><tab><bs><C-a><C-z>日");
     try expectDecoded("\x1b", "<esc>");
     try expectDecoded("\x1bx\x1b日", "<A-x><A-日>");
+}
+
+test "SGR mouse reports: left presses and drags and the wheel, the rest dropped" {
+    // Press, drag, release, wheel up and down, a right click and a split read.
+    try expectDecoded("\x1b[<0;5;2M\x1b[<32;6;2M\x1b[<0;6;2m\x1b[<64;1;1M\x1b[<65;1;1M\x1b[<2;3;3M", "(mouse press 1,4)(mouse drag 1,5)(mouse scroll_up 0,0)(mouse scroll_down 0,0)");
+    // Modifiers (here Ctrl) keep the event.
+    try expectDecoded("\x1b[<16;2;3M", "(mouse press 2,1)");
+    var d: InputDecoder = .init(testing.allocator);
+    defer d.deinit();
+    try testing.expectEqual(0, (try d.feed("\x1b[<0;1")).len);
+    const items = try d.feed(";1M");
+    try testing.expectEqual(input.MouseKind.press, items[0].mouse.kind);
 }
 
 test "CSI and SS3 keys with modifiers" {

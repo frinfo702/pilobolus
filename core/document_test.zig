@@ -698,3 +698,145 @@ test "auto-indent off inserts a bare line break" {
     try runKeys(&doc, &helix, "A<ret>)<esc>");
     try expectText(&doc, "    foo(\n)");
 }
+
+/// Types `keys` into `initial` with Helix and auto pairs on, and checks the result.
+fn expectAutoPairs(initial: []const u8, keys: []const u8, want: []const u8) !void {
+    var doc: Document = .init(t.allocator, initial);
+    defer doc.deinit();
+    doc.setAutoPairs(true);
+    var helix: Dialect = .init(.helix);
+    try runKeys(&doc, &helix, keys);
+    try expectText(&doc, want);
+}
+
+test "auto-pairs are off by default" {
+    var doc: Document = .init(t.allocator, "");
+    defer doc.deinit();
+    var helix: Dialect = .init(.helix);
+    try runKeys(&doc, &helix, "i(<esc>");
+    try expectText(&doc, "(");
+    try runKeys(&doc, &helix, "u");
+    try expectText(&doc, "");
+    try runKeys(&doc, &helix, "i(<bs><esc>");
+    try expectText(&doc, "");
+
+    var doc2: Document = .init(t.allocator, "()");
+    defer doc2.deinit();
+    var helix2: Dialect = .init(.helix);
+    try runKeys(&doc2, &helix2, "li)<esc>");
+    try expectText(&doc2, "())");
+}
+
+test "auto-pairs insert brackets and keep the cursor inside" {
+    try expectAutoPairs("", "i(<esc>", "()");
+    try expectAutoPairs("", "i[<esc>", "[]");
+    try expectAutoPairs("", "i{<esc>", "{}");
+    try expectAutoPairs("", "i(a<esc>", "(a)");
+    // Before whitespace and closing brackets, but not before a word.
+    try expectAutoPairs(" ", "i(<esc>", "() ");
+    try expectAutoPairs(")", "i(<esc>", "())");
+    try expectAutoPairs("a", "i(<esc>", "(a");
+    try expectAutoPairs("a", "A(<esc>", "a()");
+    try expectAutoPairs("a\n", "A(<esc>", "a()\n");
+}
+
+test "auto-pairs quotes pair only outside words" {
+    try expectAutoPairs("", "i\"<esc>", "\"\"");
+    try expectAutoPairs("", "i'<esc>", "''");
+    try expectAutoPairs("", "i`<esc>", "``");
+    try expectAutoPairs("", "i\"a<esc>", "\"a\"");
+    try expectAutoPairs(" ", "i\"<esc>", "\"\" ");
+    try expectAutoPairs("a", "i\"<esc>", "\"a");
+    try expectAutoPairs("don", "A't<esc>", "don't");
+    // A quote before the same quote steps over it.
+    try expectAutoPairs("\"\"", "li\"x<esc>", "\"\"x");
+    try expectAutoPairs("''", "li'x<esc>", "''x");
+    try expectAutoPairs("``", "li`x<esc>", "``x");
+}
+
+test "auto-pairs step over closing brackets" {
+    try expectAutoPairs("()", "li)x<esc>", "()x");
+    try expectAutoPairs("[]", "li]x<esc>", "[]x");
+    try expectAutoPairs("{}", "li}x<esc>", "{}x");
+    // A different closer is inserted as typed.
+    try expectAutoPairs("()", "li]<esc>", "(])");
+}
+
+test "auto-pairs Backspace deletes an empty pair" {
+    try expectAutoPairs("", "i(<bs><esc>", "");
+    try expectAutoPairs("", "i[<bs><esc>", "");
+    try expectAutoPairs("", "i{<bs><esc>", "");
+    try expectAutoPairs("", "i\"<bs><esc>", "");
+    try expectAutoPairs("", "i'<bs><esc>", "");
+    try expectAutoPairs("", "i`<bs><esc>", "");
+    // Only at the exact middle of a matching pair.
+    try expectAutoPairs("()", "A<bs><esc>", "(");
+    try expectAutoPairs("(]", "li<bs><esc>", "]");
+}
+
+test "auto-pairs compose with auto-indent" {
+    var doc: Document = .init(t.allocator, "");
+    defer doc.deinit();
+    doc.setAutoPairs(true);
+    doc.setAutoIndent(true);
+    doc.setTabConfig(2, true);
+    var helix: Dialect = .init(.helix);
+    try runKeys(&doc, &helix, "i{<ret>y<esc>");
+    try expectText(&doc, "{\n  y\n}");
+
+    var doc2: Document = .init(t.allocator, "    foo(");
+    defer doc2.deinit();
+    doc2.setAutoPairs(true);
+    doc2.setAutoIndent(true);
+    var helix2: Dialect = .init(.helix);
+    try runKeys(&doc2, &helix2, "A<ret>)<esc>");
+    try expectText(&doc2, "    foo(\n    )");
+}
+
+test "auto-pairs insert a pair as one undo step" {
+    var doc: Document = .init(t.allocator, "foo");
+    defer doc.deinit();
+    doc.setAutoPairs(true);
+    var helix: Dialect = .init(.helix);
+    try runKeys(&doc, &helix, "A(<esc>");
+    try expectText(&doc, "foo()");
+    try runKeys(&doc, &helix, "u");
+    try expectText(&doc, "foo");
+
+    var doc2: Document = .init(t.allocator, "");
+    defer doc2.deinit();
+    doc2.setAutoPairs(true);
+    doc2.executeAll(&.{
+        .{ .set_mode = .insert },
+        .{ .edit = .{ .insert_char = '(' } },
+    });
+    try expectText(&doc2, "()");
+    try t.expect(doc2.undoActor(.human));
+    try expectText(&doc2, "");
+}
+
+test "auto-pairs apply to every cursor" {
+    try expectAutoPairs("foo\nbar\nbaz", "%<A-s>A(<esc>", "foo()\nbar()\nbaz()");
+    try expectAutoPairs("foo\nbar\nbaz", "%<A-s>A(x<esc>", "foo(x)\nbar(x)\nbaz(x)");
+    // One cursor pairs before a space while another inserts plainly before a word.
+    try expectAutoPairs(" a\na", "%<A-s>i(<esc>", "() a\n(a");
+}
+
+test "auto-pairs leave a non-empty selection to the plain insert" {
+    const gpa = t.allocator;
+    var doc: Document = .init(gpa, "abc");
+    defer doc.deinit();
+    doc.setAutoPairs(true);
+    var ctx = doc.newViewContext();
+    defer ctx.deinit(gpa);
+    var regs: document.RegisterBank = .{};
+    defer regs.deinit(gpa);
+    doc.executeAllFor(&ctx, &regs, &.{
+        .{ .select = .select_all },
+        .{ .set_mode = .insert },
+        .{ .edit = .{ .insert_char = '(' } },
+    });
+    const got = doc.text(gpa);
+    defer gpa.free(got);
+    try t.expectEqualStrings("(", got);
+}

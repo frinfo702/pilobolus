@@ -18,6 +18,8 @@ const WireCellStyle = view.WireCellStyle;
 const Value = std.json.Value;
 const oom = @import("../sum_tree/sum_tree.zig").oom;
 const trust = @import("project_trust.zig");
+const settings = @import("editor_settings.zig");
+const width = @import("../protocol/width.zig");
 
 pub const memory_limit_bytes: usize = 16 * 1024 * 1024;
 pub const instruction_limit: u64 = 1_000_000;
@@ -273,6 +275,23 @@ pub const Config = struct {
     tab_width: u8 = 4,
     insert_spaces: bool = true,
     auto_indent: bool = true,
+    auto_pairs: bool = true,
+    insert_final_newline: bool = true,
+    trim_trailing_whitespace: bool = false,
+    format_on_save: bool = false,
+    soft_wrap: bool = true,
+    rulers: settings.Rulers = .{},
+    /// Rows kept between the cursor and the view's top and bottom edges.
+    scrolloff: u16 = 5,
+    /// The terminal reports clicks and the wheel to the editor.
+    mouse: bool = true,
+    /// Files' `.editorconfig` settings lay over these and `languages`.
+    editorconfig: bool = true,
+    /// `languages.<language>`: overrides of the editor settings, by language. Owned keys.
+    languages: std.StringArrayHashMapUnmanaged(settings.Override) = .empty,
+    /// Drawn at the start of a wrapped line's continuation rows.
+    wrap_indicator: settings.Glyph = .of("\u{21aa} "),
+    whitespace: settings.Whitespace = .{},
     clipboard: @import("clipboard.zig").Mode = .auto,
     syntax_enabled: bool = true,
     syntax_highlight: bool = true,
@@ -324,7 +343,24 @@ pub const Config = struct {
         return .{ .gpa = gpa, .json = .init(gpa) };
     }
 
+    /// The editor settings before any language's overrides.
+    pub fn editorSettings(c: *const Config) settings.Settings {
+        return .{
+            .tab_width = c.tab_width,
+            .insert_spaces = c.insert_spaces,
+            .auto_indent = c.auto_indent,
+            .auto_pairs = c.auto_pairs,
+            .insert_final_newline = c.insert_final_newline,
+            .trim_trailing_whitespace = c.trim_trailing_whitespace,
+            .format_on_save = c.format_on_save,
+            .soft_wrap = c.soft_wrap,
+            .rulers = c.rulers,
+        };
+    }
+
     pub fn deinit(c: *Config) void {
+        for (c.languages.keys()) |k| c.gpa.free(k);
+        c.languages.deinit(c.gpa);
         for (c.index_exclude) |s| c.gpa.free(s);
         c.gpa.free(c.index_exclude);
         var servers = c.lsp_servers.iterator();
@@ -921,13 +957,98 @@ fn readPalette(p: *Parser) error{Config}!void {
     }
 }
 
+/// The `editor` keys a language may set under `languages.<language>`.
+const language_keys = [_][]const u8{
+    "tab_width",      "insert_spaces", "auto_indent", "auto_pairs", "insert_final_newline", "trim_trailing_whitespace",
+    "format_on_save", "soft_wrap",     "rulers",
+};
+
+/// Reads the `language_keys` fields of the table at `idx` (`where` names it in errors).
+fn readOverride(p: *Parser, idx: c_int, o: *settings.Override, where: []const u8) error{Config}!void {
+    const abs = lua.lua_absindex(p.vm.L, idx);
+    inline for (language_keys) |name| {
+        if (comptime std.mem.eql(u8, name, "rulers")) {
+            p.vm.getfield(abs, name);
+            defer p.vm.pop(1);
+            if (!p.vm.isNil(-1)) o.rulers = try readRulers(p, where);
+        } else if (comptime std.mem.eql(u8, name, "tab_width")) {
+            var n: u8 = 0;
+            p.vm.getfield(abs, name);
+            const present = !p.vm.isNil(-1);
+            p.vm.pop(1);
+            if (present) {
+                try p.int(abs, name, 1, 16, &n);
+                o.tab_width = n;
+            }
+        } else {
+            var b: ?bool = null;
+            try p.optBoolean(abs, name, &b);
+            if (b) |v| @field(o, name) = v;
+        }
+    }
+}
+
+/// `rulers` (on top of the stack): a list of columns, 1-based.
+fn readRulers(p: *Parser, where: []const u8) error{Config}!settings.Rulers {
+    if (lua.lua_type(p.vm.L, -1) != lua.ttable)
+        return p.fail("`{s}.rulers` must be a list of columns, got {s}", .{ where, p.typeNameAt(-1) });
+    const arr = lua.lua_absindex(p.vm.L, -1);
+    const n = lua.lua_rawlen(p.vm.L, arr);
+    if (n > settings.max_rulers) return p.fail("`{s}.rulers` may list at most {d} columns", .{ where, settings.max_rulers });
+    var cols: [settings.max_rulers]u16 = undefined;
+    for (0..n) |i| {
+        _ = lua.lua_rawgeti(p.vm.L, arr, @intCast(i + 1));
+        defer p.vm.pop(1);
+        const col = p.vm.integer(-1) orelse
+            return p.fail("`{s}.rulers` entries must be integers, got {s}", .{ where, p.typeNameAt(-1) });
+        if (col < 1 or col > 1000) return p.fail("`{s}.rulers` columns must be in 1..=1000, got {d}", .{ where, col });
+        cols[i] = @intCast(col);
+    }
+    return .of(cols[0..n]);
+}
+
+/// The string field `name` as a glyph at most `max_width` cells wide; null when absent.
+fn glyphField(p: *Parser, idx: c_int, name: []const u8, where: []const u8, min_width: u32, max_width: u32) error{Config}!?settings.Glyph {
+    const s = try p.string(idx, name) orelse return null;
+    defer p.gpa().free(s);
+    for (s) |ch| if (ch < 0x20 or ch == 0x7f)
+        return p.fail("`{s}` must not hold control characters", .{where});
+    const w = width.strWidth(s, 1);
+    if (s.len > settings.Glyph.max_len or w > max_width or (s.len > 0 and w < @max(min_width, 1)))
+        return p.fail("`{s}` must be at most {d} cell(s) wide, got \"{s}\"", .{ where, max_width, s });
+    return .of(s);
+}
+
 fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
     var p: Parser = .{ .c = c, .vm = vm, .why = why };
     const root = lua.lua_absindex(vm.L, -1);
     try p.checkKeys(root, &.{
-        "dialect", "editor",  "syntax", "ui",     "external", "index",
-        "lsp",     "capture", "theme",  "keymap", "plugins",  "project_config",
+        "dialect",   "editor",  "syntax", "ui",     "external", "index",
+        "lsp",       "capture", "theme",  "keymap", "plugins",  "project_config",
+        "languages",
     });
+    if (try p.table(root, "languages")) {
+        defer vm.pop(1);
+        const abs = lua.lua_absindex(vm.L, -1);
+        lua.lua_pushnil(vm.L);
+        while (lua.lua_next(vm.L, abs) != 0) {
+            defer vm.pop(1);
+            if (lua.lua_type(vm.L, -2) != lua.tstring)
+                return p.fail("`languages` keys must be language names", .{});
+            var len: usize = 0;
+            const name = vm.string(-2, &len).?;
+            if (lua.lua_type(vm.L, -1) != lua.ttable)
+                return p.fail("`languages.{s}` must be a table, got {s}", .{ name, p.typeNameAt(-1) });
+            const where = std.fmt.allocPrint(p.gpa(), "languages.{s}", .{name}) catch oom();
+            defer p.gpa().free(where);
+            try p.checkKeys(-1, &language_keys);
+            var o: settings.Override = .{};
+            try readOverride(&p, -1, &o, where);
+            const gop = c.languages.getOrPut(c.gpa, name) catch oom();
+            if (!gop.found_existing) gop.key_ptr.* = c.gpa.dupe(u8, name) catch oom();
+            gop.value_ptr.* = o;
+        }
+    }
     try p.boolean(root, "project_config", &c.project_config);
 
     vm.getfield(root, "dialect");
@@ -945,10 +1066,23 @@ fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
 
     if (try p.table(root, "editor")) {
         defer vm.pop(1);
-        try p.checkKeys(-1, &.{ "tab_width", "insert_spaces", "auto_indent", "clipboard" });
-        try p.int(-1, "tab_width", 1, 16, &c.tab_width);
-        try p.boolean(-1, "insert_spaces", &c.insert_spaces);
-        try p.boolean(-1, "auto_indent", &c.auto_indent);
+        try p.checkKeys(-1, &(language_keys ++ .{ "clipboard", "scrolloff", "mouse", "editorconfig" }));
+        var o: settings.Override = .{};
+        try readOverride(&p, -1, &o, "editor");
+        var s = c.editorSettings();
+        s.apply(o);
+        c.tab_width = s.tab_width;
+        c.insert_spaces = s.insert_spaces;
+        c.auto_indent = s.auto_indent;
+        c.auto_pairs = s.auto_pairs;
+        c.insert_final_newline = s.insert_final_newline;
+        c.trim_trailing_whitespace = s.trim_trailing_whitespace;
+        c.format_on_save = s.format_on_save;
+        c.soft_wrap = s.soft_wrap;
+        c.rulers = s.rulers;
+        try p.int(-1, "scrolloff", 0, 1000, &c.scrolloff);
+        try p.boolean(-1, "mouse", &c.mouse);
+        try p.boolean(-1, "editorconfig", &c.editorconfig);
         if (try p.string(-1, "clipboard")) |mode| {
             defer p.gpa().free(mode);
             c.clipboard = std.meta.stringToEnum(@TypeOf(c.clipboard), mode) orelse
@@ -964,7 +1098,15 @@ fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
     }
     if (try p.table(root, "ui")) {
         defer vm.pop(1);
-        try p.checkKeys(-1, &.{ "line_numbers", "relative_line_numbers", "statusline", "tab_bar", "breadcrumb", "picker_preview", "picker_rows", "key_hints" });
+        try p.checkKeys(-1, &.{ "line_numbers", "relative_line_numbers", "statusline", "tab_bar", "breadcrumb", "picker_preview", "picker_rows", "key_hints", "wrap_indicator", "whitespace" });
+        if (try glyphField(&p, -1, "wrap_indicator", "ui.wrap_indicator", 0, 8)) |g| c.wrap_indicator = g;
+        if (try p.table(-1, "whitespace")) {
+            defer vm.pop(1);
+            try p.checkKeys(-1, &.{ "tab", "space", "trailing", "eol" });
+            inline for (.{ "tab", "space", "trailing", "eol" }) |name| {
+                if (try glyphField(&p, -1, name, "ui.whitespace." ++ name, 0, 1)) |g| @field(c.whitespace, name) = g;
+            }
+        }
         try p.boolean(-1, "line_numbers", &c.line_numbers);
         try p.boolean(-1, "relative_line_numbers", &c.relative_line_numbers);
         try p.boolean(-1, "statusline", &c.statusline);
@@ -1546,6 +1688,75 @@ test "defaults, a dialect, and the editor, syntax and ui sections" {
     try expectRejected("return { editor = { clipboard = 'x11' } }", "`editor.clipboard` must be");
     try expectRejected("return { dialect = 'kakoune' }", "helix");
     try expectRejected("return { ui = { color = true } }", "unknown field");
+}
+
+test "editing, display and per-language settings" {
+    var d = try evalOk("return {}");
+    try t.expect(d.auto_pairs);
+    try t.expect(d.insert_final_newline);
+    try t.expect(!d.trim_trailing_whitespace);
+    try t.expect(!d.format_on_save);
+    try t.expect(d.soft_wrap);
+    try t.expectEqual(@as(u16, 5), d.scrolloff);
+    try t.expect(d.mouse);
+    try t.expect(d.editorconfig);
+    try t.expectEqualStrings("\u{21aa} ", d.wrap_indicator.slice());
+    try t.expectEqual(0, d.whitespace.tab.len);
+    try t.expectEqual(0, d.languages.count());
+    d.deinit();
+
+    var c = try evalOk(
+        \\return {
+        \\  editor = { auto_pairs = false, insert_final_newline = false, trim_trailing_whitespace = true,
+        \\    format_on_save = true, soft_wrap = false, rulers = { 80, 100 }, scrolloff = 0, mouse = false,
+        \\    editorconfig = false },
+        \\  ui = { wrap_indicator = "", whitespace = { tab = "→", trailing = "·" } },
+        \\  languages = {
+        \\    go = { tab_width = 8, insert_spaces = false },
+        \\    markdown = { soft_wrap = true, rulers = {} },
+        \\  },
+        \\}
+    );
+    defer c.deinit();
+    const s = c.editorSettings();
+    try t.expect(!s.auto_pairs and !s.insert_final_newline and s.trim_trailing_whitespace and s.format_on_save and !s.soft_wrap);
+    try t.expectEqualSlices(u16, &.{ 80, 100 }, s.rulers.slice());
+    try t.expectEqual(@as(u16, 0), c.scrolloff);
+    try t.expect(!c.mouse and !c.editorconfig);
+    try t.expectEqual(0, c.wrap_indicator.len);
+    try t.expectEqualStrings("→", c.whitespace.tab.slice());
+    try t.expectEqualStrings("·", c.whitespace.trailing.slice());
+    const go = c.languages.get("go").?;
+    try t.expectEqual(@as(?u8, 8), go.tab_width);
+    try t.expectEqual(@as(?bool, false), go.insert_spaces);
+    try t.expectEqual(@as(?bool, null), go.soft_wrap);
+    const md = c.languages.get("markdown").?;
+    try t.expectEqual(@as(?bool, true), md.soft_wrap);
+    try t.expectEqual(0, md.rulers.?.len);
+
+    try expectRejected("return { editor = { rulers = { 0 } } }", "1..=1000");
+    try expectRejected("return { editor = { rulers = { 1, 2, 3, 4, 5, 6, 7, 8, 9 } } }", "at most 8");
+    try expectRejected("return { editor = { rulers = 80 } }", "list of columns");
+    try expectRejected("return { editor = { scrolloff = -1 } }", "scrolloff");
+    try expectRejected("return { ui = { wrap_indicator = '>>>>>>>>>' } }", "at most 8");
+    try expectRejected("return { ui = { whitespace = { tab = '->' } } }", "at most 1");
+    try expectRejected("return { ui = { whitespace = { tab = '\\t' } } }", "control");
+    try expectRejected("return { ui = { whitespace = { nbsp = '_' } } }", "unknown field");
+    try expectRejected("return { languages = { go = { clipboard = 'none' } } }", "unknown field");
+    try expectRejected("return { languages = { go = { tab_width = 0 } } }", "1..=16");
+    try expectRejected("return { languages = { go = 4 } }", "must be a table");
+}
+
+test "a project config merges language settings over the user's" {
+    var c = try evalMergedOk(
+        "return { languages = { go = { tab_width = 8 }, lua = { tab_width = 3 } } }",
+        "return { languages = { go = { insert_spaces = false } } }",
+    );
+    defer c.deinit();
+    const go = c.languages.get("go").?;
+    try t.expectEqual(@as(?u8, 8), go.tab_width);
+    try t.expectEqual(@as(?bool, false), go.insert_spaces);
+    try t.expectEqual(@as(?u8, 3), c.languages.get("lua").?.tab_width);
 }
 
 test "external, index and capture sections and their limits" {

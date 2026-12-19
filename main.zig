@@ -396,11 +396,19 @@ fn runServer(gpa: Allocator, io: Io, socket: []const u8, root: []const u8, confi
     var server: pb.server.Server = .init(gpa, io);
     server.setWorkspaceRoot(root);
     const resolved_lsp = pb.server.config.resolveLsp(c);
+    // Borrows the language names from `c`, which outlives the server.
+    const languages = try gpa.alloc(pb.server.editor_settings.LanguageOverride, c.languages.count());
+    defer gpa.free(languages);
+    for (languages, c.languages.keys(), c.languages.values()) |*l, name, o| l.* = .{ .language = name, .override = o };
     server.config = .{
         .dialect = if (c.dialect == .vim) .vim else .helix,
-        .tab_width = c.tab_width,
-        .insert_spaces = c.insert_spaces,
-        .auto_indent = c.auto_indent,
+        .editor = c.editorSettings(),
+        .languages = languages,
+        .editorconfig = c.editorconfig,
+        .scrolloff = c.scrolloff,
+        .mouse = c.mouse,
+        .wrap_indicator = c.wrap_indicator,
+        .whitespace = c.whitespace,
         .clipboard = c.clipboard,
         .clipboard_provider = if (c.clipboard == .auto) pb.server.clipboard.detect(io, env) else null,
         .syntax = .{ .enabled = c.syntax_enabled, .highlight = c.syntax_highlight, .selection = c.syntax_selection },

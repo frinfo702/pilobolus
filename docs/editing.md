@@ -114,6 +114,74 @@ one level more after an opening bracket (`{`, `[`, `(`); Enter between a pair of
 puts the closing one on its own line. A closing bracket typed on a blank line takes one
 level back. A level is `tab_width` spaces, or a tab with `insert_spaces = false`.
 
+With `editor.auto_pairs` (on by default), typing `(`, `[` or `{` in insert mode also types
+its closing bracket when the next character is a space, the end of the line or a closing
+bracket. A quote (`"`, `'`, `` ` ``) is paired the same way unless it follows a letter or
+digit, so `don't` stays as typed. Typing a closing bracket or quote that is already next
+steps over it, and Backspace between an empty pair deletes both.
+
+## Settings by language and `.editorconfig`
+
+The `editor` settings apply to every file. `languages.<language>` overrides them for one
+language, named as the editor knows it (`go`, `python`, `typescript`, `yaml`, …):
+
+```lua
+editor = {
+  tab_width = 4,
+  insert_final_newline = true,     -- a save ends the file with a newline (default on)
+  trim_trailing_whitespace = false, -- a save drops spaces and tabs at line ends
+  format_on_save = false,          -- a save runs `:format` first
+  soft_wrap = true,                -- off: long lines stay one row and the view scrolls sideways
+  rulers = { 80 },                 -- columns to draw a ruler at
+},
+languages = {
+  go = { tab_width = 8, insert_spaces = false },
+  yaml = { tab_width = 2, rulers = {} },
+},
+```
+
+`languages.<language>` takes `tab_width`, `insert_spaces`, `auto_indent`, `auto_pairs`,
+`insert_final_newline`, `trim_trailing_whitespace`, `format_on_save`, `soft_wrap` and
+`rulers`. A trusted project config (`.pilobolus/init.lua`) merges its `languages` over
+the user's, key by key.
+
+A file's `.editorconfig` settings lay over both, unless `editor.editorconfig = false`. The
+editor reads `indent_style`, `indent_size`, `tab_width`, `end_of_line` (`lf` or `crlf`),
+`charset` (`utf-8` or `utf-8-bom`), `trim_trailing_whitespace` and `insert_final_newline`;
+it looks for `.editorconfig` files from the file's directory up to one with `root = true`.
+They are read when the file is opened.
+
+A file is saved with the line ending its first line had (`\r\n` or `\n`), and with the UTF-8
+byte order mark it had, unless `.editorconfig` says otherwise. A file that mixes endings is
+saved with its first line's for every line.
+
+`format_on_save` waits for the language server's answer before writing, and saves even when
+the server cannot format the file. `:wa` saves without formatting.
+
+## Display
+
+```lua
+editor = {
+  scrolloff = 5,  -- rows kept between the cursor and the top or bottom edge
+  mouse = true,   -- clicks move the cursor, drags select, the wheel scrolls
+},
+ui = {
+  wrap_indicator = "↪ ",  -- drawn before a wrapped line's continuation; "" for none
+  whitespace = { tab = "→", space = "·", trailing = "•", eol = "¬" },  -- all unset by default
+},
+```
+
+`ui.wrap_indicator` takes up to 8 columns, and the continuation rows start after it. Each
+`ui.whitespace` mark is one column: `tab` is drawn in a tab's first column, `space` for each
+space, `trailing` for spaces and tabs after a line's last other character (in place of
+`tab` and `space`), and `eol` after a line's last character. Their colors are the theme's
+`wrap_indicator`, `whitespace` and `ruler` styles (see [docs/themes](themes/README.md)).
+
+With `editor.mouse`, a click puts the cursor under the pointer, a drag extends the
+selection to it, and the wheel scrolls three lines at a time, taking the cursor along when
+it would leave the view. Over a picker the wheel moves its selection. Hold Shift (in most
+terminals) to select text for the terminal's own copy instead.
+
 ## System clipboard
 
 The `+` and `*` registers are the system clipboard: `"+y` and `"+p` in either dialect, and

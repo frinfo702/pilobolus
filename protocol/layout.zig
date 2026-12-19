@@ -115,6 +115,23 @@ pub const RowEnd = struct {
     eol_col: u16,
 };
 
+/// How lines are laid out into rows: the row width, the tab size, and the columns a
+/// continuation row leaves for the wrap indicator.
+pub const Wrap = struct {
+    width: u16,
+    tab_size: u32,
+    /// Columns at the start of every row but a line's first, where the client draws the
+    /// wrap indicator. Ignored when it would leave no room for text.
+    indent: u16 = 0,
+
+    /// Rows of `text_width` cells, or, with `soft_wrap` off, rows as wide as the wire's
+    /// columns go, so that a line stays one row and the view scrolls sideways instead.
+    pub fn of(text_width: u16, tab_size: u32, indent: u16, soft_wrap: bool) Wrap {
+        if (!soft_wrap) return .{ .width = std.math.maxInt(u16), .tab_size = tab_size };
+        return .{ .width = text_width, .tab_size = tab_size, .indent = indent };
+    }
+};
+
 /// Soft-wraps one logical line (without its `\n`) into rows of `text_width` cells, as a
 /// stream of cells, each row's cells followed by its `RowEnd`.
 ///
@@ -122,13 +139,18 @@ pub const RowEnd = struct {
 /// - Every cell ends within the row: `col + width <= text_width`.
 /// - A line that fills its last row exactly gets one more, empty row holding the end-of-line
 ///   slot, so a cursor after the last character never overflows the row.
+/// - Rows after the first start at column `indent` (see `Wrap.indent`).
 pub const Wrapper = struct {
     line: []const u8,
     max_w: u16,
     tab_size: u32,
+    /// Where continuation rows start.
+    indent: u16 = 0,
     clusters: grapheme.Iterator,
     row_byte_start: u32 = 0,
     col: u16 = 0,
+    /// Where the current row's text starts: 0 on the line's first row, `indent` after.
+    row_start: u16 = 0,
     finished: bool = false,
     /// A cluster yields at most a row break, its cell and another row break.
     pending: [3]Event = undefined,
@@ -138,10 +160,17 @@ pub const Wrapper = struct {
     pub const Event = union(enum) { cell: Cell, row: RowEnd };
 
     pub fn init(line: []const u8, text_width: u16, tab_size: u32) Wrapper {
+        return initWrap(line, .{ .width = text_width, .tab_size = tab_size });
+    }
+
+    pub fn initWrap(line: []const u8, wrap: Wrap) Wrapper {
+        const max_w = @max(wrap.width, 1);
         return .{
             .line = line,
-            .max_w = @max(text_width, 1),
-            .tab_size = @max(tab_size, 1),
+            .max_w = max_w,
+            .tab_size = @max(wrap.tab_size, 1),
+            // A continuation row keeps at least half the width for text.
+            .indent = if (wrap.indent <= max_w / 2) wrap.indent else 0,
             .clusters = grapheme.iterate(line),
         };
     }
@@ -178,7 +207,8 @@ pub const Wrapper = struct {
             .eol_col = w.col,
         } });
         w.row_byte_start = byte_end;
-        w.col = 0;
+        w.row_start = w.indent;
+        w.col = w.indent;
     }
 
     fn place(w: *Wrapper, g: []const u8) void {
@@ -192,12 +222,12 @@ pub const Wrapper = struct {
         if (std.mem.eql(u8, g, "\t")) {
             const rem = max_w - w.col;
             if (d.width > rem) {
-                if (w.col > 0) {
-                    // The tab does not fit after other cells: wrap and expand it from col 0,
-                    // clamped to the row.
+                if (w.col > w.row_start) {
+                    // The tab does not fit after other cells: wrap and expand it from the
+                    // next row's start, clamped to the row.
                     w.breakRow(byte_start, false);
-                    const d0 = width.sanitize(g, 0, w.tab_size);
-                    const clamped: u8 = @intCast(@min(d0.width, max_w));
+                    const d0 = width.sanitize(g, w.col, w.tab_size);
+                    const clamped: u8 = @intCast(@min(d0.width, max_w - w.col));
                     d = .{ .text = d0.text[0..clamped], .width = clamped };
                 } else {
                     // A row narrower than one tab: the tab fills it.
@@ -205,11 +235,11 @@ pub const Wrapper = struct {
                     d = .{ .text = d.text[0..clamped], .width = clamped };
                 }
             }
-        } else if (d.width > max_w) {
-            // A wide cluster in a one-cell row: an ellipsis keeps the wrap making progress.
-            d = .{ .text = "\u{2026}", .width = 1 };
-        } else if (w.col + @as(u32, d.width) > max_w) {
-            w.breakRow(byte_start, false);
+        } else {
+            if (w.col + @as(u32, d.width) > max_w and w.col > w.row_start) w.breakRow(byte_start, false);
+            // A wide cluster in a row too narrow for it: an ellipsis keeps the wrap making
+            // progress.
+            if (w.col + @as(u32, d.width) > max_w) d = .{ .text = "\u{2026}", .width = 1 };
         }
 
         w.push(.{ .cell = .{
@@ -246,6 +276,11 @@ pub const Wrapped = struct {
 
 /// Soft-wraps `line` into rows; see `Wrapper` for the guarantees.
 pub fn wrapLine(gpa: std.mem.Allocator, line: []const u8, text_width: u16, tab_size: u32) !Wrapped {
+    return wrapLineWith(gpa, line, .{ .width = text_width, .tab_size = tab_size });
+}
+
+/// `wrapLine` with every `Wrap` setting.
+pub fn wrapLineWith(gpa: std.mem.Allocator, line: []const u8, wrap: Wrap) !Wrapped {
     var cells: std.ArrayList(Cell) = .empty;
     defer cells.deinit(gpa);
     // Each row with the index in `cells` where its cells end. Row slices are taken once
@@ -254,7 +289,7 @@ pub fn wrapLine(gpa: std.mem.Allocator, line: []const u8, text_width: u16, tab_s
     var pending: std.ArrayList(Pending) = .empty;
     defer pending.deinit(gpa);
 
-    var it = Wrapper.init(line, text_width, tab_size);
+    var it = Wrapper.initWrap(line, wrap);
     while (it.next()) |e| switch (e) {
         .cell => |c| try cells.append(gpa, c),
         .row => |r| try pending.append(gpa, .{ .row = r, .cells_end = cells.items.len }),
@@ -279,8 +314,13 @@ pub fn wrapLine(gpa: std.mem.Allocator, line: []const u8, text_width: u16, tab_s
 
 /// How many visual rows `line` takes at `text_width`.
 pub fn visualRowCount(line: []const u8, text_width: u16, tab_size: u32) u32 {
+    return visualRowCountWith(line, .{ .width = text_width, .tab_size = tab_size });
+}
+
+/// `visualRowCount` with every `Wrap` setting.
+pub fn visualRowCountWith(line: []const u8, wrap: Wrap) u32 {
     var n: u32 = 0;
-    var it = Wrapper.init(line, text_width, tab_size);
+    var it = Wrapper.initWrap(line, wrap);
     while (it.next()) |e| {
         if (e == .row) n += 1;
     }
@@ -292,11 +332,16 @@ pub const VisualPos = struct { row: u16, col: u16 };
 /// Where byte offset `byte_col` of `line` (clamped to its length) appears: the row of the
 /// line it wraps onto, and the column within the text area.
 pub fn byteColToVisualPos(line: []const u8, byte_col: u32, text_width: u16, tab_size: u32) VisualPos {
+    return byteColToVisualPosWith(line, byte_col, .{ .width = text_width, .tab_size = tab_size });
+}
+
+/// `byteColToVisualPos` with every `Wrap` setting.
+pub fn byteColToVisualPosWith(line: []const u8, byte_col: u32, wrap: Wrap) VisualPos {
     const clamped = @min(byte_col, @as(u32, @intCast(line.len)));
     // Count rows in u32: a very long line can wrap past 65,535 rows, and the wire's u16
     // row saturates rather than panicking in safe builds.
     var row: u32 = 0;
-    var it = Wrapper.init(line, text_width, tab_size);
+    var it = Wrapper.initWrap(line, wrap);
     while (it.next()) |e| switch (e) {
         .cell => |c| if (clamped >= c.byte_start and clamped < c.byte_end) {
             return .{ .row = saturateRow(row), .col = c.col };
@@ -428,6 +473,40 @@ test "a wrapped tab stays visible on rows 256 cells or wider" {
     const tab = wrapped.rows[1].cells[0];
     try testing.expectEqual(3, tab.width);
     try testing.expectEqualStrings("   ", tab.display);
+}
+
+test "continuation rows start after the wrap indicator's columns" {
+    const gpa = testing.allocator;
+    const wrap: Wrap = .{ .width = 6, .tab_size = 4, .indent = 2 };
+    const wrapped = try wrapLineWith(gpa, "abcdefghij", wrap);
+    defer wrapped.deinit(gpa);
+    // 6 cells, then 4 a row after the indent.
+    try testing.expectEqual(3, wrapped.rows.len);
+    try testing.expectEqual(6, wrapped.rows[0].cells.len);
+    try testing.expectEqual(@as(u16, 2), wrapped.rows[1].cells[0].col);
+    try testing.expectEqual(4, wrapped.rows[1].cells.len);
+    try testing.expectEqual(@as(u32, 10), wrapped.rows[1].byte_end);
+    // The last row is the end-of-line slot, after the indent too.
+    try testing.expect(wrapped.rows[2].has_eol_slot);
+    try testing.expectEqual(@as(u16, 2), wrapped.rows[2].eol_col);
+    try testing.expectEqual(@as(u32, 3), visualRowCountWith("abcdefghij", wrap));
+    try testing.expectEqual(VisualPos{ .row = 1, .col = 3 }, byteColToVisualPosWith("abcdefghij", 7, wrap));
+    // An indent over half the row is dropped, and no indent is what `wrapLine` does.
+    try testing.expectEqual(@as(u32, 2), visualRowCountWith("abcdefghij", .{ .width = 6, .tab_size = 4, .indent = 4 }));
+    try testing.expectEqual(VisualPos{ .row = 0, .col = 9 }, byteColToVisualPosWith("abcdefghij", 9, .of(6, 4, 2, false)));
+}
+
+test "a tab or wide character that does not fit wraps to after the indent" {
+    const gpa = testing.allocator;
+    const tab = try wrapLineWith(gpa, "abcd\tx", .{ .width = 5, .tab_size = 4, .indent = 1 });
+    defer tab.deinit(gpa);
+    try testing.expectEqual(@as(u16, 1), tab.rows[1].cells[0].col);
+    // Expanded from column 1 to the next tab stop.
+    try testing.expectEqual(3, tab.rows[1].cells[0].width);
+    const wide = try wrapLineWith(gpa, "ab日", .{ .width = 3, .tab_size = 4, .indent = 1 });
+    defer wide.deinit(gpa);
+    try testing.expectEqual(@as(u16, 1), wide.rows[1].cells[0].col);
+    try testing.expectEqual(2, wide.rows[1].cells[0].width);
 }
 
 test "a line taller than u16 rows saturates instead of overflowing" {

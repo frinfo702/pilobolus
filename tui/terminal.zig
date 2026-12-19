@@ -7,7 +7,7 @@ const posix = std.posix;
 const ViewportSize = @import("../protocol/root.zig").view.ViewportSize;
 
 const enter_sequences = "\x1b[?1049h\x1b[?2004h\x1b[>1u";
-const leave_sequences = "\x1b[<u\x1b[?2004l\x1b[?25h\x1b[0m\x1b[?1049l";
+const leave_sequences = "\x1b[?1006l\x1b[?1002l\x1b[<u\x1b[?2004l\x1b[?25h\x1b[0m\x1b[?1049l";
 
 const stdin_fd: posix.fd_t = 0;
 const stdout_fd: posix.fd_t = 1;

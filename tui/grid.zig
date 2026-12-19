@@ -173,6 +173,15 @@ pub const ScreenGrid = struct {
         }
     }
 
+    /// Gives the cell at `(row, col)` (and the other half of a wide character there) the
+    /// style `f` makes of its own, keeping its text.
+    pub fn restyle(g: *ScreenGrid, row: u16, col: u16, f: anytype) void {
+        var i = g.index(row, col) orelse return;
+        if (g.cells[i].isContinuation() and col > 0) i -= 1;
+        g.cells[i].style = f.apply(g.cells[i].style);
+        if (i + 1 < g.cells.len and (i + 1) % g.width != 0 and g.cells[i + 1].isContinuation()) g.cells[i + 1].style = g.cells[i].style;
+    }
+
     /// Fills `[row, row + h) × [col, col + w)`, clipped to the grid, with spaces of `style`.
     pub fn fillRect(g: *ScreenGrid, row: u16, col: u16, w: u16, h: u16, style: CellStyle) void {
         const r_end = @min(row +| h, g.height);
