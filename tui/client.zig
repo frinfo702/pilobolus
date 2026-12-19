@@ -49,6 +49,7 @@ const Overlay = struct {
     picker: ?view.PickerView = null,
     popup: ?view.PopupView = null,
     completion: ?view.CompletionView = null,
+    key_hints: ?view.KeyHintsView = null,
     tabs: []const view.TabView = &.{},
     breadcrumb: ?[]const u8 = null,
     indicators: []const view.StatusIndicator = &.{},
@@ -203,6 +204,7 @@ pub const ClientViewState = struct {
             .picker = diff.picker,
             .popup = diff.popup,
             .completion = diff.completion,
+            .key_hints = diff.key_hints,
             .tabs = diff.tabs,
             .breadcrumb = diff.breadcrumb,
             .indicators = diff.indicators,
@@ -436,6 +438,7 @@ pub const ClientViewState = struct {
         if (s.overlay.completion) |comp| try s.renderCompletion(grid, comp, top_row, ed_rows, gutter_w, text_w, theme);
         if (s.overlay.popup) |popup| try s.renderPopup(grid, popup, top_row, ed_rows, gutter_w, text_w, theme);
         if (s.overlay.picker) |picker| try renderPicker(grid, picker, ed_rows, theme, s.syntax_colors, top_row, scratch);
+        if (s.overlay.key_hints) |hints| try renderKeyHints(grid, hints, top_row, ed_rows, theme);
     }
 
     /// The anchor's visual row (relative to the editor top) and column, when its line is
@@ -1036,6 +1039,33 @@ fn renderCompletions(grid: *ScreenGrid, p: view.PromptView, input_col: u16, prom
         const lw = try writeTruncatedText(grid, row, left + 3, box_w -| 5, item.label, row_st);
         const dcol = left + 3 + @max(lw, label_w) + 2;
         if (dcol + 1 < left + box_w - 1) _ = try writeTruncatedText(grid, row, dcol, (left + box_w - 1) - dcol - 1, item.detail, over(row_st, theme.picker_detail));
+    }
+}
+
+/// What the next key can do, in a box in the editor's bottom-right corner titled with the
+/// keys typed so far: each key, then what it does. Rows that do not fit are dropped.
+fn renderKeyHints(grid: *ScreenGrid, hints: view.KeyHintsView, top_row: u16, ed_rows: u16, theme: *const Theme) Allocator.Error!void {
+    const w = grid.width;
+    if (hints.hints.len == 0 or ed_rows < 3 or w < 12) return;
+    const rows: u16 = @min(@as(u16, @truncate(hints.hints.len)), ed_rows - 2);
+    var key_w: u16 = 0;
+    var label_w: u16 = 0;
+    for (hints.hints) |h| {
+        key_w = @max(key_w, @as(u16, @truncate(width.strWidth(h.key, width.tab_width))));
+        label_w = @max(label_w, @as(u16, @truncate(width.strWidth(h.label, width.tab_width))));
+    }
+    const title_w: u16 = @truncate(width.strWidth(hints.title, width.tab_width));
+    const box_w = @min(@max(key_w + label_w + 7, title_w + 6), w);
+    const left = w - box_w;
+    const top = top_row + ed_rows - (rows + 2);
+    const st = theme.popup;
+    try drawBox(grid, top, left, box_w, rows + 2, st, over(st, theme.popup_border));
+    if (box_w > 6) _ = try writeTruncatedText(grid, top, left + 2, box_w - 4, hints.title, over(st, theme.picker_title));
+    for (hints.hints[0..rows], 0..) |h, i| {
+        const row = top + 1 + @as(u16, @intCast(i));
+        _ = try writeTruncatedText(grid, row, left + 2, box_w -| 4, h.key, over(st, theme.picker_match));
+        const lcol = left + 2 + key_w + 2;
+        if (lcol + 1 < left + box_w - 1) _ = try writeTruncatedText(grid, row, lcol, (left + box_w - 1) - lcol - 1, h.label, st);
     }
 }
 
@@ -1957,6 +1987,43 @@ test "the Zed tabs, breadcrumb and completion panes draw on the grid" {
     try testing.expect(found);
     try testing.expectEqual(style_mod.Color{ .rgb = .{ 0xeb, 0xeb, 0xec } }, grid.cell(0, 0).?.style.bg);
     try testing.expectEqual(style_mod.Color{ .rgb = .{ 0xfa, 0xfa, 0xfa } }, grid.cell(0, 2).?.style.bg);
+}
+
+test "key hints draw in the bottom-right corner above the statusline" {
+    const gpa = testing.allocator;
+    var s: ClientViewState = .initEmpty(gpa, @fromBackingInt(@intCast(1)), @fromBackingInt(@intCast(1)), .{ .width = 60, .height = 12 });
+    defer s.deinit();
+    s.layout.statusline = true;
+    const hints: []const view.KeyHint = &.{
+        .{ .key = "f", .label = "file picker" },
+        .{ .key = "b", .label = "buffer picker" },
+    };
+    const diff: view.ViewDiff = .{
+        .view_id = @fromBackingInt(@intCast(1)),
+        .document_id = @fromBackingInt(@intCast(1)),
+        .revision = 1,
+        .ack_seq = 0,
+        .is_full = true,
+        .viewport = s.viewport,
+        .mode = .normal,
+        .dirty = false,
+        .title = "a.txt",
+        .line_ops = &.{},
+        .selections = &.{},
+        .key_hints = .{ .title = "space", .hints = hints },
+    };
+    try s.applyDiff(diff);
+    var grid = try s.renderGrid(&Theme.zed);
+    defer grid.deinit();
+    var out: Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try grid.writeFramedSnapshot(&out.writer);
+    const snap = out.written();
+    try testing.expect(std.mem.indexOf(u8, snap, "space") != null);
+    try testing.expect(std.mem.indexOf(u8, snap, "f  file picker") != null);
+    try testing.expect(std.mem.indexOf(u8, snap, "b  buffer picker") != null);
+    // The box's bottom border sits on the row above the statusline, at the right edge.
+    try testing.expectEqualStrings("╯", grid.cell(grid.height - 2, grid.width - 1).?.text().?);
 }
 
 test "a debug-build notice shows in the statusline" {

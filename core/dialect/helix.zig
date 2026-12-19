@@ -60,6 +60,11 @@ pub const HelixDialect = struct {
         return d.pending != .none or d.count != null or d.register != null;
     }
 
+    /// The menu waiting for its key, if any.
+    pub fn menu(d: *const HelixDialect) ?common.Menu {
+        return if (d.pending == .space) common.space_menu else null;
+    }
+
     pub fn reset(d: *HelixDialect) void {
         d.mode = .normal;
         d.clearPrefixes();
@@ -411,20 +416,14 @@ pub const HelixDialect = struct {
             },
             .space => {
                 d.clearPrefixes();
-                switch (plainChar(key) orelse return) {
-                    'b' => e.push(.{ .navigate = .buffers }),
+                switch (common.space_menu.find(key) orelse return) {
+                    .navigate => |nav| e.push(.{ .navigate = nav }),
                     // The system clipboard.
-                    'y' => {
+                    .clipboard_yank => {
                         e.push(.{ .edit = .{ .yank = .{ .register = '+' } } });
                         d.leaveSelect(e);
                     },
-                    'p', 'P' => e.push(.{ .edit = .{ .paste = .{ .direction = if (plainChar(key) == 'p') .forward else .backward, .register = '+', .count = 1 } } }),
-                    'f' => e.push(.{ .navigate = .files }),
-                    's' => e.push(.{ .navigate = .document_symbols }),
-                    'S' => e.push(.{ .navigate = .workspace_symbols }),
-                    '/' => e.push(.{ .navigate = .grep }),
-                    'k' => e.push(.{ .navigate = .hover }),
-                    else => {},
+                    .clipboard_paste => |dir| e.push(.{ .edit = .{ .paste = .{ .direction = dir, .register = '+', .count = 1 } } }),
                 }
             },
             .bracket => |dir| {

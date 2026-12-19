@@ -270,6 +270,20 @@ pub const PopupView = struct {
     lines: []const []const u8,
 };
 
+/// One key the waiting key sequence can continue with, and what it does.
+pub const KeyHint = struct {
+    /// In key notation, without the brackets of a plain named key (`f`, `space`, `<C-s>`).
+    key: []const u8,
+    label: []const u8,
+};
+
+/// What the next key can do while a key sequence waits (after space).
+pub const KeyHintsView = struct {
+    /// The keys typed so far.
+    title: []const u8,
+    hints: []const KeyHint,
+};
+
 /// One completion entry: its label, signature and documentation.
 pub const CompletionItem = struct {
     label: []const u8,
@@ -363,6 +377,7 @@ pub const ViewDiff = struct {
     picker: ?PickerView = null,
     popup: ?PopupView = null,
     completion: ?CompletionView = null,
+    key_hints: ?KeyHintsView = null,
     tabs: []const TabView = &.{},
     breadcrumb: ?[]const u8 = null,
     indicators: []const StatusIndicator = &.{},
@@ -371,7 +386,7 @@ pub const ViewDiff = struct {
     diagnostics: ?DiagnosticCounts = null,
 
     pub const serde: wire.Options = .{
-        .skip_if_empty = &.{ "prompt", "status_message", "picker", "popup", "completion", "tabs", "breadcrumb", "indicators", "diagnostics" },
+        .skip_if_empty = &.{ "prompt", "status_message", "picker", "popup", "completion", "key_hints", "tabs", "breadcrumb", "indicators", "diagnostics" },
     };
 };
 

@@ -22,6 +22,7 @@ const command = @import("../core/command.zig");
 const Command = command.Command;
 const DialectKind = command.DialectKind;
 const Dialect = @import("../core/dialect/dialect.zig").Dialect;
+const DialectMenu = @import("../core/dialect/dialect.zig").Menu;
 const document_ = @import("../core/document.zig");
 const document = document_;
 const Document = document.Document;
@@ -90,6 +91,9 @@ pub const Config = struct {
     picker_preview: bool = true,
     /// Rows of picker items shown at most (`ui.picker_rows`).
     picker_rows: u16 = nav.default_picker_rows,
+    /// While a key sequence waits (after space), list what the next key can do
+    /// (`ui.key_hints`). Independent of the dialect.
+    key_hints: bool = true,
     syntax_colors: bool = true,
     /// Merge what other programs write into open files (`external.watch`).
     watch: bool = true,
@@ -1363,14 +1367,8 @@ pub const Server = struct {
             }
         }
         if (keymap and event == .key and !v.dialect.hasPendingInput()) {
-            const mode: server_config.Keymap.Mode = switch (v.dialect.mode()) {
-                .normal => .normal,
-                .select => .select,
-                .insert => .insert,
-            };
-            const dialect: server_config.Dialect = if (v.dialect_kind == .vim) .vim else .helix;
             v.keys_pending.append(gpa, event.key) catch oom();
-            switch (s.config.keymap.lookup(dialect, mode, v.keys_pending.items)) {
+            switch (s.config.keymap.lookup(keymapDialect(v), keymapMode(v), v.keys_pending.items)) {
                 .command => |line| {
                     v.keys_pending.clearRetainingCapacity();
                     s.clearCompletion(v);
@@ -3399,6 +3397,80 @@ pub const Server = struct {
         return .{ .anchor = c.anchor, .items = items, .selected = c.selected };
     }
 
+    /// What the next key can do while a sequence waits: the keymap bindings that continue
+    /// the keys typed so far, and the dialect's menu (space) under them. Null when nothing
+    /// waits or nothing could follow.
+    fn keyHints(s: *const Server, arena: Allocator, v: *const ViewSession) ?view_.KeyHintsView {
+        if (v.prompt != null or v.nav.picker != null) return null;
+        var hints: std.ArrayList(view_.KeyHint) = .empty;
+        var next_keys: std.ArrayList(input.KeyEvent) = .empty;
+        var typed: []const input.KeyEvent = &.{};
+        var menu: ?DialectMenu = null;
+        if (v.keys_pending.items.len > 0) {
+            typed = v.keys_pending.items;
+            const bindings = s.config.keymap.bindingsFor(keymapDialect(v), keymapMode(v));
+            for (bindings) |b| {
+                if (b.keys.len <= typed.len or !server_config.keysEql(b.keys[0..typed.len], typed)) continue;
+                const next = b.keys[typed.len];
+                const seen = for (next_keys.items) |k| {
+                    if (std.meta.eql(k, next)) break true;
+                } else false;
+                if (seen) continue;
+                next_keys.append(arena, next) catch oom();
+                const label = if (b.keys.len == typed.len + 1)
+                    std.mem.trim(u8, b.command, " \t\r\n")
+                else
+                    "+more";
+                hints.append(arena, .{ .key = keyLabel(arena, next), .label = label }) catch oom();
+            }
+            // The keymap is a Lua table, whose order means nothing: list it by key.
+            std.mem.sort(view_.KeyHint, hints.items, {}, struct {
+                fn lt(_: void, a: view_.KeyHint, b: view_.KeyHint) bool {
+                    return std.mem.order(u8, a.key, b.key) == .lt;
+                }
+            }.lt);
+            // Keys that started a binding but did not finish one are replayed into the
+            // dialect, which may leave the space menu waiting for the next key.
+            menu = v.dialect.menuAfterKeys(arena, typed);
+        } else if (v.dialect.menu()) |m| {
+            menu = m;
+            typed = &.{input.KeyEvent.char(' ')};
+        }
+        if (menu) |m| for (m.entries) |entry| {
+            const key = input.KeyEvent.char(entry.key);
+            const taken = for (next_keys.items) |k| {
+                if (std.meta.eql(k, key)) break true;
+            } else false;
+            if (!taken) hints.append(arena, .{ .key = keyLabel(arena, key), .label = entry.label }) catch oom();
+        };
+        if (hints.items.len == 0) return null;
+        var title: std.Io.Writer.Allocating = .init(arena);
+        for (typed, 0..) |k, i| {
+            if (i > 0) title.writer.writeByte(' ') catch oom();
+            title.writer.writeAll(keyLabel(arena, k)) catch oom();
+        }
+        return .{ .title = title.written(), .hints = hints.items };
+    }
+
+    /// `key` in key notation, a plain named key without its brackets (`space`, `esc`).
+    fn keyLabel(arena: Allocator, key: input.KeyEvent) []const u8 {
+        const text = std.fmt.allocPrint(arena, "{f}", .{key}) catch oom();
+        if (key.modifiers.isEmpty() and text.len > 2 and text[0] == '<') return text[1 .. text.len - 1];
+        return text;
+    }
+
+    fn keymapDialect(v: *const ViewSession) server_config.Dialect {
+        return if (v.dialect_kind == .vim) .vim else .helix;
+    }
+
+    fn keymapMode(v: *const ViewSession) server_config.Keymap.Mode {
+        return switch (v.dialect.mode()) {
+            .normal => .normal,
+            .select => .select,
+            .insert => .insert,
+        };
+    }
+
     fn viewDiffOf(
         s: *const Server,
         arena: Allocator,
@@ -3445,6 +3517,7 @@ pub const Server = struct {
                 .lines = clone.clone([]const []const u8, arena, pop.lines) catch oom(),
             } else null,
             .completion = if (v.completion) |*c| completionView(arena, c) else null,
+            .key_hints = if (s.config.key_hints) s.keyHints(arena, v) else null,
             .tabs = if (chrome and s.config.tab_bar) s.tabsFor(arena, v.document_id) else &.{},
             .breadcrumb = if (chrome and s.config.breadcrumb)
                 (if (m.path) |p| s.displayPath(arena, p) else m.title)

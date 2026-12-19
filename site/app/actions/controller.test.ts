@@ -97,7 +97,8 @@ describe('site routes', () => {
 
     assert.equal(response.status, 200)
     let html = await response.text()
-    assert.match(html, /Back to Extensions/)
+    assert.match(html, /← Extensions/)
+    assert.doesNotMatch(html, /ext-hero/)
     assert.match(html, /<h1>Zig Language Support<\/h1>/)
     assert.match(html, /Version: 0.1.0/)
     assert.match(html, /class="ext-tag">Language</)
@@ -118,17 +119,24 @@ describe('site routes', () => {
     assert.match(await response.text(), /Nothing lives/)
   })
 
-  it('GET /extensions filters and searches the catalog', async () => {
-    for (const filter of ['languages', 'lsp', 'commands']) {
-      let response = await get(`/extensions?filter=${filter}`)
-      assert.match(await response.text(), /Zig Language Support/)
-    }
+  it('GET /extensions groups the catalog into categories and searches it', async () => {
+    let html = await (await get('/extensions')).text()
+    assert.match(html, /<section id="programming-languages"[^>]*>[\s\S]*?basedpyright Language Server/)
+    assert.match(html, /<section id="linters"[^>]*><h2[^>]*>Linters<\/h2><div class="plugin-grid"><a href="\/extensions\/ruff"/)
+    assert.match(html, /<section id="themes"[^>]*><h2[^>]*>Themes<\/h2><p class="market-section-empty">/)
+    assert.match(html, /href="#programming-languages"/)
 
-    let found = await get('/extensions?q=zig')
-    assert.match(await found.text(), /Zig Language Support/)
+    // A search on the URL still renders every card, hiding the misses, so site.js can clear it.
+    let found = await (await get('/extensions?q=zig')).text()
+    assert.match(found, /<a href="\/extensions\/zig" data-search="[^"]*" class="plugin-card">/)
+    assert.match(found, /<a href="\/extensions\/basedpyright" data-search="[^"]*" hidden class="plugin-card">/)
+    assert.match(found, /<section id="linters" hidden/)
+    assert.match(found, /<a href="#linters" data-section="linters" hidden/)
+    assert.match(found, /<section id="programming-languages" class/)
+    assert.match(found, /<p hidden class="market-empty">/)
 
-    let empty = await get('/extensions?q=nothing-here')
-    assert.match(await empty.text(), /No extensions match/)
+    let empty = await (await get('/extensions?q=nothing-here')).text()
+    assert.match(empty, /<p class="market-empty">No extensions match/)
   })
 
   it('GET /plugins/:id/plugin.wasm rejects unknown or unsafe ids', async () => {

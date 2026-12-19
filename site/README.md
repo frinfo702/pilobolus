@@ -12,7 +12,8 @@ two parts:
   touching the site.
 
 - **Extensions** (`/extensions`, `/extensions/:id`) — official plugins read from
-  `../official-plugins/*/plugin.toml` and `README.md`, with text search and LSP/command filters.
+  `../official-plugins/*/plugin.toml` and `README.md`, listed in sections by category (set in
+  `app/data/categories.ts`) with a sidebar of the categories and search.
   Each plugin's binary is served at `/plugins/:id/plugin.wasm`. A card opens the extension detail
   page with its description, features, version, permissions, install command and repository link.
 
@@ -62,6 +63,7 @@ the directory (`pb plugin install official-plugins/zig`) keeps the `plugin.toml`
 - `app/actions/public/copy-button.tsx`, `app/actions/public/landing-pattern.tsx` — client entries:
   the hydrated copy button for install commands and the faded pattern canvas on the home page.
 - `app/data/docs.ts`, `app/data/plugins.ts` — read and render repository markdown and plugin metadata.
+- `app/data/categories.ts` — the `/extensions` categories and the plugins filed outside the default.
 - `app/pages/` — page components (home, docs, marketplace, extension detail, not found).
 - `app/ui/chrome.tsx` — header and footer for the docs and extensions pages.
 - `public/site.css`, `public/landing.css`, `public/favicon.svg` — static assets; `landing.css` holds

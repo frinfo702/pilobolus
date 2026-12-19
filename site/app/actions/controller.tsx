@@ -4,7 +4,7 @@ import { createController } from 'remix/router'
 
 import { assets } from '../assets.ts'
 import { repoRoot, renderDoc } from '../data/docs.ts'
-import { findPlugin, listPlugins, pluginKind } from '../data/plugins.ts'
+import { findPlugin, listPlugins } from '../data/plugins.ts'
 import { DocPage, DocsIndexPage } from '../pages/docs.tsx'
 import { ExtensionPage } from '../pages/extension.tsx'
 import { HomePage } from '../pages/home.tsx'
@@ -32,38 +32,9 @@ export default createController(routes, {
     async marketplace(context) {
       let url = new URL(context.request.url)
       let query = (url.searchParams.get('q') ?? '').trim()
-      let filter = url.searchParams.get('filter') ?? ''
-      let allPlugins = await listPlugins()
-      let plugins = allPlugins
+      let plugins = await listPlugins()
 
-      if (query) {
-        let needle = query.toLowerCase()
-        plugins = plugins.filter((plugin) => {
-          let summary = plugin.summaryHtml.replace(/<[^>]+>/g, ' ')
-          return [
-            plugin.manifest.name,
-            plugin.manifest.id,
-            pluginKind(plugin.manifest),
-            summary,
-          ].some((value) => value.toLowerCase().includes(needle))
-        })
-      }
-      if (filter === 'languages') {
-        plugins = plugins.filter((plugin) => pluginKind(plugin.manifest) === 'Language')
-      }
-      if (filter === 'lsp') plugins = plugins.filter((plugin) => plugin.manifest.permissions.lsp)
-      if (filter === 'commands') {
-        plugins = plugins.filter((plugin) => plugin.manifest.permissions.exec.length > 0)
-      }
-
-      return context.render(
-        <MarketplacePage
-          plugins={plugins}
-          query={query}
-          filter={filter}
-          total={allPlugins.length}
-        />,
-      )
+      return context.render(<MarketplacePage plugins={plugins} query={query} />)
     },
     async extension(context) {
       let plugin = await findPlugin(context.params.id)
