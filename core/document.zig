@@ -219,6 +219,10 @@ pub const Document = struct {
     /// bracket), and a closing bracket typed on a blank line takes one unit back. Off by
     /// default so that the editing engine on its own inserts exactly what it is told.
     auto_indent: bool = false,
+    /// Typing an opening bracket or quote inserts its closing partner, typing a closing
+    /// bracket or quote before the same character steps over it, and Backspace between an
+    /// empty pair deletes both. Off by default; the server turns it on from config.
+    auto_pairs: bool = false,
 
     // Human modal transaction tracking.
     human_undo_selections: std.AutoHashMapUnmanaged(TransactionId, UndoCheckpoints) = .empty,
@@ -356,6 +360,11 @@ pub const Document = struct {
 
     pub fn setAutoIndent(d: *Document, on: bool) void {
         d.auto_indent = on;
+    }
+
+    /// Turns automatic bracket and quote pairing on or off.
+    pub fn setAutoPairs(d: *Document, on: bool) void {
+        d.auto_pairs = on;
     }
 
     /// One level of indentation.
@@ -925,21 +934,45 @@ pub const Document = struct {
                     .insert_char => |ch| utf8[0 .. std.unicode.utf8Encode(ch, &utf8) catch unreachable],
                     else => unreachable,
                 };
-                const closer = edit == .insert_char and d.auto_indent and isCloseBracket(edit.insert_char);
-                const edits = arena.alloc(EditSpec, ranges.len) catch oom();
+                const typed: ?u21 = switch (edit) {
+                    .insert_char => |ch| ch,
+                    else => null,
+                };
+                const closer = typed != null and d.auto_indent and isCloseBracket(typed.?);
+                const pairing = typed != null and d.auto_pairs and ctx.mode == .insert;
+                var edits: std.ArrayList(EditSpec) = .empty;
                 const post = arena.alloc(SelectionRange, ranges.len) catch oom();
                 var delta: isize = 0;
                 var prev_end: usize = 0;
-                for (ranges, edits, post) |r, *e, *p| {
+                for (ranges, post) |r, *p| {
+                    if (pairing and r.isEmpty()) {
+                        const c = typed.?;
+                        const next = charAt(r_, r.from());
+                        if ((isQuote(c) or isCloseBracket(c)) and next != null and next.? == c) {
+                            // Step over a partner already there.
+                            prev_end = r.to();
+                            p.* = .point(shift(r.from(), delta + 1));
+                            continue;
+                        }
+                        if ((isOpenBracket(c) or (isQuote(c) and !prevIsWord(r_, r.from()))) and canPairBefore(next)) {
+                            const close_bytes = [_]u8{@intCast(pairCloser(c).?)};
+                            const pair_text = std.mem.concat(arena, u8, &.{ t, &close_bytes }) catch oom();
+                            edits.append(arena, .{ .start = r.from(), .end = r.from(), .text = pair_text }) catch oom();
+                            p.* = .point(shift(r.from(), delta + signed(t.len)));
+                            delta += signed(pair_text.len);
+                            prev_end = r.to();
+                            continue;
+                        }
+                    }
                     // A closing bracket typed on a blank line takes one indentation unit back,
                     // never reaching into the previous cursor's edit.
                     const start = if (closer and r.isEmpty()) @max(r.from() - d.dedentBefore(r_, r.from()), prev_end) else r.from();
                     prev_end = r.to();
-                    e.* = .{ .start = start, .end = r.to(), .text = t };
+                    edits.append(arena, .{ .start = start, .end = r.to(), .text = t }) catch oom();
                     p.* = .point(shift(start, delta + signed(t.len)));
                     delta += signed(t.len) - signed(r.to() - start);
                 }
-                d.commitHumanEditsFor(ctx, edits, .init(gpa, post, current.primary_index));
+                d.commitHumanEditsFor(ctx, edits.items, .init(gpa, post, current.primary_index));
             },
             .insert_newline => {
                 if (!d.auto_indent) return d.applyEditCommandFor(ctx, registers, .{ .insert_text = "\n" });
@@ -973,10 +1006,16 @@ pub const Document = struct {
             },
             .delete_backward => |m| {
                 const deletions = arena.alloc(ByteRange, ranges.len) catch oom();
-                for (ranges, deletions) |r, *del| del.* = if (r.isEmpty())
-                    .{ .start = g.nthPrevGraphemeBoundary(r_, r.from(), m.count), .end = r.from() }
-                else
-                    .{ .start = r.from(), .end = r.to() };
+                const delete_pair = d.auto_pairs and ctx.mode == .insert and m.count == 1;
+                for (ranges, deletions) |r, *del| del.* = if (r.isEmpty()) blk: {
+                    if (delete_pair and betweenEmptyPair(r_, r.from())) {
+                        break :blk .{
+                            .start = g.nthPrevGraphemeBoundary(r_, r.from(), 1),
+                            .end = g.nthNextGraphemeBoundary(r_, r.from(), 1),
+                        };
+                    }
+                    break :blk .{ .start = g.nthPrevGraphemeBoundary(r_, r.from(), m.count), .end = r.from() };
+                } else .{ .start = r.from(), .end = r.to() };
                 d.commitDeletionsFor(ctx, deletions, current.primary_index);
             },
             .delete_forward => |m| {
@@ -1939,12 +1978,51 @@ fn isCloseBracket(c: u21) bool {
     return c == '}' or c == ']' or c == ')';
 }
 
+fn isQuote(c: u21) bool {
+    return c == '"' or c == '\'' or c == '`';
+}
+
 fn closerOf(c: u21) u21 {
     return switch (c) {
         '{' => '}',
         '[' => ']',
         else => ')',
     };
+}
+
+/// The closing character that auto pairs inserts for `c`, or null when `c` opens no pair.
+fn pairCloser(c: u21) ?u21 {
+    if (isOpenBracket(c)) return closerOf(c);
+    if (isQuote(c)) return c;
+    return null;
+}
+
+fn charAt(r_: *const Rope, offset: usize) ?u21 {
+    var it = r_.charsAt(offset);
+    return it.next();
+}
+
+fn prevIsWord(r_: *const Rope, offset: usize) bool {
+    var it = r_.reversedCharsAt(offset);
+    const prev = it.next() orelse return false;
+    return g.categorizeChar(prev) == .word;
+}
+
+/// Whether auto pairs may insert its closing character before `next`: the end of the
+/// text, whitespace, or a closing bracket.
+fn canPairBefore(next: ?u21) bool {
+    const c = next orelse return true;
+    return chars.isWhitespace(c) or isCloseBracket(c);
+}
+
+/// Whether the cursor at `offset` sits between a matching empty pair of brackets or quotes.
+fn betweenEmptyPair(r_: *const Rope, offset: usize) bool {
+    var before = r_.reversedCharsAt(offset);
+    const open = before.next() orelse return false;
+    const want = pairCloser(open) orelse return false;
+    var after = r_.charsAt(offset);
+    const close = after.next() orelse return false;
+    return close == want;
 }
 
 fn isBlank(c: u21) bool {
