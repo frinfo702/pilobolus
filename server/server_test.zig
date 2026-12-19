@@ -898,6 +898,168 @@ test "a yank into + or * is sent to the client for the system clipboard" {
     try t.expectEqualStrings("", none);
 }
 
+test "vim: space opens the same menu as Helix" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.setWorkspaceRoot(d.root);
+    s.config.dialect = .vim;
+    const v = try attachScratch(&s, "one two\nthree");
+    // `space y` is `"+y`: it waits for a motion, and keeps a count.
+    const word = try clipboardReplies(&s, v, "<space>yiw");
+    defer t.allocator.free(word);
+    try t.expectEqualStrings("one", word);
+    const lines = try clipboardReplies(&s, v, "2<space>yy");
+    defer t.allocator.free(lines);
+    try t.expectEqualStrings("one two\nthree", lines);
+    // In visual mode it yanks the selection and leaves visual mode.
+    const sel = try clipboardReplies(&s, v, "wv$<space>y");
+    defer t.allocator.free(sel);
+    try t.expectEqualStrings("two", sel);
+    try t.expectEqual(.normal, mode(&s, v));
+    // `space P` pastes the clipboard before the cursor.
+    s.config.clipboard_provider = .{ .name = "fake", .copy = &.{"true"}, .paste = &.{ "printf", "%s", "X" } };
+    try sendKeys(&s, v, "gg<space>P");
+    try expectText(&s, v, "Xone two\nthree");
+    // `space f` opens the file picker; a key the menu lacks does nothing.
+    try sendKeys(&s, v, "<space>f");
+    try t.expectEqualStrings("files", s.views.get(v).?.nav.picker.?.title);
+    try sendKeys(&s, v, "<esc>");
+    try t.expectEqual(null, s.views.get(v).?.nav.picker);
+    try sendKeys(&s, v, "<space>z");
+    try t.expectEqual(null, s.views.get(v).?.nav.picker);
+    try expectText(&s, v, "Xone two\nthree");
+    // In visual mode `space P` / `space p` paste before / after the selection.
+    try sendKeys(&s, v, "gg0v$<space>P");
+    try expectText(&s, v, "XXone two\nthree");
+    try sendKeys(&s, v, "<esc>gg0v$<space>p");
+    try expectText(&s, v, "XXone twoX\nthree");
+    // `.` repeats the paste as the last change.
+    try sendKeys(&s, v, "<esc>.");
+    try expectText(&s, v, "XXone twoXX\nthree");
+}
+
+test "key hints list the space menu in both dialects, unless turned off" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "x");
+    try t.expectEqual(null, viewOf(&s, v).key_hints);
+    for ([_][]const u8{ ":dialect helix<ret>", ":dialect vim<ret>" }) |switch_dialect| {
+        try sendKeys(&s, v, switch_dialect);
+        try sendKeys(&s, v, "<space>");
+        var o: Outcome = .init(t.allocator);
+        defer o.deinit();
+        const hints = s.fullViewDiff(o.arena(), v).?.key_hints.?;
+        try t.expectEqualStrings("space", hints.title);
+        try t.expectEqualStrings("f", hints.hints[0].key);
+        try t.expectEqualStrings("file picker", hints.hints[0].label);
+        try sendKeys(&s, v, "<esc>");
+        try t.expectEqual(null, viewOf(&s, v).key_hints);
+    }
+    s.config.key_hints = false;
+    try sendKeys(&s, v, "<space>");
+    try t.expectEqual(null, viewOf(&s, v).key_hints);
+}
+
+test "key hints put keymap bindings under a prefix before the space menu" {
+    const config = @import("config.zig");
+    var why: []const u8 = "";
+    var cfg = try config.eval(t.allocator,
+        \\return { keymap = { vim = { normal = {
+        \\  ['<space>w'] = 'write', ['<space>f'] = 'buffers', ['<space>gg'] = 'quit',
+        \\} } } }
+    , &why);
+    defer cfg.deinit();
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.dialect = .vim;
+    s.config.keymap = cfg.keymap;
+    cfg.keymap = .{};
+    const v = try attachScratch(&s, "x");
+    try sendKeys(&s, v, "<space>");
+    var o: Outcome = .init(t.allocator);
+    defer o.deinit();
+    const hints = s.fullViewDiff(o.arena(), v).?.key_hints.?;
+    try t.expectEqualStrings("space", hints.title);
+    try t.expectEqualStrings("f", hints.hints[0].key);
+    try t.expectEqualStrings("buffers", hints.hints[0].label);
+    try t.expectEqualStrings("g", hints.hints[1].key);
+    try t.expectEqualStrings("+more", hints.hints[1].label);
+    try t.expectEqualStrings("w", hints.hints[2].key);
+    try t.expectEqualStrings("write", hints.hints[2].label);
+    // The space menu fills in the keys the keymap leaves free; `f` is the keymap's.
+    for (hints.hints[3..]) |h| try t.expect(!std.mem.eql(u8, h.key, "f"));
+    try t.expectEqualStrings("b", hints.hints[3].key);
+
+    // A key the keymap does not bind goes on to the space menu.
+    try sendKeys(&s, v, "b");
+    try t.expect(s.views.get(v).?.nav.picker != null);
+}
+
+test "key hints see the menu through a multi-key prefix ending in space" {
+    const config = @import("config.zig");
+    var why: []const u8 = "";
+    var cfg = try config.eval(t.allocator,
+        \\return { keymap = { vim = { normal = {
+        \\  ['<C-x><space>w'] = 'write',
+        \\} } } }
+    , &why);
+    defer cfg.deinit();
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.dialect = .vim;
+    s.config.keymap = cfg.keymap;
+    cfg.keymap = .{};
+    const v = try attachScratch(&s, "x");
+    try sendKeys(&s, v, "<C-x><space>");
+    var o: Outcome = .init(t.allocator);
+    defer o.deinit();
+    const hints = s.fullViewDiff(o.arena(), v).?.key_hints.?;
+    try t.expectEqualStrings("<C-x> space", hints.title);
+    try t.expectEqualStrings("w", hints.hints[0].key);
+    try t.expectEqualStrings("write", hints.hints[0].label);
+    try t.expectEqualStrings("f", hints.hints[1].key);
+    try t.expectEqualStrings("file picker", hints.hints[1].label);
+    try t.expectEqualStrings("b", hints.hints[2].key);
+}
+
+test "key hints leave the space menu out when a keymap prefix opens a prompt" {
+    const config = @import("config.zig");
+    var why: []const u8 = "";
+    var cfg = try config.eval(t.allocator,
+        \\return { keymap = { vim = { normal = {
+        \\  [':<space>w'] = 'write', ['/<space>w'] = 'write',
+        \\} } } }
+    , &why);
+    defer cfg.deinit();
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.dialect = .vim;
+    s.config.keymap = cfg.keymap;
+    cfg.keymap = .{};
+    const v = try attachScratch(&s, "x");
+    try sendKeys(&s, v, ":<space>");
+    var o: Outcome = .init(t.allocator);
+    defer o.deinit();
+    const hints = s.fullViewDiff(o.arena(), v).?.key_hints.?;
+    try t.expectEqualStrings(": space", hints.title);
+    try t.expectEqual(@as(usize, 1), hints.hints.len);
+    try t.expectEqualStrings("w", hints.hints[0].key);
+    try t.expectEqualStrings("write", hints.hints[0].label);
+    try sendKeys(&s, v, "z");
+    var o2: Outcome = .init(t.allocator);
+    defer o2.deinit();
+    try t.expectEqualStrings(" z", s.fullViewDiff(o2.arena(), v).?.prompt.?.input);
+
+    const v2 = try attachScratch(&s, "x");
+    try sendKeys(&s, v2, "/<space>");
+    const slash_hints = s.fullViewDiff(o.arena(), v2).?.key_hints.?;
+    try t.expectEqualStrings("/ space", slash_hints.title);
+    try t.expectEqual(@as(usize, 1), slash_hints.hints.len);
+    try t.expectEqualStrings("w", slash_hints.hints[0].key);
+}
+
 test "a paste from + takes the system clipboard when there is a clipboard command" {
     var s: Server = .init(t.allocator, t.io);
     defer s.deinit();

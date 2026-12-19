@@ -9,6 +9,9 @@ const command = @import("../command.zig");
 
 pub const HelixDialect = @import("helix.zig").HelixDialect;
 pub const VimDialect = @import("vim.zig").VimDialect;
+const common = @import("common.zig");
+pub const Menu = common.Menu;
+pub const MenuEntry = common.MenuEntry;
 
 pub const Dialect = union(command.DialectKind) {
     helix: HelixDialect,
@@ -48,6 +51,39 @@ pub const Dialect = union(command.DialectKind) {
         return switch (d.*) {
             inline else => |*v| v.hasPendingInput(),
         };
+    }
+
+    /// The menu waiting for its key (after space), for the key hints.
+    pub fn menu(d: *const Dialect) ?Menu {
+        return switch (d.*) {
+            inline else => |*v| v.menu(),
+        };
+    }
+
+    /// The menu waiting after `keys` were replayed into the dialect from its current mode,
+    /// for a keymap prefix the next key may abandon.
+    pub fn menuAfterKeys(d: *const Dialect, gpa: Allocator, keys: []const KeyEvent) ?Menu {
+        var probe: Dialect = switch (d.*) {
+            .helix => |h| .{ .helix = .{ .mode = h.mode } },
+            .vim => |v| .{ .vim = .{ .mode = v.mode, .visual_line = v.visual_line } },
+        };
+        defer probe.deinit(gpa);
+        var out: std.ArrayList(command.Command) = .empty;
+        defer out.deinit(gpa);
+        for (keys) |key| {
+            // The server opens a prompt for these keys before the dialect sees them.
+            if (probe.mode() == .normal and !probe.hasPendingInput()) {
+                if (common.plainChar(key)) |ch| if (ch == ':' or ch == '/') return null;
+            }
+            out.clearRetainingCapacity();
+            probe.onKey(gpa, key, &out);
+            // Navigation and prompts take the keys after them away from the dialect.
+            for (out.items) |cmd| switch (cmd) {
+                .navigate, .prompt => return null,
+                else => {},
+            };
+        }
+        return probe.menu();
     }
 
     /// Drops any pending sequence and returns to normal mode.

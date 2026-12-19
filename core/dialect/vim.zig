@@ -98,6 +98,8 @@ const PendingState = union(enum) {
     visual_text_object: TextObjectScope,
     visual_g_prefix,
     visual_find_char: FindPending,
+    /// The space (leader) menu, in normal or visual mode.
+    space,
 };
 
 /// Keystrokes to commands; it never sees the buffer. Owns the keys it records for `.`:
@@ -128,6 +130,11 @@ pub const VimDialect = struct {
 
     pub fn hasPendingInput(d: *const VimDialect) bool {
         return d.pending != .none or d.count != null or d.op_count != null or d.register != null;
+    }
+
+    /// The menu waiting for its key, if any.
+    pub fn menu(d: *const VimDialect) ?common.Menu {
+        return if (d.pending == .space) common.space_menu else null;
     }
 
     pub fn reset(d: *VimDialect) void {
@@ -382,6 +389,7 @@ pub const VimDialect = struct {
                 return;
             },
             '"' => return d.setPending(.register),
+            ' ' => return d.setPending(.space),
             'g' => return d.setPending(.visual_g_prefix),
             'f' => return d.setPending(.{ .visual_find_char = .{ .dir = .forward, .inclusive = true } }),
             'F' => return d.setPending(.{ .visual_find_char = .{ .dir = .backward, .inclusive = true } }),
@@ -480,6 +488,7 @@ pub const VimDialect = struct {
                     else => {},
                 };
             },
+            .space => return d.onKeySpace(key, e),
             else => d.clearPrefixes(),
         }
         if (d.visual_line and e.out.items.len > start) e.push(.{ .select = .ensure_linewise_selection });
@@ -572,8 +581,30 @@ pub const VimDialect = struct {
                 }
                 d.clearPrefixes();
             },
+            .space => d.onKeySpace(key, e),
             .visual_text_object, .visual_g_prefix, .visual_find_char => d.clearPrefixes(),
         }
+    }
+
+    /// The key after space, in normal or visual mode. In normal mode the clipboard entries
+    /// are `"+y`, `"+p` and `"+P`, keeping the count (`space y` waits for a motion); in
+    /// select mode `space p`/`space P` paste at the selection like Helix.
+    fn onKeySpace(d: *VimDialect, key: KeyEvent, e: *Emitter) void {
+        const action = common.space_menu.find(key) orelse return d.clearPrefixes();
+        const paste: ?Direction = switch (action) {
+            .navigate => |nav| return d.navigate(e, nav),
+            .clipboard_yank => null,
+            .clipboard_paste => |dir| dir,
+        };
+        if (paste) |dir| if (d.mode == .select) {
+            const count = d.takeCount();
+            d.clearPrefixes();
+            d.recordNormalChange();
+            return e.push(.{ .edit = .{ .paste = .{ .direction = dir, .register = '+', .count = count } } });
+        };
+        const as_key: u21 = if (paste) |dir| if (dir == .forward) 'p' else 'P' else 'y';
+        d.register = '+';
+        if (d.mode == .select) d.onKeyVisual(.char(as_key), e) else d.onKeyNormal(.char(as_key), e);
     }
 
     fn onKeyOperator(d: *VimDialect, op: VimOperator, key: KeyEvent, e: *Emitter) void {
@@ -726,6 +757,7 @@ pub const VimDialect = struct {
         if (!alt and !ctrl and ch != null) switch (ch.?) {
             // Prefixes and operators.
             '"' => return d.setPending(.register),
+            ' ' => return d.setPending(.space),
             'g' => return d.setPending(.g_prefix),
             'r' => return d.setPending(.replace_char),
             '[' => return d.setPending(.{ .bracket = .backward }),
