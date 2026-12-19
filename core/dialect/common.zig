@@ -83,8 +83,3 @@ pub const space_menu: Menu = .{ .entries = &.{
     .{ .key = 'p', .label = "paste clipboard after", .action = .{ .clipboard_paste = .forward } },
     .{ .key = 'P', .label = "paste clipboard before", .action = .{ .clipboard_paste = .backward } },
 } };
-
-/// Whether `key` opens the space menu: a plain space.
-pub fn opensSpaceMenu(key: KeyEvent) bool {
-    return plainChar(key) == ' ';
-}

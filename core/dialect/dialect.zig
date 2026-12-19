@@ -60,11 +60,30 @@ pub const Dialect = union(command.DialectKind) {
         };
     }
 
-    /// The menu `key` would open from where the dialect is now: what a keymap prefix
-    /// such as `<space>` falls back to when the next key binds nothing.
-    pub fn menuOpenedBy(d: *const Dialect, key: KeyEvent) ?Menu {
-        if (d.mode() == .insert or d.hasPendingInput()) return null;
-        return if (common.opensSpaceMenu(key)) common.space_menu else null;
+    /// The menu waiting after `keys` were replayed into the dialect from its current mode,
+    /// for a keymap prefix the next key may abandon.
+    pub fn menuAfterKeys(d: *const Dialect, gpa: Allocator, keys: []const KeyEvent) ?Menu {
+        var probe: Dialect = switch (d.*) {
+            .helix => |h| .{ .helix = .{ .mode = h.mode } },
+            .vim => |v| .{ .vim = .{ .mode = v.mode, .visual_line = v.visual_line } },
+        };
+        defer probe.deinit(gpa);
+        var out: std.ArrayList(command.Command) = .empty;
+        defer out.deinit(gpa);
+        for (keys) |key| {
+            // The server opens a prompt for these keys before the dialect sees them.
+            if (probe.mode() == .normal and !probe.hasPendingInput()) {
+                if (common.plainChar(key)) |ch| if (ch == ':' or ch == '/') return null;
+            }
+            out.clearRetainingCapacity();
+            probe.onKey(gpa, key, &out);
+            // Navigation and prompts take the keys after them away from the dialect.
+            for (out.items) |cmd| switch (cmd) {
+                .navigate, .prompt => return null,
+                else => {},
+            };
+        }
+        return probe.menu();
     }
 
     /// Drops any pending sequence and returns to normal mode.

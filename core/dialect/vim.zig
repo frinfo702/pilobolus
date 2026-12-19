@@ -586,15 +586,23 @@ pub const VimDialect = struct {
         }
     }
 
-    /// The key after space, in normal or visual mode. The clipboard entries are `"+y`,
-    /// `"+p` and `"+P`, keeping the count: `space y` waits for a motion in normal mode.
+    /// The key after space, in normal or visual mode. In normal mode the clipboard entries
+    /// are `"+y`, `"+p` and `"+P`, keeping the count (`space y` waits for a motion); in
+    /// select mode `space p`/`space P` paste at the selection like Helix.
     fn onKeySpace(d: *VimDialect, key: KeyEvent, e: *Emitter) void {
         const action = common.space_menu.find(key) orelse return d.clearPrefixes();
-        const as_key: u21 = switch (action) {
+        const paste: ?Direction = switch (action) {
             .navigate => |nav| return d.navigate(e, nav),
-            .clipboard_yank => 'y',
-            .clipboard_paste => |dir| if (dir == .forward) 'p' else 'P',
+            .clipboard_yank => null,
+            .clipboard_paste => |dir| dir,
         };
+        if (paste) |dir| if (d.mode == .select) {
+            const count = d.takeCount();
+            d.clearPrefixes();
+            d.recordNormalChange();
+            return e.push(.{ .edit = .{ .paste = .{ .direction = dir, .register = '+', .count = count } } });
+        };
+        const as_key: u21 = if (paste) |dir| if (dir == .forward) 'p' else 'P' else 'y';
         d.register = '+';
         if (d.mode == .select) d.onKeyVisual(.char(as_key), e) else d.onKeyNormal(.char(as_key), e);
     }

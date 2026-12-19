@@ -3239,9 +3239,9 @@ pub const Server = struct {
                     return std.mem.order(u8, a.key, b.key) == .lt;
                 }
             }.lt);
-            // A binding that is not finished falls back to the dialect: `<space>` then a key
-            // bound nowhere opens the space menu with that key.
-            if (typed.len == 1) menu = v.dialect.menuOpenedBy(typed[0]);
+            // Keys that started a binding but did not finish one are replayed into the
+            // dialect, which may leave the space menu waiting for the next key.
+            menu = v.dialect.menuAfterKeys(arena, typed);
         } else if (v.dialect.menu()) |m| {
             menu = m;
             typed = &.{input.KeyEvent.char(' ')};
