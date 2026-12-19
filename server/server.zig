@@ -48,6 +48,9 @@ const lsp_sync = @import("lsp_sync.zig");
 const server_config = @import("config.zig");
 const capture = @import("capture.zig");
 const lang_registry = @import("lang_registry.zig");
+const editor_settings = @import("editor_settings.zig");
+const editorconfig = @import("editorconfig.zig");
+const width_ = @import("../protocol/width.zig");
 const sup = @import("../lsp/supervisor.zig");
 const lsp_manager = @import("../lsp/manager.zig");
 
@@ -58,10 +61,21 @@ var save_counter: std.atomic.Value(u64) = .init(0);
 /// covers.
 pub const Config = struct {
     dialect: DialectKind = .helix,
-    tab_width: u8 = 4,
-    insert_spaces: bool = true,
-    /// Enter and `o`/`O` keep the indentation (`editor.auto_indent`).
-    auto_indent: bool = true,
+    /// `editor`: what documents are edited and saved with, unless their language or their
+    /// `.editorconfig` says otherwise.
+    editor: editor_settings.Settings = .{},
+    /// `languages.<language>`: overrides of `editor`.
+    languages: []const editor_settings.LanguageOverride = &.{},
+    /// Lay files' `.editorconfig` settings over the rest (`editor.editorconfig`).
+    editorconfig: bool = false,
+    /// Rows kept between the cursor and the view's edges (`editor.scrolloff`).
+    scrolloff: u16 = 0,
+    /// Clicks and the wheel move the cursor and scroll (`editor.mouse`).
+    mouse: bool = false,
+    /// Drawn at the start of continuation rows (`ui.wrap_indicator`).
+    wrap_indicator: editor_settings.Glyph = .{},
+    /// What whitespace is drawn as (`ui.whitespace`).
+    whitespace: editor_settings.Whitespace = .{},
     /// How `+` and `*` reach the system clipboard (`editor.clipboard`).
     clipboard: clipboard.Mode = .auto,
     /// The clipboard command found on the server's machine, for `.auto`.
@@ -113,14 +127,32 @@ pub const Config = struct {
             .line_numbers = c.line_numbers,
             .relative_line_numbers = c.relative_line_numbers,
             .statusline = c.statusline,
-            .tab_width = c.tab_width,
+            .tab_width = c.editor.tab_width,
             .tab_bar = c.tab_bar,
             .breadcrumb = c.breadcrumb,
         };
     }
 
-    pub fn clientSpec(c: Config) view_.ClientConfigSpec {
-        return .{ .layout = c.layoutOptions(), .syntax_colors = c.syntax_colors, .theme = c.theme };
+    /// Columns the wrap indicator takes.
+    pub fn wrapIndent(c: *const Config) u16 {
+        return @intCast(@min(width_.strWidth(c.wrap_indicator.slice(), 1), std.math.maxInt(u16)));
+    }
+
+    pub fn clientSpec(c: *const Config) view_.ClientConfigSpec {
+        const display: view_.DisplaySpec = .{
+            .wrap_indicator = c.wrap_indicator.opt(),
+            .whitespace_tab = c.whitespace.tab.opt(),
+            .whitespace_space = c.whitespace.space.opt(),
+            .whitespace_trailing = c.whitespace.trailing.opt(),
+            .whitespace_eol = c.whitespace.eol.opt(),
+            .mouse = if (c.mouse) true else null,
+        };
+        return .{
+            .layout = c.layoutOptions(),
+            .syntax_colors = c.syntax_colors,
+            .theme = c.theme,
+            .display = if (std.meta.eql(display, view_.DisplaySpec{})) null else display,
+        };
     }
 };
 
@@ -141,6 +173,10 @@ const ManagedDocument = struct {
     read_only: bool = false,
     /// What the language servers reported, anchored in `doc`'s text.
     diagnostics: std.ArrayList(lsp_sync.StoredDiagnostic) = .empty,
+    /// What it is edited and saved with (`Server.applySettings`).
+    settings: editor_settings.Settings = .{},
+    /// The line endings and byte order mark its file had, which a save writes back.
+    encoding: editor_settings.Encoding = .{},
 };
 
 /// A directory the file watcher should start or stop observing (the path is owned by the
@@ -639,10 +675,39 @@ pub const Server = struct {
         const m = gpa.create(ManagedDocument) catch oom();
         m.* = .{ .id = id, .path = path, .title = title, .doc = .init(gpa, text), .disk_synced = path != null };
         m.doc.setSyntaxOptions(s.config.syntax);
-        m.doc.setTabConfig(s.config.tab_width, s.config.insert_spaces);
-        m.doc.setAutoIndent(s.config.auto_indent);
+        s.applySettings(m);
         s.documents.put(gpa, id, m) catch oom();
         return m;
+    }
+
+    /// The language `m` is edited as: what the registry says of its path, or its
+    /// tree-sitter language.
+    fn languageNameOf(s: *Server, m: *const ManagedDocument) ?[]const u8 {
+        if (m.path) |p| if (s.lang_registry.languageForPath(p)) |name| return name;
+        return if (m.doc.language()) |l| l.name() else null;
+    }
+
+    /// Resolves `m`'s settings (the editor's, its language's, then its `.editorconfig`'s)
+    /// and hands the editing ones to its document.
+    fn applySettings(s: *Server, m: *ManagedDocument) void {
+        var st = editor_settings.forLanguage(s.config.editor, s.config.languages, s.languageNameOf(m));
+        if (s.config.editorconfig) if (m.path) |p| st.applyEditorConfig(editorconfig.resolve(s.gpa, s.io, p));
+        m.settings = st;
+        m.doc.setTabConfig(st.tab_width, st.insert_spaces);
+        m.doc.setAutoIndent(st.auto_indent);
+        m.doc.setAutoPairs(st.auto_pairs);
+    }
+
+    /// What a view of `m` lays its lines out with.
+    fn viewOptions(s: *const Server, m: *const ManagedDocument) viewport.Options {
+        var l = s.config.layoutOptions();
+        l.tab_width = m.settings.tab_width;
+        return .{
+            .layout = l,
+            .soft_wrap = m.settings.soft_wrap,
+            .wrap_indent = s.config.wrapIndent(),
+            .scrolloff = s.config.scrolloff,
+        };
     }
 
     pub fn setWorkspaceRoot(s: *Server, root: ?[]const u8) void {
@@ -657,7 +722,10 @@ pub const Server = struct {
 
     /// Sets the tree-sitter language of an open document (a scratch buffer, say).
     pub fn setDocumentLanguage(s: *Server, doc_id: DocumentId, language: ?LanguageId) void {
-        if (s.documents.get(doc_id)) |m| m.doc.setLanguage(language);
+        if (s.documents.get(doc_id)) |m| {
+            m.doc.setLanguage(language);
+            s.applySettings(m);
+        }
     }
 
     pub fn document(s: *const Server, doc_id: DocumentId) ?*Document {
@@ -783,20 +851,24 @@ pub const Server = struct {
             gpa.free(canonical);
             return existing;
         }
-        const text = Io.Dir.cwd().readFileAlloc(s.io, canonical, gpa, .unlimited) catch |e| switch (e) {
+        const raw = Io.Dir.cwd().readFileAlloc(s.io, canonical, gpa, .unlimited) catch |e| switch (e) {
             error.FileNotFound => gpa.dupe(u8, "") catch oom(),
             else => {
                 defer gpa.free(canonical);
                 return failWith(o, why, "failed to read {s}", .{canonical});
             },
         };
-        defer gpa.free(text);
-        if (!std.unicode.utf8ValidateSlice(text)) {
+        defer gpa.free(raw);
+        if (!std.unicode.utf8ValidateSlice(raw)) {
             defer gpa.free(canonical);
             return failWith(o, why, "failed to read {s}", .{canonical});
         }
-        const m = s.newDocument(text, canonical, titleOf(gpa, canonical));
+        const decoded = editor_settings.decode(gpa, raw);
+        defer gpa.free(decoded.text);
+        const m = s.newDocument(decoded.text, canonical, titleOf(gpa, canonical));
+        m.encoding = decoded.encoding;
         m.doc.setLanguage(LanguageId.fromPath(canonical));
+        s.applySettings(m);
         s.watchDirOf(canonical);
         s.path_index.put(gpa, canonical, m.id) catch oom();
         s.paths_generation += 1;
@@ -938,16 +1010,17 @@ pub const Server = struct {
     /// Reads `path` as the watcher and a save see it: null when it is gone or not UTF-8.
     /// Caller owns it.
     pub fn readDiskText(s: *const Server, path: []const u8) ?[]u8 {
-        const text = Io.Dir.cwd().readFileAlloc(s.io, path, s.gpa, .unlimited) catch |e| {
+        const raw = Io.Dir.cwd().readFileAlloc(s.io, path, s.gpa, .unlimited) catch |e| {
             if (e != error.FileNotFound) std.log.warn("cannot read {s}: {t}", .{ path, e });
             return null;
         };
-        if (!std.unicode.utf8ValidateSlice(text)) {
+        defer s.gpa.free(raw);
+        if (!std.unicode.utf8ValidateSlice(raw)) {
             std.log.warn("cannot read {s}: not UTF-8", .{path});
-            s.gpa.free(text);
             return null;
         }
-        return text;
+        // As the buffer holds it: the disk snapshot compares with the buffer's text.
+        return editor_settings.decode(s.gpa, raw).text;
     }
 
     /// Saves `doc_id` to its file, first merging a write the watcher has not delivered, and
@@ -973,9 +1046,15 @@ pub const Server = struct {
                 _ = m.doc.applyExternalDiskWrite(on_disk);
             }
         }
+        s.cleanUpForSave(m);
         const text = m.doc.text(gpa);
         defer gpa.free(text);
-        writeFileAtomic(s, path, text) catch
+        const bytes = editor_settings.encode(gpa, text, .{
+            .end_of_line = m.settings.end_of_line orelse m.encoding.end_of_line,
+            .bom = m.settings.bom orelse m.encoding.bom,
+        });
+        defer gpa.free(bytes);
+        writeFileAtomic(s, path, bytes) catch
             return failWith(o, why, "failed to write {s}", .{path});
         m.doc.resetDiskSnapshotToBuffer();
         m.disk_generation += 1;
@@ -988,6 +1067,33 @@ pub const Server = struct {
                 if (c == .watch and std.mem.eql(u8, c.watch, dir)) break;
             } else s.watch_changes.append(gpa, .{ .watch = gpa.dupe(u8, dir) catch oom() }) catch oom();
         }
+    }
+
+    /// Trims trailing whitespace and adds the final newline, as `m`'s settings ask, as one
+    /// undoable edit made through a view of it (or a passing one).
+    fn cleanUpForSave(s: *Server, m: *ManagedDocument) void {
+        const gpa = s.gpa;
+        if (m.read_only or !(m.settings.trim_trailing_whitespace or m.settings.insert_final_newline)) return;
+        const text = m.doc.text(gpa);
+        defer gpa.free(text);
+        const cleanup = editor_settings.saveCleanup(gpa, text, m.settings);
+        defer gpa.free(cleanup);
+        if (cleanup.len == 0) return;
+        const edits = gpa.alloc(Document.PointEdit, cleanup.len) catch oom();
+        defer gpa.free(edits);
+        for (edits, cleanup) |*e, c| e.* = .{
+            .start = .{ .row = c.row, .column = c.start },
+            .end = .{ .row = c.row, .column = c.end },
+            .new_text = c.text,
+        };
+        for (s.views.values()) |v| if (v.document_id == m.id) {
+            _ = m.doc.applyPointEditsFor(&v.ctx, edits) catch |e| std.log.warn("cannot clean up {s} for saving: {t}", .{ m.title, e });
+            return;
+        };
+        var ctx = m.doc.newViewContext();
+        defer ctx.deinit(gpa);
+        defer m.doc.closeViewContext(&ctx);
+        _ = m.doc.applyPointEditsFor(&ctx, edits) catch |e| std.log.warn("cannot clean up {s} for saving: {t}", .{ m.title, e });
     }
 
     /// Writes `data` to `path` through a temporary file in the same directory, so a failed
@@ -1225,6 +1331,18 @@ pub const Server = struct {
             v.nav.popup = null;
             if (event == .key and event.key.code == .escape) return s.replyViewDiff(o, view_id);
         }
+        if (event == .mouse) {
+            // Over a picker the wheel moves its selection; a prompt ignores the mouse.
+            if (v.nav.picker) |*p| {
+                switch (event.mouse.kind) {
+                    .scroll_up => p.moveSelection(-1),
+                    .scroll_down => p.moveSelection(1),
+                    .press, .drag => {},
+                }
+                return s.replyViewDiff(o, view_id);
+            }
+            if (v.prompt != null) return s.replyViewDiff(o, view_id);
+        }
         if (v.nav.picker != null) return s.handlePickerInput(o, v, event);
         if (v.prompt != null) return s.handlePromptInput(o, v, event);
         if (v.completion != null and event == .key) {
@@ -1349,6 +1467,7 @@ pub const Server = struct {
                     });
                 }
             },
+            .mouse => |me| s.handleMouse(v, m, me),
         }
         const doc_changed = !m.doc.snapshot().version.eql(&before_version) or m.doc.isDirty() != before_dirty;
         for (navs.items) |n| s.runNav(o, v, m, n);
@@ -1362,6 +1481,48 @@ pub const Server = struct {
         const diff = s.buildViewDiff(o, view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
         o.reply(.{ .view_update = diff });
         if (doc_changed) s.broadcastsForOtherViews(o, doc_id, view_id);
+    }
+
+    /// Rows the wheel scrolls at a time.
+    const wheel_rows = 3;
+
+    /// A click puts the cursor under the pointer and a drag extends the selection to it; the
+    /// wheel scrolls the view, taking the cursor along when it would leave it.
+    fn handleMouse(s: *Server, v: *ViewSession, m: *ManagedDocument, me: input.MouseEvent) void {
+        const r_ = m.doc.rope();
+        const max_row = r_.maxPoint().row;
+        switch (me.kind) {
+            .press, .drag => {
+                const p = me.point orelse return;
+                const row = @min(p.line, max_row);
+                const offset = r_.clipOffset(r_.pointToOffset(.{ .row = row, .column = @min(p.column_byte, r_.lineLen(row)) }), .left);
+                if (me.kind == .press) return m.doc.setCursorFor(&v.ctx, offset);
+                var set = m.doc.selectionsFor(&v.ctx);
+                defer set.deinit(s.gpa);
+                const extended = set.primary().putCursor(r_, offset, true);
+                m.doc.setSelectionsFor(&v.ctx, .single(s.gpa, extended));
+            },
+            .scroll_up, .scroll_down => {
+                const opts = s.viewOptions(m);
+                const ed_rows = layout.editorRowsForLayout(v.size.width, v.size.height, opts.layout);
+                const margin: u32 = @min(opts.scrolloff, (@max(ed_rows, 1) - 1) / 2);
+                v.scroll.sub_line_row_offset = 0;
+                v.scroll.top_line = if (me.kind == .scroll_down)
+                    @min(v.scroll.top_line + wheel_rows, max_row)
+                else
+                    v.scroll.top_line -| wheel_rows;
+                // The cursor's line, kept inside the view and its margins.
+                var sel = m.doc.selectionsFor(&v.ctx);
+                defer sel.deinit(s.gpa);
+                const cur = r_.offsetToPoint(sel.primary().cursor(r_));
+                const lo = @min(v.scroll.top_line + (if (v.scroll.top_line > 0) margin else 0), max_row);
+                const hi = @max(v.scroll.top_line + ed_rows -| 1 -| margin, lo);
+                const row = std.math.clamp(cur.row, lo, @min(hi, max_row));
+                if (row == cur.row) return;
+                const offset = r_.clipOffset(r_.pointToOffset(.{ .row = row, .column = @min(cur.column, r_.lineLen(row)) }), .left);
+                m.doc.setCursorFor(&v.ctx, offset);
+            },
+        }
     }
 
     fn clearCompletion(s: *Server, v: *ViewSession) void {
@@ -1401,6 +1562,7 @@ pub const Server = struct {
     /// Requests completions while typing in insert mode, or closes a stale menu.
     fn refreshCompletion(s: *Server, o: *Outcome, v: *ViewSession, m: *ManagedDocument, event: input.InputEvent, doc_changed: bool) void {
         const typing = switch (event) {
+            .mouse => false,
             .paste => |text| text.len > 0,
             .key => |key| switch (key.code) {
                 .backspace, .delete => true,
@@ -1739,18 +1901,21 @@ pub const Server = struct {
     }
 
     /// Asks the language server covering `v`'s document to format it.
-    fn requestFormat(s: *Server, o: *Outcome, v: *ViewSession) void {
+    /// With `then_save`, the answer's edits are applied and the buffer saved, whatever the
+    /// language server says.
+    fn requestFormat(s: *Server, o: *Outcome, v: *ViewSession, then_save: ?nav.SaveAfter) void {
         const m = s.documents.get(v.document_id) orelse return;
         if (m.read_only) return s.setStatus(v, "buffer is read-only", .{});
         const path = m.path orelse return s.setStatus(v, "buffer has no file path", .{});
         const token = s.nextToken(o, v, .{ .format = .{
             .doc_id = v.document_id,
             .version = m.doc.snapshot().version.clone(s.gpa) catch oom(),
+            .save = then_save,
         } });
         const job = s.viewJob(token, v.id, .{ .format = .{
             .path = path,
-            .tab_size = s.config.tab_width,
-            .insert_spaces = s.config.insert_spaces,
+            .tab_size = m.settings.tab_width,
+            .insert_spaces = m.settings.insert_spaces,
         } });
         o.jobs.append(o.arena(), .{ .view = job }) catch oom();
     }
@@ -2088,7 +2253,16 @@ pub const Server = struct {
                     },
                     else => {},
                 },
-                .format => |req| switch (answer) {
+                .format => |req| if (req.save) |after| {
+                    // A save waiting for its formatting: apply what came back, if the buffer
+                    // is still what was sent, and save either way.
+                    if (answer == .format and answer.format == .edits and v.document_id == req.doc_id) {
+                        if (s.documents.get(req.doc_id)) |cur| if (cur.doc.snapshot().version.eql(&req.version)) {
+                            _ = s.applyTextEdits(o, req.doc_id, answer.format.edits) catch {};
+                        };
+                    }
+                    return s.saveNow(o, view_id, req.doc_id, after.detach);
+                } else switch (answer) {
                     .format => |f| switch (f) {
                         .edits => |edits| {
                             if (v.document_id == req.doc_id) {
@@ -2191,6 +2365,7 @@ pub const Server = struct {
         var p = &v.nav.picker.?;
         var action: nav.PickerAction = .redraw;
         switch (event) {
+            .mouse => {},
             .paste => |text| {
                 const line = gpa.dupe(u8, text) catch oom();
                 defer gpa.free(line);
@@ -2566,7 +2741,7 @@ pub const Server = struct {
             places.append(gpa, .{ .v = v, .at = sel.primary().cursor(old.rope()) -| shift }) catch oom();
         }
         m.doc = .init(gpa, text);
-        m.doc.setTabConfig(s.config.tab_width, s.config.insert_spaces);
+        m.doc.setTabConfig(m.settings.tab_width, m.settings.insert_spaces);
         const limit = m.doc.len();
         for (places.items) |place| {
             place.v.ctx.deinit(gpa);
@@ -2685,6 +2860,7 @@ pub const Server = struct {
         // Anything else typed keeps the completion as it stands.
         p.endCycle(gpa);
         switch (event) {
+            .mouse => {},
             .paste => |text| {
                 const line = gpa.dupe(u8, text) catch oom();
                 defer gpa.free(line);
@@ -2913,7 +3089,7 @@ pub const Server = struct {
                 },
                 .format => {
                     const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
-                    s.requestFormat(o, v);
+                    s.requestFormat(o, v, null);
                     return s.replyViewDiff(o, view_id);
                 },
                 .reload => return o.fail(view_id, "no config path configured", .{}),
@@ -2966,7 +3142,21 @@ pub const Server = struct {
         if (changed) s.broadcastsForOtherViews(o, doc_id, view_id);
     }
 
+    /// Saves `doc_id` for `view_id`, formatting it with its language server first when its
+    /// settings ask for that (the save then waits for the answer).
     fn finishSaveForView(s: *Server, o: *Outcome, view_id: ViewId, doc_id: DocumentId, detach_after: bool) void {
+        const m = s.documents.get(doc_id) orelse return o.fail(view_id, "unknown document {f}", .{dfmt(doc_id)});
+        const has_lsp = s.config.lsp_specs.len > 0 or s.config.lsp_server_refs.len > 0;
+        if (m.settings.format_on_save and has_lsp and m.path != null and !m.read_only) {
+            if (s.views.get(view_id)) |v| if (v.document_id == doc_id) {
+                s.requestFormat(o, v, .{ .detach = detach_after });
+                return s.replyViewDiff(o, view_id);
+            };
+        }
+        s.saveNow(o, view_id, doc_id, detach_after);
+    }
+
+    fn saveNow(s: *Server, o: *Outcome, view_id: ViewId, doc_id: DocumentId, detach_after: bool) void {
         var why: []const u8 = "";
         s.saveDocument(o, doc_id, &why) catch return o.fail(view_id, "{s}", .{why});
         o.reply(.{ .saved = .{ .document_id = doc_id } });
@@ -3036,7 +3226,7 @@ pub const Server = struct {
         const v = s.views.get(view_id) orelse return null;
         const m = s.documents.get(v.document_id) orelse return null;
         var scroll = v.scroll;
-        const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, s.config.layoutOptions(), &scroll);
+        const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, s.viewOptions(m), &scroll);
         applyDiagnostics(arena, m, scroll.top_line, snap);
         const ops = arena.alloc(view_.LinePatchOp, 1) catch oom();
         ops[0] = .{ .splice = .{ .index = 0, .delete_count = 0, .insert = snap.visible_lines } };
@@ -3050,7 +3240,7 @@ pub const Server = struct {
         const arena = o.arena();
         const v = s.views.get(view_id) orelse return null;
         const m = s.documents.get(v.document_id) orelse return null;
-        const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, s.config.layoutOptions(), &v.scroll);
+        const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, s.viewOptions(m), &v.scroll);
         applyDiagnostics(arena, m, v.scroll.top_line, snap);
         if (v.nav.picker) |*p| {
             p.setRows(s.pickerRows(v.size.width, v.size.height));
@@ -3232,6 +3422,9 @@ pub const Server = struct {
                 .sub_line_row_offset = scroll.sub_line_row_offset,
                 .total_lines = snap.total_lines,
                 .size = v.size,
+                .tab_width = if (m.settings.tab_width != s.config.editor.tab_width) m.settings.tab_width else null,
+                .left_col = if (m.settings.soft_wrap) null else scroll.left_col,
+                .rulers = arena.dupe(u16, m.settings.rulers.slice()) catch oom(),
             },
             .mode = v.ctx.mode,
             .dirty = m.doc.isDirty(),
@@ -3504,8 +3697,7 @@ pub const Server = struct {
             .disk_synced = false,
             .read_only = read_only,
         };
-        m.doc.setTabConfig(s.config.tab_width, s.config.insert_spaces);
-        m.doc.setAutoIndent(s.config.auto_indent);
+        s.applySettings(m);
         s.documents.put(s.gpa, doc_id, m) catch oom();
         s.switchToDocument(o, v, doc_id);
         if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });

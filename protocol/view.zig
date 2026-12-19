@@ -136,6 +136,9 @@ pub const ThemeWireSpec = struct {
     breadcrumb: ?WireCellStyle = null,
     indicator_busy: ?WireCellStyle = null,
     indicator_error: ?WireCellStyle = null,
+    wrap_indicator: ?WireCellStyle = null,
+    whitespace: ?WireCellStyle = null,
+    ruler: ?WireCellStyle = null,
 
     pub const serde: wire.Options = .{ .skip_all_empty = true };
 };
@@ -156,12 +159,15 @@ pub const ClientConfigSpec = struct {
     layout: LayoutOptions,
     syntax_colors: bool,
     theme: ThemeWireSpec,
+    display: ?DisplaySpec = null,
 
     pub const default: ClientConfigSpec = .{
         .layout = .default,
         .syntax_colors = true,
         .theme = .{},
     };
+
+    pub const serde: wire.Options = .{ .skip_if_empty = &.{"display"} };
 };
 
 pub const PromptView = struct {
@@ -311,6 +317,33 @@ pub const ViewportState = struct {
     sub_line_row_offset: u16,
     total_lines: u32,
     size: ViewportSize,
+    /// The document's tab width, when it is not the layout's.
+    tab_width: ?u8 = null,
+    /// Set when the document's lines do not wrap: the columns scrolled off to the left.
+    left_col: ?u32 = null,
+    /// Columns (1-based) the document draws a ruler at.
+    rulers: []const u16 = &.{},
+
+    pub const serde: wire.Options = .{ .skip_if_empty = &.{ "tab_width", "left_col", "rulers" } };
+};
+
+/// How the client draws text, beyond the layout: each field is left out (and means off)
+/// unless set.
+pub const DisplaySpec = struct {
+    /// Drawn at the start of a wrapped line's continuation rows.
+    wrap_indicator: ?[]const u8 = null,
+    /// Drawn in the first cell of a tab.
+    whitespace_tab: ?[]const u8 = null,
+    /// Drawn for each space.
+    whitespace_space: ?[]const u8 = null,
+    /// Drawn for each space or tab after a line's last other character.
+    whitespace_trailing: ?[]const u8 = null,
+    /// Drawn after a line's last character.
+    whitespace_eol: ?[]const u8 = null,
+    /// Report mouse clicks and the wheel.
+    mouse: ?bool = null,
+
+    pub const serde: wire.Options = .{ .skip_all_empty = true };
 };
 
 pub const ViewDiff = struct {

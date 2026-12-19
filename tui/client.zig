@@ -25,6 +25,14 @@ const AnsiRenderer = @import("renderer.zig").AnsiRenderer;
 const InputDecoder = @import("input_decoder.zig").InputDecoder;
 
 const StatusSegment = struct { start: usize, end: usize, style: CellStyle };
+
+/// Lays `top` over a cell's style (`ScreenGrid.restyle`).
+const OverStyle = struct {
+    top: CellStyle,
+    pub fn apply(o: OverStyle, st: CellStyle) CellStyle {
+        return Theme.over(st, o.top);
+    }
+};
 const PlacedSegment = struct { x: u16, seg: StatusSegment };
 const over = Theme.over;
 
@@ -46,6 +54,66 @@ const Overlay = struct {
     indicators: []const view.StatusIndicator = &.{},
 };
 
+/// A short string copied inline, so `Display` copies by value.
+pub const Mark = struct {
+    buf: [32]u8 = @splat(0),
+    len: u8 = 0,
+
+    pub fn of(s: ?[]const u8) Mark {
+        const src = s orelse return .{};
+        var m: Mark = .{};
+        // At a character boundary: the server sends at most 32 bytes.
+        const n = floorCharBoundary(src, @intCast(@min(src.len, m.buf.len)));
+        @memcpy(m.buf[0..n], src[0..n]);
+        m.len = @intCast(n);
+        return m;
+    }
+
+    pub fn slice(m: *const Mark) []const u8 {
+        return m.buf[0..m.len];
+    }
+
+    /// The mark's first cluster and its width, for one cell of whitespace; null when unset.
+    fn cell(m: *const Mark) ?struct { text: []const u8, width: u8 } {
+        var it = grapheme.iterate(m.slice());
+        const g = it.next() orelse return null;
+        const d = width.sanitize(g, 0, 1);
+        if (d.width != 1) return null;
+        return .{ .text = d.text, .width = 1 };
+    }
+};
+
+/// `view.DisplaySpec` as the client keeps it.
+pub const Display = struct {
+    wrap_indicator: Mark = .{},
+    whitespace_tab: Mark = .{},
+    whitespace_space: Mark = .{},
+    whitespace_trailing: Mark = .{},
+    whitespace_eol: Mark = .{},
+    mouse: bool = false,
+
+    pub fn fromSpec(spec: ?view.DisplaySpec) Display {
+        const d = spec orelse return .{};
+        return .{
+            .wrap_indicator = .of(d.wrap_indicator),
+            .whitespace_tab = .of(d.whitespace_tab),
+            .whitespace_space = .of(d.whitespace_space),
+            .whitespace_trailing = .of(d.whitespace_trailing),
+            .whitespace_eol = .of(d.whitespace_eol),
+            .mouse = d.mouse orelse false,
+        };
+    }
+
+    /// Columns the wrap indicator takes, as the server counts them.
+    fn wrapIndent(d: *const Display) u16 {
+        return @intCast(@min(width.strWidth(d.wrap_indicator.slice(), 1), std.math.maxInt(u16)));
+    }
+};
+
+/// Turns on the terminal's mouse reports: clicks and drags of any button, in SGR form.
+const mouse_on = "\x1b[?1002h\x1b[?1006h";
+const mouse_off = "\x1b[?1006l\x1b[?1002l";
+
 /// Shown in the statusline of a debug build until the first input event.
 pub const debug_build_notice = "! You're running a debug build. Performance will be degraded.";
 
@@ -65,6 +133,10 @@ pub const ClientViewState = struct {
     /// A transient client-side notice shown in the statusline until the first input.
     notice: ?[]const u8 = null,
     layout: layout.LayoutOptions = .default,
+    display: Display = .{},
+    /// The document's rulers (`viewport.rulers` points into the diff, so it is copied here).
+    rulers: [8]u16 = @splat(0),
+    rulers_len: u8 = 0,
     syntax_colors: bool = true,
     /// The last error the server reported, until the next diff or save.
     status_error: ?[]const u8 = null,
@@ -158,6 +230,9 @@ pub const ClientViewState = struct {
         s.revision = diff.revision;
         s.ack_seq = diff.ack_seq;
         s.viewport = diff.viewport;
+        s.rulers_len = @intCast(@min(diff.viewport.rulers.len, s.rulers.len));
+        @memcpy(s.rulers[0..s.rulers_len], diff.viewport.rulers[0..s.rulers_len]);
+        s.viewport.rulers = &.{};
         s.mode = diff.mode;
         s.dirty = diff.dirty;
         if (title) |t| {
@@ -200,7 +275,13 @@ pub const ClientViewState = struct {
         const header_rows = layout.headerRowsFor(w, h, s.layout);
         const gutter_w = layout.gutterWidthFor(s.viewport.total_lines, w, s.layout.line_numbers);
         const text_w = layout.textAreaWidthFor(s.viewport.total_lines, w, s.layout.line_numbers);
-        const tab_size: u32 = @max(s.layout.tab_width, 1);
+        const wrap = s.wrapFor(text_w);
+        const left = s.leftCol();
+        const indicator = s.display.wrap_indicator.slice();
+        const ws_tab = s.display.whitespace_tab.cell();
+        const ws_space = s.display.whitespace_space.cell();
+        const ws_trailing = s.display.whitespace_trailing.cell();
+        const ws_eol = s.display.whitespace_eol.cell();
 
         grid.fillRect(0, 0, w, h, theme.text);
         var header_row: u16 = 0;
@@ -231,8 +312,10 @@ pub const ClientViewState = struct {
         for (s.visible_lines.items, 0..) |*line, vis_idx| {
             if (screen_row >= ed_end) break;
             const logical_line = s.viewport.top_line +% @as(u32, @truncate(vis_idx));
-            const wrapped = try layout.wrapLine(scratch, line.text, text_w, tab_size);
+            const wrapped = try layout.wrapLineWith(scratch, line.text, wrap);
             defer wrapped.deinit(scratch);
+            // Where the line's trailing whitespace starts.
+            const trailing_from = std.mem.trimEnd(u8, line.text, " \t").len;
             const skip_rows: usize = if (vis_idx == 0) s.viewport.sub_line_row_offset else 0;
             const line_len: u32 = @truncate(line.text.len);
             const on_cursorline = cursorline_on and primary_line == logical_line;
@@ -261,19 +344,42 @@ pub const ClientViewState = struct {
                     }
                 }
 
-                // 2. Text, colored by syntax spans, diagnostics and selections.
-                for (row.cells) |cell| {
-                    const st = s.cellStyleAt(logical_line, cell.byte_start, cell.byte_end, line, base, highlight_primary, theme);
-                    try putDisplay(grid, screen_row, gutter_w + cell.col, cell.display, cell.width, st);
+                // 2. The wrap indicator at the start of a continuation row.
+                if (sub_row > 0 and wrap.indent > 0 and indicator.len > 0) {
+                    _ = try writeClippedText(grid, screen_row, gutter_w, wrap.indent, indicator, over(base, theme.wrap_indicator));
                 }
 
-                // 3. A selection or secondary cursor at the end of the line, then the line's
-                // diagnostic after it.
-                if (row.has_eol_slot) {
-                    const eol_col = gutter_w + row.eol_col;
-                    if (eol_col < w) {
+                // 3. Text, colored by syntax spans, diagnostics and selections, from the
+                // view's left edge when lines do not wrap.
+                for (row.cells) |cell| {
+                    if (cell.col < left or @as(u32, cell.col) + cell.width > left + text_w) continue;
+                    const col = gutter_w + @as(u16, @intCast(cell.col - left));
+                    const st = s.cellStyleAt(logical_line, cell.byte_start, cell.byte_end, line, base, highlight_primary, theme);
+                    const ch = line.text[cell.byte_start];
+                    const mark = if (cell.byte_end - cell.byte_start != 1)
+                        null
+                    else if (ch == '\t')
+                        (if (cell.byte_start >= trailing_from) ws_trailing orelse ws_tab else ws_tab)
+                    else if (ch == ' ')
+                        (if (cell.byte_start >= trailing_from) ws_trailing orelse ws_space else ws_space)
+                    else
+                        null;
+                    if (mark) |m| {
+                        const ws_st = over(st, theme.whitespace);
+                        try grid.putGrapheme(screen_row, col, m.text, 1, ws_st);
+                        if (cell.width > 1) grid.fillRect(screen_row, col + 1, cell.width - 1, 1, ws_st);
+                    } else try putDisplay(grid, screen_row, col, cell.display, cell.width, st);
+                }
+
+                // 4. A selection or secondary cursor at the end of the line, or the end-of-line
+                // mark, then the line's diagnostic after it.
+                if (row.has_eol_slot and row.eol_col >= left) {
+                    const eol_col = gutter_w +| @as(u16, @intCast(@min(row.eol_col - left, std.math.maxInt(u16))));
+                    if (eol_col < w and row.eol_col - left < text_w) {
                         const st = s.selectionStyle(base, .{ .line = logical_line, .column_byte = line_len }, highlight_primary, theme);
-                        if (!st.eql(base)) try grid.putGrapheme(screen_row, eol_col, " ", 1, st);
+                        if (ws_eol) |m| {
+                            try grid.putGrapheme(screen_row, eol_col, m.text, 1, over(st, theme.whitespace));
+                        } else if (!st.eql(base)) try grid.putGrapheme(screen_row, eol_col, " ", 1, st);
                     }
                     if (theme.diagnostic_text) if (line.diagnostic) |d| {
                         const dst = over(base, theme.diagnosticText(d.severity));
@@ -291,10 +397,10 @@ pub const ClientViewState = struct {
                     };
                 }
 
-                // 4. The terminal cursor, at the primary selection's cursor.
+                // 5. The terminal cursor, at the primary selection's cursor.
                 if (primary) |p| if (p.cursor.line == logical_line) {
-                    const pos = layout.byteColToVisualPos(line.text, p.cursor.column_byte, text_w, tab_size);
-                    if (pos.row == sub_row) grid.cursor_pos = .{ .row = screen_row, .col = @min(gutter_w + pos.col, w - 1) };
+                    const pos = layout.byteColToVisualPosWith(line.text, p.cursor.column_byte, wrap);
+                    if (pos.row == sub_row and pos.col >= left) grid.cursor_pos = .{ .row = screen_row, .col = @intCast(@min(gutter_w + (pos.col - left), w - 1)) };
                 };
 
                 screen_row += 1;
@@ -305,6 +411,15 @@ pub const ClientViewState = struct {
         const tilde_st = over(theme.text, theme.eof_tilde);
         while (screen_row < ed_end) : (screen_row += 1) {
             try grid.putGrapheme(screen_row, 0, "~", 1, tilde_st);
+        }
+
+        // Rulers, over the text area's rows.
+        for (s.rulers[0..s.rulers_len]) |ruler| {
+            if (ruler == 0 or ruler - 1 < left) continue;
+            const x = ruler - 1 - left;
+            if (x >= text_w) continue;
+            var r = top_row;
+            while (r < ed_end) : (r += 1) grid.restyle(r, gutter_w + @as(u16, @intCast(x)), OverStyle{ .top = theme.ruler });
         }
 
         grid.cursor_shape = if (s.mode == .insert) .bar else .block;
@@ -329,19 +444,73 @@ pub const ClientViewState = struct {
         if (anchor.line < s.viewport.top_line) return null;
         const target: u32 = anchor.line - s.viewport.top_line;
         if (target >= s.visible_lines.items.len) return null;
-        const tab_size: u32 = @max(s.layout.tab_width, 1);
+        const wrap = s.wrapFor(text_w);
         var row: u32 = 0;
         var i: u32 = 0;
         while (i < target) : (i += 1) {
-            const n = layout.visualRowCount(s.visible_lines.items[i].text, text_w, tab_size);
+            const n = layout.visualRowCountWith(s.visible_lines.items[i].text, wrap);
             const skip: u32 = if (i == 0) s.viewport.sub_line_row_offset else 0;
             row +|= n -| skip;
         }
         const line = s.visible_lines.items[target];
-        const pos = layout.byteColToVisualPos(line.text, anchor.column_byte, text_w, tab_size);
+        const pos = layout.byteColToVisualPosWith(line.text, anchor.column_byte, wrap);
         const skip: u32 = if (target == 0) s.viewport.sub_line_row_offset else 0;
         if (pos.row < skip or row + (pos.row - skip) >= ed_rows) return null;
-        return .{ .row = @intCast(row + (pos.row - skip)), .col = pos.col };
+        const col: u16 = @intCast(@min(pos.col -| s.leftCol(), text_w -| 1));
+        return .{ .row = @intCast(row + (pos.row - skip)), .col = col };
+    }
+
+    /// The document's tab size.
+    fn tabSize(s: *const ClientViewState) u32 {
+        return @max(s.viewport.tab_width orelse s.layout.tab_width, 1);
+    }
+
+    /// How the view lays its lines out in `text_w` columns.
+    fn wrapFor(s: *const ClientViewState, text_w: u16) layout.Wrap {
+        return .of(text_w, s.tabSize(), s.display.wrapIndent(), s.viewport.left_col == null);
+    }
+
+    /// Columns scrolled off to the left (when lines do not wrap).
+    fn leftCol(s: *const ClientViewState) u32 {
+        return s.viewport.left_col orelse 0;
+    }
+
+    /// The place in the document drawn at screen cell `(row, col)`: the character there, the
+    /// end of the line past its text, or the end of the row's text past a wrapped row. Null
+    /// outside the text area or below the document's end.
+    pub fn pointAt(s: *const ClientViewState, row: u16, col: u16) ?TextPoint {
+        const w = @max(s.viewport.size.width, 1);
+        const h = @max(s.viewport.size.height, 1);
+        const top_row = layout.headerRowsFor(w, h, s.layout);
+        const ed_rows = layout.editorRowsForLayout(w, h, s.layout);
+        if (row < top_row or row >= top_row + ed_rows) return null;
+        const gutter_w = layout.gutterWidthFor(s.viewport.total_lines, w, s.layout.line_numbers);
+        const text_w = layout.textAreaWidthFor(s.viewport.total_lines, w, s.layout.line_numbers);
+        if (col < gutter_w) return null;
+        const x: u32 = @as(u32, col - gutter_w) + s.leftCol();
+        const wrap = s.wrapFor(text_w);
+        // Rows to go down from the first one shown.
+        var want: u32 = @as(u32, row - top_row) + s.viewport.sub_line_row_offset;
+        for (s.visible_lines.items, 0..) |line, i| {
+            var it = layout.Wrapper.initWrap(line.text, wrap);
+            var sub: u32 = 0;
+            var last_on_row: ?u32 = null;
+            while (it.next()) |e| switch (e) {
+                .cell => |c| if (sub == want) {
+                    if (x < @as(u32, c.col) + c.width) return .{ .line = s.viewport.top_line + @as(u32, @intCast(i)), .column_byte = c.byte_start };
+                    last_on_row = c.byte_start;
+                },
+                .row => |r| {
+                    if (sub == want) {
+                        const byte = if (r.has_eol_slot) @as(u32, @intCast(line.text.len)) else last_on_row orelse r.byte_start;
+                        return .{ .line = s.viewport.top_line + @as(u32, @intCast(i)), .column_byte = byte };
+                    }
+                    sub += 1;
+                },
+            };
+            want -= sub;
+        }
+        return null;
     }
 
     /// A hover box under the anchor, or over it when there is no room below, in a thin
@@ -1200,8 +1369,11 @@ pub const TuiClient = struct {
     notice: ?[]const u8 = null,
     theme: Theme = .{},
     layout: layout.LayoutOptions = .default,
+    display: Display = .{},
     syntax_colors: bool = true,
     next_seq: u64 = 1,
+    /// The last place a drag was sent for, so a drag within one cell sends nothing more.
+    last_drag: ?TextPoint = null,
     /// A full sync was requested after a desync; incremental diffs wait for it.
     pending_full_sync: bool = false,
     exited: bool = false,
@@ -1250,6 +1422,7 @@ pub const TuiClient = struct {
         for (try c.decoder.feedComplete(bytes)) |item| switch (item) {
             .event => |ev| if (try c.onInputEvent(ev) == .quit) return .quit,
             .ignored_release => {},
+            .mouse => |m| try c.onMouse(m),
         };
         return .@"continue";
     }
@@ -1273,6 +1446,25 @@ pub const TuiClient = struct {
         }
         if (c.viewId() != null) _ = try c.sendInput(event);
         return .@"continue";
+    }
+
+    /// A click, drag or wheel turn: sent with the place in the document under it.
+    pub fn onMouse(c: *TuiClient, m: @import("input_decoder.zig").Mouse) !void {
+        if (!c.display.mouse) return;
+        const s = if (c.view_state) |*s| s else return;
+        c.notice = null;
+        const point = s.pointAt(m.row, m.col);
+        switch (m.kind) {
+            .press, .drag => {
+                const p = point orelse return;
+                if (m.kind == .drag) {
+                    if (c.last_drag) |last| if (std.meta.eql(last, p)) return;
+                    c.last_drag = p;
+                } else c.last_drag = null;
+            },
+            .scroll_up, .scroll_down => {},
+        }
+        _ = try c.sendInput(.{ .mouse = .{ .kind = m.kind, .point = point } });
     }
 
     /// Sends `event` with the next sequence number, which it returns.
@@ -1323,6 +1515,7 @@ pub const TuiClient = struct {
     fn newState(c: *const TuiClient, view_id: view.ViewId, document_id: view.DocumentId, size: view.ViewportSize) ClientViewState {
         var s: ClientViewState = .initEmpty(c.gpa, view_id, document_id, size);
         s.layout = c.layout;
+        s.display = c.display;
         s.syntax_colors = c.syntax_colors;
         return s;
     }
@@ -1339,8 +1532,12 @@ pub const TuiClient = struct {
                 c.theme = .fromWire(cfg.theme);
                 c.layout = cfg.layout;
                 c.syntax_colors = cfg.syntax_colors;
+                const display: Display = .fromSpec(cfg.display);
+                if (display.mouse != c.display.mouse) try out.writeAll(if (display.mouse) mouse_on else mouse_off);
+                c.display = display;
                 const s = if (c.view_state) |*s| s else return .@"continue";
                 s.layout = c.layout;
+                s.display = c.display;
                 s.syntax_colors = c.syntax_colors;
                 return c.render(force_full, out);
             },
@@ -1562,6 +1759,122 @@ test "a hover popup never covers the anchor's line" {
     var ogrid = try off.renderGrid(&theme);
     defer ogrid.deinit();
     try testing.expect(!hasBorder(&ogrid));
+}
+
+/// A view of `lines` at `size`, as a full diff with `vp`'s extra fields and `display` sets it.
+fn displayState(lines: []const view.VisibleLine, size: view.ViewportSize, vp_extra: view.ViewportState, display: Display, cursor: ?TextPoint) !ClientViewState {
+    var s: ClientViewState = .initEmpty(testing.allocator, @fromBackingInt(@intCast(1)), @fromBackingInt(@intCast(1)), size);
+    errdefer s.deinit();
+    s.layout.line_numbers = false;
+    s.layout.statusline = false;
+    s.display = display;
+    var vp = vp_extra;
+    vp.size = size;
+    vp.total_lines = @intCast(lines.len);
+    const sels: []const ViewSelection = if (cursor) |c| &.{.{ .start = c, .end = c, .cursor = c, .is_primary = true }} else &.{};
+    try s.applyDiff(.{
+        .view_id = @fromBackingInt(@intCast(1)),
+        .document_id = @fromBackingInt(@intCast(1)),
+        .revision = 1,
+        .ack_seq = 0,
+        .is_full = true,
+        .viewport = vp,
+        .mode = .insert,
+        .dirty = false,
+        .title = null,
+        .line_ops = &.{.{ .splice = .{ .index = 0, .delete_count = 0, .insert = lines } }},
+        .selections = sels,
+    });
+    return s;
+}
+
+fn rowText(g: *const ScreenGrid, row: u16, gpa: Allocator) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var col: u16 = 0;
+    while (col < g.width) : (col += 1) {
+        if (g.cell(row, col).?.text()) |txt| try out.appendSlice(gpa, txt);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+fn expectRow(g: *const ScreenGrid, row: u16, want: []const u8) !void {
+    const got = try rowText(g, row, testing.allocator);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(want, got);
+}
+
+test "wrapped rows start with the wrap indicator, and the cursor and clicks follow" {
+    const theme: Theme = .{};
+    const lines = [_]view.VisibleLine{ .{ .text = "abcdefghij", .spans = &.{} }, .{ .text = "z", .spans = &.{} } };
+    const vp: view.ViewportState = .{ .top_line = 0, .sub_line_row_offset = 0, .total_lines = 0, .size = undefined };
+    var s = try displayState(&lines, .{ .width = 6, .height = 4 }, vp, .{ .wrap_indicator = .of("> ") }, .{ .line = 0, .column_byte = 7 });
+    defer s.deinit();
+    var grid = try s.renderGrid(&theme);
+    defer grid.deinit();
+    try expectRow(&grid, 0, "abcdef");
+    try expectRow(&grid, 1, "> ghij");
+    try expectRow(&grid, 2, ">     ");
+    try expectRow(&grid, 3, "z     ");
+    try testing.expectEqual(grid_mod.Pos{ .row = 1, .col = 3 }, grid.cursor_pos.?);
+    try testing.expectEqual(Theme.over(Theme.over(theme.cursorline, theme.text), theme.wrap_indicator), grid.cell(1, 0).?.style);
+
+    // Clicks: a character, the indicator (the row's first character), past a row's text and
+    // past the line's end, and below the document.
+    try testing.expectEqual(TextPoint{ .line = 0, .column_byte = 7 }, s.pointAt(1, 3).?);
+    try testing.expectEqual(TextPoint{ .line = 0, .column_byte = 6 }, s.pointAt(1, 0).?);
+    try testing.expectEqual(TextPoint{ .line = 0, .column_byte = 10 }, s.pointAt(2, 4).?);
+    try testing.expectEqual(TextPoint{ .line = 1, .column_byte = 1 }, s.pointAt(3, 5).?);
+    var short = try displayState(lines[1..], .{ .width = 6, .height = 4 }, vp, .{}, null);
+    defer short.deinit();
+    try testing.expectEqual(null, short.pointAt(2, 0));
+}
+
+test "whitespace marks, rulers and sideways scrolling" {
+    const theme: Theme = .{};
+    const lines = [_]view.VisibleLine{.{ .text = "\ta b  ", .spans = &.{} }};
+    const display: Display = .{
+        .whitespace_tab = .of("→"),
+        .whitespace_space = .of("·"),
+        .whitespace_trailing = .of("•"),
+        .whitespace_eol = .of("¬"),
+    };
+    const vp: view.ViewportState = .{ .top_line = 0, .sub_line_row_offset = 0, .total_lines = 0, .size = undefined, .rulers = &.{3} };
+    var s = try displayState(&lines, .{ .width = 12, .height = 2 }, vp, display, null);
+    defer s.deinit();
+    var grid = try s.renderGrid(&theme);
+    defer grid.deinit();
+    try expectRow(&grid, 0, "→   a·b••¬  ");
+    try testing.expectEqual(Theme.over(theme.text, theme.whitespace), grid.cell(0, 0).?.style);
+    // The ruler at column 3 colors the cell under it, here and on the empty row below.
+    try testing.expectEqual(Theme.over(theme.text, theme.ruler).bg, grid.cell(0, 2).?.style.bg);
+    try testing.expectEqual(Theme.over(theme.text, theme.ruler).bg, grid.cell(1, 2).?.style.bg);
+
+    // Without wrapping, the view starts `left_col` columns in, and the line stays one row.
+    const long = [_]view.VisibleLine{.{ .text = "0123456789abcdef", .spans = &.{} }};
+    const nowrap: view.ViewportState = .{ .top_line = 0, .sub_line_row_offset = 0, .total_lines = 0, .size = undefined, .left_col = 10, .tab_width = 2 };
+    var side = try displayState(&long, .{ .width = 4, .height = 2 }, nowrap, .{ .wrap_indicator = .of("> ") }, .{ .line = 0, .column_byte = 12 });
+    defer side.deinit();
+    var sgrid = try side.renderGrid(&theme);
+    defer sgrid.deinit();
+    try expectRow(&sgrid, 0, "abcd");
+    try expectRow(&sgrid, 1, "~   ");
+    try testing.expectEqual(grid_mod.Pos{ .row = 0, .col = 2 }, sgrid.cursor_pos.?);
+    try testing.expectEqual(TextPoint{ .line = 0, .column_byte = 11 }, side.pointAt(0, 1).?);
+    try testing.expectEqual(@as(u32, 2), side.tabSize());
+}
+
+test "a client told to report the mouse turns it on and sends clicks with their place" {
+    var to_server: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer to_server.deinit();
+    var c: TuiClient = .init(testing.allocator, &to_server.writer);
+    defer c.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    _ = try c.onServer(.{ .client_config = .{ .layout = .default, .syntax_colors = true, .theme = .{}, .display = .{ .mouse = true } } }, false, &out.writer);
+    try testing.expect(std.mem.indexOf(u8, out.written(), mouse_on) != null);
+    // Without a view the click goes nowhere.
+    _ = try c.onStdin("\x1b[<0;1;1M");
+    try testing.expectEqual(0, to_server.written().len);
 }
 
 test "set_clipboard is written to the terminal as OSC 52" {

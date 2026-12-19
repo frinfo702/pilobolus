@@ -71,7 +71,7 @@ Without one (as in Bare) it is colored text on the bar.
 | Group | Keys |
 | --- | --- |
 | Theme | `preset`, `palette`, `syntax_colors` (false turns syntax coloring off), `diagnostic_text` (false hides the messages after lines) |
-| Editor | `text`, `gutter`, `gutter_active`, `eof_tilde`, `cursorline`, `selection_primary`, `selection_secondary`, `cursor_secondary` |
+| Editor | `text`, `gutter`, `gutter_active`, `eof_tilde`, `cursorline`, `selection_primary`, `selection_secondary`, `cursor_secondary`, `wrap_indicator` (the mark before a wrapped line's continuation), `whitespace` (the marks `ui.whitespace` draws), `ruler` (laid over the ruler columns) |
 | Statusline | `statusline`, `statusline_normal`, `statusline_select`, `statusline_insert`, `statusline_error`, `statusline_path` (the directory), `statusline_title` (the file name), `statusline_dirty`, `statusline_info`, `statusline_position`, `prompt`, `indicator_busy`, `indicator_error` |
 | Tabs | `tab_bar`, `tab_active`, `tab_inactive`, `breadcrumb` |
 | Diagnostics | `diagnostic_error`, `diagnostic_warning`, `diagnostic_info`, `diagnostic_hint` (the mark under the text, and the line number's color); `diagnostic_text_error`, `diagnostic_text_warning`, `diagnostic_text_info`, `diagnostic_text_hint` (the message after the line) |

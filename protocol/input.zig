@@ -141,6 +141,23 @@ fn writeKeyChar(w: *std.Io.Writer, cp: u21) std.Io.Writer.Error!void {
 pub const InputEvent = union(enum) {
     key: KeyEvent,
     paste: []const u8,
+    mouse: MouseEvent,
+};
+
+/// A click, a drag or a turn of the wheel over the text, with the place in the document the
+/// client saw under the pointer.
+pub const MouseEvent = struct {
+    kind: MouseKind,
+    /// Where the pointer is in the document; null outside the text (the gutter, the
+    /// statusline), which a click or drag then ignores.
+    point: ?@import("view.zig").TextPoint = null,
+};
+
+pub const MouseKind = enum {
+    press,
+    drag,
+    scroll_up,
+    scroll_down,
 };
 
 pub const NotationError = error{ UnknownKey, OutOfMemory };

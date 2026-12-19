@@ -11,8 +11,10 @@ pub const ipc = @import("ipc.zig");
 pub const watcher = @import("watcher.zig");
 pub const services = @import("services.zig");
 pub const config = @import("config.zig");
+pub const editorconfig = @import("editorconfig.zig");
 pub const project_trust = @import("project_trust.zig");
 pub const lang_registry = @import("lang_registry.zig");
+pub const editor_settings = @import("editor_settings.zig");
 pub const Server = server.Server;
 pub const Outcome = server.Outcome;
 
@@ -33,4 +35,7 @@ test {
     _ = @import("snap_test.zig");
     _ = @import("services_test.zig");
     _ = @import("plugin_test.zig");
+    _ = @import("settings_test.zig");
+    _ = @import("editor_settings.zig");
+    _ = @import("viewport.zig");
 }

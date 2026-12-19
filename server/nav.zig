@@ -438,6 +438,12 @@ pub fn highlightPreviewText(pv: *Picker.Preview, gpa: Allocator, text_in: []cons
 }
 
 /// What a view is waiting for.
+/// What a save waiting for its formatting does once it has saved.
+pub const SaveAfter = struct {
+    /// Close the view (`:wq`).
+    detach: bool,
+};
+
 pub const PendingNav = union(enum) {
     goto: NavCommand,
     document_symbols,
@@ -447,7 +453,8 @@ pub const PendingNav = union(enum) {
     /// are dropped.
     completion: struct { doc_id: DocumentId, version: clock.Global, anchor: TextPoint },
     /// Document and version snapshot at `:format` request time; stale edits are discarded.
-    format: struct { doc_id: DocumentId, version: clock.Global },
+    /// With `save`, the buffer is saved once the answer is in (`format_on_save`).
+    format: struct { doc_id: DocumentId, version: clock.Global, save: ?SaveAfter = null },
 
     pub fn deinit(k: *PendingNav, gpa: Allocator) void {
         switch (k.*) {

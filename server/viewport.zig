@@ -19,11 +19,23 @@ pub const Snapshot = struct {
     selections: []const view.ViewSelection,
 };
 
-/// Where a view is scrolled: the top line, and how many of its wrapped rows are above the
-/// view.
+/// Where a view is scrolled: the top line, how many of its wrapped rows are above the view,
+/// and, when lines do not wrap, how many columns are left of it.
 pub const Scroll = struct {
     top_line: u32 = 0,
     sub_line_row_offset: u16 = 0,
+    left_col: u32 = 0,
+};
+
+/// How a view lays out its document's lines.
+pub const Options = struct {
+    layout: layout.LayoutOptions,
+    /// Wrap long lines; off, they stay one row and the view scrolls sideways.
+    soft_wrap: bool = true,
+    /// Columns a wrapped line's continuation rows leave for the wrap indicator.
+    wrap_indent: u16 = 0,
+    /// Rows kept between the cursor and the top or bottom edge, where the document allows.
+    scrolloff: u16 = 0,
 };
 
 /// The rows `ctx` shows of `doc` at `size`, after scrolling `scroll` to its primary cursor.
@@ -33,14 +45,15 @@ pub fn compute(
     doc: *const Document,
     ctx: *const ViewContext,
     size: view.ViewportSize,
-    opts: layout.LayoutOptions,
+    opts: Options,
     scroll: *Scroll,
 ) Snapshot {
     const rope = doc.rope();
     const total_lines = rope.maxPoint().row + 1;
-    const ed_rows = layout.editorRowsForLayout(size.width, size.height, opts);
-    const text_w = layout.textAreaWidthFor(total_lines, size.width, opts.line_numbers);
-    const tab_size: u32 = @max(opts.tab_width, 1);
+    const ed_rows = layout.editorRowsForLayout(size.width, size.height, opts.layout);
+    const text_w = layout.textAreaWidthFor(total_lines, size.width, opts.layout.line_numbers);
+    const tab_size: u32 = @max(opts.layout.tab_width, 1);
+    const wrap: layout.Wrap = .of(text_w, tab_size, opts.wrap_indent, opts.soft_wrap);
 
     var sel = doc.selectionsFor(ctx);
     defer sel.deinit(doc.gpa);
@@ -58,15 +71,22 @@ pub fn compute(
         };
     }
 
-    var scratch: std.ArrayList(u8) = .empty;
-    scrollIntoView(arena, rope, total_lines, text_w, tab_size, ed_rows, primary_cursor, scroll, &scratch);
+    var lines_: Lines = .{ .gpa = arena, .rope = rope, .total = total_lines, .wrap = wrap };
+    scrollIntoView(&lines_, ed_rows, opts.scrolloff, primary_cursor, scroll);
+    if (opts.soft_wrap) {
+        scroll.left_col = 0;
+    } else {
+        const col = layout.byteColToVisualPosWith(lines_.read(primary_cursor.line), primary_cursor.column_byte, wrap).col;
+        if (col < scroll.left_col) scroll.left_col = col;
+        if (col >= scroll.left_col + text_w) scroll.left_col = col + 1 - @as(u32, text_w);
+    }
 
     var rows: std.ArrayList([]const u8) = .empty;
     var acc_rows: u32 = 0;
     var row = scroll.top_line;
     while (row < total_lines and acc_rows < ed_rows) : (row += 1) {
-        const text = readLine(arena, rope, row, &scratch);
-        const vrows = layout.visualRowCount(text, text_w, tab_size);
+        const text = lines_.read(row);
+        const vrows = layout.visualRowCountWith(text, wrap);
         const shown = if (row == scroll.top_line) vrows -| scroll.sub_line_row_offset else vrows;
         acc_rows +|= shown;
         rows.append(arena, arena.dupe(u8, text) catch oom()) catch oom();
@@ -88,81 +108,97 @@ fn textPoint(p: @import("../rope/rope.zig").Point) view.TextPoint {
     return .{ .line = p.row, .column_byte = p.column };
 }
 
-/// Line `row` without its newline, read into `scratch` (valid until its next use).
-fn readLine(gpa: Allocator, rope: *const Rope, row: u32, scratch: *std.ArrayList(u8)) []const u8 {
-    scratch.clearRetainingCapacity();
-    const start = rope.pointToOffset(.{ .row = row, .column = 0 });
-    var chunks = rope.chunksInRange(start, start + rope.lineLen(row));
-    while (chunks.next()) |chunk| scratch.appendSlice(gpa, chunk) catch oom();
-    return scratch.items;
-}
-
-/// Scrolls the least that puts `cursor` within the `ed_rows` visual rows from the top.
-fn scrollIntoView(
+/// The document's lines as rows of the view.
+const Lines = struct {
     gpa: Allocator,
     rope: *const Rope,
-    total_lines: u32,
-    text_w: u16,
-    tab_size: u32,
-    ed_rows: u16,
-    cursor: view.TextPoint,
-    scroll: *Scroll,
-    scratch: *std.ArrayList(u8),
-) void {
-    scroll.top_line = @min(scroll.top_line, total_lines -| 1);
-    const top_vrows = layout.visualRowCount(readLine(gpa, rope, scroll.top_line, scratch), text_w, tab_size);
+    total: u32,
+    wrap: layout.Wrap,
+    scratch: std.ArrayList(u8) = .empty,
+
+    /// Line `row` without its newline (valid until the next `read`).
+    fn read(l: *Lines, row: u32) []const u8 {
+        l.scratch.clearRetainingCapacity();
+        const start = l.rope.pointToOffset(.{ .row = row, .column = 0 });
+        var chunks = l.rope.chunksInRange(start, start + l.rope.lineLen(row));
+        while (chunks.next()) |chunk| l.scratch.appendSlice(l.gpa, chunk) catch oom();
+        return l.scratch.items;
+    }
+
+    /// Visual rows line `row` takes.
+    fn rows(l: *Lines, row: u32) u32 {
+        return layout.visualRowCountWith(l.read(row), l.wrap);
+    }
+
+    /// The row `n` visual rows above `p`, or the document's first.
+    fn back(l: *Lines, p: Pos, n: u32) Pos {
+        if (p.sub >= n) return .{ .line = p.line, .sub = p.sub - n };
+        var rem = n - p.sub;
+        var r = p.line;
+        while (r > 0) {
+            r -= 1;
+            const k = l.rows(r);
+            if (k >= rem) return .{ .line = r, .sub = k - rem };
+            rem -= k;
+        }
+        return .{ .line = 0, .sub = 0 };
+    }
+
+    /// Visual rows from `top` down to `p` (at or after it), or `limit + 1` once past `limit`.
+    fn between(l: *Lines, top: Pos, p: Pos, limit: u32) u32 {
+        if (p.line == top.line) return p.sub -| top.sub;
+        // Each line takes a row at least.
+        if (p.line - top.line > limit) return limit +| 1;
+        var dist: u32 = l.rows(top.line) -| top.sub;
+        var r = top.line + 1;
+        while (r < p.line and dist <= limit) : (r += 1) dist +|= l.rows(r);
+        return dist +| p.sub;
+    }
+
+    /// Visual rows of the document after `p`'s, counted up to `limit`.
+    fn after(l: *Lines, p: Pos, limit: u32) u32 {
+        var n: u32 = l.rows(p.line) -| 1 -| p.sub;
+        var r = p.line + 1;
+        while (n < limit and r < l.total) : (r += 1) n +|= l.rows(r);
+        return @min(n, limit);
+    }
+};
+
+/// A visual row: a line and one of the rows it wraps onto.
+const Pos = struct {
+    line: u32,
+    sub: u32,
+
+    fn before(a: Pos, b: Pos) bool {
+        return a.line < b.line or (a.line == b.line and a.sub < b.sub);
+    }
+};
+
+/// Scrolls the least that puts `cursor` within the `ed_rows` visual rows from the top, with
+/// `scrolloff` rows (at most half the view) between it and either edge where the document
+/// has them.
+fn scrollIntoView(lines: *Lines, ed_rows: u16, scrolloff: u16, cursor: view.TextPoint, scroll: *Scroll) void {
+    scroll.top_line = @min(scroll.top_line, lines.total -| 1);
+    const top_vrows = lines.rows(scroll.top_line);
     if (scroll.sub_line_row_offset >= top_vrows) scroll.sub_line_row_offset = @intCast(@min(top_vrows -| 1, std.math.maxInt(u16)));
 
-    const cursor_sub_row = layout.byteColToVisualPos(readLine(gpa, rope, cursor.line, scratch), cursor.column_byte, text_w, tab_size).row;
-
-    if (cursor.line < scroll.top_line or
-        (cursor.line == scroll.top_line and cursor_sub_row < scroll.sub_line_row_offset))
-    {
-        scroll.* = .{ .top_line = cursor.line, .sub_line_row_offset = cursor_sub_row };
-        return;
-    }
-
-    // The distance down from the top, given up as soon as it passes `ed_rows`.
+    const cursor_sub_row = layout.byteColToVisualPosWith(lines.read(cursor.line), cursor.column_byte, lines.wrap).row;
+    const cur: Pos = .{ .line = cursor.line, .sub = cursor_sub_row };
+    const top: Pos = .{ .line = scroll.top_line, .sub = scroll.sub_line_row_offset };
     const max_rows: u32 = @max(ed_rows, 1);
-    var fits = true;
-    if (cursor.line == scroll.top_line) {
-        if (cursor_sub_row - scroll.sub_line_row_offset >= max_rows) fits = false;
-    } else if (cursor.line - scroll.top_line >= max_rows) {
-        // Each line takes a row at least, so the cursor is below the view.
-        fits = false;
-    } else {
-        var dist: u32 = 0;
-        var r = scroll.top_line;
-        while (r < cursor.line) : (r += 1) {
-            const n = layout.visualRowCount(readLine(gpa, rope, r, scratch), text_w, tab_size);
-            dist +|= if (r == scroll.top_line) n -| scroll.sub_line_row_offset else n;
-            if (dist >= max_rows) {
-                fits = false;
-                break;
-            }
-        }
-        if (fits and dist +| cursor_sub_row >= max_rows) fits = false;
-    }
-    if (fits) return;
+    const margin: u32 = @min(scrolloff, (max_rows - 1) / 2);
 
-    // Walk back `ed_rows - 1` visual rows from the cursor's.
-    var rem = max_rows - 1;
-    if (cursor_sub_row >= rem) {
-        scroll.* = .{ .top_line = cursor.line, .sub_line_row_offset = @intCast(cursor_sub_row - rem) };
-        return;
-    }
-    rem -= cursor_sub_row;
-    var r = cursor.line;
-    while (r > 0) {
-        r -= 1;
-        const n = layout.visualRowCount(readLine(gpa, rope, r, scratch), text_w, tab_size);
-        if (n >= rem) {
-            scroll.* = .{ .top_line = r, .sub_line_row_offset = @intCast(@min(n - rem, std.math.maxInt(u16))) };
-            return;
-        }
-        rem -= n;
-    }
-    scroll.* = .{};
+    const new_top = blk: {
+        // Rows above the cursor.
+        const want = lines.back(cur, margin);
+        if (want.before(top)) break :blk want;
+        // Rows below it, as many as the document has up to the margin.
+        const room = max_rows - 1 - lines.after(cur, margin);
+        if (lines.between(top, cur, room) <= room) return;
+        break :blk lines.back(cur, room);
+    };
+    scroll.top_line = new_top.line;
+    scroll.sub_line_row_offset = @intCast(@min(new_top.sub, std.math.maxInt(u16)));
 }
 
 fn oom() noreturn {

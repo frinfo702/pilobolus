@@ -162,6 +162,12 @@ pub const Theme = struct {
     breadcrumb: CellStyle = fgOnly(8),
     indicator_busy: CellStyle = fgOnly(3),
     indicator_error: CellStyle = fgOnly(1),
+    /// The wrap indicator, laid over the line's surface.
+    wrap_indicator: CellStyle = fgOnly(8),
+    /// Shown whitespace (`ui.whitespace`), laid over the text's style.
+    whitespace: CellStyle = fgOnly(8),
+    /// A ruler column, laid over whatever is in it.
+    ruler: CellStyle = .{ .bg = .{ .ansi = 0 } },
     /// Whether a line shows its diagnostic's message after its text.
     diagnostic_text: bool = true,
 
@@ -181,6 +187,7 @@ pub const Theme = struct {
         .tab_active = .{ .attrs = bold },
         .tab_inactive = .{},
         .breadcrumb = .{},
+        .ruler = .{ .fg = .{ .ansi = 8 }, .attrs = underlined },
         .diagnostic_text = false,
     };
 
@@ -241,6 +248,9 @@ pub const Theme = struct {
         .breadcrumb = .{ .fg = rgb(0x5e, 0x5e, 0x61), .bg = rgb(0xfa, 0xfa, 0xfa) },
         .indicator_busy = .{ .fg = rgb(0xa3, 0x88, 0x2f) },
         .indicator_error = .{ .fg = rgb(0xd0, 0x62, 0x53) },
+        .wrap_indicator = .{ .fg = rgb(0xc4, 0xc5, 0xc9) },
+        .whitespace = .{ .fg = rgb(0xc4, 0xc5, 0xc9) },
+        .ruler = .{ .bg = rgb(0xef, 0xef, 0xf0) },
     };
 
     /// The preset the server names (Quiet by default) with its overrides laid over it.

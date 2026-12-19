@@ -798,7 +798,7 @@ pub const SocketServer = struct {
                 var o: Outcome = .init(s.gpa);
                 defer o.deinit();
                 s.server.finishViewQuery(&o, j.view, j.token, answer);
-                s.deliver(&o);
+                s.deliverAnswer(&o, j.view);
                 s.queueSyntaxJobs();
                 s.syncLspLocked();
             },
@@ -1017,6 +1017,22 @@ pub const SocketServer = struct {
             const c = s.by_view.get(b.view_id) orelse continue;
             c.outbox.push(s.gpa, s.io, .{ .bytes = s.encode(b.msg) });
         }
+    }
+
+    /// Delivers what a view's answer produced: its direct replies (a save that waited for
+    /// formatting: `saved`, `view_detached`) go to the view's connection. Hold
+    /// `server_mutex`.
+    fn deliverAnswer(s: *SocketServer, o: *const Outcome, view: ViewId) void {
+        s.peers_mutex.lockUncancelable(s.io);
+        defer s.peers_mutex.unlock(s.io);
+        if (s.by_view.get(view)) |conn| {
+            for (o.direct_replies.items) |reply| conn.outbox.push(s.gpa, s.io, .{ .bytes = s.encode(reply) });
+            if (o.detached_view) |v| {
+                if (std.mem.indexOfScalar(ViewId, conn.views.items, v)) |i| _ = conn.views.orderedRemove(i);
+                _ = s.by_view.remove(v);
+            }
+        }
+        s.deliverLocked(o);
     }
 
     /// `deliverLocked`, taking `peers_mutex`. Hold `server_mutex`.
