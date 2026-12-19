@@ -1731,9 +1731,18 @@ pub const Server = struct {
     fn nextToken(s: *Server, o: *Outcome, v: *ViewSession, kind: nav.PendingNav) u64 {
         s.next_query_token += 1;
         const token = s.next_query_token;
-        _ = o;
-        if (v.nav.pending) |*old| old.kind.deinit(s.gpa);
+        var replaced: ?nav.PendingNav = null;
+        if (v.nav.pending) |old| replaced = old.kind;
         v.nav.pending = .{ .token = token, .kind = kind };
+        if (replaced) |*old| {
+            defer old.deinit(s.gpa);
+            // A save waiting for its formatting is not dropped with it: it saves as the
+            // buffer is. It stays open even after `:wq`, as the caller still holds the view.
+            if (old.* == .format) if (old.format.save) |_| {
+                s.saveNow(o, v.id, old.format.doc_id, false);
+                s.setStatus(v, "written without formatting: the format answer was overtaken", .{});
+            };
+        }
         return token;
     }
 

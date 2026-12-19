@@ -264,6 +264,32 @@ test "format_on_save without a language server saves at once" {
     try expectFile(path, "xa\n");
 }
 
+test "a save waiting for formatting still saves when typing asks the server for more" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const path = try d.path("a.py");
+    defer t.allocator.free(path);
+    try writeFile(path, "a\n");
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const spec = [_]@import("../lsp/supervisor.zig").ServerSpec{.{ .language = "python", .command = "none" }};
+    s.config.lsp_specs = &spec;
+    s.config.editor.format_on_save = true;
+    const v = try attach(&s, path, size);
+    try sendKeys(&s, v, "ix");
+    {
+        var o = s.handle(.{ .save = .{ .view_id = v } });
+        defer o.deinit();
+        // The save waits for the format answer.
+        try t.expectEqual(1, o.jobs.items.len);
+    }
+    try expectFile(path, "a\n");
+    // Typing asks for completions, which takes the format answer's place: the buffer, with
+    // what was just typed, is saved.
+    try sendKeys(&s, v, "y");
+    try expectFile(path, "xya\n");
+}
+
 test "the client is told the display settings, and nothing new when they are unset" {
     var s: Server = .init(t.allocator, t.io);
     defer s.deinit();
