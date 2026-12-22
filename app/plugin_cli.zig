@@ -74,7 +74,9 @@ fn cmdList(gpa: Allocator, io: Io, plugin_dir: []const u8, w: *Io.Writer) !u8 {
             p.manifest.version,
             p.manifest.permissions.lsp,
         });
-        try writeExecList(w, p.manifest.permissions.exec);
+        try writeList(w, p.manifest.permissions.exec);
+        try w.writeAll(", client_env=");
+        try writeList(w, p.manifest.permissions.client_env);
         try w.writeAll(")\n");
     }
     return 0;
@@ -218,17 +220,22 @@ fn writeInstalledPlugin(
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = wasm_dst, .data = wasm_bytes });
 }
 
-fn writeExecList(w: *Io.Writer, exec: []const []u8) !void {
-    if (exec.len == 0) {
+fn writeList(w: *Io.Writer, list: []const []u8) !void {
+    if (list.len == 0) {
         try w.writeAll("none");
         return;
     }
     try w.writeByte('[');
-    for (exec, 0..) |cmd, i| {
+    for (list, 0..) |item, i| {
         if (i > 0) try w.writeAll(", ");
-        try w.writeAll(cmd);
+        try w.writeAll(item);
     }
     try w.writeByte(']');
+}
+
+fn contains(list: []const []u8, name: []const u8) bool {
+    for (list) |item| if (std.mem.eql(u8, item, name)) return true;
+    return false;
 }
 
 fn warnPermissionExpansion(
@@ -254,7 +261,10 @@ fn warnPermissionExpansion(
             break;
         }
     }
-    if (!lsp_added and !fs_added and !exec_added) return;
+    const env_added = for (next.permissions.client_env) |name| {
+        if (!contains(prev.permissions.client_env, name)) break true;
+    } else false;
+    if (!lsp_added and !fs_added and !exec_added and !env_added) return;
 
     try ew.print("warning: reinstalling '{s}' expands permissions:", .{next.id});
     if (lsp_added) try ew.writeAll(" lsp=false->true");
@@ -270,14 +280,27 @@ fn warnPermissionExpansion(
         }
         try ew.writeByte(']');
     }
+    if (env_added) {
+        try ew.writeAll(" client_env+=[");
+        var first = true;
+        for (next.permissions.client_env) |name| {
+            if (contains(prev.permissions.client_env, name)) continue;
+            if (!first) try ew.writeAll(", ");
+            first = false;
+            try ew.writeAll(name);
+        }
+        try ew.writeByte(']');
+    }
     try ew.writeByte('\n');
 }
 
 fn printInstallSummary(w: *Io.Writer, m: *const manifest_mod.Manifest, plugin_dir: []const u8) !void {
     try w.print("installed plugin '{s}' ({s}) into {s}/{s}\n", .{ m.id, m.version, plugin_dir, m.id });
     try w.print("permissions: lsp={any}, exec=", .{m.permissions.lsp});
-    try writeExecList(w, m.permissions.exec);
-    try w.print(", fs_read={any}\n", .{m.permissions.fs_read});
+    try writeList(w, m.permissions.exec);
+    try w.print(", fs_read={any}, client_env=", .{m.permissions.fs_read});
+    try writeList(w, m.permissions.client_env);
+    try w.writeByte('\n');
 }
 
 fn cmdRemove(gpa: Allocator, io: Io, plugin_dir: []const u8, id: []const u8, w: *Io.Writer, ew: *Io.Writer) !u8 {
@@ -391,7 +414,7 @@ test "plugin_cli: install, list, remove, and validation" {
     // Reinstalling with expanded permissions warns with the diff.
     try tmp.dir.writeFile(testing.io, .{
         .sub_path = "dir-plugin/plugin.toml",
-        .data = "id = \"dir-plug\"\nversion = \"1.2.4\"\nabi_version = 1\nentry = \"plugin.wasm\"\n[permissions]\nlsp = true\nexec = [\"zls\", \"zig\"]\n",
+        .data = "id = \"dir-plug\"\nversion = \"1.2.4\"\nabi_version = 1\nentry = \"plugin.wasm\"\n[permissions]\nlsp = true\nexec = [\"zls\", \"zig\"]\nclient_env = [\"TERM\"]\n",
     });
     err_buf.clearRetainingCapacity();
     const upgrade_rc = try cmdInstall(a, testing.io, plugin_dir, dir_src, &out_buf.writer, &err_buf.writer);
@@ -399,13 +422,15 @@ test "plugin_cli: install, list, remove, and validation" {
     try testing.expect(std.mem.indexOf(u8, err_buf.written(), "expands permissions") != null);
     try testing.expect(std.mem.indexOf(u8, err_buf.written(), "lsp=false->true") != null);
     try testing.expect(std.mem.indexOf(u8, err_buf.written(), "exec+=[zig]") != null);
+    try testing.expect(std.mem.indexOf(u8, err_buf.written(), "client_env+=[TERM]") != null);
+    try testing.expect(std.mem.indexOf(u8, out_buf.written(), "client_env=[TERM]") != null);
 
     // List installed plugins shows command names.
     out_buf.clearRetainingCapacity();
     const list_rc = try cmdList(a, testing.io, plugin_dir, &out_buf.writer);
     try testing.expectEqual(@as(u8, 0), list_rc);
     try testing.expect(std.mem.indexOf(u8, out_buf.written(), "mytool") != null);
-    try testing.expect(std.mem.indexOf(u8, out_buf.written(), "dir-plug\t1.2.4\t(lsp=true, exec=[zls, zig])") != null);
+    try testing.expect(std.mem.indexOf(u8, out_buf.written(), "dir-plug\t1.2.4\t(lsp=true, exec=[zls, zig], client_env=[TERM])") != null);
 
     // Reject invalid id on remove.
     err_buf.clearRetainingCapacity();

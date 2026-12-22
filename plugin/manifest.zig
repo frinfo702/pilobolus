@@ -15,11 +15,16 @@ pub const Permissions = struct {
     exec: [][]u8 = &.{},
     /// Allows opening/reading files outside the workspace root (e.g. via `editor.open_file`).
     fs_read: bool = false,
+    /// Environment variables of the attached client `editor.get_client_env` may read.
+    client_env: [][]u8 = &.{},
 
     pub fn deinit(p: *Permissions, gpa: Allocator) void {
         for (p.exec) |cmd| gpa.free(cmd);
         gpa.free(p.exec);
         p.exec = &.{};
+        for (p.client_env) |name| gpa.free(name);
+        gpa.free(p.client_env);
+        p.client_env = &.{};
     }
 
     /// Matches `command` against the `exec` whitelist.
@@ -38,21 +43,25 @@ pub const Permissions = struct {
     }
 
     pub fn clone(p: *const Permissions, gpa: Allocator) Allocator.Error!Permissions {
-        const exec = try gpa.alloc([]u8, p.exec.len);
+        var out: Permissions = .{ .lsp = p.lsp, .fs_read = p.fs_read };
+        errdefer out.deinit(gpa);
+        out.exec = try cloneList(gpa, p.exec);
+        out.client_env = try cloneList(gpa, p.client_env);
+        return out;
+    }
+
+    fn cloneList(gpa: Allocator, list: []const []const u8) Allocator.Error![][]u8 {
+        const out = try gpa.alloc([]u8, list.len);
         var built: usize = 0;
         errdefer {
-            for (exec[0..built]) |s| gpa.free(s);
-            gpa.free(exec);
+            for (out[0..built]) |s| gpa.free(s);
+            gpa.free(out);
         }
-        for (p.exec, 0..) |cmd, i| {
-            exec[i] = try gpa.dupe(u8, cmd);
+        for (list, 0..) |item, i| {
+            out[i] = try gpa.dupe(u8, item);
             built += 1;
         }
-        return .{
-            .lsp = p.lsp,
-            .exec = exec,
-            .fs_read = p.fs_read,
-        };
+        return out;
     }
 };
 
@@ -124,7 +133,7 @@ pub const ParseError = error{
 };
 
 /// Parses a `plugin.toml` document. Supports top-level keys (`id`, `name`, `version`,
-/// `abi_version`, `entry`) and `[permissions]` (`lsp`, `exec`, `fs_read`).
+/// `abi_version`, `entry`) and `[permissions]` (`lsp`, `exec`, `fs_read`, `client_env`).
 pub fn parse(gpa: Allocator, text: []const u8) ParseError!Manifest {
     var id: ?[]u8 = null;
     var name: ?[]u8 = null;
@@ -197,6 +206,11 @@ pub fn parse(gpa: Allocator, text: []const u8) ParseError!Manifest {
                     for (permissions.exec) |old| gpa.free(old);
                     gpa.free(permissions.exec);
                     permissions.exec = list;
+                } else if (std.mem.eql(u8, key, "client_env")) {
+                    const list = try parseStringArray(gpa, val);
+                    for (permissions.client_env) |old| gpa.free(old);
+                    gpa.free(permissions.client_env);
+                    permissions.client_env = list;
                 } else {
                     return error.UnknownKey;
                 }
