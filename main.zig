@@ -20,6 +20,7 @@ const usage =
     \\USAGE:
     \\    pb [--socket <path>] [--config <path>] [--server-exe <pb>] [file]
     \\    pb --server [--socket <path>]
+    \\    pb --beside <view> | --float-of <view>   (used by plugins that open windows)
     \\    pb --log-path [--socket <path>]
     \\    pb query [--json] <command> [args] (see pb query --help)
     \\    pb run [--socket <path>] [--config <path>] -- <cmd> [args]
@@ -56,6 +57,10 @@ const Args = struct {
     log_path: bool = false,
     /// Run the server instead of the client.
     server: bool = false,
+    /// The view to split from, and the view whose picker or popup to show. For programs that
+    /// open windows for the editor (plugins), which get the ids from it.
+    beside: ?protocol.view.ViewId = null,
+    float_of: ?protocol.view.ViewId = null,
 };
 
 /// Why the arguments were refused, for the caller to print.
@@ -73,6 +78,15 @@ fn parseArgs(argv: []const [:0]const u8, why: *ArgError) error{InvalidArgs}!?Arg
         }
         if (std.mem.eql(u8, arg, "--server")) {
             a.server = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--beside") or std.mem.eql(u8, arg, "--float-of")) {
+            i += 1;
+            const id = std.fmt.parseInt(u64, if (i < argv.len) argv[i] else "", 10) catch {
+                why.* = .{ .message = "option requires a view id", .arg = arg };
+                return error.InvalidArgs;
+            };
+            (if (arg[2] == 'b') &a.beside else &a.float_of).* = @fromBackingInt(id);
             continue;
         }
         const value: *?[]const u8 = if (std.mem.eql(u8, arg, "--socket"))
@@ -105,6 +119,18 @@ fn parseArgs(argv: []const [:0]const u8, why: *ArgError) error{InvalidArgs}!?Arg
     }
     if ((a.server or a.log_path) and a.file != null) {
         why.* = .{ .message = "--server and --log-path take no file, got", .arg = a.file.? };
+        return error.InvalidArgs;
+    }
+    if (a.beside != null and a.float_of != null) {
+        why.* = .{ .message = "--beside and --float-of cannot be combined" };
+        return error.InvalidArgs;
+    }
+    if ((a.server or a.log_path) and (a.beside != null or a.float_of != null)) {
+        why.* = .{ .message = "--server and --log-path cannot be combined with --beside or --float-of" };
+        return error.InvalidArgs;
+    }
+    if (a.float_of != null and a.file != null) {
+        why.* = .{ .message = "--float-of takes no file, got", .arg = a.file.? };
         return error.InvalidArgs;
     }
     return a;
@@ -170,7 +196,8 @@ pub fn main(init: std.process.Init) !u8 {
     const server_exe = args.server_exe orelse init.environ_map.get("PB_SERVER_EXE") orelse self_exe;
 
     // Ask about an unreviewed project config while the terminal is still in cooked mode.
-    try reviewProjectConfig(gpa, io, config, init.environ_map, root, socket);
+    // A window opened from a running editor has nothing to ask about.
+    if (args.beside == null and args.float_of == null) try reviewProjectConfig(gpa, io, config, init.environ_map, root, socket);
 
     // Connect before raw mode, so startup errors print normally.
     const stream = connectOrSpawn(gpa, io, socket, config, server_exe) catch |err| {
@@ -185,6 +212,9 @@ pub fn main(init: std.process.Init) !u8 {
     var client_session: Session = undefined;
     try client_session.init(gpa, io, stream);
     defer client_session.deinit();
+    client_session.client.beside = args.beside;
+    client_session.client.float_of = args.float_of;
+    client_session.client.env = init.environ_map;
     if (builtin.mode == .debug) client_session.client.notice = pb.tui.client.debug_build_notice;
 
     const raw = terminal.RawTerminal.enter() catch |err| {
@@ -727,6 +757,11 @@ test "arguments" {
     try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb", "--socket" }, &why));
     try t.expectEqualStrings("--socket", why.arg);
     try t.expect((try parseArgs(&.{ "pb", "--server", "--socket", "/s" }, &why)).?.server);
+    try t.expectEqual(@as(?protocol.view.ViewId, @fromBackingInt(7)), (try parseArgs(&.{ "pb", "--float-of", "7" }, &why)).?.float_of);
+    try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb", "--beside", "x" }, &why));
+    try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb", "--beside", "1", "--float-of", "2" }, &why));
+    try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb", "--float-of", "2", "notes.txt" }, &why));
+    try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb", "--server", "--beside", "1" }, &why));
     try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb", "--server", "--log-path" }, &why));
     try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb", "--server", "notes.txt" }, &why));
 }

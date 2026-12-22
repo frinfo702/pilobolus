@@ -160,6 +160,9 @@ pub const ClientConfigSpec = struct {
     syntax_colors: bool,
     theme: ThemeWireSpec,
     display: ?DisplaySpec = null,
+    /// The environment variables plugins asked for (`permissions.client_env`): the client
+    /// answers with `client_env`. Nothing else of its environment is sent.
+    client_env: []const []const u8 = &.{},
 
     pub const default: ClientConfigSpec = .{
         .layout = .default,
@@ -167,7 +170,7 @@ pub const ClientConfigSpec = struct {
         .theme = .{},
     };
 
-    pub const serde: wire.Options = .{ .skip_if_empty = &.{"display"} };
+    pub const serde: wire.Options = .{ .skip_if_empty = &.{ "display", "client_env" } };
 };
 
 pub const PromptView = struct {
@@ -390,9 +393,24 @@ pub const ViewDiff = struct {
     };
 };
 
+pub const EnvVar = struct { name: []const u8, value: []const u8 };
+
 pub const ClientMessage = union(enum) {
     hello: struct { protocol_version: u32, client_name: []const u8 },
-    attach_view: struct { document: ?[]const u8, size: ViewportSize },
+    attach_view: struct {
+        document: ?[]const u8,
+        size: ViewportSize,
+        /// Start on this view's buffer, cursor and scroll position (a split) when `document`
+        /// is null.
+        beside: ?ViewId = null,
+        /// Show the picker or popup of this view instead of a document, and take its input.
+        /// The view is detached when that closes.
+        float_of: ?ViewId = null,
+
+        pub const serde: wire.Options = .{ .skip_if_empty = &.{ "beside", "float_of" } };
+    },
+    /// What `ClientConfigSpec.client_env` asked for, as far as it is set.
+    client_env: struct { view_id: ViewId, vars: []const EnvVar },
     input: struct { view_id: ViewId, seq: u64, event: input.InputEvent },
     resize: struct { view_id: ViewId, size: ViewportSize },
     request_full_sync: struct { view_id: ViewId },

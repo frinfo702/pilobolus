@@ -48,7 +48,7 @@ Version: v0.13.0
 - [~] `nvim_win_set_buf` — editor.open_file, by path only
 - [x] `nvim_win_get_cursor` — editor.get_active_view → line, column_byte
 - [~] `nvim_win_set_cursor` — editor.open_file with line/col
-- [~] `nvim_open_win` — ui.show_popup; text popups only, no splits
+- [~] `nvim_open_win` — ui.show_popup; splits and floats as other clients (`pb --beside`, `pb --float-of`)
 - [~] `nvim_win_close`, `nvim_win_hide` — ui.close_popup; popups only
 - [ ] `nvim_win_set_config`, `nvim_win_get_config`
 - [ ] `nvim_win_get_height`, `nvim_win_get_width`, `nvim_win_get_position`, `nvim_win_text_height`, `nvim_win_resize`
@@ -74,7 +74,7 @@ Version: v0.13.0
 
 ### Autocommands
 
-- [ ] `nvim_create_autocmd` — plugins receive only command and picker_select
+- [ ] `nvim_create_autocmd` — plugins receive only command, picker_select and surface_open
 - [ ] `nvim_del_autocmd`, `nvim_clear_autocmds`, `nvim_get_autocmds`
 - [ ] `nvim_exec_autocmds`
 - [ ] `nvim_create_augroup`, `nvim_del_augroup_by_id`, `nvim_del_augroup_by_name`
@@ -254,7 +254,7 @@ Version: steel-event-system @ 6be323a
 
 ### Hooks
 
-- [ ] `register-hook!`, `register-hook` — plugins receive only command and picker_select
+- [ ] `register-hook!`, `register-hook` — plugins receive only command, picker_select and surface_open
 - [ ] `on-mode-switch`, `mode-switch-old`, `mode-switch-new`
 - [ ] `post-insert-char`
 - [ ] `post-command`

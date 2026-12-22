@@ -63,6 +63,10 @@ export fn pb_init(ptr: u32, len: u32) u64 {
     }
     _ = hostCall("ui.register_command", "{\"name\":\"hello\",\"detail\":\"plugin test command\"}");
     _ = hostCall("ui.register_command", "{\"name\":\"open-picker\",\"detail\":\"open test picker\"}");
+    if (std.mem.indexOf(u8, cfg, "\"claim\":true") != null) {
+        _ = hostCall("ui.claim_surface", "{\"surface\":\"picker\"}");
+        _ = hostCall("ui.claim_surface", "{\"surface\":\"popup\"}");
+    }
     if (std.mem.indexOf(u8, cfg, "\"trap_init\":true") != null) {
         @trap();
     }
@@ -95,6 +99,21 @@ export fn pb_handle(ptr: u32, len: u32) u64 {
         const taken = pb_host_take(@intFromPtr(big.ptr), @intCast(big.len));
         if (taken <= 0) return pack(allocCopy("{\"err\":\"take_failed\"}"));
         return pack(big[0..@intCast(taken)]);
+    }
+    if (std.mem.indexOf(u8, req, "\"kind\":\"surface_open\"") != null) {
+        // Takes the overlay when the client's PB_TEST_FLOAT is "1"; PB_TEST_SECRET is not in
+        // this plugin's manifest, so it must not show up.
+        const env = hostCall("editor.get_client_env", req);
+        // "hang" never answers: the host ends the call.
+        if (std.mem.indexOf(u8, env, "\"PB_TEST_FLOAT\":\"hang\"") != null) {
+            var x: u32 = 0;
+            while (true) {
+                x +%= 1;
+                std.mem.doNotOptimizeAway(&x);
+            }
+        }
+        const take = std.mem.indexOf(u8, env, "\"PB_TEST_FLOAT\":\"1\"") != null and std.mem.indexOf(u8, env, "SECRET") == null;
+        return pack(allocCopy(if (take) "{\"handled\":true}" else "{\"handled\":false}"));
     }
     if (std.mem.indexOf(u8, req, "\"name\":\"hello\"") != null) {
         _ = hostCall("ui.set_status", "{\"text\":\"hello from wasm\"}");

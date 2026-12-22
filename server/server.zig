@@ -293,6 +293,30 @@ const Completion = struct {
     }
 };
 
+/// The overlays of a view a plugin can claim and show in a window of its own.
+pub const Surface = enum { picker, popup };
+
+/// Where a view's open overlay is drawn.
+const SurfaceState = enum {
+    /// By the view's own client.
+    in_view,
+    /// Nowhere yet: the claiming plugin was asked to open a window for it.
+    asked,
+    /// By the client attached as its `Float`.
+    floating,
+};
+
+/// A client showing the overlay of another view (`attach_view.float_of`). It has no document
+/// and is not in `Server.views`, so nothing that walks the views takes it for an editor.
+const Float = struct {
+    parent: ViewId,
+    size: view_.ViewportSize,
+    ack_seq: u64 = 0,
+    revision: u64 = 0,
+    /// First line of a popup shown.
+    scroll: u32 = 0,
+};
+
 const ViewSession = struct {
     id: ViewId,
     document_id: DocumentId,
@@ -318,6 +342,13 @@ const ViewSession = struct {
     last_points: std.AutoHashMapUnmanaged(DocumentId, rope_types.Point) = .empty,
     /// The buffers this view showed, least recently first (the current one not included).
     mru: std.ArrayList(DocumentId) = .empty,
+    /// The overlay that was open when the last diff was built, and where it is drawn.
+    surface: ?Surface = null,
+    surface_state: SurfaceState = .in_view,
+    /// Tells one opening of an overlay from the next.
+    surface_token: u64 = 0,
+    /// The client's environment variables plugins asked for (owned).
+    env: []const view_.EnvVar = &.{},
 };
 
 pub const Broadcast = struct { view_id: ViewId, msg: ServerMessage };
@@ -422,6 +453,13 @@ pub const PluginJob = struct {
             callback_id: u64,
             item_id: []const u8,
             view_id: ViewId,
+        },
+        surface_open: struct {
+            plugin_id: []const u8,
+            surface: Surface,
+            title: []const u8,
+            view_id: ViewId,
+            token: u64,
         },
     };
 
@@ -573,6 +611,13 @@ pub const Server = struct {
     plugin_commands: std.ArrayList(PluginCommand) = .empty,
     /// Statusline indicators set by plugins, appended to `indicators` in `ViewDiff`.
     plugin_indicators: std.ArrayList(PluginIndicator) = .empty,
+    /// The plugin that shows each overlay in a window of its own (ids owned).
+    surface_owners: std.EnumArray(Surface, ?[]u8) = .initFill(null),
+    next_surface_token: u64 = 0,
+    /// Clients showing another view's overlay.
+    floats: std.AutoArrayHashMapUnmanaged(ViewId, Float) = .empty,
+    /// Environment variables plugins want from clients (owned).
+    client_env: std.ArrayList([]const u8) = .empty,
 
     pub fn init(gpa: Allocator, io: Io) Server {
         return .{
@@ -604,6 +649,10 @@ pub const Server = struct {
         s.plugin_commands.deinit(gpa);
         for (s.plugin_indicators.items) |*ind| ind.deinit(gpa);
         s.plugin_indicators.deinit(gpa);
+        for (s.surface_owners.values) |owner| if (owner) |id| gpa.free(id);
+        s.floats.deinit(gpa);
+        for (s.client_env.items) |n| gpa.free(n);
+        s.client_env.deinit(gpa);
         s.config.keymap.deinit(gpa);
         if (s.workspace_root) |r| gpa.free(r);
         s.* = undefined;
@@ -664,6 +713,7 @@ pub const Server = struct {
         if (v.status_message) |m| gpa.free(m);
         v.last_points.deinit(gpa);
         v.mru.deinit(gpa);
+        clone.free([]const view_.EnvVar, gpa, v.env);
         gpa.destroy(v);
     }
 
@@ -1172,8 +1222,15 @@ pub const Server = struct {
     // ----------------------------------------------------------------------------------
     // Views
 
-    /// Removes a view, closing its transaction state on its document.
-    pub fn detachView(s: *Server, view_id: ViewId) bool {
+    /// Removes a view, closing its transaction state on its document. The updates other
+    /// clients need (a float whose view went away, a view whose float did) go to `o`.
+    pub fn detachView(s: *Server, o: *Outcome, view_id: ViewId) bool {
+        if (s.floats.fetchOrderedRemove(view_id)) |kv| {
+            // Closing the float's window closes what it showed.
+            if (s.views.get(kv.value.parent)) |parent| s.closeSurface(o, parent);
+            return true;
+        }
+        s.closeFloats(o, view_id);
         const v = (s.views.fetchOrderedRemove(view_id) orelse return false).value;
         if (s.documents.get(v.document_id)) |m| m.doc.closeViewContext(&v.ctx);
         s.freeView(v);
@@ -1193,17 +1250,36 @@ pub const Server = struct {
                     o.fail(null, "protocol version mismatch: client={d}, server={d}", .{ h.protocol_version, view_.protocol_version });
                 } else {
                     o.reply(.{ .welcome = .{ .protocol_version = view_.protocol_version } });
-                    o.reply(.{ .client_config = s.config.clientSpec() });
+                    var spec = s.config.clientSpec();
+                    spec.client_env = s.client_env.items;
+                    o.reply(.{ .client_config = spec });
                 }
             },
-            .attach_view => |a| s.handleAttachView(&o, a.document, a.size),
+            .attach_view => |a| if (a.float_of) |parent|
+                s.attachFloat(&o, parent, a.size)
+            else
+                s.handleAttachView(&o, a.document, a.size, a.beside),
+            .client_env => |e| if (s.views.get(e.view_id)) |v| {
+                clone.free([]const view_.EnvVar, s.gpa, v.env);
+                v.env = clone.clone([]const view_.EnvVar, s.gpa, e.vars) catch oom();
+            },
             .input => |i| s.handleInput(&o, i.view_id, i.seq, i.event),
             .resize => |r| {
+                if (s.floats.getPtr(r.view_id)) |f| {
+                    f.size = clampSize(r.size);
+                    s.broadcastView(&o, f.parent);
+                    return o;
+                }
                 const v = s.views.get(r.view_id) orelse return failed(&o, r.view_id);
                 v.size = clampSize(r.size);
                 s.replyViewDiff(&o, r.view_id);
             },
             .request_full_sync => |r| {
+                // Every update of a float is a full one.
+                if (s.floats.get(r.view_id)) |f| {
+                    s.broadcastView(&o, f.parent);
+                    return o;
+                }
                 const v = s.views.get(r.view_id) orelse return failed(&o, r.view_id);
                 if (v.sent) |sent| freeSent(s.gpa, sent);
                 v.sent = null;
@@ -1214,7 +1290,7 @@ pub const Server = struct {
                 s.finishSaveForView(&o, r.view_id, v.document_id, false);
             },
             .detach_view => |d| {
-                if (s.detachView(d.view_id)) o.detached_view = d.view_id;
+                if (s.detachView(&o, d.view_id)) o.detached_view = d.view_id;
             },
             .shutdown => {
                 o.reply(.shutdown_ack);
@@ -1280,11 +1356,13 @@ pub const Server = struct {
         return .{ .width = @max(size.width, 1), .height = @max(size.height, 1) };
     }
 
-    fn handleAttachView(s: *Server, o: *Outcome, path: ?[]const u8, size: view_.ViewportSize) void {
+    fn handleAttachView(s: *Server, o: *Outcome, path: ?[]const u8, size: view_.ViewportSize, beside: ?ViewId) void {
         const gpa = s.gpa;
         var why: []const u8 = "";
         const doc_id = if (path) |p|
             s.openFile(o, p, &why) catch return o.fail(null, "{s}", .{why})
+        else if (if (beside) |b| s.views.get(b) else null) |other|
+            other.document_id
         else if (s.documents.count() > 0)
             minId(s.documents.keys())
         else
@@ -1303,11 +1381,177 @@ pub const Server = struct {
             .size = clampSize(size),
             .nav = nav.NavState.init(gpa),
         };
+        if (if (beside) |b| s.views.get(b) else null) |other| if (other.document_id == doc_id) {
+            // `setSelectionsFor` takes the copy over.
+            m.doc.setSelectionsFor(&v.ctx, m.doc.selectionsFor(&other.ctx));
+            v.scroll = other.scroll;
+        };
         s.views.put(gpa, id, v) catch oom();
         const diff = s.buildViewDiff(o, id) orelse return o.fail(id, "unknown view {f}", .{vfmt(id)});
         o.reply(.{ .view_attached = .{ .view_id = id, .document_id = doc_id } });
         o.reply(.{ .view_update = diff });
         o.attached_view = id;
+    }
+
+    /// Attaches a client as the window showing `parent_id`'s open overlay. When there is none
+    /// (it closed while the window was opening) the client is told to go at once.
+    fn attachFloat(s: *Server, o: *Outcome, parent_id: ViewId, size: view_.ViewportSize) void {
+        const id: ViewId = @fromBackingInt(@intCast(s.next_view_id));
+        s.next_view_id += 1;
+        const parent = s.views.get(parent_id);
+        const doc_id: DocumentId = if (parent) |p| p.document_id else @fromBackingInt(0);
+        o.reply(.{ .view_attached = .{ .view_id = id, .document_id = doc_id } });
+        const p = parent orelse return o.reply(.{ .view_detached = .{ .view_id = id } });
+        if (p.surface == null) return o.reply(.{ .view_detached = .{ .view_id = id } });
+        s.closeFloats(o, parent_id);
+        s.floats.put(s.gpa, id, .{ .parent = parent_id, .size = clampSize(size) }) catch oom();
+        p.surface_state = .floating;
+        o.attached_view = id;
+        s.broadcastView(o, parent_id);
+    }
+
+    /// Input in a float goes to the overlay it shows.
+    fn handleFloatInput(s: *Server, o: *Outcome, f: *Float, seq: u64, event: input.InputEvent) void {
+        f.ack_seq = seq;
+        const parent = s.views.get(f.parent) orelse return;
+        if (parent.nav.picker != null) {
+            // The replies are the parent's, whose client is another one than sent this.
+            const first = o.direct_replies.items.len;
+            s.handleInputWith(o, parent.id, parent.ack_seq, event, false);
+            for (o.direct_replies.items[first..]) |msg| o.broadcast(parent.id, msg);
+            o.direct_replies.shrinkRetainingCapacity(first);
+            return;
+        }
+        const pop = parent.nav.popup orelse return;
+        const page: i64 = @max(f.size.height / 2, 1);
+        const delta: i64 = switch (event) {
+            .paste => 0,
+            .mouse => |me| switch (me.kind) {
+                .scroll_up => -wheel_rows,
+                .scroll_down => wheel_rows,
+                .press, .drag => 0,
+            },
+            .key => |key| switch (key.code) {
+                .escape, .enter => return s.closeSurface(o, parent),
+                .up => -1,
+                .down => 1,
+                .page_up => -page,
+                .page_down => page,
+                .char => |c| if (c.cp == 'q' or (key.modifiers.ctrl and c.cp == 'c'))
+                    return s.closeSurface(o, parent)
+                else switch (c.cp) {
+                    'k' => -1,
+                    'j' => 1,
+                    'u' => -page,
+                    'd', ' ' => page,
+                    else => 0,
+                },
+                else => 0,
+            },
+        };
+        const last: i64 = @intCast(pop.lines.len -| 1);
+        f.scroll = @intCast(std.math.clamp(@as(i64, f.scroll) + delta, 0, last));
+        s.broadcastView(o, parent.id);
+    }
+
+    /// Shows `popup` (owned) in place of any other, from its top.
+    fn setPopup(s: *Server, v: *ViewSession, popup: @typeInfo(@FieldType(nav.NavState, "popup")).optional.child) void {
+        if (v.nav.popup) |old| nav.NavState.freePopup(s.gpa, old);
+        v.nav.popup = popup;
+        if (s.floatOf(v.id)) |f| f.float.scroll = 0;
+    }
+
+    /// Closes the view's picker or popup, and with it the float showing it.
+    fn closeSurface(s: *Server, o: *Outcome, v: *ViewSession) void {
+        if (v.nav.picker) |*p| p.deinit();
+        v.nav.picker = null;
+        if (v.nav.popup) |pop| nav.NavState.freePopup(s.gpa, pop);
+        v.nav.popup = null;
+        s.broadcastView(o, v.id);
+    }
+
+    /// Sends the clients showing `parent`'s overlay away.
+    fn closeFloats(s: *Server, o: *Outcome, parent: ViewId) void {
+        var i = s.floats.count();
+        while (i > 0) {
+            i -= 1;
+            if (s.floats.values()[i].parent != parent) continue;
+            const id = s.floats.keys()[i];
+            s.floats.orderedRemoveAt(i);
+            o.broadcast(id, .{ .view_detached = .{ .view_id = id } });
+        }
+    }
+
+    fn floatOf(s: *Server, parent: ViewId) ?struct { id: ViewId, float: *Float } {
+        for (s.floats.keys(), s.floats.values()) |id, *f| if (f.parent == parent) return .{ .id = id, .float = f };
+        return null;
+    }
+
+    fn broadcastView(s: *Server, o: *Outcome, view_id: ViewId) void {
+        if (s.buildViewDiff(o, view_id)) |diff| o.broadcast(view_id, .{ .view_update = diff });
+    }
+
+    /// Notices an overlay that opened or closed since the view's last diff: a newly opened
+    /// one that a plugin claimed is held back while the plugin opens a window for it.
+    fn syncSurface(s: *Server, o: *Outcome, v: *ViewSession) void {
+        const open: ?Surface = if (v.nav.picker != null) .picker else if (v.nav.popup != null) .popup else null;
+        if (open == v.surface) return;
+        s.closeFloats(o, v.id);
+        v.surface = open;
+        v.surface_state = .in_view;
+        const surface = open orelse return;
+        const owner = s.surface_owners.get(surface) orelse return;
+        s.next_surface_token += 1;
+        v.surface_token = s.next_surface_token;
+        v.surface_state = .asked;
+        const job = s.gpa.create(PluginJob) catch oom();
+        job.* = .{ .arena_state = .init(s.gpa), .kind = undefined };
+        const a = job.arena_state.allocator();
+        job.kind = .{ .surface_open = .{
+            .plugin_id = a.dupe(u8, owner) catch oom(),
+            .surface = surface,
+            .title = a.dupe(u8, if (v.nav.picker) |p| p.title else "hover") catch oom(),
+            .view_id = v.id,
+            .token = v.surface_token,
+        } };
+        o.jobs.append(o.arena(), .{ .plugin = job }) catch oom();
+    }
+
+    /// Whether the overlay opened as `token` still waits for its window.
+    pub fn surfaceWaiting(s: *const Server, view_id: ViewId, token: u64) bool {
+        const v = s.views.get(view_id) orelse return false;
+        return v.surface_token == token and v.surface_state == .asked;
+    }
+
+    /// No window is coming for the overlay opened as `token`: the view draws it itself.
+    pub fn declineSurface(s: *Server, o: *Outcome, view_id: ViewId, token: u64) void {
+        if (!s.surfaceWaiting(view_id, token)) return;
+        s.views.get(view_id).?.surface_state = .in_view;
+        s.broadcastView(o, view_id);
+    }
+
+    /// The whole of what a float shows; its updates are never incremental.
+    fn floatDiff(arena: Allocator, id: ViewId, f: *Float, v: *const ViewSession) ViewDiff {
+        f.revision += 1;
+        return .{
+            .view_id = id,
+            .document_id = v.document_id,
+            .revision = f.revision,
+            .ack_seq = f.ack_seq,
+            .is_full = true,
+            .viewport = .{ .top_line = f.scroll, .sub_line_row_offset = 0, .total_lines = 1, .size = f.size },
+            .mode = .normal,
+            .dirty = false,
+            .title = "",
+            .line_ops = &.{},
+            .selections = &.{},
+            .picker = if (v.nav.picker) |*p| clone.clone(view_.PickerView, arena, p.toView(arena)) catch oom() else null,
+            .popup = if (v.nav.popup) |pop| .{
+                .anchor = pop.anchor,
+                .lines = clone.clone([]const []const u8, arena, pop.lines) catch oom(),
+            } else null,
+            .read_only = true,
+        };
     }
 
     fn setStatus(s: *Server, v: *ViewSession, comptime fmt: []const u8, args: anytype) void {
@@ -1316,6 +1560,7 @@ pub const Server = struct {
     }
 
     fn handleInput(s: *Server, o: *Outcome, view_id: ViewId, seq: u64, event: input.InputEvent) void {
+        if (s.floats.getPtr(view_id)) |f| return s.handleFloatInput(o, f, seq, event);
         s.handleInputWith(o, view_id, seq, event, true);
     }
 
@@ -2185,7 +2430,7 @@ pub const Server = struct {
                             // The answer lives in the job's arena; the view keeps its copy.
                             const owned = gpa.alloc([]const u8, lines.len) catch oom();
                             for (owned, lines) |*o2, l| o2.* = gpa.dupe(u8, l) catch oom();
-                            v.nav.popup = .{ .anchor = at, .lines = owned };
+                            s.setPopup(v, .{ .anchor = at, .lines = owned });
                             changed = true;
                         },
                         .err => |e| {
@@ -3123,7 +3368,7 @@ pub const Server = struct {
     }
 
     fn detachForQuit(s: *Server, o: *Outcome, view_id: ViewId) void {
-        _ = s.detachView(view_id);
+        _ = s.detachView(o, view_id);
         o.reply(.{ .view_detached = .{ .view_id = view_id } });
         o.detached_view = view_id;
     }
@@ -3168,7 +3413,7 @@ pub const Server = struct {
         s.saveDocument(o, doc_id, &why) catch return o.fail(view_id, "{s}", .{why});
         o.reply(.{ .saved = .{ .document_id = doc_id } });
         if (detach_after) {
-            _ = s.detachView(view_id);
+            _ = s.detachView(o, view_id);
             o.reply(.{ .view_detached = .{ .view_id = view_id } });
             o.detached_view = view_id;
         } else {
@@ -3247,12 +3492,20 @@ pub const Server = struct {
         const arena = o.arena();
         const v = s.views.get(view_id) orelse return null;
         const m = s.documents.get(v.document_id) orelse return null;
+        s.syncSurface(o, v);
         const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, s.viewOptions(m), &v.scroll);
         applyDiagnostics(arena, m, v.scroll.top_line, snap);
-        if (v.nav.picker) |*p| {
+        const float = s.floatOf(v.id);
+        if (v.nav.picker) |*p| if (float) |f| {
+            // The picker fills its window: all but the edges, the query line and its rule.
+            p.setRows(f.float.size.height -| 4);
+            s.refreshPickerPreview(p, f.float.size.height -| 2, f.float.size.height -| 2);
+        } else {
             p.setRows(s.pickerRows(v.size.width, v.size.height));
-            s.refreshPickerPreview(p, v.size.height);
-        }
+            // As many lines as the box beside the list has rows (the client's `renderPicker`).
+            s.refreshPickerPreview(p, v.size.height, @max(@as(u32, layout.picker_preview_rows), @as(u32, @intCast(p.listRows())) + 2));
+        };
+        if (float) |f| o.broadcast(f.id, .{ .view_update = floatDiff(arena, f.id, f.float, v) });
 
         v.revision += 1;
         var is_full = false;
@@ -3290,13 +3543,11 @@ pub const Server = struct {
     /// lines the preview shows changes with the view's size).
     /// With nothing to show (still loading, or no match) the preview is empty rather than
     /// gone, so the picker keeps its shape.
-    fn refreshPickerPreview(s: *Server, p: *nav.Picker, view_rows: u16) void {
+    fn refreshPickerPreview(s: *Server, p: *nav.Picker, view_rows: u16, box_rows: u32) void {
         if (!s.config.picker_preview) return p.setPreview(null);
         const gpa = s.gpa;
         const e = (if (p.loading) null else p.current()) orelse
             return p.setPreview(.{ .key_path = gpa.dupe(u8, "") catch oom(), .key_line = 0 });
-        // As many lines as the box beside the list has rows (the client's `renderPicker`).
-        const box_rows = @max(@as(u32, layout.picker_preview_rows), @as(u32, @intCast(p.listRows())) + 2);
         const rows: u32 = @max(@min(view_rows, box_rows), 1);
         if (p.preview) |*pv| if (pv.isDiskPreviewOf(e, rows)) return;
         var pv: nav.Picker.Preview = .{ .key_path = gpa.dupe(u8, e.loc.path) catch oom(), .key_line = e.loc.line, .rows = rows };
@@ -3520,8 +3771,8 @@ pub const Server = struct {
                 .completion_selected = if (p.cycle) |c| c.index else null,
             } else null,
             .status_message = if (v.status_message) |msg| arena.dupe(u8, msg) catch oom() else null,
-            .picker = if (v.nav.picker) |*p| p.toView(arena) else null,
-            .popup = if (v.nav.popup) |pop| .{
+            .picker = if (v.surface_state != .in_view) null else if (v.nav.picker) |*p| p.toView(arena) else null,
+            .popup = if (v.surface_state != .in_view) null else if (v.nav.popup) |pop| .{
                 .anchor = pop.anchor,
                 .lines = clone.clone([]const []const u8, arena, pop.lines) catch oom(),
             } else null,
@@ -3580,10 +3831,35 @@ pub const Server = struct {
         s.lang_registry.registerForPlugin(plugin_id, id, extensions, filenames);
     }
 
+    /// Hands the drawing of `surface` to a plugin; the last plugin to ask has it.
+    pub fn claimSurface(s: *Server, plugin_id: []const u8, surface: Surface) void {
+        if (s.surface_owners.get(surface)) |old| s.gpa.free(old);
+        s.surface_owners.set(surface, s.gpa.dupe(u8, plugin_id) catch oom());
+    }
+
+    /// Asks clients that attach from now on for these environment variables.
+    pub fn requestClientEnv(s: *Server, names: []const []const u8) void {
+        for (names) |name| {
+            for (s.client_env.items) |have| {
+                if (std.mem.eql(u8, have, name)) break;
+            } else s.client_env.append(s.gpa, s.gpa.dupe(u8, name) catch oom()) catch oom();
+        }
+    }
+
+    /// The variables of the view's client, copied into `arena`. Null for an unknown view.
+    pub fn clientEnv(s: *Server, arena: Allocator, view_id: ?ViewId) ?[]const view_.EnvVar {
+        const v = s.resolveView(view_id) orelse return null;
+        return clone.clone([]const view_.EnvVar, arena, v.env) catch oom();
+    }
+
     /// Removes languages, commands, and indicators registered by `plugin_id` (used when
     /// `pb_init` traps or times out).
     pub fn unregisterPlugin(s: *Server, plugin_id: []const u8) void {
         s.lang_registry.unregisterPlugin(plugin_id);
+        for (&s.surface_owners.values) |*owner| if (owner.*) |id| if (std.mem.eql(u8, id, plugin_id)) {
+            s.gpa.free(id);
+            owner.* = null;
+        };
         var i = s.plugin_commands.items.len;
         while (i > 0) {
             i -= 1;
@@ -3720,7 +3996,6 @@ pub const Server = struct {
     pub fn showPopupForView(s: *Server, o: *Outcome, view_id: ?ViewId, anchor: ?view_.TextPoint, lines: []const []const u8) bool {
         const v = s.resolveView(view_id) orelse return false;
         const m = s.documents.get(v.document_id) orelse return false;
-        if (v.nav.popup) |old| nav.NavState.freePopup(s.gpa, old);
         const owned = s.gpa.alloc([]const u8, lines.len) catch oom();
         for (owned, lines) |*dst, l| dst.* = s.gpa.dupe(u8, l) catch oom();
         const at: view_.TextPoint = anchor orelse blk: {
@@ -3730,7 +4005,7 @@ pub const Server = struct {
             const pt = r_.offsetToPoint(sels.primary().cursor(r_));
             break :blk .{ .line = pt.row, .column_byte = pt.column };
         };
-        v.nav.popup = .{ .anchor = at, .lines = owned };
+        s.setPopup(v, .{ .anchor = at, .lines = owned });
         if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
         return true;
     }

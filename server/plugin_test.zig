@@ -87,14 +87,19 @@ const Harness = struct {
     sample_name: []const u8,
 
     fn create(with_lsp_perm: bool) !*Harness {
-        return createMode(with_lsp_perm, false);
+        return createMode(with_lsp_perm, false, false);
     }
 
     fn createTool() !*Harness {
-        return createMode(true, true);
+        return createMode(true, true, false);
     }
 
-    fn createMode(with_lsp_perm: bool, tool_mode: bool) !*Harness {
+    /// The plugin claims pickers and popups and may read PB_TEST_FLOAT.
+    fn createClaiming() !*Harness {
+        return createMode(false, false, true);
+    }
+
+    fn createMode(with_lsp_perm: bool, tool_mode: bool, claim: bool) !*Harness {
         const h = try gpa.create(Harness);
         h.* = .{
             .tmp = t.tmpDir(.{}),
@@ -143,7 +148,14 @@ const Harness = struct {
             exec_list[0] = try gpa.dupe(u8, fake_abs);
             m.permissions.exec = exec_list;
         }
-        const cfg_json = if (tool_mode)
+        if (claim) {
+            const names = try gpa.alloc([]u8, 1);
+            names[0] = try gpa.dupe(u8, "PB_TEST_FLOAT");
+            m.permissions.client_env = names;
+        }
+        const cfg_json = if (claim)
+            "{\"claim\":true}"
+        else if (tool_mode)
             try std.json.Stringify.valueAlloc(a, .{
                 .lsp_tool = true,
                 .id = "fake-tool",
@@ -606,4 +618,191 @@ test "Plugin Server: :format discards stale edits when buffer changes while in f
     const text = srv.documentText(arena_state.allocator(), doc_id, null, null).?;
     try t.expectEqualStrings("/*user*/ let x = 1;   \n", text);
     try t.expectEqualStrings("buffer changed; :format again", srv.views.get(view_id).?.status_message.?);
+}
+
+/// Reads until a view update satisfies `ok`.
+fn waitUpdate(c: *Client, ctx: anytype, ok: fn (@TypeOf(ctx), view_.ViewDiff) bool) !void {
+    for (0..60) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .view_update and ok(ctx, msg.value.view_update)) return;
+    }
+    return error.NoSuchUpdate;
+}
+
+fn attachTo(c: *Client, attach: @FieldType(view_.ClientMessage, "attach_view")) !view_.ViewId {
+    try c.send(.{ .hello = .{ .protocol_version = view_.protocol_version, .client_name = "test" } });
+    try c.send(.{ .attach_view = attach });
+    for (0..10) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .view_attached) return msg.value.view_attached.view_id;
+    }
+    return error.NotAttached;
+}
+
+fn waitDetached(c: *Client) !void {
+    for (0..60) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .view_detached) return;
+    }
+    return error.NotDetached;
+}
+
+const test_size: view_.ViewportSize = .{ .width = 80, .height = 24 };
+
+fn showsPicker(_: void, d: view_.ViewDiff) bool {
+    return d.picker != null and d.picker.?.items.len == 2;
+}
+fn showsPopup(_: void, d: view_.ViewDiff) bool {
+    return d.popup != null and d.popup.?.lines.len == 2;
+}
+fn hasStatus(want: []const u8, d: view_.ViewDiff) bool {
+    // The editor's own client never draws what the float shows.
+    if (d.picker != null or d.popup != null) return false;
+    return if (d.status_message) |m| std.mem.eql(u8, m, want) else false;
+}
+
+test "Plugin E2E: a claimed picker and popup show in a float client" {
+    if (!@hasDecl(build_options, "test_plugin_wasm")) return;
+    const h = try Harness.createClaiming();
+    defer h.destroy();
+    const c = try Client.connect(h.sock_path);
+    defer c.close();
+    const id = try attachTo(c, .{ .document = h.samplePath(), .size = test_size });
+    try c.send(.{ .client_env = .{ .view_id = id, .vars = &.{
+        .{ .name = "PB_TEST_FLOAT", .value = "1" },
+        .{ .name = "PB_TEST_SECRET", .value = "x" },
+    } } });
+
+    // The float gets the picker; what is typed there picks in the parent view.
+    var seq: u64 = 0;
+    try c.sendKeys(id, &seq, ":open-picker");
+    try c.sendEnter(id, &seq);
+    var float_seq: u64 = 0;
+    {
+        try waitSurface(h, id);
+        const f = try Client.connect(h.sock_path);
+        defer f.close();
+        const fid = try attachTo(f, .{ .document = null, .size = test_size, .float_of = id });
+        try waitUpdate(f, {}, showsPicker);
+        try f.sendKeys(fid, &float_seq, "bet");
+        try f.sendEnter(fid, &float_seq);
+        try waitDetached(f);
+    }
+    try waitUpdate(c, @as([]const u8, "picked:42:b"), hasStatus);
+
+    // Closing the float's window cancels what it showed.
+    try c.sendKeys(id, &seq, ":open-picker");
+    try c.sendEnter(id, &seq);
+    try waitSurface(h, id);
+    {
+        const f = try Client.connect(h.sock_path);
+        defer f.close();
+        _ = try attachTo(f, .{ .document = null, .size = test_size, .float_of = id });
+        try waitUpdate(f, {}, showsPicker);
+    }
+    try waitClosed(h, id);
+
+    // A popup, closed from the float.
+    try c.sendKeys(id, &seq, ":hello");
+    try c.sendEnter(id, &seq);
+    try waitSurface(h, id);
+    const f = try Client.connect(h.sock_path);
+    defer f.close();
+    const fid = try attachTo(f, .{ .document = null, .size = test_size, .float_of = id });
+    try waitUpdate(f, {}, showsPopup);
+    try f.sendKeys(fid, &float_seq, "jq");
+    try waitDetached(f);
+    try waitClosed(h, id);
+
+    // With nothing open, a float that comes late is sent away.
+    const late = try Client.connect(h.sock_path);
+    defer late.close();
+    _ = try attachTo(late, .{ .document = null, .size = test_size, .float_of = id });
+    try waitDetached(late);
+
+    // A float goes with the view it belongs to.
+    try c.sendKeys(id, &seq, ":open-picker");
+    try c.sendEnter(id, &seq);
+    try waitSurface(h, id);
+    const last = try Client.connect(h.sock_path);
+    defer last.close();
+    _ = try attachTo(last, .{ .document = null, .size = test_size, .float_of = id });
+    try waitUpdate(last, {}, showsPicker);
+    try c.send(.{ .detach_view = .{ .view_id = id } });
+    try waitDetached(last);
+}
+
+test "Plugin E2E: an overlay its plugin declines is drawn in the view" {
+    if (!@hasDecl(build_options, "test_plugin_wasm")) return;
+    const h = try Harness.createClaiming();
+    defer h.destroy();
+    const c = try Client.connect(h.sock_path);
+    defer c.close();
+    const id = try attachTo(c, .{ .document = h.samplePath(), .size = test_size });
+    var seq: u64 = 0;
+    try c.sendKeys(id, &seq, ":open-picker");
+    try c.sendEnter(id, &seq);
+    try waitUpdate(c, {}, showsPicker);
+}
+
+test "Plugin E2E: an overlay whose window never attaches is drawn in the view" {
+    if (!@hasDecl(build_options, "test_plugin_wasm")) return;
+    const h = try Harness.createClaiming();
+    defer h.destroy();
+    const c = try Client.connect(h.sock_path);
+    defer c.close();
+    const id = try attachTo(c, .{ .document = h.samplePath(), .size = test_size });
+    try c.send(.{ .client_env = .{ .view_id = id, .vars = &.{.{ .name = "PB_TEST_FLOAT", .value = "1" }} } });
+    var seq: u64 = 0;
+    try c.sendKeys(id, &seq, ":open-picker");
+    try c.sendEnter(id, &seq);
+    try waitUpdate(c, {}, showsPicker);
+}
+
+test "Plugin E2E: an overlay whose plugin does not answer is drawn in the view" {
+    if (!@hasDecl(build_options, "test_plugin_wasm")) return;
+    const h = try Harness.createClaiming();
+    defer h.destroy();
+    const c = try Client.connect(h.sock_path);
+    defer c.close();
+    const id = try attachTo(c, .{ .document = h.samplePath(), .size = test_size });
+    try c.send(.{ .client_env = .{ .view_id = id, .vars = &.{.{ .name = "PB_TEST_FLOAT", .value = "hang" }} } });
+    var seq: u64 = 0;
+    const started = Io.Clock.Timestamp.now(t.io, .awake);
+    try c.sendKeys(id, &seq, ":open-picker");
+    try c.sendEnter(id, &seq);
+    try waitUpdate(c, {}, showsPicker);
+    // Well before the host gives up on the call, after 15 s.
+    try t.expect(started.untilNow(t.io).raw.toMilliseconds() < 10_000);
+
+    // A window that attaches after that still takes the overlay over.
+    const late = try Client.connect(h.sock_path);
+    defer late.close();
+    _ = try attachTo(late, .{ .document = null, .size = test_size, .float_of = id });
+    try waitUpdate(late, {}, showsPicker);
+}
+
+fn surfaceOf(h: *Harness, id: view_.ViewId) ?server_.Surface {
+    h.socket.server_mutex.lockUncancelable(t.io);
+    defer h.socket.server_mutex.unlock(t.io);
+    return h.socket.server.views.get(id).?.surface;
+}
+
+fn waitSurface(h: *Harness, id: view_.ViewId) !void {
+    for (0..200) |_| {
+        if (surfaceOf(h, id) != null) return;
+        try Io.sleep(t.io, .fromMilliseconds(10), .awake);
+    }
+    return error.NothingOpened;
+}
+
+fn waitClosed(h: *Harness, id: view_.ViewId) !void {
+    for (0..200) |_| {
+        if (surfaceOf(h, id) == null) return;
+        try Io.sleep(t.io, .fromMilliseconds(10), .awake);
+    }
+    return error.StillOpen;
 }

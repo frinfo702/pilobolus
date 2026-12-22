@@ -88,6 +88,7 @@ entry = "plugin.wasm"
 lsp = true              # allows backend.register_lsp, backend.register_lsp_tool and backend.lsp_request
 exec = ["zls", "zig"]   # command whitelist for backend.exec (empty = denied)
 fs_read = false
+client_env = []         # variables of the client's environment editor.get_client_env may read
 ```
 
 ## Core Wasm ABI v1
@@ -117,6 +118,13 @@ Rust, Go/TinyGo, AssemblyScript, etc.
   ```json
   {"kind":"picker_select","callback_id":42,"item_id":"a","view_id":1}
   ```
+- **A claimed overlay opened** (`ui.claim_surface`; `surface` is `picker` or `popup`):
+  ```json
+  {"kind":"surface_open","surface":"picker","title":"files","view_id":1}
+  ```
+  Answer `{"handled": true}` after starting `pb --float-of <view_id>` in a window; see
+  [Windows](#windows). Any other answer, an error, or no window attached within 3 seconds
+  of the event leaves the drawing to the editor; a window that attaches later still takes over.
 
 ### Host Imports
 
@@ -177,11 +185,28 @@ Plugins handling `pb_handle` events should forward the `view_id` provided in the
 - `ui.show_popup`: `{"view_id": 1, "anchor": {"line": 0, "column_byte": 0}, "lines": ["..."]}`
 - `ui.close_popup`: `{"view_id": 1}`
 - `ui.open_picker`: `{"view_id": 1, "title": "...", "callback_id": 1, "items": [{"id": "a", "label": "Alpha", "detail": "..."}]}`
+- `ui.claim_surface` *(init only)*: `{"surface": "picker"}` or `{"surface": "popup"}`. The plugin gets a `surface_open` event when one opens in any view, built-in pickers and hover included. The last plugin to claim a surface has it.
+- `editor.get_client_env` *(names must be listed in `permissions.client_env`)*: `{"view_id": 1}` → `{"ok": true, "env": {"REX_BLOCK": "..."}}`. The environment of the client showing the view, not of the server. Clients send only variables a loaded plugin lists; unset ones are left out.
+- `editor.get_server_info`: `{}` → `{"ok": true, "socket": "/…/pb.sock", "executable": "/…/pb", "workspace_root": "/…"}`, for starting more clients of this server.
 - `editor.get_active_view`: `{"view_id": null}` → `{"ok": true, "view_id": 1, "document_id": 1, "path": "...", "language": "...", "line": 0, "column_byte": 0}`
 - `editor.get_buffer_text`: `{"document_id": 1, "start_line": null, "end_line": null}`
 - `editor.apply_edits`: `{"document_id": 1, "edits": [{"start": {"line": 0, "col": 0}, "end": {"line": 0, "col": 3}, "new_text": "foo"}]}` (edits must be in-bounds, land on UTF-8 character boundaries, and be pairwise disjoint; returns an error if the document does not exist or is read-only)
 - `editor.open_file`: `{"view_id": 1, "path": "...", "line": 0, "col": 0}` (paths outside the workspace root require `permissions.fs_read = true`; files larger than 4 MiB are rejected)
 - `editor.open_virtual_buffer`: `{"view_id": 1, "title": "*plugin*", "text": "...", "read_only": true}`
+
+## Windows
+
+The editor has no windows of its own: a client shows one view, and a plugin opens more by
+starting more clients in a terminal multiplexer. Use `executable` and `socket` from
+`editor.get_server_info`:
+
+- `pb --socket <socket> --beside <view_id> [file]` is a split. It starts on the view's buffer,
+  cursor and scroll position, or on `file`.
+- `pb --socket <socket> --float-of <view_id>` shows the view's open picker or popup, filling
+  the terminal, and takes its input. It exits when the picker or popup closes, and closing its
+  window cancels them.
+
+[`official-plugins/rex`](../official-plugins/rex/) does both with Rex panes.
 
 ## Minimal Zig Plugin Example (LSP + Command)
 

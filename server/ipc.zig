@@ -95,6 +95,9 @@ const PluginBridge = struct {
             .apply_edits = applyEdits,
             .open_file = openFile,
             .open_virtual_buffer = openVirtualBuffer,
+            .claim_surface = claimSurface,
+            .client_env = clientEnv,
+            .server_info = serverInfo,
         };
     }
 
@@ -115,6 +118,30 @@ const PluginBridge = struct {
         s.server_mutex.lockUncancelable(s.io);
         defer s.server_mutex.unlock(s.io);
         s.server.unregisterPlugin(plugin_id);
+    }
+
+    fn claimSurface(ctx: ?*anyopaque, plugin_id: []const u8, surface: server_.Surface) void {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        s.server.claimSurface(plugin_id, surface);
+    }
+
+    fn clientEnv(ctx: ?*anyopaque, arena: Allocator, view_id: ?u64) ?[]const protocol.view.EnvVar {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        return s.server.clientEnv(arena, if (view_id) |v| @fromBackingInt(v) else null);
+    }
+
+    fn serverInfo(ctx: ?*anyopaque, arena: Allocator) plugin_host.ServerInfo {
+        const s = selfOf(ctx);
+        return .{
+            // A client started elsewhere has another working directory than this server.
+            .socket = std.fs.path.resolve(arena, &.{ Io.Dir.cwd().realPathFileAlloc(s.io, ".", arena) catch "/", s.socket_path }) catch oom(),
+            .executable = std.process.executablePathAlloc(s.io, arena) catch null,
+            .workspace_root = s.server.workspace_root,
+        };
     }
 
     fn registerCommand(ctx: ?*anyopaque, plugin_id: []const u8, name: []const u8, detail: []const u8) bool {
@@ -617,7 +644,10 @@ pub const SocketServer = struct {
             s.peers_mutex.lockUncancelable(s.io);
             for (conn.views.items) |v| _ = s.by_view.remove(v);
             s.peers_mutex.unlock(s.io);
-            for (conn.views.items) |v| _ = s.server.detachView(v);
+            var o: Outcome = .init(s.gpa);
+            defer o.deinit();
+            for (conn.views.items) |v| _ = s.server.detachView(&o, v);
+            s.deliver(&o);
         }
         conn.outbox.close(s.io);
         writer.join();
@@ -674,8 +704,7 @@ pub const SocketServer = struct {
             }
             s.deliverLocked(&o);
         }
-        for (o.jobs.items) |job| s.spawnJob(conn, job);
-        o.jobs.clearRetainingCapacity();
+        s.spawnJobs(conn.id, &o);
         s.queueSyntaxJobs();
         s.syncLspLocked();
         s.forwardWatchChanges();
@@ -691,6 +720,9 @@ pub const SocketServer = struct {
     ) !void {
         const pm = s.ensurePluginManager();
         try pm.loadPlugin(manifest, wasm_bytes, config_json);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        s.server.requestClientEnv(manifest.permissions.client_env);
     }
 
     fn ensurePluginManager(s: *SocketServer) *plugin_host.Manager {
@@ -704,8 +736,14 @@ pub const SocketServer = struct {
         return pm;
     }
 
+    /// Runs the jobs of `o`, taking them over.
+    fn spawnJobs(s: *SocketServer, conn_id: u64, o: *Outcome) void {
+        for (o.jobs.items) |job| s.spawnJob(conn_id, job);
+        o.jobs.clearRetainingCapacity();
+    }
+
     /// Runs `job` on a thread of its own, taking it over.
-    fn spawnJob(s: *SocketServer, conn: *Connection, job: server_.Job) void {
+    fn spawnJob(s: *SocketServer, conn_id: u64, job: server_.Job) void {
         if (job == .plugin) {
             if (s.plugins == null) return job.destroy(s.gpa);
             {
@@ -714,7 +752,7 @@ pub const SocketServer = struct {
                 s.jobs_running += 1;
             }
             const thread = std.Thread.spawn(.{}, runPluginJob, .{ s, job.plugin }) catch |e| {
-                log.err("conn={d} cannot start a plugin thread: {t}", .{ conn.id, e });
+                log.err("conn={d} cannot start a plugin thread: {t}", .{ conn_id, e });
                 job.destroy(s.gpa);
                 return s.jobDone();
             };
@@ -723,8 +761,8 @@ pub const SocketServer = struct {
         }
         const services = s.services orelse {
             switch (job) {
-                .query => |q| s.sendTo(conn.id, .{ .query_error = .{ .id = q.id, .message = "no services" } }),
-                .lsp => |l| s.sendTo(conn.id, .{ .lsp_response = .{ .id = l.id, .@"error" = "no services" } }),
+                .query => |q| s.sendTo(conn_id, .{ .query_error = .{ .id = q.id, .message = "no services" } }),
+                .lsp => |l| s.sendTo(conn_id, .{ .lsp_response = .{ .id = l.id, .@"error" = "no services" } }),
                 .view, .plugin => {},
             }
             return job.destroy(s.gpa);
@@ -734,11 +772,11 @@ pub const SocketServer = struct {
             defer s.jobs_mutex.unlock(s.io);
             s.jobs_running += 1;
         }
-        const thread = std.Thread.spawn(.{}, runJob, .{ s, services, conn.id, job }) catch |e| {
-            log.err("conn={d} cannot start a query thread: {t}", .{ conn.id, e });
+        const thread = std.Thread.spawn(.{}, runJob, .{ s, services, conn_id, job }) catch |e| {
+            log.err("conn={d} cannot start a query thread: {t}", .{ conn_id, e });
             switch (job) {
-                .query => |q| s.sendTo(conn.id, .{ .query_error = .{ .id = q.id, .message = "the server cannot start a thread for the query" } }),
-                .lsp => |l| s.sendTo(conn.id, .{ .lsp_response = .{ .id = l.id, .@"error" = "the server cannot start a thread for the request" } }),
+                .query => |q| s.sendTo(conn_id, .{ .query_error = .{ .id = q.id, .message = "the server cannot start a thread for the query" } }),
+                .lsp => |l| s.sendTo(conn_id, .{ .lsp_response = .{ .id = l.id, .@"error" = "the server cannot start a thread for the request" } }),
                 .view, .plugin => {},
             }
             job.destroy(s.gpa);
@@ -749,12 +787,66 @@ pub const SocketServer = struct {
 
     fn runPluginJob(s: *SocketServer, j: *server_.PluginJob) void {
         defer s.jobDone();
+        if (j.kind == .surface_open) return s.openSurface(j);
         defer j.destroy(s.gpa);
         const pm = s.plugins orelse return;
         switch (j.kind) {
             .command => |c| pm.dispatchCommand(c.plugin_id, c.name, c.args, @backingInt(c.view_id), @backingInt(c.document_id)),
             .picker_select => |p| pm.dispatchPickerSelect(p.plugin_id, p.callback_id, p.item_id, @backingInt(p.view_id)),
+            .surface_open => unreachable,
         }
+    }
+
+    /// How long a claimed overlay may stay undrawn, counted from asking its plugin.
+    const float_attach_timeout_ms = 3000;
+
+    /// Asks a plugin for a window, taking `j` over, and has the view draw the overlay if none
+    /// attached in time. The plugin is called on another thread: it may be busy or hang, and
+    /// the overlay takes keys meanwhile.
+    fn openSurface(s: *SocketServer, j: *server_.PluginJob) void {
+        const started = Io.Clock.Timestamp.now(s.io, .awake);
+        const view_id = j.kind.surface_open.view_id;
+        const token = j.kind.surface_open.token;
+        {
+            s.jobs_mutex.lockUncancelable(s.io);
+            defer s.jobs_mutex.unlock(s.io);
+            s.jobs_running += 1;
+        }
+        const thread = std.Thread.spawn(.{}, askForWindow, .{ s, j }) catch |e| {
+            log.err("cannot start a plugin thread: {t}", .{e});
+            j.destroy(s.gpa);
+            s.jobDone();
+            return s.declineSurface(view_id, token);
+        };
+        thread.detach();
+        while (started.untilNow(s.io).raw.toMilliseconds() < float_attach_timeout_ms) {
+            if (s.shutting_down.load(.acquire)) return;
+            {
+                s.server_mutex.lockUncancelable(s.io);
+                defer s.server_mutex.unlock(s.io);
+                if (!s.server.surfaceWaiting(view_id, token)) return;
+            }
+            Io.sleep(s.io, .fromMilliseconds(50), .awake) catch break;
+        }
+        s.declineSurface(view_id, token);
+    }
+
+    fn askForWindow(s: *SocketServer, j: *server_.PluginJob) void {
+        defer s.jobDone();
+        defer j.destroy(s.gpa);
+        const so = j.kind.surface_open;
+        const pm = s.plugins orelse return s.declineSurface(so.view_id, so.token);
+        if (!pm.dispatchSurfaceOpen(so.plugin_id, so.surface, so.title, @backingInt(so.view_id)))
+            s.declineSurface(so.view_id, so.token);
+    }
+
+    fn declineSurface(s: *SocketServer, view_id: ViewId, token: u64) void {
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        var o: Outcome = .init(s.gpa);
+        defer o.deinit();
+        s.server.declineSurface(&o, view_id, token);
+        s.deliver(&o);
     }
 
     fn runJob(s: *SocketServer, services: *Services, conn_id: u64, job: server_.Job) void {
@@ -1022,7 +1114,8 @@ pub const SocketServer = struct {
     /// Delivers what a view's answer produced: its direct replies (a save that waited for
     /// formatting: `saved`, `view_detached`) go to the view's connection. Hold
     /// `server_mutex`.
-    fn deliverAnswer(s: *SocketServer, o: *const Outcome, view: ViewId) void {
+    fn deliverAnswer(s: *SocketServer, o: *Outcome, view: ViewId) void {
+        s.spawnJobs(0, o);
         s.peers_mutex.lockUncancelable(s.io);
         defer s.peers_mutex.unlock(s.io);
         if (s.by_view.get(view)) |conn| {
@@ -1035,8 +1128,10 @@ pub const SocketServer = struct {
         s.deliverLocked(o);
     }
 
-    /// `deliverLocked`, taking `peers_mutex`. Hold `server_mutex`.
-    fn deliver(s: *SocketServer, o: *const Outcome) void {
+    /// `deliverLocked`, taking `peers_mutex`, and starts the plugin calls `o` holds. Hold
+    /// `server_mutex`.
+    fn deliver(s: *SocketServer, o: *Outcome) void {
+        s.spawnJobs(0, o);
         if (o.broadcasts.items.len == 0 and o.global_broadcasts.items.len == 0) return;
         s.peers_mutex.lockUncancelable(s.io);
         defer s.peers_mutex.unlock(s.io);

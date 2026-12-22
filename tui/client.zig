@@ -134,6 +134,8 @@ pub const ClientViewState = struct {
     /// A transient client-side notice shown in the statusline until the first input.
     notice: ?[]const u8 = null,
     layout: layout.LayoutOptions = .default,
+    /// Draw the picker or popup alone, filling the terminal.
+    float: bool = false,
     display: Display = .{},
     /// The document's rulers (`viewport.rulers` points into the diff, so it is copied here).
     rulers: [8]u16 = @splat(0),
@@ -272,6 +274,7 @@ pub const ClientViewState = struct {
         var scratch_state: std.heap.ArenaAllocator = .init(s.gpa);
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
+        if (s.float) return s.renderFloat(grid, theme, scratch);
 
         const ed_rows = layout.editorRowsForLayout(w, h, s.layout);
         const header_rows = layout.headerRowsFor(w, h, s.layout);
@@ -437,8 +440,36 @@ pub const ClientViewState = struct {
 
         if (s.overlay.completion) |comp| try s.renderCompletion(grid, comp, top_row, ed_rows, gutter_w, text_w, theme);
         if (s.overlay.popup) |popup| try s.renderPopup(grid, popup, top_row, ed_rows, gutter_w, text_w, theme);
-        if (s.overlay.picker) |picker| try renderPicker(grid, picker, ed_rows, theme, s.syntax_colors, top_row, scratch);
+        if (s.overlay.picker) |picker| try renderPicker(grid, picker, ed_rows, theme, s.syntax_colors, top_row, scratch, false);
         if (s.overlay.key_hints) |hints| try renderKeyHints(grid, hints, top_row, ed_rows, theme);
+    }
+
+    /// The picker or popup of another view, filling the terminal.
+    fn renderFloat(s: *const ClientViewState, grid: *ScreenGrid, theme: *const Theme, scratch: Allocator) Allocator.Error!void {
+        const w = grid.width;
+        const h = grid.height;
+        if (s.overlay.picker) |picker| {
+            grid.fillRect(0, 0, w, h, theme.picker);
+            return renderPicker(grid, picker, h, theme, s.syntax_colors, 0, scratch, true);
+        }
+        const popup = s.overlay.popup orelse return;
+        grid.fillRect(0, 0, w, h, theme.popup);
+        if (w < 4) return;
+        var row: u16 = 0;
+        for (popup.lines[@min(s.viewport.top_line, popup.lines.len)..]) |line| {
+            // Lines that fit keep their indentation; longer ones wrap at words.
+            if (width.strWidth(line, width.tab_width) <= w - 2) {
+                if (row >= h) return;
+                _ = try writeClippedText(grid, row, 1, w - 2, line, theme.popup);
+                row += 1;
+                continue;
+            }
+            var it: WrapIter = .{ .text = line, .max_w = w - 2 };
+            while (it.next()) |part| : (row += 1) {
+                if (row >= h) return;
+                _ = try writeClippedText(grid, row, 1, w - 2, part, theme.popup);
+            }
+        }
     }
 
     /// The anchor's visual row (relative to the editor top) and column, when its line is
@@ -1163,19 +1194,20 @@ fn writePath(grid: *ScreenGrid, row: u16, col: u16, max_w: u16, label: []const u
 
 /// The floating picker: a thin box with the title and count on its top edge, the query
 /// line over a rule, and the rows around the selection, their matches highlighted. On a
-/// wide enough screen, what the selected item points at shows on the right.
-fn renderPicker(grid: *ScreenGrid, picker: view.PickerView, ed_rows: u16, theme: *const Theme, syntax_colors: bool, top_row: u16, scratch: Allocator) Allocator.Error!void {
+/// wide enough screen, what the selected item points at shows on the right. The box takes
+/// the whole screen with `fill_screen` (a picker in a window of its own).
+fn renderPicker(grid: *ScreenGrid, picker: view.PickerView, ed_rows: u16, theme: *const Theme, syntax_colors: bool, top_row: u16, scratch: Allocator, fill_screen: bool) Allocator.Error!void {
     const w = grid.width;
     if (w < 12 or ed_rows < 5) return;
     const preview = if (w >= 70) picker.preview else null;
-    const box_w = std.math.clamp(w -| 4, 12, @as(u16, if (preview != null) 160 else 100));
+    const box_w = if (fill_screen) w else std.math.clamp(w -| 4, 12, @as(u16, if (preview != null) 160 else 100));
     const left = (w - box_w) / 2;
     // The rows the server reserves for the list, so the box keeps its shape as the query
     // filters, down to no match at all.
     const list_rows: u32 = picker.rows orelse @intCast(picker.items.len);
     const item_rows: u16 = @intCast(@min(@max(list_rows, 1), ed_rows -| 4));
     // A preview keeps the box tall enough to read, whatever the list's length.
-    const height = if (preview != null) @max(item_rows + 4, @min(ed_rows, layout.picker_preview_rows + 2)) else item_rows + 4;
+    const height = if (fill_screen) ed_rows else if (preview != null) @max(item_rows + 4, @min(ed_rows, layout.picker_preview_rows + 2)) else item_rows + 4;
     const top = top_row + (ed_rows -| height) / 3;
     const bottom = top + height - 1;
     // The list's right edge: the box's, or the rule before the preview.
@@ -1406,6 +1438,14 @@ pub const TuiClient = struct {
     last_drag: ?TextPoint = null,
     /// A full sync was requested after a desync; incremental diffs wait for it.
     pending_full_sync: bool = false,
+    /// Attach next to this view (`attach_view.beside`).
+    beside: ?view.ViewId = null,
+    /// Attach as the window of this view's picker or popup (`attach_view.float_of`).
+    float_of: ?view.ViewId = null,
+    /// Where the variables the server asks for are looked up; without it none are sent.
+    env: ?*const std.process.Environ.Map = null,
+    /// What of them is set (names owned, values borrowed from `env`).
+    env_vars: std.ArrayList(view.EnvVar) = .empty,
     exited: bool = false,
     /// The message of a server error that ended the session, for the caller to show.
     fatal_message: ?[]const u8 = null,
@@ -1427,6 +1467,8 @@ pub const TuiClient = struct {
         c.renderer.deinit();
         if (c.grid) |*g| g.deinit();
         if (c.fatal_message) |m| c.gpa.free(m);
+        for (c.env_vars.items) |v| c.gpa.free(v.name);
+        c.env_vars.deinit(c.gpa);
         c.* = undefined;
     }
 
@@ -1444,7 +1486,7 @@ pub const TuiClient = struct {
         c.exited = false;
         c.pending_full_sync = false;
         try c.send(.{ .hello = .{ .protocol_version = protocol.protocol_version, .client_name = client_name } });
-        try c.send(.{ .attach_view = .{ .document = document, .size = size } });
+        try c.send(.{ .attach_view = .{ .document = document, .size = size, .beside = c.beside, .float_of = c.float_of } });
     }
 
     /// Decodes terminal input and handles each event.
@@ -1468,7 +1510,7 @@ pub const TuiClient = struct {
                     return .quit;
                 },
                 's' => {
-                    if (c.viewId() != null) try c.sendSave();
+                    if (c.viewId() != null and c.float_of == null) try c.sendSave();
                     return .@"continue";
                 },
                 else => {},
@@ -1547,6 +1589,7 @@ pub const TuiClient = struct {
         s.layout = c.layout;
         s.display = c.display;
         s.syntax_colors = c.syntax_colors;
+        s.float = c.float_of != null;
         return s;
     }
 
@@ -1562,6 +1605,13 @@ pub const TuiClient = struct {
                 c.theme = .fromWire(cfg.theme);
                 c.layout = cfg.layout;
                 c.syntax_colors = cfg.syntax_colors;
+                for (c.env_vars.items) |v| c.gpa.free(v.name);
+                c.env_vars.clearRetainingCapacity();
+                if (c.env) |env| for (cfg.client_env) |name| {
+                    const value = env.get(name) orelse continue;
+                    try c.env_vars.ensureUnusedCapacity(c.gpa, 1);
+                    c.env_vars.appendAssumeCapacity(.{ .name = try c.gpa.dupe(u8, name), .value = value });
+                };
                 const display: Display = .fromSpec(cfg.display);
                 if (display.mouse != c.display.mouse) try out.writeAll(if (display.mouse) mouse_on else mouse_off);
                 c.display = display;
@@ -1575,6 +1625,7 @@ pub const TuiClient = struct {
                 const size = if (c.view_state) |s| s.viewport.size else c.initial_size;
                 if (c.view_state) |*s| s.deinit();
                 c.view_state = c.newState(m.view_id, m.document_id, size);
+                if (c.env_vars.items.len > 0) try c.send(.{ .client_env = .{ .view_id = m.view_id, .vars = c.env_vars.items } });
                 c.pending_full_sync = false;
                 return .@"continue";
             },
@@ -2074,4 +2125,96 @@ test "a cramped completion menu still draws inside the text area" {
     defer out.deinit();
     try grid.writeFramedSnapshot(&out.writer);
     try testing.expect(std.mem.indexOf(u8, out.written(), "seek") != null);
+}
+
+test "only the variables the server asks for are sent, once attached" {
+    var to_server: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer to_server.deinit();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("REX_BLOCK", "block:1");
+    try env.put("SECRET", "hunter2");
+    var c: TuiClient = .init(testing.allocator, &to_server.writer);
+    defer c.deinit();
+    c.env = &env;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    _ = try c.onServer(.{ .client_config = .{ .layout = .default, .syntax_colors = true, .theme = .{}, .client_env = &.{ "REX_BLOCK", "UNSET" } } }, false, &out.writer);
+    try testing.expectEqual(0, to_server.written().len);
+    _ = try c.onServer(.{ .view_attached = .{ .view_id = @fromBackingInt(@intCast(7)), .document_id = @fromBackingInt(@intCast(1)) } }, false, &out.writer);
+
+    var want: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer want.deinit();
+    var encoder: @TypeOf(c.encoder) = .init(testing.allocator);
+    defer encoder.deinit();
+    try encoder.writeFrame(&want.writer, ClientMessage{ .client_env = .{
+        .view_id = @fromBackingInt(@intCast(7)),
+        .vars = &.{.{ .name = "REX_BLOCK", .value = "block:1" }},
+    } });
+    try testing.expectEqualStrings(want.written(), to_server.written());
+}
+
+fn floatState(size: view.ViewportSize, scroll: u32, popup: ?[]const []const u8, picker: ?view.PickerView) !ClientViewState {
+    var s: ClientViewState = .initEmpty(testing.allocator, @fromBackingInt(@intCast(1)), @fromBackingInt(@intCast(1)), size);
+    errdefer s.deinit();
+    s.float = true;
+    try s.applyDiff(.{
+        .view_id = @fromBackingInt(@intCast(1)),
+        .document_id = @fromBackingInt(@intCast(1)),
+        .revision = 1,
+        .ack_seq = 0,
+        .is_full = true,
+        .viewport = .{ .top_line = scroll, .sub_line_row_offset = 0, .total_lines = 1, .size = size },
+        .mode = .normal,
+        .dirty = false,
+        .title = "",
+        .line_ops = &.{},
+        .selections = &.{},
+        .popup = if (popup) |lines| .{ .anchor = .{ .line = 0, .column_byte = 0 }, .lines = lines } else null,
+        .picker = picker,
+    });
+    return s;
+}
+
+test "a float fills the terminal with its popup, wrapped and scrolled" {
+    const theme: Theme = .{};
+    const lines: []const []const u8 = &.{ "first", "  code", "one two three", "last" };
+    var s = try floatState(.{ .width = 10, .height = 4 }, 0, lines, null);
+    defer s.deinit();
+    var grid = try s.renderGrid(&theme);
+    defer grid.deinit();
+    try expectRow(&grid, 0, " first    ");
+    try expectRow(&grid, 1, "   code   ");
+    try expectRow(&grid, 2, " one two  ");
+    try expectRow(&grid, 3, " three    ");
+
+    var down = try floatState(.{ .width = 10, .height = 4 }, 2, lines, null);
+    defer down.deinit();
+    var dgrid = try down.renderGrid(&theme);
+    defer dgrid.deinit();
+    try expectRow(&dgrid, 0, " one two  ");
+    try expectRow(&dgrid, 1, " three    ");
+    try expectRow(&dgrid, 2, " last     ");
+    try expectRow(&dgrid, 3, "          ");
+}
+
+test "a float's picker reaches every edge of the terminal" {
+    const theme: Theme = .{};
+    var s = try floatState(.{ .width = 30, .height = 10 }, 0, null, .{
+        .title = "files",
+        .query = "",
+        .cursor_byte = 0,
+        .items = &.{},
+        .offset = 0,
+        .selected = 0,
+        .total = 0,
+        .loading = false,
+    });
+    defer s.deinit();
+    var grid = try s.renderGrid(&theme);
+    defer grid.deinit();
+    try testing.expectEqualStrings("\u{256d}", grid.cell(0, 0).?.text().?);
+    try testing.expectEqualStrings("\u{256e}", grid.cell(0, 29).?.text().?);
+    try testing.expectEqualStrings("\u{2570}", grid.cell(9, 0).?.text().?);
+    try testing.expectEqualStrings("\u{256f}", grid.cell(9, 29).?.text().?);
 }

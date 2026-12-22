@@ -14,6 +14,7 @@ const lsp_manager = @import("../lsp/manager.zig");
 const protocol = @import("../protocol/root.zig");
 const rope_mod = @import("../rope/rope.zig");
 const oom = @import("../sum_tree/sum_tree.zig").oom;
+const Surface = @import("../server/server.zig").Surface;
 
 const log = std.log.scoped(.plugin);
 
@@ -164,6 +165,13 @@ pub const ActiveViewResult = struct {
     column_byte: u32 = 0,
 };
 
+pub const ServerInfo = struct {
+    socket: []const u8,
+    /// The `pb` binary the server runs, for starting clients of the same version.
+    executable: ?[]const u8,
+    workspace_root: ?[]const u8,
+};
+
 pub const ApplyEditsResult = union(enum) {
     ok: usize,
     err: []const u8,
@@ -191,6 +199,9 @@ pub const HostCallbacks = struct {
     apply_edits: ?*const fn (ctx: ?*anyopaque, doc_id: u64, edits: []const lsp_manager.TextEdit) ApplyEditsResult = null,
     open_file: ?*const fn (ctx: ?*anyopaque, view_id: ?u64, path: []const u8, line: ?u32, col: ?u32) bool = null,
     open_virtual_buffer: ?*const fn (ctx: ?*anyopaque, view_id: ?u64, title: []const u8, text: []const u8, read_only: bool) ?u64 = null,
+    claim_surface: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, surface: Surface) void = null,
+    client_env: ?*const fn (ctx: ?*anyopaque, arena: Allocator, view_id: ?u64) ?[]const protocol.view.EnvVar = null,
+    server_info: ?*const fn (ctx: ?*anyopaque, arena: Allocator) ServerInfo = null,
 };
 
 const LoadedPlugin = struct {
@@ -373,8 +384,31 @@ pub const Manager = struct {
         m.callPlugin(plugin_id, payload);
     }
 
+    /// Asks the plugin to show an overlay in a window of its own; whether it said it will
+    /// (`{"handled": true}`).
+    pub fn dispatchSurfaceOpen(m: *Manager, plugin_id: []const u8, surface: Surface, title: []const u8, view_id: u64) bool {
+        var arena_state: std.heap.ArenaAllocator = .init(m.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const payload = std.json.Stringify.valueAlloc(a, .{
+            .kind = "surface_open",
+            .surface = @tagName(surface),
+            .title = title,
+            .view_id = view_id,
+        }, .{}) catch oom();
+        const res = m.callPluginResult(plugin_id, payload) orelse return false;
+        defer m.gpa.free(res);
+        const parsed = std.json.parseFromSliceLeaky(Value, a, res, .{}) catch return false;
+        return boolField(parsed, "handled") orelse false;
+    }
+
     pub fn callPlugin(m: *Manager, plugin_id: []const u8, payload_json: []const u8) void {
-        if (m.shutting_down.load(.acquire)) return;
+        if (m.callPluginResult(plugin_id, payload_json)) |res| m.gpa.free(res);
+    }
+
+    /// What `pb_handle` answered (owned by the caller), or null when the call failed.
+    fn callPluginResult(m: *Manager, plugin_id: []const u8, payload_json: []const u8) ?[]const u8 {
+        if (m.shutting_down.load(.acquire)) return null;
         const target: ?*LoadedPlugin = blk: {
             m.lock.lockUncancelable(m.io);
             defer m.lock.unlock(m.io);
@@ -383,25 +417,26 @@ pub const Manager = struct {
             }
             break :blk null;
         };
-        if (target) |p| m.invokeLoaded(p, payload_json);
+        return m.invokeLoaded(target orelse return null, payload_json);
     }
 
-    fn invokeLoaded(m: *Manager, p: *LoadedPlugin, payload_json: []const u8) void {
-        if (m.shutting_down.load(.acquire)) return;
+    fn invokeLoaded(m: *Manager, p: *LoadedPlugin, payload_json: []const u8) ?[]const u8 {
+        if (m.shutting_down.load(.acquire)) return null;
         p.mutex.lockUncancelable(m.io);
         defer p.mutex.unlock(m.io);
-        if (m.shutting_down.load(.acquire)) return;
+        if (m.shutting_down.load(.acquire)) return null;
         var dispatch_ctx: DispatchCtx = .{ .manager = m, .plugin = p, .in_init = false };
-        const res = p.inst.callHandle(m.gpa, payload_json, dispatch_ctx.handler()) catch |err| {
-            if (err == error.MissingExport) return;
+        return p.inst.callHandle(m.gpa, payload_json, dispatch_ctx.handler()) catch |err| {
+            // Shutting down ends running calls; that is not the plugin failing.
+            if (m.shutting_down.load(.acquire)) return null;
+            if (err == error.MissingExport) return null;
             const detail = if (err == error.Timeout) "plugin execution timed out" else (p.inst.last_error orelse @errorName(err));
             log.warn("(plugin.Manager) plugin '{s}' failed: {s}", .{ p.manifest.id, detail });
             if (m.callbacks.post_message) |cb| {
                 cb(m.callbacks.ctx, .@"error", p.manifest.id, detail, true);
             }
-            return;
+            return null;
         };
-        m.gpa.free(res);
     }
 
     const DispatchCtx = struct {
@@ -540,7 +575,36 @@ pub const Manager = struct {
             return if (ok) "{\"ok\":true}" else errJson(arena, "no active view");
         }
 
+        if (std.mem.eql(u8, op, "ui.claim_surface")) {
+            if (!in_init) return errJson(arena, "ui.claim_surface is only allowed during pb_init");
+            const name = strField(parsed, "surface") orelse return errJson(arena, "missing surface");
+            const surface = std.meta.stringToEnum(Surface, name) orelse return errJson(arena, "unknown surface");
+            const cb = m.callbacks.claim_surface orelse return errJson(arena, "unavailable");
+            cb(m.callbacks.ctx, p.manifest.id, surface);
+            return "{\"ok\":true}";
+        }
+
         // --- Editor API ---
+        if (std.mem.eql(u8, op, "editor.get_client_env")) {
+            const cb = m.callbacks.client_env orelse return errJson(arena, "unavailable");
+            const vars = cb(m.callbacks.ctx, arena, u64Field(parsed, "view_id")) orelse return errJson(arena, "no active view");
+            // Another plugin may have asked for more than this one declared.
+            var env: std.json.ArrayHashMap([]const u8) = .{};
+            for (vars) |v| for (p.manifest.permissions.client_env) |name| {
+                if (std.mem.eql(u8, name, v.name)) env.map.put(arena, v.name, v.value) catch oom();
+            };
+            return std.json.Stringify.valueAlloc(arena, .{ .ok = true, .env = env }, .{}) catch errJson(arena, "oom");
+        }
+        if (std.mem.eql(u8, op, "editor.get_server_info")) {
+            const cb = m.callbacks.server_info orelse return errJson(arena, "unavailable");
+            const info = cb(m.callbacks.ctx, arena);
+            return std.json.Stringify.valueAlloc(arena, .{
+                .ok = true,
+                .socket = info.socket,
+                .executable = info.executable,
+                .workspace_root = info.workspace_root,
+            }, .{}) catch errJson(arena, "oom");
+        }
         if (std.mem.eql(u8, op, "editor.get_active_view")) {
             const vid = u64Field(parsed, "view_id");
             const cb = m.callbacks.get_active_view orelse return errJson(arena, "unavailable");

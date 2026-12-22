@@ -38,7 +38,11 @@ test "attach, type and detach" {
     const v = try attachScratch(&s, "hello");
     try sendKeys(&s, v, "ihey <esc>");
     try expectText(&s, v, "hey hello");
-    try t.expect(s.detachView(v));
+    {
+        var o: Outcome = .init(t.allocator);
+        defer o.deinit();
+        try t.expect(s.detachView(&o, v));
+    }
     try t.expectEqual(0, s.activeViewCount());
 }
 
@@ -90,7 +94,11 @@ test "detaching in select mode with a pending prefix resets the mode" {
     const v1 = try attach(&s, null);
     try sendKeys(&s, v1, "vlg");
     try t.expectEqual(.select, mode(&s, v1));
-    try t.expect(s.detachView(v1));
+    {
+        var o: Outcome = .init(t.allocator);
+        defer o.deinit();
+        try t.expect(s.detachView(&o, v1));
+    }
     const v2 = try attach(&s, null);
     try t.expectEqual(.normal, mode(&s, v2));
 }
@@ -1071,4 +1079,57 @@ test "a paste from + takes the system clipboard when there is a clipboard comman
     s.config.clipboard_provider = .{ .name = "broken", .copy = &.{"true"}, .paste = &.{"false"} };
     try sendKeys(&s, v, "\"+P");
     try expectText(&s, v, "xfrom systemfrom system\n");
+}
+
+test "a view attached beside another starts on its buffer and cursor" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    _ = s.openScratchDocument("first");
+    const second = s.openScratchDocument("a\nb\nc\nd");
+    const v = try attach(&s, null);
+    s.views.get(v).?.document_id = second;
+    try sendKeys(&s, v, "jj");
+    var o = s.handle(.{ .attach_view = .{ .document = null, .size = .{ .width = 30, .height = 8 }, .beside = v } });
+    defer o.deinit();
+    const beside = o.attached_view.?;
+    try t.expectEqual(second, s.viewDocument(beside).?);
+    var o2: Outcome = .init(t.allocator);
+    defer o2.deinit();
+    try t.expectEqual(2, s.activeViewSnapshot(o2.arena(), beside).?.line);
+}
+
+test "scrolling an empty popup in a float leaves it at the top" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "hello");
+    {
+        var o: Outcome = .init(t.allocator);
+        defer o.deinit();
+        try t.expect(s.showPopupForView(&o, v, null, &.{}));
+    }
+    var o = s.handle(.{ .attach_view = .{ .document = null, .size = .{ .width = 30, .height = 8 }, .float_of = v } });
+    defer o.deinit();
+    const float = o.attached_view.?;
+    try sendKeys(&s, float, "j");
+    try t.expectEqual(0, s.floats.get(float).?.scroll);
+}
+
+test "a popup replaced in a float starts from its top" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "hello");
+    {
+        var o: Outcome = .init(t.allocator);
+        defer o.deinit();
+        try t.expect(s.showPopupForView(&o, v, null, &.{ "a", "b", "c" }));
+    }
+    var o = s.handle(.{ .attach_view = .{ .document = null, .size = .{ .width = 30, .height = 8 }, .float_of = v } });
+    defer o.deinit();
+    const float = o.attached_view.?;
+    try sendKeys(&s, float, "jj");
+    try t.expectEqual(2, s.floats.get(float).?.scroll);
+    var o2: Outcome = .init(t.allocator);
+    defer o2.deinit();
+    try t.expect(s.showPopupForView(&o2, v, null, &.{"short"}));
+    try t.expectEqual(0, s.floats.get(float).?.scroll);
 }
