@@ -1,0 +1,9 @@
+id = "rex"
+name = "Rex panes"
+version = "0.1.0"
+abi_version = 1
+entry = "plugin.wasm"
+
+[permissions]
+exec = ["rex"]
+client_env = ["REX_BLOCK", "REX_SERVER"]

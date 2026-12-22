@@ -21,6 +21,7 @@ Official Wasm plugins. LSP tool plugins are per tool rather than per language, s
 | [`omnisharp`](omnisharp/) | `omnisharp` | `OmniSharp --languageserver` | `csharp` |
 | [`pyright`](pyright/) | `pyright` | `pyright-langserver --stdio` | `python` |
 | [`r-languageserver`](r-languageserver/) | `r-languageserver` | `R --no-echo -e languageserver::run()` | `r` |
+| [`rex`](rex/) | — | `rex` | Opens splits, pickers, popups and terminals as [Rex](https://www.superlogical.com/rex/docs) panes |
 | [`ruby-lsp`](ruby-lsp/) | `ruby-lsp` | `ruby-lsp` | `ruby` |
 | [`ruff`](ruff/) | `ruff` | `ruff server` | `python` |
 | [`rust-analyzer`](rust-analyzer/) | `rust-analyzer` | `rust-analyzer` | `rust` |
