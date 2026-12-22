@@ -14,6 +14,7 @@ export interface PluginManifest {
     lsp: boolean
     exec: string[]
     fsRead: boolean
+    clientEnv: string[]
   }
 }
 
@@ -79,6 +80,7 @@ export async function findPlugin(id: string): Promise<PluginListing | undefined>
 export function parseManifest(toml: string): PluginManifest | undefined {
   const values = new Map<string, string>()
   const exec: string[] = []
+  const clientEnv: string[] = []
   let section = ''
   let lsp = false
   let fsRead = false
@@ -98,8 +100,9 @@ export function parseManifest(toml: string): PluginManifest | undefined {
     if (section === 'permissions') {
       if (key === 'lsp') lsp = value === 'true'
       else if (key === 'fs_read') fsRead = value === 'true'
-      else if (key === 'exec') {
-        for (const match of value.matchAll(/"((?:[^"\\]|\\.)*)"/g)) exec.push(match[1])
+      else if (key === 'exec' || key === 'client_env') {
+        const names = key === 'exec' ? exec : clientEnv
+        for (const match of value.matchAll(/"((?:[^"\\]|\\.)*)"/g)) names.push(match[1])
       }
     } else if (!section) {
       values.set(key, unquote(value))
@@ -116,7 +119,7 @@ export function parseManifest(toml: string): PluginManifest | undefined {
     version: values.get('version') ?? '0.0.0',
     abiVersion: Number(values.get('abi_version') ?? '1'),
     entry,
-    permissions: { lsp, exec, fsRead },
+    permissions: { lsp, exec, fsRead, clientEnv },
   }
 }
 

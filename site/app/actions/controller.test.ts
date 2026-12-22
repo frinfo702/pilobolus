@@ -112,6 +112,12 @@ describe('site routes', () => {
     )
   })
 
+  it('GET /extensions/:id shows every permission the plugin asks for', async () => {
+    let html = await (await get(routes.extension.href({ id: 'rex' }))).text()
+    assert.match(html, /class="ext-tag">exec</)
+    assert.match(html, /class="ext-tag">client_env</)
+  })
+
   it('GET /extensions/unknown returns a 404 page', async () => {
     let response = await get('/extensions/nope')
 

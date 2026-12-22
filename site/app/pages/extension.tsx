@@ -18,6 +18,7 @@ export function ExtensionPage(handle: Handle<{ plugin: PluginListing; origin: st
       permissions.lsp ? 'lsp' : '',
       permissions.exec.length > 0 ? 'exec' : '',
       permissions.fsRead ? 'fs_read' : '',
+      permissions.clientEnv.length > 0 ? 'client_env' : '',
     ].filter(Boolean)
     let installCommand = `pb plugin install ${origin}${siteHref(`/plugins/${manifest.id}/plugin.wasm`)}`
     let description = summaryHtml.replace(/<[^>]+>/g, '')
