@@ -42,6 +42,18 @@ export default createController(routes, {
       let origin = (process.env.SITE_ORIGIN ?? new URL(context.request.url).origin).replace(/\/+$/, '')
       return context.render(<ExtensionPage plugin={plugin} origin={origin} />)
     },
+    async pluginManifest(context) {
+      let plugin = await findPlugin(context.params.id)
+      if (!plugin) return new Response('Not Found', { status: 404 })
+
+      let toml = await readFile(resolve(repoRoot, plugin.sourcePath, 'plugin.toml'), 'utf8')
+      return new Response(toml, {
+        headers: {
+          'Content-Type': 'application/toml; charset=utf-8',
+          'Cache-Control': 'public, max-age=300',
+        },
+      })
+    },
     async pluginBinary(context) {
       let plugin = await findPlugin(context.params.id)
       if (!plugin) return new Response('Not Found', { status: 404 })

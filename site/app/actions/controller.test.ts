@@ -145,6 +145,11 @@ describe('site routes', () => {
     assert.match(empty, /<p class="market-empty">No extensions match/)
   })
 
+  it('GET /plugins/:id/plugin.toml serves the manifest', async () => {
+    assert.match(await (await get('/plugins/ty/plugin.toml')).text(), /^id = "ty"$/m)
+    assert.equal((await get('/plugins/nope/plugin.toml')).status, 404)
+  })
+
   it('GET /plugins/:id/plugin.wasm rejects unknown or unsafe ids', async () => {
     let missing = await get('/plugins/nope/plugin.wasm')
     assert.equal(missing.status, 404)

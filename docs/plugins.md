@@ -14,7 +14,8 @@ Plugins are stored under `$XDG_DATA_HOME/pilobolus/plugins/<id>/` (default:
 ```sh
 pb plugin install ./my-plugin-dir      # install from a local directory with plugin.toml
 pb plugin install ./my-plugin.wasm     # install a single .wasm file (deny-all permissions)
-pb plugin install https://.../foo.wasm # download and install a .wasm binary
+pb plugin install https://.../foo.wasm # download and install a .wasm binary (deny-all permissions)
+pb plugin install https://.../plugin.wasm # also reads the plugin.toml published next to it
 pb plugin list                         # list installed plugins and their permissions
 pb plugin remove <id>                  # remove an installed plugin
 ```

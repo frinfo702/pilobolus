@@ -77,6 +77,9 @@ htmlPages.push(notFoundHtml)
 
 for (const plugin of plugins) {
   const id = plugin.manifest.id
+  const manifest = await fetchPath(siteHref(`/plugins/${id}/plugin.toml`))
+  if (!manifest.ok) throw new Error(`GET plugin.toml for ${id} returned ${manifest.status}`)
+  await writeDist(`plugins/${id}/plugin.toml`, await manifest.text())
   const path = siteHref(`/plugins/${id}/plugin.wasm`)
   const response = await fetchPath(path)
   if (response.ok) {

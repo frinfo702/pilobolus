@@ -14,8 +14,9 @@ two parts:
 - **Extensions** (`/extensions`, `/extensions/:id`) — official plugins read from
   `../official-plugins/*/plugin.toml` and `README.md`, listed in sections by category (set in
   `app/data/categories.ts`) with a sidebar of the categories and search.
-  Each plugin's binary is served at `/plugins/:id/plugin.wasm`. A card opens the extension detail
-  page with its description, features, version, permissions, install command and repository link.
+  Each plugin's binary is served at `/plugins/:id/plugin.wasm`, with its manifest beside it at
+  `plugin.toml`. A card opens the extension detail page with its description, features, version,
+  permissions, install command and repository link.
 
 The server reads docs and plugins from the repository root (`..` from this folder). Set
 `PILOBOLUS_ROOT` when the site is deployed separately from the repository.

@@ -10,4 +10,5 @@ export const routes = route({
   marketplace: get(`${basePath}/extensions`),
   extension: get(`${basePath}/extensions/:id`),
   pluginBinary: get(`${basePath}/plugins/:id/plugin.wasm`),
+  pluginManifest: get(`${basePath}/plugins/:id/plugin.toml`),
 })

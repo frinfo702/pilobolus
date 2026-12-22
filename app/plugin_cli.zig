@@ -134,11 +134,6 @@ fn cmdInstall(gpa: Allocator, io: Io, plugin_dir: []const u8, source: []const u8
     }
 
     // Bare `.wasm` file.
-    const base = std.fs.path.basename(source);
-    const stem = if (std.mem.endsWith(u8, base, ".wasm")) base[0 .. base.len - 5] else base;
-    const id = try sanitizeId(gpa, stem);
-    defer gpa.free(id);
-
     const wasm_bytes = Io.Dir.cwd().readFileAlloc(io, source, gpa, .limited(loader.max_wasm_bytes)) catch |e| {
         try ew.print("cannot read {s}: {t}\n", .{ source, e });
         return 1;
@@ -148,6 +143,13 @@ fn cmdInstall(gpa: Allocator, io: Io, plugin_dir: []const u8, source: []const u8
         try ew.print("error: {s} is not a WebAssembly binary (expected \\0asm header)\n", .{source});
         return 1;
     }
+    return installBare(gpa, io, plugin_dir, source, wasm_bytes, w, ew);
+}
+
+/// Installs a `.wasm` that came without a `plugin.toml`, with every permission denied.
+fn installBare(gpa: Allocator, io: Io, plugin_dir: []const u8, source: []const u8, wasm_bytes: []const u8, w: *Io.Writer, ew: *Io.Writer) !u8 {
+    const id = try sanitizeId(gpa, bareStem(source));
+    defer gpa.free(id);
 
     var m = try manifest_mod.Manifest.defaultForId(gpa, id, "plugin.wasm");
     defer m.deinit(gpa);
@@ -160,22 +162,38 @@ fn cmdInstall(gpa: Allocator, io: Io, plugin_dir: []const u8, source: []const u8
     return 0;
 }
 
-fn installFromUrl(gpa: Allocator, io: Io, plugin_dir: []const u8, url: []const u8, w: *Io.Writer, ew: *Io.Writer) !u8 {
-    const res = std.process.run(gpa, io, .{
+/// `plugin.wasm` names nothing, so such a file is called after its directory.
+fn bareStem(source: []const u8) []const u8 {
+    const base = std.fs.path.basename(source);
+    if (std.mem.eql(u8, base, "plugin.wasm")) {
+        if (std.fs.path.dirname(source)) |dir| return std.fs.path.basename(dir);
+    }
+    return if (std.mem.endsWith(u8, base, ".wasm")) base[0 .. base.len - 5] else base;
+}
+
+fn curl(gpa: Allocator, io: Io, url: []const u8, limit: usize) !std.process.RunResult {
+    return std.process.run(gpa, io, .{
         .argv = &.{ "curl", "-fsSL", url },
-        .stdout_limit = .limited(loader.max_wasm_bytes),
+        .stdout_limit = .limited(limit),
         .stderr_limit = .limited(64 * 1024),
-    }) catch |e| {
+    });
+}
+
+fn exitCode(term: std.process.Child.Term) ?u8 {
+    return switch (term) {
+        .exited => |code| code,
+        else => null,
+    };
+}
+
+fn installFromUrl(gpa: Allocator, io: Io, plugin_dir: []const u8, url: []const u8, w: *Io.Writer, ew: *Io.Writer) !u8 {
+    const res = curl(gpa, io, url, loader.max_wasm_bytes) catch |e| {
         try ew.print("failed to run curl: {t}\n", .{e});
         return 1;
     };
     defer gpa.free(res.stdout);
     defer gpa.free(res.stderr);
-    const ok = switch (res.term) {
-        .exited => |code| code == 0,
-        else => false,
-    };
-    if (!ok) {
+    if (exitCode(res.term) != 0) {
         try ew.print("download failed: {s}\n", .{res.stderr});
         return 1;
     }
@@ -183,20 +201,37 @@ fn installFromUrl(gpa: Allocator, io: Io, plugin_dir: []const u8, url: []const u
         try ew.writeAll("error: downloaded file is not a WebAssembly binary (expected \\0asm header)\n");
         return 1;
     }
-    const base = std.fs.path.basename(url);
-    const stem = if (std.mem.endsWith(u8, base, ".wasm")) base[0 .. base.len - 5] else base;
-    const id = try sanitizeId(gpa, stem);
-    defer gpa.free(id);
 
-    var m = try manifest_mod.Manifest.defaultForId(gpa, id, "plugin.wasm");
-    defer m.deinit(gpa);
-    const toml_bytes = try std.fmt.allocPrint(gpa, "id = \"{s}\"\nversion = \"0.0.0\"\nabi_version = 1\nentry = \"plugin.wasm\"\n", .{id});
-    defer gpa.free(toml_bytes);
-
-    try warnPermissionExpansion(gpa, io, plugin_dir, &m, ew);
-    try writeInstalledPlugin(gpa, io, plugin_dir, &m, toml_bytes, res.stdout);
-    try printInstallSummary(w, &m, plugin_dir);
-    return 0;
+    // A `.../plugin.wasm` may publish its `plugin.toml` alongside, as the official site does.
+    if (std.mem.endsWith(u8, url, "/plugin.wasm")) {
+        const toml_url = try std.fmt.allocPrint(gpa, "{s}toml", .{url[0 .. url.len - "wasm".len]});
+        defer gpa.free(toml_url);
+        const toml = curl(gpa, io, toml_url, loader.max_manifest_bytes) catch |e| {
+            try ew.print("failed to run curl: {t}\n", .{e});
+            return 1;
+        };
+        defer gpa.free(toml.stdout);
+        defer gpa.free(toml.stderr);
+        switch (exitCode(toml.term) orelse 1) {
+            0 => {
+                var m = manifest_mod.parse(gpa, toml.stdout) catch |e| {
+                    try ew.print("invalid plugin.toml: {t}\n", .{e});
+                    return 1;
+                };
+                defer m.deinit(gpa);
+                try warnPermissionExpansion(gpa, io, plugin_dir, &m, ew);
+                try writeInstalledPlugin(gpa, io, plugin_dir, &m, toml.stdout, res.stdout);
+                try printInstallSummary(w, &m, plugin_dir);
+                return 0;
+            },
+            22 => {}, // HTTP error: no manifest published
+            else => {
+                try ew.print("download failed: {s}\n", .{toml.stderr});
+                return 1;
+            },
+        }
+    }
+    return installBare(gpa, io, plugin_dir, url, res.stdout, w, ew);
 }
 
 fn writeInstalledPlugin(
@@ -354,6 +389,13 @@ test "plugin_cli: sanitizeId normalizes characters, empty input, and length" {
     const s3 = try sanitizeId(a, &long);
     defer a.free(s3);
     try testing.expectEqual(@as(usize, 64), s3.len);
+}
+
+test "plugin_cli: a plugin.wasm is named after its directory" {
+    try testing.expectEqualStrings("ty", bareStem("https://example.com/plugins/ty/plugin.wasm"));
+    try testing.expectEqualStrings("ty", bareStem("official-plugins/ty/plugin.wasm"));
+    try testing.expectEqualStrings("plugin", bareStem("plugin.wasm"));
+    try testing.expectEqualStrings("MyTool", bareStem("/tmp/MyTool.wasm"));
 }
 
 test "plugin_cli: install, list, remove, and validation" {
