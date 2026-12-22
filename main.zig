@@ -151,7 +151,13 @@ pub fn main(init: std.process.Init) !u8 {
         try paths.defaultSocketPath(gpa, io, root, init.environ_map.get("XDG_RUNTIME_DIR"));
     defer gpa.free(socket);
     const config = args.config orelse envValue(init.environ_map, "PB_CONFIG");
-    if (args.server) return runServer(gpa, io, socket, root, config, init.environ_map);
+    if (args.server) {
+        // Leave the terminal of the client that started it: closing that window must not take
+        // the server, its unsaved buffers and the other clients along. Fails, harmlessly, for
+        // a server run by hand from a shell.
+        _ = std.c.setsid();
+        return runServer(gpa, io, socket, root, config, init.environ_map);
+    }
     if (args.log_path) {
         const log = try paths.serverLogPath(gpa, socket);
         defer gpa.free(log);
