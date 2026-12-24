@@ -18,13 +18,16 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     mod.addOptions("build_options", buildOptions(b, true));
-    const tree_sitter = treeSitter(b, target, optimize);
+    // Compiling the grammars' queries takes unoptimized tree-sitter seconds, at every server
+    // start and in many tests; plugins run in WAMR's interpreter. Debug builds get both fast.
+    const vendored: std.builtin.OptimizeMode = if (optimize == .debug) .ReleaseFast else optimize;
+    const tree_sitter = treeSitter(b, target, vendored);
     tree_sitter.addTo(mod);
     const sqlite = sqlite3(b, target, optimize);
     mod.linkLibrary(sqlite);
     const lua_lib = lua(b, target, optimize);
     mod.linkLibrary(lua_lib);
-    const wamr_lib = wamr(b, target, optimize);
+    const wamr_lib = wamr(b, target, vendored);
     mod.linkLibrary(wamr_lib);
 
     // `pb`: the client, and with `--server` the workspace server.
