@@ -410,6 +410,19 @@ pub const ClientViewState = struct {
 
                 screen_row += 1;
             }
+
+            // The line's block: rows that are shown but are not part of the text.
+            for (line.below, wrapped.rows.len..) |block, sub_row| {
+                if (sub_row < skip_rows) continue;
+                if (screen_row >= ed_end) break;
+                const st = switch (block.style) {
+                    .normal => theme.text,
+                    .muted => over(theme.text, theme.comment),
+                    .@"error" => over(theme.text, .{ .fg = theme.diagnostic(.@"error").fg }),
+                };
+                _ = try writeTruncatedText(grid, screen_row, gutter_w, text_w, block.text, st);
+                screen_row += 1;
+            }
         }
 
         // Rows past the end of the document.
@@ -482,7 +495,7 @@ pub const ClientViewState = struct {
         var row: u32 = 0;
         var i: u32 = 0;
         while (i < target) : (i += 1) {
-            const n = layout.visualRowCountWith(s.visible_lines.items[i].text, wrap);
+            const n = layout.visualRowCountWith(s.visible_lines.items[i].text, wrap) +| @as(u32, @intCast(s.visible_lines.items[i].below.len));
             const skip: u32 = if (i == 0) s.viewport.sub_line_row_offset else 0;
             row +|= n -| skip;
         }
@@ -543,6 +556,9 @@ pub const ClientViewState = struct {
                 },
             };
             want -= sub;
+            // A click on a block row lands on its line's end.
+            if (want < line.below.len) return .{ .line = s.viewport.top_line + @as(u32, @intCast(i)), .column_byte = @intCast(line.text.len) };
+            want -= @intCast(line.below.len);
         }
         return null;
     }

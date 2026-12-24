@@ -86,6 +86,7 @@ pub fn build(b: *std.Build) void {
     test_options.addOptionPath("fake_lsp", fake_lsp.getEmittedBin());
     test_options.addOptionPath("index_child", index_child.getEmittedBin());
     test_options.addOptionPath("test_plugin_wasm", test_plugin_wasm.getEmittedBin());
+    test_options.addOptionPath("notebook_wasm", buildTestPlugin(b, "official-plugins/notebook/plugin.zig", "notebook").getEmittedBin());
     const test_mod = b.createModule(.{
         .root_source_file = b.path("root.zig"),
         .target = target,

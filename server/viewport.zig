@@ -38,6 +38,12 @@ pub const Options = struct {
     scrolloff: u16 = 0,
 };
 
+/// Virtual rows under one document line.
+pub const Block = struct {
+    line: u32,
+    rows: []const view.BlockLine,
+};
+
 /// The rows `ctx` shows of `doc` at `size`, after scrolling `scroll` to its primary cursor.
 /// Everything returned is allocated in `arena`.
 pub fn compute(
@@ -47,6 +53,8 @@ pub fn compute(
     size: view.ViewportSize,
     opts: Options,
     scroll: *Scroll,
+    /// Sorted by line, one per line.
+    blocks: []const Block,
 ) Snapshot {
     const rope = doc.rope();
     const total_lines = rope.maxPoint().row + 1;
@@ -71,7 +79,7 @@ pub fn compute(
         };
     }
 
-    var lines_: Lines = .{ .gpa = arena, .rope = rope, .total = total_lines, .wrap = wrap };
+    var lines_: Lines = .{ .gpa = arena, .rope = rope, .total = total_lines, .wrap = wrap, .blocks = blocks };
     scrollIntoView(&lines_, ed_rows, opts.scrolloff, primary_cursor, scroll);
     if (opts.soft_wrap) {
         scroll.left_col = 0;
@@ -86,7 +94,7 @@ pub fn compute(
     var row = scroll.top_line;
     while (row < total_lines and acc_rows < ed_rows) : (row += 1) {
         const text = lines_.read(row);
-        const vrows = layout.visualRowCountWith(text, wrap);
+        const vrows = layout.visualRowCountWith(text, wrap) + @as(u32, @intCast(lines_.below(row).len));
         const shown = if (row == scroll.top_line) vrows -| scroll.sub_line_row_offset else vrows;
         acc_rows +|= shown;
         rows.append(arena, arena.dupe(u8, text) catch oom()) catch oom();
@@ -99,6 +107,7 @@ pub fn compute(
         line.* = .{
             .text = text,
             .spans = if (ix < spans.len) arena.dupe(view.SemanticSpan, spans[ix]) catch oom() else &.{},
+            .below = lines_.below(scroll.top_line + @as(u32, @intCast(ix))),
         };
     }
     return .{ .total_lines = total_lines, .visible_lines = lines, .selections = selections };
@@ -114,7 +123,19 @@ const Lines = struct {
     rope: *const Rope,
     total: u32,
     wrap: layout.Wrap,
+    blocks: []const Block,
     scratch: std.ArrayList(u8) = .empty,
+
+    /// The block rows under line `row`.
+    fn below(l: *const Lines, row: u32) []const view.BlockLine {
+        const order = struct {
+            fn f(want: u32, b: Block) std.math.Order {
+                return std.math.order(want, b.line);
+            }
+        }.f;
+        const i = std.sort.binarySearch(Block, l.blocks, row, order) orelse return &.{};
+        return l.blocks[i].rows;
+    }
 
     /// Line `row` without its newline (valid until the next `read`).
     fn read(l: *Lines, row: u32) []const u8 {
@@ -125,9 +146,9 @@ const Lines = struct {
         return l.scratch.items;
     }
 
-    /// Visual rows line `row` takes.
+    /// Visual rows line `row` takes, its block's included.
     fn rows(l: *Lines, row: u32) u32 {
-        return layout.visualRowCountWith(l.read(row), l.wrap);
+        return layout.visualRowCountWith(l.read(row), l.wrap) + @as(u32, @intCast(l.below(row).len));
     }
 
     /// The row `n` visual rows above `p`, or the document's first.

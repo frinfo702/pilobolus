@@ -34,6 +34,7 @@ const lsp_manager = @import("../lsp/manager.zig");
 const syntax = @import("../core/syntax/syntax.zig");
 const nav = @import("nav.zig");
 const plugin_host = @import("../plugin/host.zig");
+const blocks_ = @import("blocks.zig");
 
 /// The language of the server covering `path`.
 fn languageOf(_: ?*anyopaque, path: []const u8) ?[]const u8 {
@@ -98,7 +99,51 @@ const PluginBridge = struct {
             .claim_surface = claimSurface,
             .client_env = clientEnv,
             .server_info = serverInfo,
+            .set_block = setBlock,
+            .remove_blocks = removeBlocks,
+            .get_blocks = getBlocks,
+            .set_cursor = setCursor,
         };
+    }
+
+    fn setBlock(ctx: ?*anyopaque, plugin_id: []const u8, doc_id: u64, id: ?u64, spec: blocks_.Spec) ?u64 {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        var o: Outcome = .init(s.gpa);
+        defer o.deinit();
+        const block = s.server.setBlock(&o, plugin_id, @fromBackingInt(doc_id), id, spec);
+        s.deliver(&o);
+        return block;
+    }
+
+    fn removeBlocks(ctx: ?*anyopaque, plugin_id: []const u8, doc_id: u64, id: ?u64) bool {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        var o: Outcome = .init(s.gpa);
+        defer o.deinit();
+        const ok = s.server.removeBlocks(&o, plugin_id, @fromBackingInt(doc_id), id);
+        s.deliver(&o);
+        return ok;
+    }
+
+    fn getBlocks(ctx: ?*anyopaque, arena: Allocator, plugin_id: []const u8, doc_id: u64) ?[]const blocks_.Info {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        return s.server.getBlocks(arena, plugin_id, @fromBackingInt(doc_id));
+    }
+
+    fn setCursor(ctx: ?*anyopaque, view_id: ?u64, line: u32, col: u32) bool {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        var o: Outcome = .init(s.gpa);
+        defer o.deinit();
+        const ok = s.server.setCursorForView(&o, if (view_id) |v| @fromBackingInt(v) else null, line, col);
+        s.deliver(&o);
+        return ok;
     }
 
     fn selfOf(ctx: ?*anyopaque) *SocketServer {
@@ -733,6 +778,7 @@ pub const SocketServer = struct {
         const pm = s.gpa.create(plugin_host.Manager) catch oom();
         pm.* = plugin_host.Manager.init(s.gpa, s.io, s.server.workspace_root, bridge.callbacks());
         s.plugins = pm;
+        s.server.formats = pm;
         return pm;
     }
 

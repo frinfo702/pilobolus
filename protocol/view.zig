@@ -8,7 +8,7 @@ const input = @import("input.zig");
 const query = @import("query.zig");
 const LayoutOptions = @import("layout.zig").LayoutOptions;
 
-pub const protocol_version: u32 = 5;
+pub const protocol_version: u32 = 6;
 
 pub const ViewId = enum(u64) { _ };
 pub const DocumentId = enum(u64) { _ };
@@ -210,14 +210,32 @@ pub const LineDiagnostic = struct {
     message: []const u8,
 };
 
+/// How a block line is drawn.
+pub const BlockStyle = enum {
+    normal,
+    muted,
+    @"error",
+
+    pub const serde: wire.Options = .{ .case = .lower };
+};
+
+/// A virtual row under a document line (cell output and the like): shown, never part of
+/// the text, and the cursor passes over it.
+pub const BlockLine = struct {
+    text: []const u8,
+    style: BlockStyle = .normal,
+};
+
 pub const VisibleLine = struct {
     text: []const u8,
     spans: []const SemanticSpan,
     marks: []const MarkSpan = &.{},
     gutter: ?events.Severity = null,
     diagnostic: ?LineDiagnostic = null,
+    /// Rows drawn under the line's own.
+    below: []const BlockLine = &.{},
 
-    pub const serde: wire.Options = .{ .skip_if_empty = &.{ "marks", "gutter", "diagnostic" } };
+    pub const serde: wire.Options = .{ .skip_if_empty = &.{ "marks", "gutter", "diagnostic", "below" } };
 };
 
 /// How many diagnostics of each severity the whole document has.

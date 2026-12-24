@@ -37,6 +37,8 @@ const services = @import("services.zig");
 const chars = @import("../unicode/chars.zig");
 const cmdline = @import("cmdline.zig");
 const viewport = @import("viewport.zig");
+const blocks_ = @import("blocks.zig");
+const plugin_host = @import("../plugin/host.zig");
 const line_ops = @import("line_ops.zig");
 const rope_types = @import("../rope/types.zig");
 const rope_mod = @import("../rope/rope.zig");
@@ -181,6 +183,20 @@ const ManagedDocument = struct {
     settings: editor_settings.Settings = .{},
     /// The line endings and byte order mark its file had, which a save writes back.
     encoding: editor_settings.Encoding = .{},
+    /// What plugins show under its lines.
+    blocks: blocks_.Blocks = .{},
+    /// Blocks its format writes to the file changed since the last save.
+    blocks_dirty: bool = false,
+    /// Its format could not read the file: the buffer holds the file's own text, and is
+    /// saved as it is.
+    raw: bool = false,
+    /// A hash of the formatted file as last read or written, to tell an outside write from
+    /// our own.
+    file_hash: u64 = 0,
+
+    fn isDirty(m: *const ManagedDocument) bool {
+        return m.blocks_dirty or m.doc.isDirty();
+    }
 };
 
 /// A directory the file watcher should start or stop observing (the path is owned by the
@@ -603,6 +619,8 @@ pub const Server = struct {
     indicator_strings: std.ArrayList([]const u8) = .empty,
     /// What the language servers were last told of each document.
     lsp: lsp_sync.Tracking,
+    /// The plugins that read and write file formats, when plugins are loaded.
+    formats: ?*plugin_host.Manager = null,
     /// The captured commands' buffer and records.
     capture: capture.Store = .{},
     /// Dynamic language mappings (built-ins + plugin-registered languages).
@@ -697,6 +715,7 @@ pub const Server = struct {
         gpa.free(m.title);
         for (m.diagnostics.items) |d| gpa.free(d.message);
         m.diagnostics.deinit(gpa);
+        m.blocks.deinit(gpa);
         m.doc.deinit();
         gpa.destroy(m);
     }
@@ -919,9 +938,20 @@ pub const Server = struct {
         }
         const decoded = editor_settings.decode(gpa, raw);
         defer gpa.free(decoded.text);
-        const m = s.newDocument(decoded.text, canonical, titleOf(gpa, canonical));
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const format = if (s.formats) |f| f.formatFor(canonical) else null;
+        const notebook = if (format != null) s.formats.?.decodeFormat(arena_state.allocator(), canonical, decoded.text) else null;
+        const m = s.newDocument(if (notebook) |n| n.text else decoded.text, canonical, titleOf(gpa, canonical));
         m.encoding = decoded.encoding;
-        m.doc.setLanguage(LanguageId.fromPath(canonical));
+        m.doc.setLanguage(if (notebook != null) s.syntaxFor(canonical) else LanguageId.fromPath(canonical));
+        if (notebook) |n| {
+            m.file_hash = std.hash.Wyhash.hash(0, decoded.text);
+            s.setFormatBlocks(m, format.?.plugin_id, n.blocks);
+        } else if (format) |f| {
+            m.raw = true;
+            if (s.messages) |log| _ = log.post(.@"error", f.plugin_id, "cannot read the file's format; showing its text", true);
+        }
         s.applySettings(m);
         s.watchDirOf(canonical);
         s.path_index.put(gpa, canonical, m.id) catch oom();
@@ -1032,16 +1062,54 @@ pub const Server = struct {
     pub fn ingestDiskChange(s: *Server, o: *Outcome, target: DiskWatchTarget, disk_text: []const u8) void {
         const m = s.documents.get(target.document_id) orelse return;
         if (!m.disk_synced or m.disk_generation != target.generation) return;
-        if (m.doc.applyExternalDiskWrite(disk_text) == null) return;
+        if (!s.mergeDisk(m, disk_text)) return;
         m.disk_generation += 1;
         s.buildDiffsForDocument(o, target.document_id);
+    }
+
+    /// Merges the file's text into the buffer, through its format; whether what views show
+    /// changed.
+    fn mergeDisk(s: *Server, m: *ManagedDocument, disk_text: []const u8) bool {
+        const hash = std.hash.Wyhash.hash(0, disk_text);
+        const format = if (s.formats) |f| if (m.path) |p| f.formatFor(p) else null else null;
+        if (format == null or m.raw) return m.doc.applyExternalDiskWrite(disk_text) != null;
+        // Its blocks say nothing new, and their line numbers are the file's, not the buffer's.
+        if (hash == m.file_hash) return false;
+        var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena_state.deinit();
+        const n = s.formats.?.decodeFormat(arena_state.allocator(), m.path.?, disk_text) orelse return false;
+        m.file_hash = hash;
+        const changed = m.doc.applyExternalDiskWrite(n.text) != null;
+        // Unsaved edits and outputs stay; otherwise take the file's outputs.
+        if (m.isDirty()) return changed;
+        m.blocks.clear(s.gpa);
+        s.setFormatBlocks(m, format.?.plugin_id, n.blocks);
+        return true;
+    }
+
+    /// The language of the buffer of the file at `path`: its format's, else its own.
+    fn syntaxFor(s: *const Server, path: []const u8) ?LanguageId {
+        if (s.formats) |f| if (f.formatFor(path)) |format| return std.meta.stringToEnum(LanguageId, format.language);
+        return LanguageId.fromPath(path);
+    }
+
+    /// The buffer text of `disk_text` when `m`'s file has a format; null when it has none.
+    fn decodeFor(s: *Server, arena: Allocator, m: *const ManagedDocument, disk_text: []const u8) error{Format}!?plugin_host.Decoded {
+        const formats = s.formats orelse return null;
+        const path = m.path orelse return null;
+        if (m.raw or formats.formatFor(path) == null) return null;
+        return formats.decodeFormat(arena, path, disk_text) orelse error.Format;
+    }
+
+    fn setFormatBlocks(s: *Server, m: *ManagedDocument, plugin_id: []const u8, specs: []const blocks_.Spec) void {
+        for (specs) |spec| _ = m.blocks.set(s.gpa, m.doc.snapshot(), plugin_id, null, spec);
     }
 
     /// Merges an outside rewrite of the file behind `doc_id` and adds the updates of every
     /// view showing it to `o`.
     pub fn applyExternalWrite(s: *Server, o: *Outcome, doc_id: DocumentId, new_disk_text: []const u8) void {
         const m = s.documents.get(doc_id) orelse return;
-        if (m.doc.applyExternalDiskWrite(new_disk_text) == null) return;
+        if (!s.mergeDisk(m, new_disk_text)) return;
         m.disk_generation += 1;
         s.buildDiffsForDocument(o, doc_id);
     }
@@ -1097,20 +1165,33 @@ pub const Server = struct {
         if (m.disk_synced) {
             if (s.readDiskText(path)) |on_disk| {
                 defer gpa.free(on_disk);
-                _ = m.doc.applyExternalDiskWrite(on_disk);
+                _ = s.mergeDisk(m, on_disk);
             }
         }
         s.cleanUpForSave(m);
         const text = m.doc.text(gpa);
         defer gpa.free(text);
-        const bytes = editor_settings.encode(gpa, text, .{
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const formatted: ?[]const u8 = blk: {
+            const formats = s.formats orelse break :blk null;
+            if (m.raw or formats.formatFor(path) == null) break :blk null;
+            const previous = s.readDiskText(path) orelse gpa.dupe(u8, "") catch oom();
+            defer gpa.free(previous);
+            // Writing the buffer's text instead would destroy the file.
+            break :blk formats.encodeFormat(arena, path, text, previous, m.blocks.infos(arena, m.doc.snapshot(), null)) orelse
+                return failWith(o, why, "failed to convert {s} to its file format; not saved", .{path});
+        };
+        const bytes = formatted orelse editor_settings.encode(arena, text, .{
             .end_of_line = m.settings.end_of_line orelse m.encoding.end_of_line,
             .bom = m.settings.bom orelse m.encoding.bom,
         });
-        defer gpa.free(bytes);
         writeFileAtomic(s, path, bytes) catch
             return failWith(o, why, "failed to write {s}", .{path});
         m.doc.resetDiskSnapshotToBuffer();
+        m.blocks_dirty = false;
+        if (formatted) |f| m.file_hash = std.hash.Wyhash.hash(0, f);
         m.disk_generation += 1;
         m.disk_synced = true;
         s.lsp.noteSaved(@backingInt(doc_id));
@@ -1200,7 +1281,7 @@ pub const Server = struct {
         };
         gpa.free(m.title);
         m.title = titleOf(gpa, canonical);
-        m.doc.setLanguage(LanguageId.fromPath(canonical));
+        m.doc.setLanguage(s.syntaxFor(canonical));
         if (m.path) |old| {
             // `:w <its own path>` keeps the binding; unwatching first would drop the
             // directory's count to zero and make the watcher reinstall the watch.
@@ -1213,6 +1294,7 @@ pub const Server = struct {
             gpa.free(old);
         }
         m.path = canonical;
+        m.raw = false;
         m.disk_synced = false;
         s.watchDirOf(canonical);
         s.path_index.put(gpa, canonical, doc_id) catch oom();
@@ -1339,7 +1421,7 @@ pub const Server = struct {
                 .path = a.dupe(u8, path) catch oom(),
                 .version = m.doc.snapshot().version.clone(a) catch oom(),
                 .rope = m.doc.rope().clone(s.gpa),
-                .dirty = m.doc.isDirty(),
+                .dirty = m.isDirty(),
             }) catch oom();
         }
         job.ctx.docs = docs.items;
@@ -1652,7 +1734,7 @@ pub const Server = struct {
         const m = s.documents.get(doc_id) orelse return o.fail(view_id, "unknown document {f}", .{dfmt(doc_id)});
         var before_version = m.doc.snapshot().version.clone(gpa) catch oom();
         defer before_version.deinit(gpa);
-        const before_dirty = m.doc.isDirty();
+        const before_dirty = m.isDirty();
 
         var navs: std.ArrayList(command.NavCommand) = .empty;
         defer navs.deinit(gpa);
@@ -1712,7 +1794,7 @@ pub const Server = struct {
             },
             .mouse => |me| s.handleMouse(v, m, me),
         }
-        const doc_changed = !m.doc.snapshot().version.eql(&before_version) or m.doc.isDirty() != before_dirty;
+        const doc_changed = !m.doc.snapshot().version.eql(&before_version) or m.isDirty() != before_dirty;
         for (navs.items) |n| s.runNav(o, v, m, n);
         if (prompt_request) |r| s.openPrompt(v, m, r);
         if (v.prompt != null or v.nav.picker != null) {
@@ -2032,7 +2114,7 @@ pub const Server = struct {
                 .path = arena.dupe(u8, path) catch oom(),
                 .version = m.doc.snapshot().version.clone(arena) catch oom(),
                 .rope = m.doc.rope().clone(s.gpa),
-                .dirty = m.doc.isDirty(),
+                .dirty = m.isDirty(),
             }) catch oom();
         }
         return .{ .docs = docs.items, .capture = s.captureStatus() };
@@ -2208,7 +2290,7 @@ pub const Server = struct {
                 .label = s.bufferName(arena, m),
                 .detail = std.fmt.allocPrint(arena, "{d}{s}{s}{s}", .{
                     @backingInt(id),
-                    if (m.doc.isDirty()) " [+]" else "",
+                    if (m.isDirty()) " [+]" else "",
                     if (m.read_only) " [RO]" else "",
                     if (id == v.document_id) " (current)" else "",
                 }) catch oom(),
@@ -2268,7 +2350,7 @@ pub const Server = struct {
         const doc = v.document_id;
         const m = s.documents.get(doc) orelse return o.fail(view_id, "unknown document {f}", .{dfmt(doc)});
         if (s.isCaptureDoc(doc)) return o.fail(view_id, "the capture buffer stays open", .{});
-        if (m.doc.isDirty() and !force) return o.fail(view_id, "unsaved changes (add ! to override)", .{});
+        if (m.isDirty() and !force) return o.fail(view_id, "unsaved changes (add ! to override)", .{});
         var scratch: ?DocumentId = null;
         for (s.views.values()) |other| {
             if (other.document_id != doc) continue;
@@ -2298,7 +2380,17 @@ pub const Server = struct {
         if (m.read_only) return o.fail(view_id, "{s} is read-only", .{m.title});
         const disk = s.readDiskText(path) orelse return o.fail(view_id, "cannot read {s}", .{path});
         defer s.gpa.free(disk);
-        m.doc.revertFor(&v.ctx, disk);
+        var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena_state.deinit();
+        const notebook = s.decodeFor(arena_state.allocator(), m, disk) catch return o.fail(view_id, "cannot read the format of {s}", .{path});
+        m.doc.revertFor(&v.ctx, if (notebook) |n| n.text else disk);
+        if (notebook) |n| {
+            const format = s.formats.?.formatFor(path).?;
+            m.blocks.clear(s.gpa);
+            s.setFormatBlocks(m, format.plugin_id, n.blocks);
+            m.blocks_dirty = false;
+            m.file_hash = std.hash.Wyhash.hash(0, disk);
+        }
         m.disk_generation += 1;
         m.disk_synced = true;
         s.setStatus(v, "reverted {s}", .{m.title});
@@ -2314,7 +2406,7 @@ pub const Server = struct {
         const ids = o.arena().dupe(DocumentId, s.documents.keys()) catch oom();
         for (ids) |id| {
             const m = s.documents.get(id) orelse continue;
-            if (m.path == null or m.read_only or !m.doc.isDirty()) continue;
+            if (m.path == null or m.read_only or !m.isDirty()) continue;
             s.saveDocument(o, id, &why) catch {
                 o.fail(view_id, "{s}", .{why});
                 return false;
@@ -2332,7 +2424,7 @@ pub const Server = struct {
 
     /// The first buffer with a file and unsaved changes, for `:qa`.
     fn firstUnsaved(s: *const Server) ?*ManagedDocument {
-        for (s.documents.values()) |m| if (m.path != null and m.doc.isDirty()) return m;
+        for (s.documents.values()) |m| if (m.path != null and m.isDirty()) return m;
         return null;
     }
 
@@ -3430,7 +3522,7 @@ pub const Server = struct {
     fn abandonsUnsavedChanges(s: *const Server, view_id: ViewId) bool {
         const v = s.views.get(view_id) orelse return false;
         const m = s.documents.get(v.document_id) orelse return false;
-        if (!m.doc.isDirty()) return false;
+        if (!m.isDirty()) return false;
         for (s.views.values()) |other| {
             if (other.document_id == v.document_id and other.id != view_id) return false;
         }
@@ -3478,7 +3570,7 @@ pub const Server = struct {
         const v = s.views.get(view_id) orelse return null;
         const m = s.documents.get(v.document_id) orelse return null;
         var scroll = v.scroll;
-        const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, s.viewOptions(m), &scroll);
+        const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, s.viewOptions(m), &scroll, m.blocks.layout(arena, m.doc.snapshot()));
         applyDiagnostics(arena, m, scroll.top_line, snap);
         const ops = arena.alloc(view_.LinePatchOp, 1) catch oom();
         ops[0] = .{ .splice = .{ .index = 0, .delete_count = 0, .insert = snap.visible_lines } };
@@ -3493,7 +3585,7 @@ pub const Server = struct {
         const v = s.views.get(view_id) orelse return null;
         const m = s.documents.get(v.document_id) orelse return null;
         s.syncSurface(o, v);
-        const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, s.viewOptions(m), &v.scroll);
+        const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, s.viewOptions(m), &v.scroll, m.blocks.layout(arena, m.doc.snapshot()));
         applyDiagnostics(arena, m, v.scroll.top_line, snap);
         const float = s.floatOf(v.id);
         if (v.nav.picker) |*p| if (float) |f| {
@@ -3641,7 +3733,7 @@ pub const Server = struct {
             out.append(arena, .{
                 .title = arena.dupe(u8, dm.title) catch oom(),
                 .active = id == active,
-                .dirty = dm.doc.isDirty(),
+                .dirty = dm.isDirty(),
             }) catch oom();
         }
         return out.items;
@@ -3759,7 +3851,7 @@ pub const Server = struct {
                 .rulers = arena.dupe(u16, m.settings.rulers.slice()) catch oom(),
             },
             .mode = v.ctx.mode,
-            .dirty = m.doc.isDirty(),
+            .dirty = m.isDirty(),
             .title = title,
             .line_ops = ops,
             .selections = snap.selections,
@@ -4074,6 +4166,46 @@ pub const Server = struct {
                 m.doc.setCursorFor(&v.ctx, r_.pointToOffset(.{ .row = clamped_row, .column = clamped_col }));
             }
         }
+        if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
+        return true;
+    }
+
+    /// `editor.set_block`: the block's id, or null for an unknown document or block.
+    pub fn setBlock(s: *Server, o: *Outcome, plugin_id: []const u8, doc_id: DocumentId, id: ?u64, spec: blocks_.Spec) ?u64 {
+        const m = s.documents.get(doc_id) orelse return null;
+        const block = m.blocks.set(s.gpa, m.doc.snapshot(), plugin_id, id, spec) orelse return null;
+        s.blocksChanged(o, m);
+        return block;
+    }
+
+    pub fn removeBlocks(s: *Server, o: *Outcome, plugin_id: []const u8, doc_id: DocumentId, id: ?u64) bool {
+        const m = s.documents.get(doc_id) orelse return false;
+        if (m.blocks.remove(s.gpa, plugin_id, id)) s.blocksChanged(o, m);
+        return true;
+    }
+
+    pub fn getBlocks(s: *Server, arena: Allocator, plugin_id: []const u8, doc_id: DocumentId) ?[]const blocks_.Info {
+        const m = s.documents.get(doc_id) orelse return null;
+        const infos = m.blocks.infos(arena, m.doc.snapshot(), plugin_id);
+        for (infos) |*info| info.data = arena.dupe(u8, info.data) catch oom();
+        return infos;
+    }
+
+    fn blocksChanged(s: *Server, o: *Outcome, m: *ManagedDocument) void {
+        // Only a format keeps blocks in the file.
+        if (s.formats) |f| if (m.path) |p| if (!m.raw and f.formatFor(p) != null) {
+            m.blocks_dirty = true;
+        };
+        s.buildDiffsForDocument(o, m.id);
+    }
+
+    /// `editor.set_cursor`.
+    pub fn setCursorForView(s: *Server, o: *Outcome, view_id: ?ViewId, line: u32, col: u32) bool {
+        const v = s.resolveView(view_id) orelse return false;
+        const m = s.documents.get(v.document_id) orelse return false;
+        const r_ = m.doc.rope();
+        const row = @min(line, r_.maxPoint().row);
+        m.doc.setCursorFor(&v.ctx, r_.pointToOffset(.{ .row = row, .column = @min(col, r_.lineLen(row)) }));
         if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
         return true;
     }

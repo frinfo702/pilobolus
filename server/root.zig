@@ -5,6 +5,7 @@ const std = @import("std");
 
 pub const line_ops = @import("line_ops.zig");
 pub const viewport = @import("viewport.zig");
+pub const blocks = @import("blocks.zig");
 pub const server = @import("server.zig");
 pub const clipboard = @import("clipboard.zig");
 pub const ipc = @import("ipc.zig");
@@ -38,4 +39,5 @@ test {
     _ = @import("settings_test.zig");
     _ = @import("editor_settings.zig");
     _ = @import("viewport.zig");
+    _ = @import("blocks.zig");
 }

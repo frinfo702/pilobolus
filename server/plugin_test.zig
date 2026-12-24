@@ -806,3 +806,61 @@ fn waitClosed(h: *Harness, id: view_.ViewId) !void {
     }
     return error.StillOpen;
 }
+
+test "Plugin: the notebook plugin reads and writes .ipynb through its format" {
+    if (!@hasDecl(build_options, "notebook_wasm")) return;
+    const plugin_host = @import("../plugin/host.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", gpa);
+    defer gpa.free(root);
+
+    var plugins = plugin_host.Manager.init(gpa, t.io, root, .{});
+    defer plugins.deinit();
+    const wasm = try Io.Dir.cwd().readFileAlloc(t.io, build_options.notebook_wasm, gpa, .limited(4 * 1024 * 1024));
+    defer gpa.free(wasm);
+    var manifest = try plugin_manifest.Manifest.defaultForId(gpa, "notebook", "plugin.wasm");
+    defer manifest.deinit(gpa);
+    try plugins.loadPlugin(manifest, wasm, "{}");
+
+    var server: server_.Server = .init(gpa, t.io);
+    defer server.deinit();
+    server.formats = &plugins;
+    var o: server_.Outcome = .init(gpa);
+    defer o.deinit();
+
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.ipynb", .data =
+        \\{"cells":[{"cell_type":"code","execution_count":null,"metadata":{},"outputs":[],"source":["1+1"]}],"metadata":{},"nbformat":4,"nbformat_minor":4}
+    });
+    const path = try std.fs.path.join(gpa, &.{ root, "a.ipynb" });
+    defer gpa.free(path);
+    var why: []const u8 = "";
+    const doc = try server.openFile(&o, path, &why);
+    const opened = server.document(doc).?.text(gpa);
+    defer gpa.free(opened);
+    try t.expectEqualStrings("# %%\n1+1\n", opened);
+
+    _ = server.setBlock(&o, "notebook", doc, null, .{
+        .line = 0,
+        .until = "# %%",
+        .lines = &.{.{ .text = "2" }},
+        .data =
+        \\{"execution_count":1,"outputs":[{"data":{"text/plain":["2"]},"execution_count":1,"metadata":{},"output_type":"execute_result"}]}
+        ,
+    }).?;
+    try server.saveDocument(&o, doc, &why);
+    const saved = try tmp.dir.readFileAlloc(t.io, "a.ipynb", gpa, .limited(64 * 1024));
+    defer gpa.free(saved);
+    try t.expect(std.mem.indexOf(u8, saved, "\"execution_count\": 1") != null);
+    try t.expect(std.mem.indexOf(u8, saved, "\"text/plain\"") != null);
+
+    // A file the format cannot read stays as it is, and is saved as text.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "bad.ipynb", .data = "not json\n" });
+    const bad = try std.fs.path.join(gpa, &.{ root, "bad.ipynb" });
+    defer gpa.free(bad);
+    const raw = try server.openFile(&o, bad, &why);
+    try server.saveDocument(&o, raw, &why);
+    const kept = try tmp.dir.readFileAlloc(t.io, "bad.ipynb", gpa, .limited(1024));
+    defer gpa.free(kept);
+    try t.expectEqualStrings("not json\n", kept);
+}

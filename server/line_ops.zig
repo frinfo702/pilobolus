@@ -14,12 +14,19 @@ pub fn lineEql(a: VisibleLine, b: VisibleLine) bool {
         sliceEql(view.SemanticSpan, a.spans, b.spans) and
         sliceEql(view.MarkSpan, a.marks, b.marks) and
         a.gutter == b.gutter and
+        blocksEql(a.below, b.below) and
         diagnosticEql(a.diagnostic, b.diagnostic);
 }
 
 fn diagnosticEql(a: ?view.LineDiagnostic, b: ?view.LineDiagnostic) bool {
     if (a == null or b == null) return a == null and b == null;
     return a.?.severity == b.?.severity and std.mem.eql(u8, a.?.message, b.?.message);
+}
+
+fn blocksEql(a: []const view.BlockLine, b: []const view.BlockLine) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (x.style != y.style or !std.mem.eql(u8, x.text, y.text)) return false;
+    return true;
 }
 
 fn sliceEql(comptime T: type, a: []const T, b: []const T) bool {

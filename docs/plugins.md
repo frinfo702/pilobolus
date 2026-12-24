@@ -173,6 +173,29 @@ extern "pb" fn pb_host_take(out_ptr: u32, out_cap: u32) i32;
 - `backend.exec` *(requires exact command match or `"*"` in `permissions.exec`; 5 s timeout; `cwd` outside the workspace requires `permissions.fs_read = true`)*:
   `{"command": "zig", "args": ["fmt", "--stdin"], "cwd": "..."}` → `{"ok": true, "exit_code": 0, "stdout": "...", "stderr": "..."}`
 
+- `backend.register_format` *(init only)*: `{"extensions": ["ipynb"], "language": "python"}`. Files with these extensions are edited as what the plugin makes of them; see [File formats](#file-formats).
+- `backend.spawn` *(requires the command in `permissions.exec`)*: `{"command": "python3", "args": ["-u", "-c", "…"], "cwd": null}` → `{"ok": true, "process_id": 1}`. A long-running child; see [Processes](#processes).
+- `backend.process_write`: `{"process_id": 1, "data": "…\n"}`, to its standard input.
+- `backend.process_kill`: `{"process_id": 1}` (`SIGTERM` to its process group).
+
+### File formats
+
+A format turns a file into the buffer's text and back. Its two events run in a second instance of the plugin that has not run `pb_init` and cannot make host calls, so they must depend only on the event. They have 5 seconds.
+
+```json
+{"kind":"format_decode","path":"…","text":"<the file>"}
+→ {"ok":true,"text":"<the buffer>","blocks":[{"line":0,"until":"# %%","lines":[{"text":"…"}],"data":"…"}]}
+
+{"kind":"format_encode","path":"…","text":"<the buffer>","previous":"<the file now>","blocks":[{"id":1,"line":0,"data":"…"}]}
+→ {"ok":true,"text":"<the new file>"}
+```
+
+When decoding fails the file opens as its own text and is saved as it is. When encoding fails, the save fails.
+
+### Processes
+
+Each line a spawned process writes to standard output arrives as `{"kind":"process_output","process_id":1,"data":"…"}` (lines over 3 MiB are dropped), and `{"kind":"process_exit","process_id":1}` follows the last. Standard error is discarded. When the server stops, the group gets `SIGTERM` and the input is closed; what is left after 2 seconds is killed.
+
 ### UI & Editor API
 
 For operations that accept an optional `view_id`, omitting it (or passing `null`) targets the most
@@ -193,6 +216,10 @@ Plugins handling `pb_handle` events should forward the `view_id` provided in the
 - `editor.get_buffer_text`: `{"document_id": 1, "start_line": null, "end_line": null}`
 - `editor.apply_edits`: `{"document_id": 1, "edits": [{"start": {"line": 0, "col": 0}, "end": {"line": 0, "col": 3}, "new_text": "foo"}]}` (edits must be in-bounds, land on UTF-8 character boundaries, and be pairwise disjoint; returns an error if the document does not exist or is read-only)
 - `editor.open_file`: `{"view_id": 1, "path": "...", "line": 0, "col": 0}` (paths outside the workspace root require `permissions.fs_read = true`; files larger than 4 MiB are rejected)
+- `editor.set_block`: `{"document_id": 1, "id": null, "line": 4, "until": "# %%", "lines": [{"text": "…", "style": "normal"}], "data": "…"}` → `{"ok": true, "id": 1}`. Rows drawn under a line that are not part of the text; the cursor passes over them. The block follows its line through edits and hides while the line is deleted. With `until`, `line` heads a section and the rows come after its last non-blank line, before the next line starting with `until`. `style` is `normal`, `muted` or `error`; control characters are removed and at most 200 rows are kept. `data` is never shown: the buffer's format gets it on save. Passing `id` replaces that block where it is (`line` is ignored).
+- `editor.remove_blocks`: `{"document_id": 1, "id": null}` (every block of this plugin when `id` is null).
+- `editor.get_blocks`: `{"document_id": 1}` → `{"ok": true, "blocks": [{"id": 1, "line": 4, "data": "…"}]}`, this plugin's only.
+- `editor.set_cursor`: `{"view_id": 1, "line": 4, "col": 0}`.
 - `editor.open_virtual_buffer`: `{"view_id": 1, "title": "*plugin*", "text": "...", "read_only": true}`
 
 ## Windows
