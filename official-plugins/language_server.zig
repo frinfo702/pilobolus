@@ -1,5 +1,5 @@
-//! Shared implementation of the official plugins for languages the editor doesn't build
-//! in (Core Wasm ABI v1).
+//! Shared implementation of the official plugins that register a language together with
+//! its server (Core Wasm ABI v1).
 //!
 //! Each plugin's `plugin.zig` links here. The directory's `language.json` is sent as both
 //! the `backend.register_language` payload (`id`, `extensions`, `filenames`) and the

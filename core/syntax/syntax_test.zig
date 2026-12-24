@@ -228,6 +228,7 @@ test "languages from paths and names" {
     try t.expectEqual(null, LanguageId.fromName("cobol"));
     try t.expectEqual(LanguageId.dockerfile, LanguageId.fromPath("a/Dockerfile"));
     try t.expectEqual(LanguageId.dockerfile, LanguageId.fromPath("Containerfile"));
+    try t.expectEqual(LanguageId.dockerfile, LanguageId.fromPath("api.dockerfile"));
     try t.expectEqual(LanguageId.cmake, LanguageId.fromPath("a/CMakeLists.txt"));
     try t.expectEqual(LanguageId.ocaml_interface, LanguageId.fromPath("a.mli"));
     try t.expectEqual(LanguageId.ocaml_interface, LanguageId.fromName("ocaml.interface"));

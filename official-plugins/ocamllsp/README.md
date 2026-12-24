@@ -3,6 +3,7 @@
 Official Pilobolus language plugin for OCaml through `ocamllsp`.
 
 - Registers the `ocaml` language (`.ml`, `.mli`) with `ocamllsp` as its server. No `init.lua` binding is needed.
+- While installed, `.mli` files are `ocaml` rather than the built-in `ocaml.interface`, so per-language settings for `ocaml.interface` don't apply to them.
 - Install the server with `opam install ocaml-lsp-server`.
 
 ## Build & Install

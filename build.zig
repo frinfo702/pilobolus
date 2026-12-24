@@ -145,8 +145,8 @@ const Grammar = struct {
     dep: []const u8,
     scanner: bool,
     tags: bool,
-    /// The grammar's highlight query; null when upstream ships none.
-    highlights: ?[]const u8 = "queries/highlights.scm",
+    /// The grammar's highlight query.
+    highlights: []const u8 = "queries/highlights.scm",
     /// A tags query from this repository, for grammars that ship none.
     tags_path: ?[]const u8 = null,
     /// An imports query from this repository.
@@ -267,8 +267,7 @@ fn treeSitter(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
             if (std.mem.eql(u8, kind, "tags") and !g.tags) continue;
             const file = b.fmt("{s}/{s}.scm", .{ g.name, kind });
             if (std.mem.eql(u8, kind, "highlights")) {
-                const path = g.highlights orelse continue;
-                _ = queries.addCopyFile(dep.path(path), file);
+                _ = queries.addCopyFile(dep.path(g.highlights), file);
             } else {
                 _ = queries.addCopyFile(dep.path("queries/tags.scm"), file);
             }

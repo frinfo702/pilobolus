@@ -78,7 +78,8 @@ them.
 
 Buffers and picker previews are highlighted with Tree-sitter for Rust, Lua, TOML, JSON,
 Python, Zig, JavaScript, TypeScript, TSX, Go, C, C++, C#, Java, Bash, HTML, CSS, YAML, Ruby,
-Kotlin, Swift, PHP, Nix, Scala, Dart, R, Haskell and Elixir. `syntax.highlight = false`
+Kotlin, Swift, PHP, Nix, Scala, Dart, R, Haskell, Elixir, Markdown, Typst, Dockerfile, OCaml,
+Clojure, CMake, Svelte and Protocol Buffers. `syntax.highlight = false`
 turns the highlighting off, and `theme.syntax_colors = false` leaves the text uncolored.
 The style of each kind of span is set under `theme` (see
 [docs/themes/README.md](themes/README.md)).
