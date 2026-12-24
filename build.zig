@@ -145,6 +145,8 @@ const Grammar = struct {
     dep: []const u8,
     scanner: bool,
     tags: bool,
+    /// The grammar's highlight query; null when upstream ships none.
+    highlights: ?[]const u8 = "queries/highlights.scm",
     /// A tags query from this repository, for grammars that ship none.
     tags_path: ?[]const u8 = null,
     /// An imports query from this repository.
@@ -195,6 +197,16 @@ const grammars = [_]Grammar{
     .{ .name = "r", .dep = "tree_sitter_r", .scanner = true, .tags = true, .imports_path = "queries/imports/r.scm" },
     .{ .name = "haskell", .dep = "tree_sitter_haskell", .scanner = true, .tags = false, .tags_path = "queries/tags/haskell.scm", .imports_path = "queries/imports/haskell.scm" },
     .{ .name = "elixir", .dep = "tree_sitter_elixir", .scanner = true, .tags = true, .imports_path = "queries/imports/elixir.scm" },
+    .{ .name = "markdown", .dep = "tree_sitter_markdown", .scanner = true, .tags = false, .src = "tree-sitter-markdown/src", .highlights = "tree-sitter-markdown/queries/highlights.scm" },
+    .{ .name = "typst", .dep = "tree_sitter_typst", .scanner = true, .tags = false, .highlights = "queries/typst/highlights.scm" },
+    .{ .name = "containerfile", .dep = "tree_sitter_containerfile", .scanner = true, .tags = false },
+    // Upstream's OCaml tags query takes ~0.9 s to compile per grammar, so it is left out.
+    .{ .name = "ocaml", .dep = "tree_sitter_ocaml", .scanner = true, .tags = false, .src = "grammars/ocaml/src" },
+    .{ .name = "ocaml_interface", .dep = "tree_sitter_ocaml", .scanner = true, .tags = false, .src = "grammars/interface/src" },
+    .{ .name = "clojure_orchard", .dep = "tree_sitter_clojure", .scanner = false, .tags = false },
+    .{ .name = "cmake", .dep = "tree_sitter_cmake", .scanner = true, .tags = false },
+    .{ .name = "svelte", .dep = "tree_sitter_svelte", .scanner = true, .tags = false },
+    .{ .name = "proto", .dep = "tree_sitter_proto", .scanner = false, .tags = true },
 };
 
 const TreeSitter = struct {
@@ -254,7 +266,12 @@ fn treeSitter(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bui
         for ([_][]const u8{ "highlights", "tags" }) |kind| {
             if (std.mem.eql(u8, kind, "tags") and !g.tags) continue;
             const file = b.fmt("{s}/{s}.scm", .{ g.name, kind });
-            _ = queries.addCopyFile(dep.path(b.fmt("queries/{s}.scm", .{kind})), file);
+            if (std.mem.eql(u8, kind, "highlights")) {
+                const path = g.highlights orelse continue;
+                _ = queries.addCopyFile(dep.path(path), file);
+            } else {
+                _ = queries.addCopyFile(dep.path("queries/tags.scm"), file);
+            }
             source.appendSlice(b.allocator, b.fmt("pub const {s}_{s} = @embedFile(\"{s}\");\n", .{ g.name, kind, file })) catch @panic("OOM");
         }
         if (g.tags_path) |path| {

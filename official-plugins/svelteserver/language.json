@@ -1,0 +1,1 @@
+{"id":"svelte","language":"svelte","extensions":["svelte"],"filenames":[],"command":"svelteserver","args":["--stdio"],"root_markers":["svelte.config.js","package.json",".git"]}

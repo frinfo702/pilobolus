@@ -1,0 +1,1 @@
+{"id":"proto","language":"proto","extensions":["proto"],"filenames":[],"command":"buf","args":["lsp","serve"],"root_markers":["buf.yaml","buf.work.yaml",".git"]}

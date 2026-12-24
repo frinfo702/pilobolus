@@ -1,0 +1,1 @@
+{"id":"clojure","language":"clojure","extensions":["clj","cljs","cljc","edn"],"filenames":[],"command":"clojure-lsp","args":[],"root_markers":["deps.edn","project.clj",".git"]}

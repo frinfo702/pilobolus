@@ -1,0 +1,1 @@
+{"id":"terraform","language":"terraform","extensions":["tf","tfvars"],"filenames":[],"command":"terraform-ls","args":["serve"],"root_markers":[".terraform",".git"]}

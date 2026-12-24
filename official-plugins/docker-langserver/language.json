@@ -1,0 +1,1 @@
+{"id":"dockerfile","language":"dockerfile","extensions":["dockerfile"],"filenames":["Dockerfile","Containerfile"],"command":"docker-langserver","args":["--stdio"],"root_markers":[".git"]}

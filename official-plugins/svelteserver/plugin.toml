@@ -1,0 +1,10 @@
+id = "svelteserver"
+name = "Svelte Language Server"
+version = "0.1.0"
+abi_version = 1
+entry = "plugin.wasm"
+
+[permissions]
+lsp = true
+exec = ["svelteserver"]
+fs_read = false

@@ -1,0 +1,1 @@
+{"id":"markdown","language":"markdown","extensions":["md","markdown"],"filenames":[],"command":"marksman","args":["server"],"root_markers":[".marksman.toml",".git"]}

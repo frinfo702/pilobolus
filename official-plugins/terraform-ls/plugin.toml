@@ -1,0 +1,10 @@
+id = "terraform-ls"
+name = "Terraform Language Server"
+version = "0.1.0"
+abi_version = 1
+entry = "plugin.wasm"
+
+[permissions]
+lsp = true
+exec = ["terraform-ls"]
+fs_read = false

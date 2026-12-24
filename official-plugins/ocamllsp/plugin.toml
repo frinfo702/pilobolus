@@ -1,0 +1,10 @@
+id = "ocamllsp"
+name = "OCaml Language Server"
+version = "0.1.0"
+abi_version = 1
+entry = "plugin.wasm"
+
+[permissions]
+lsp = true
+exec = ["ocamllsp"]
+fs_read = false

@@ -4,11 +4,14 @@ Official Wasm plugins. LSP tool plugins are per tool rather than per language, s
 
 | Plugin | Tool | Command | Languages / binding |
 | --- | --- | --- | --- |
-| [`bash-language-server`](bash-language-server/) | `bash-language-server` | `bash-language-server start` | `shellscript` |
 | [`basedpyright`](basedpyright/) | `basedpyright` | `basedpyright-langserver --stdio` | `python` |
+| [`bash-language-server`](bash-language-server/) | `bash-language-server` | `bash-language-server start` | `shellscript` |
+| [`buf`](buf/) | `buf` | `buf lsp serve` | `proto` |
 | [`clangd`](clangd/) | `clangd` | `clangd` | `c`, `cpp` |
+| [`clojure-lsp`](clojure-lsp/) | `clojure-lsp` | `clojure-lsp` | `clojure` |
 | [`csharp-ls`](csharp-ls/) | `csharp-ls` | `csharp-ls` | `csharp` |
 | [`dart`](dart/) | `dart` | `dart language-server --protocol=lsp` | `dart` |
+| [`docker-langserver`](docker-langserver/) | `docker-langserver` | `docker-langserver --stdio` | `dockerfile` |
 | [`elixir-ls`](elixir-ls/) | `elixir-ls` | `elixir-ls` | `elixir` |
 | [`gopls`](gopls/) | `gopls` | `gopls` | `go` |
 | [`haskell-language-server`](haskell-language-server/) | `haskell-language-server` | `haskell-language-server-wrapper --lsp` | `haskell` |
@@ -16,8 +19,11 @@ Official Wasm plugins. LSP tool plugins are per tool rather than per language, s
 | [`jdtls`](jdtls/) | `jdtls` | `jdtls` | `java` |
 | [`kotlin-language-server`](kotlin-language-server/) | `kotlin-language-server` | `kotlin-language-server` | `kotlin` |
 | [`lua-language-server`](lua-language-server/) | `lua-language-server` | `lua-language-server` | `lua` |
+| [`marksman`](marksman/) | `marksman` | `marksman server` | `markdown` |
 | [`metals`](metals/) | `metals` | `metals` | `scala` |
+| [`neocmakelsp`](neocmakelsp/) | `neocmakelsp` | `neocmakelsp stdio` | `cmake` |
 | [`nixd`](nixd/) | `nixd` | `nixd` | `nix` |
+| [`ocamllsp`](ocamllsp/) | `ocamllsp` | `ocamllsp` | `ocaml` |
 | [`omnisharp`](omnisharp/) | `omnisharp` | `OmniSharp --languageserver` | `csharp` |
 | [`pyright`](pyright/) | `pyright` | `pyright-langserver --stdio` | `python` |
 | [`r-languageserver`](r-languageserver/) | `r-languageserver` | `R --no-echo -e languageserver::run()` | `r` |
@@ -26,7 +32,11 @@ Official Wasm plugins. LSP tool plugins are per tool rather than per language, s
 | [`ruff`](ruff/) | `ruff` | `ruff server` | `python` |
 | [`rust-analyzer`](rust-analyzer/) | `rust-analyzer` | `rust-analyzer` | `rust` |
 | [`sourcekit-lsp`](sourcekit-lsp/) | `sourcekit-lsp` | `sourcekit-lsp` | `swift` |
+| [`svelteserver`](svelteserver/) | `svelteserver` | `svelteserver --stdio` | `svelte` |
 | [`taplo`](taplo/) | `taplo` | `taplo lsp stdio` | `toml` |
+| [`terraform-ls`](terraform-ls/) | `terraform-ls` | `terraform-ls serve` | `terraform` |
+| [`texlab`](texlab/) | `texlab` | `texlab` | `latex` |
+| [`tinymist`](tinymist/) | `tinymist` | `tinymist` | `typst` |
 | [`ty`](ty/) | `ty` | `ty server` | `python` |
 | [`typescript-language-server`](typescript-language-server/) | `typescript-language-server` | `typescript-language-server --stdio` | `javascript`, `typescript`, `typescriptreact` |
 | [`vscode-css-language-server`](vscode-css-language-server/) | `vscode-css-language-server` | `vscode-css-language-server --stdio` | `css` |
@@ -34,6 +44,8 @@ Official Wasm plugins. LSP tool plugins are per tool rather than per language, s
 | [`vscode-json-language-server`](vscode-json-language-server/) | `vscode-json-language-server` | `vscode-json-language-server --stdio` | `json` |
 | [`yaml-language-server`](yaml-language-server/) | `yaml-language-server` | `yaml-language-server --stdio` | `yaml` |
 | [`zig`](zig/) | `zls` | `zls` | Registers `zig`, configures `zls`, and adds `:zig-check` / `:zig-info` |
+
+Plugins for `markdown`, `typst`, `latex`, `dockerfile`, `terraform`, `ocaml`, `clojure`, `cmake`, `svelte` and `proto` register the language together with its server, like `zig`, so they need no binding. Their grammars are built into the editor, except for `latex` and `terraform`, which have no highlighting yet.
 
 Rust, Lua and Python server defaults are built in, so the official tool plugins for those languages are alternatives or explicit overrides. To bind any language to a registered tool:
 

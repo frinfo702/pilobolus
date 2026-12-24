@@ -136,6 +136,38 @@
             .url = "https://github.com/wasm-micro-runtime/wasm-micro-runtime/archive/refs/tags/WAMR-2.3.1.tar.gz",
             .hash = "N-V-__8AAF5BLAG2_GDnabTv6H4m-x8BuTGQaztIpZS3HTfq",
         },
+        .tree_sitter_markdown = .{
+            .url = "https://static.crates.io/crates/tree-sitter-md/tree-sitter-md-0.5.4.crate",
+            .hash = "N-V-__8AAPpaTgD85PpqQyfzzuDajKlfozIMcO_ir5AP8upz",
+        },
+        .tree_sitter_typst = .{
+            .url = "https://static.crates.io/crates/codebook-tree-sitter-typst/codebook-tree-sitter-typst-0.12.2.crate",
+            .hash = "N-V-__8AAGssUQAx4aLMQx6RHO928tvPQY6ejH4Xz26pum5U",
+        },
+        .tree_sitter_containerfile = .{
+            .url = "https://static.crates.io/crates/tree-sitter-containerfile/tree-sitter-containerfile-0.9.2.crate",
+            .hash = "N-V-__8AABzMCgCC6-9yohSOBCItJ5LrqKn45rcvvnhxkVTV",
+        },
+        .tree_sitter_ocaml = .{
+            .url = "https://static.crates.io/crates/tree-sitter-ocaml/tree-sitter-ocaml-0.26.0.crate",
+            .hash = "N-V-__8AAKqV_QMneuw2XSuSyasr8hIF-G1E3Qe8DqcwL6Tb",
+        },
+        .tree_sitter_clojure = .{
+            .url = "https://static.crates.io/crates/tree-sitter-clojure-orchard/tree-sitter-clojure-orchard-0.2.9.crate",
+            .hash = "N-V-__8AAIj8DgCfuPedLdC7yTGtWz9XQXx8aTsCX3fvu6M5",
+        },
+        .tree_sitter_cmake = .{
+            .url = "https://static.crates.io/crates/tree-sitter-cmake/tree-sitter-cmake-0.7.6.crate",
+            .hash = "N-V-__8AAAOvCQDxBx5HdZbYl7uOaY2m1YLNwmcGxP3jU5aT",
+        },
+        .tree_sitter_svelte = .{
+            .url = "https://static.crates.io/crates/tree-sitter-svelte-ng/tree-sitter-svelte-ng-1.0.2.crate",
+            .hash = "N-V-__8AAASHBQC1SXpa9ixW4_fcw-x4wg8tugX836ubJtsP",
+        },
+        .tree_sitter_proto = .{
+            .url = "https://static.crates.io/crates/tree-sitter-proto/tree-sitter-proto-0.6.1.crate",
+            .hash = "N-V-__8AAM-ABgAUtRbPNr5jGO-tfdKsrX5ufmvuxWJoLrHn",
+        },
     },
     .paths = .{
         "build.zig",

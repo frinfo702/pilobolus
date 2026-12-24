@@ -1,0 +1,1 @@
+{"id":"ocaml","language":"ocaml","extensions":["ml","mli"],"filenames":[],"command":"ocamllsp","args":[],"root_markers":["dune-project",".git"]}

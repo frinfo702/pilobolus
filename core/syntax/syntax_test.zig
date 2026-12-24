@@ -52,6 +52,15 @@ fn sampleText(lang: LanguageId) []const u8 {
         .r => "f <- function(x) {\n  x + 1\n}\n",
         .haskell => "main :: IO ()\nmain = putStrLn \"hi\"\n",
         .elixir => "defmodule A do\n  def f(x), do: x + 1\nend\n",
+        .markdown => "# Title\n",
+        .typst => "#let x = 1\n",
+        .dockerfile => "FROM alpine\n",
+        .ocaml => "let x = 1\n",
+        .ocaml_interface => "val x : int\n",
+        .clojure => "(def x 1)\n",
+        .cmake => "set(A 1)\n",
+        .svelte => "<div>{x}</div>\n",
+        .proto => "message A { int32 x = 1; }\n",
     };
 }
 
@@ -217,6 +226,12 @@ test "languages from paths and names" {
     try t.expectEqual(LanguageId.bash, LanguageId.fromName("shellscript"));
     try t.expectEqual(LanguageId.tsx, LanguageId.fromName("typescriptreact"));
     try t.expectEqual(null, LanguageId.fromName("cobol"));
+    try t.expectEqual(LanguageId.dockerfile, LanguageId.fromPath("a/Dockerfile"));
+    try t.expectEqual(LanguageId.dockerfile, LanguageId.fromPath("Containerfile"));
+    try t.expectEqual(LanguageId.cmake, LanguageId.fromPath("a/CMakeLists.txt"));
+    try t.expectEqual(LanguageId.ocaml_interface, LanguageId.fromPath("a.mli"));
+    try t.expectEqual(LanguageId.ocaml_interface, LanguageId.fromName("ocaml.interface"));
+    try t.expectEqualStrings("ocaml.interface", LanguageId.ocaml_interface.name());
 }
 
 /// The kind of the span covering column `col` of line 0.

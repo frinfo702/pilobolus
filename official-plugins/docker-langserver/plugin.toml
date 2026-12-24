@@ -1,0 +1,10 @@
+id = "docker-langserver"
+name = "Dockerfile Language Server"
+version = "0.1.0"
+abi_version = 1
+entry = "plugin.wasm"
+
+[permissions]
+lsp = true
+exec = ["docker-langserver"]
+fs_read = false

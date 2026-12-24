@@ -290,12 +290,13 @@ pub const LanguageRegistry = struct {
         return .{ .gpa = gpa };
     }
 
-    /// Every built-in language, with the extensions `LanguageId.fromPath` knows except
+    /// Every built-in language that has a tags query, with the extensions `LanguageId.fromPath` knows except
     /// `jsonl`: each of its lines is a top-level object, so every key would be a symbol.
     pub fn builtin(gpa: Allocator) LanguageRegistry {
         var reg: LanguageRegistry = .init(gpa);
         for (syntax.LanguageId.all) |id| {
             const tags_query = id.tagsQuery();
+            if (tags_query.len == 0) continue;
             const extensions: []const []const u8 = switch (id) {
                 .rust => &.{"rs"},
                 .lua => &.{"lua"},
@@ -325,6 +326,8 @@ pub const LanguageRegistry = struct {
                 .r => &.{"r"},
                 .haskell => &.{"hs"},
                 .elixir => &.{ "ex", "exs" },
+                .proto => &.{"proto"},
+                .markdown, .typst, .dockerfile, .ocaml, .ocaml_interface, .clojure, .cmake, .svelte => unreachable,
             };
             // Built-in queries are checked by the syntax tests.
             reg.register(.{
@@ -514,6 +517,8 @@ fn expectEveryLanguage(reg: *const LanguageRegistry, comptime Case: type, cases:
     var missing = false;
     for (syntax.LanguageId.all) |id| {
         if (imports and id.importsQuery() == null) continue;
+        // No tags query, so not in the symbol index.
+        if (id.tagsQuery().len == 0) continue;
         const covered = for (cases) |c| {
             const l = reg.forPath(c.path) orelse continue;
             if (std.mem.eql(u8, l.name, id.name())) break true;
@@ -570,6 +575,7 @@ test "every built-in language extracts definitions" {
         .{ .path = "a.r", .src = "f <- function(x) x\n", .name = "f", .kind = .function },
         .{ .path = "a.hs", .src = "foo x = x\n", .name = "foo", .kind = .function },
         .{ .path = "a.ex", .src = "defmodule Foo do\n  def bar(x), do: x\nend\n", .name = "Foo", .kind = .module },
+        .{ .path = "a.proto", .src = "message Foo { int32 x = 1; }\n", .name = "Foo", .kind = .class },
     };
     try expectEveryLanguage(&reg, Case, &cases, false);
     for (cases) |c| {

@@ -52,36 +52,50 @@ pub const LanguageId = enum {
     r,
     haskell,
     elixir,
+    markdown,
+    typst,
+    dockerfile,
+    ocaml,
+    ocaml_interface,
+    clojure,
+    cmake,
+    svelte,
+    proto,
 
     /// Every built-in language, in a stable order.
     pub const all = [_]LanguageId{
-        .rust, .lua,  .toml,    .json,   .python, .zig,  .javascript, .typescript,
-        .tsx,  .go,   .c,       .cpp,    .csharp, .java, .bash,       .html,
-        .css,  .yaml, .ruby,    .kotlin, .swift,  .php,  .nix,        .scala,
-        .dart, .r,    .haskell, .elixir,
+        .rust,            .lua,     .toml,    .json,   .python,   .zig,   .javascript, .typescript,
+        .tsx,             .go,      .c,       .cpp,    .csharp,   .java,  .bash,       .html,
+        .css,             .yaml,    .ruby,    .kotlin, .swift,    .php,   .nix,        .scala,
+        .dart,            .r,       .haskell, .elixir, .markdown, .typst, .dockerfile, .ocaml,
+        .ocaml_interface, .clojure, .cmake,   .svelte, .proto,
     };
 
     /// The language of a file path's extension (case-insensitive).
     pub fn fromPath(path: []const u8) ?LanguageId {
         const base = std.fs.path.basename(path);
+        if (matchName(base, &.{ .{ "Dockerfile", .dockerfile }, .{ "Containerfile", .dockerfile }, .{ "CMakeLists.txt", .cmake } })) |l| return l;
         // Like Rust's `Path::extension`: none for a dotfile such as `.rs`.
         const dot = std.mem.lastIndexOfScalar(u8, base, '.') orelse return null;
         if (dot == 0) return null;
         const ext = base[dot + 1 ..];
         return matchName(ext, &.{
-            .{ "rs", .rust },        .{ "lua", .lua },       .{ "toml", .toml },      .{ "json", .json },
-            .{ "jsonl", .json },     .{ "py", .python },     .{ "pyi", .python },     .{ "zig", .zig },
-            .{ "zon", .zig },        .{ "js", .javascript }, .{ "jsx", .javascript }, .{ "mjs", .javascript },
-            .{ "cjs", .javascript }, .{ "ts", .typescript }, .{ "mts", .typescript }, .{ "cts", .typescript },
-            .{ "tsx", .tsx },        .{ "go", .go },         .{ "c", .c },            .{ "h", .c },
-            .{ "cpp", .cpp },        .{ "cc", .cpp },        .{ "cxx", .cpp },        .{ "c++", .cpp },
-            .{ "hpp", .cpp },        .{ "hh", .cpp },        .{ "hxx", .cpp },        .{ "h++", .cpp },
-            .{ "cs", .csharp },      .{ "java", .java },     .{ "sh", .bash },        .{ "bash", .bash },
-            .{ "zsh", .bash },       .{ "html", .html },     .{ "htm", .html },       .{ "css", .css },
-            .{ "yaml", .yaml },      .{ "yml", .yaml },      .{ "rb", .ruby },        .{ "kt", .kotlin },
-            .{ "kts", .kotlin },     .{ "swift", .swift },   .{ "php", .php },        .{ "phtml", .php },
-            .{ "nix", .nix },        .{ "scala", .scala },   .{ "sc", .scala },       .{ "dart", .dart },
-            .{ "r", .r },            .{ "hs", .haskell },    .{ "ex", .elixir },      .{ "exs", .elixir },
+            .{ "rs", .rust },             .{ "lua", .lua },           .{ "toml", .toml },      .{ "json", .json },
+            .{ "jsonl", .json },          .{ "py", .python },         .{ "pyi", .python },     .{ "zig", .zig },
+            .{ "zon", .zig },             .{ "js", .javascript },     .{ "jsx", .javascript }, .{ "mjs", .javascript },
+            .{ "cjs", .javascript },      .{ "ts", .typescript },     .{ "mts", .typescript }, .{ "cts", .typescript },
+            .{ "tsx", .tsx },             .{ "go", .go },             .{ "c", .c },            .{ "h", .c },
+            .{ "cpp", .cpp },             .{ "cc", .cpp },            .{ "cxx", .cpp },        .{ "c++", .cpp },
+            .{ "hpp", .cpp },             .{ "hh", .cpp },            .{ "hxx", .cpp },        .{ "h++", .cpp },
+            .{ "cs", .csharp },           .{ "java", .java },         .{ "sh", .bash },        .{ "bash", .bash },
+            .{ "zsh", .bash },            .{ "html", .html },         .{ "htm", .html },       .{ "css", .css },
+            .{ "yaml", .yaml },           .{ "yml", .yaml },          .{ "rb", .ruby },        .{ "kt", .kotlin },
+            .{ "kts", .kotlin },          .{ "swift", .swift },       .{ "php", .php },        .{ "phtml", .php },
+            .{ "nix", .nix },             .{ "scala", .scala },       .{ "sc", .scala },       .{ "dart", .dart },
+            .{ "r", .r },                 .{ "hs", .haskell },        .{ "ex", .elixir },      .{ "exs", .elixir },
+            .{ "md", .markdown },         .{ "markdown", .markdown }, .{ "typ", .typst },      .{ "ml", .ocaml },
+            .{ "mli", .ocaml_interface }, .{ "clj", .clojure },       .{ "cljs", .clojure },   .{ "cljc", .clojure },
+            .{ "edn", .clojure },         .{ "cmake", .cmake },       .{ "svelte", .svelte },  .{ "proto", .proto },
         });
     }
 
@@ -89,22 +103,25 @@ pub const LanguageId = enum {
     /// for, ignoring case and surrounding whitespace.
     pub fn fromName(name_: []const u8) ?LanguageId {
         return matchName(chars.trimWhitespace(name_), &.{
-            .{ "rust", .rust },     .{ "rs", .rust },        .{ "lua", .lua },
-            .{ "toml", .toml },     .{ "json", .json },      .{ "python", .python },
-            .{ "py", .python },     .{ "zig", .zig },        .{ "javascript", .javascript },
-            .{ "js", .javascript }, .{ "jsx", .javascript }, .{ "typescript", .typescript },
-            .{ "ts", .typescript }, .{ "tsx", .tsx },        .{ "typescriptreact", .tsx },
-            .{ "go", .go },         .{ "golang", .go },      .{ "c", .c },
-            .{ "cpp", .cpp },       .{ "c++", .cpp },        .{ "cxx", .cpp },
-            .{ "csharp", .csharp }, .{ "c_sharp", .csharp }, .{ "c-sharp", .csharp },
-            .{ "cs", .csharp },     .{ "java", .java },      .{ "bash", .bash },
-            .{ "sh", .bash },       .{ "shell", .bash },     .{ "shellscript", .bash },
-            .{ "html", .html },     .{ "css", .css },        .{ "yaml", .yaml },
-            .{ "yml", .yaml },      .{ "ruby", .ruby },      .{ "rb", .ruby },
-            .{ "kotlin", .kotlin }, .{ "kt", .kotlin },      .{ "swift", .swift },
-            .{ "php", .php },       .{ "nix", .nix },        .{ "scala", .scala },
-            .{ "dart", .dart },     .{ "r", .r },            .{ "haskell", .haskell },
-            .{ "hs", .haskell },    .{ "elixir", .elixir },  .{ "ex", .elixir },
+            .{ "rust", .rust },         .{ "rs", .rust },         .{ "lua", .lua },
+            .{ "toml", .toml },         .{ "json", .json },       .{ "python", .python },
+            .{ "py", .python },         .{ "zig", .zig },         .{ "javascript", .javascript },
+            .{ "js", .javascript },     .{ "jsx", .javascript },  .{ "typescript", .typescript },
+            .{ "ts", .typescript },     .{ "tsx", .tsx },         .{ "typescriptreact", .tsx },
+            .{ "go", .go },             .{ "golang", .go },       .{ "c", .c },
+            .{ "cpp", .cpp },           .{ "c++", .cpp },         .{ "cxx", .cpp },
+            .{ "csharp", .csharp },     .{ "c_sharp", .csharp },  .{ "c-sharp", .csharp },
+            .{ "cs", .csharp },         .{ "java", .java },       .{ "bash", .bash },
+            .{ "sh", .bash },           .{ "shell", .bash },      .{ "shellscript", .bash },
+            .{ "html", .html },         .{ "css", .css },         .{ "yaml", .yaml },
+            .{ "yml", .yaml },          .{ "ruby", .ruby },       .{ "rb", .ruby },
+            .{ "kotlin", .kotlin },     .{ "kt", .kotlin },       .{ "swift", .swift },
+            .{ "php", .php },           .{ "nix", .nix },         .{ "scala", .scala },
+            .{ "dart", .dart },         .{ "r", .r },             .{ "haskell", .haskell },
+            .{ "hs", .haskell },        .{ "elixir", .elixir },   .{ "ex", .elixir },
+            .{ "markdown", .markdown }, .{ "typst", .typst },     .{ "dockerfile", .dockerfile },
+            .{ "ocaml", .ocaml },       .{ "clojure", .clojure }, .{ "cmake", .cmake },
+            .{ "svelte", .svelte },     .{ "proto", .proto },     .{ "ocaml.interface", .ocaml_interface },
         });
     }
 
@@ -119,6 +136,7 @@ pub const LanguageId = enum {
         return switch (l) {
             .bash => "shellscript",
             .tsx => "typescriptreact",
+            .ocaml_interface => "ocaml.interface",
             else => @tagName(l),
         };
     }
@@ -158,6 +176,15 @@ pub const LanguageId = enum {
             .r => ts.tree_sitter_r(),
             .haskell => ts.tree_sitter_haskell(),
             .elixir => ts.tree_sitter_elixir(),
+            .markdown => ts.tree_sitter_markdown(),
+            .typst => ts.tree_sitter_typst(),
+            .dockerfile => ts.tree_sitter_containerfile(),
+            .ocaml => ts.tree_sitter_ocaml(),
+            .ocaml_interface => ts.tree_sitter_ocaml_interface(),
+            .clojure => ts.tree_sitter_clojure_orchard(),
+            .cmake => ts.tree_sitter_cmake(),
+            .svelte => ts.tree_sitter_svelte(),
+            .proto => ts.tree_sitter_proto(),
         };
     }
 
@@ -194,6 +221,15 @@ pub const LanguageId = enum {
             .r => queries.r_tags,
             .haskell => queries.haskell_tags,
             .elixir => queries.elixir_tags,
+            .markdown => "",
+            .typst => "",
+            .dockerfile => "",
+            .ocaml => "",
+            .ocaml_interface => "",
+            .clojure => "",
+            .cmake => "",
+            .svelte => "",
+            .proto => queries.proto_tags,
         };
     }
 
@@ -231,6 +267,7 @@ pub const LanguageId = enum {
             .r => queries.r_imports,
             .haskell => queries.haskell_imports,
             .elixir => queries.elixir_imports,
+            .markdown, .typst, .dockerfile, .ocaml, .ocaml_interface, .clojure, .cmake, .svelte, .proto => null,
         };
     }
 
@@ -264,6 +301,15 @@ pub const LanguageId = enum {
             .r => queries.r_highlights,
             .haskell => queries.haskell_highlights,
             .elixir => queries.elixir_highlights,
+            .markdown => queries.markdown_highlights,
+            .typst => queries.typst_highlights,
+            .dockerfile => queries.containerfile_highlights,
+            .ocaml => queries.ocaml_highlights,
+            .ocaml_interface => queries.ocaml_interface_highlights,
+            .clojure => queries.clojure_orchard_highlights,
+            .cmake => queries.cmake_highlights,
+            .svelte => queries.html_highlights ++ "\n" ++ queries.svelte_highlights,
+            .proto => queries.proto_highlights,
         };
     }
 
@@ -329,6 +375,10 @@ fn mapCaptureName(n: []const u8, extended: bool) ?SpanKind {
     if (eql(u8, n, "punctuation.special")) return .operator;
     if (extended) {
         if (eql(u8, n, "variable.member")) return .property;
+        // nvim's older markup names, as the upstream Markdown query uses them.
+        if (eql(u8, n, "text.title")) return .keyword;
+        if (eql(u8, n, "text.literal")) return .string;
+        if (eql(u8, n, "text.uri") or eql(u8, n, "text.reference")) return .attribute;
         const aliases = [_]struct { []const u8, SpanKind }{
             .{ "module", .type },          .{ "namespace", .type },        .{ "tag", .function },
             .{ "selector", .function },    .{ "conditional", .keyword },   .{ "repeat", .keyword },

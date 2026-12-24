@@ -1,0 +1,1 @@
+{"id":"cmake","language":"cmake","extensions":["cmake"],"filenames":["CMakeLists.txt"],"command":"neocmakelsp","args":["stdio"],"root_markers":[".neocmake.toml",".git"]}
