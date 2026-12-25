@@ -1,6 +1,7 @@
 //! Keys and modes plugins add. A keymap binds keys in the files it names, in one of the
 //! editor's modes or in a mode of the plugin's own, which sits on top of normal mode and
-//! takes the keys that would edit.
+//! takes its plain keys. Keys with Ctrl or Alt still reach normal mode, including ones that
+//! edit (Helix's `<A-d>`).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

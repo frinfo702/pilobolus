@@ -1866,7 +1866,8 @@ pub const Server = struct {
                 },
             }
         }
-        // A plugin's mode does not type or edit, and a click into the text leaves it.
+        // A plugin's mode takes plain keys, so it does not type; keys with Ctrl or Alt
+        // still reach normal mode, and a click into the text leaves the mode.
         if (source != .sent and !v.dialect.hasPendingInput()) if (pluginMode(v)) |mode| switch (event) {
             .key => |key| if (!plugin_keys.passes(key)) return s.replyViewDiff(o, view_id),
             .paste => {
