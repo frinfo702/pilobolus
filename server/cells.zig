@@ -6,7 +6,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const oom = @import("../sum_tree/sum_tree.zig").oom;
 const Rope = @import("../rope/rope.zig").Rope;
-const blocks = @import("blocks.zig");
+const lineStartsWith = @import("../core/grapheme.zig").lineStartsWith;
 const view = @import("../protocol/view.zig");
 const viewport = @import("viewport.zig");
 const PointEdit = @import("../core/document.zig").Document.PointEdit;
@@ -60,7 +60,7 @@ pub fn find(arena: Allocator, rope: *const Rope, spec: *const Spec) []Cell {
     const rows = rope.maxPoint().row + 1;
     var row: u32 = 0;
     while (row < rows) {
-        const marked = blocks.lineStartsWith(rope, row, spec.marker);
+        const marked = lineStartsWith(rope, row, spec.marker);
         var cell: Cell = .{ .head = if (marked) row else null, .first = row + @intFromBool(marked), .last = 0, .label = spec.label };
         if (marked) {
             const start = rope.pointToOffset(.{ .row = row, .column = 0 });
@@ -76,7 +76,7 @@ pub fn find(arena: Allocator, rope: *const Rope, spec: *const Spec) []Cell {
             };
         }
         row = cell.first;
-        while (row < rows and !blocks.lineStartsWith(rope, row, spec.marker)) row += 1;
+        while (row < rows and !lineStartsWith(rope, row, spec.marker)) row += 1;
         cell.last = row -% 1;
         if (row >= cell.first + 2 and rope.lineLen(row - 1) == 0) cell.last -= 1;
         out.append(arena, cell) catch oom();
@@ -209,7 +209,7 @@ pub fn commentEdits(arena: Allocator, rope: *const Rope, spec: *const Spec, out:
         for (c.first..c.last + 1) |r| {
             const row: u32 = @intCast(r);
             const cut: usize = if (out) 0 else for ([_][]const u8{ spec.comment, bare }) |prefix| {
-                if (blocks.lineStartsWith(rope, row, prefix)) break prefix.len;
+                if (lineStartsWith(rope, row, prefix)) break prefix.len;
             } else continue;
             edits.append(arena, .{
                 .start = .{ .row = row, .column = 0 },

@@ -9,6 +9,7 @@ const input = @import("../protocol/input.zig");
 const Rope = @import("../rope/rope.zig").Rope;
 const blocks = @import("blocks.zig");
 const keysEql = @import("config.zig").keysEql;
+const lineStartsWith = @import("../core/grapheme.zig").lineStartsWith;
 
 /// A mode as a plugin registers it.
 pub const ModeSpec = struct {
@@ -77,7 +78,7 @@ pub const Buffer = struct {
             } else return false;
         }
         const prefix = files.line_prefix orelse return true;
-        for (0..b.rope.maxPoint().row + 1) |row| if (blocks.lineStartsWith(b.rope, @intCast(row), prefix)) return true;
+        for (0..b.rope.maxPoint().row + 1) |row| if (lineStartsWith(b.rope, @intCast(row), prefix)) return true;
         return false;
     }
 };

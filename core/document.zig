@@ -223,6 +223,9 @@ pub const Document = struct {
     /// bracket or quote before the same character steps over it, and Backspace between an
     /// empty pair deletes both. Off by default; the server turns it on from config.
     auto_pairs: bool = false,
+    /// A line starting with this ends a paragraph and is never part of one: the cell
+    /// markers of a buffer shown as cells. The server sets it.
+    paragraph_stop: []const u8 = "",
 
     // Human modal transaction tracking.
     human_undo_selections: std.AutoHashMapUnmanaged(TransactionId, UndoCheckpoints) = .empty,
@@ -715,7 +718,7 @@ pub const Document = struct {
                     const found: ?ByteRange = switch (t.object) {
                         .word => |kind| g.wordTextObject(r_, cur, kind, t.scope),
                         .surrounding_pair => |p| g.surroundingPairTextObject(r_, cur, p.open, p.close, t.scope),
-                        .paragraph => g.paragraphTextObject(r_, cur, t.scope),
+                        .paragraph => g.paragraphTextObject(r_, cur, t.scope, d.paragraph_stop),
                         .syntax => |kind| (if (d.syntax) |s| s.syntaxObjectRange(r_, cur, kind, t.scope) else null) orelse
                             d.doc_syntax.syntaxObjectRange(r_, cur, kind, t.scope),
                     };

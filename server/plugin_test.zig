@@ -931,6 +931,23 @@ test "Plugin: the notebook plugin reads and writes .ipynb through its format" {
         .{ "Vjjd", "# %%\nit's (\nb\n" },
         .{ "u", original },
         .{ ":%s/%%/x/g<ret>", original },
+        // Paragraphs end at markers, so they take a cell's text and never its marker.
+        .{ "ggdip", emptied },
+        .{ "u", original },
+        .{ "ggdap", emptied },
+        .{ "u", original },
+        .{ "ggcipz<esc>", "# %%\nz\n\n# %% [markdown]\nit's (\nb\n" },
+        .{ "u", original },
+        .{ "Gdip", "# %%\n1\n\n# %% [markdown]\n" },
+        .{ "u", original },
+        // As at the end of any file, `cip` takes the last line break.
+        .{ "Gcipz<esc>", "# %%\n1\n\n# %% [markdown]\nz" },
+        .{ "u", original },
+        // A blank line's paragraph stops at the marker below it.
+        .{ "ggo<ret><esc>cipZ<esc>", "# %%\n1\n\nZ\n\n# %% [markdown]\nit's (\nb\n" },
+        .{ "uu", original },
+        .{ "ggyipP", "# %%\n1\n1\n\n# %% [markdown]\nit's (\nb\n" },
+        .{ "u", original },
     }) |case| {
         try sendKeys(&server, v, case[0]);
         const now = server.document(id).?.text(gpa);

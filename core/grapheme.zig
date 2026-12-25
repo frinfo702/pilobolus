@@ -548,18 +548,35 @@ fn isBlankLine(rope: *const Rope, row: u32) bool {
     return true;
 }
 
-/// The paragraph text object (`mip`, `map`) around `cursor_offset`.
-pub fn paragraphTextObject(rope: *const Rope, cursor_offset: usize, scope: TextObjectScope) ?ByteRange {
+/// Whether `row` starts with `prefix`.
+pub fn lineStartsWith(rope: *const Rope, row: u32, prefix: []const u8) bool {
+    if (rope.lineLen(row) < prefix.len) return false;
+    const start = rope.pointToOffset(.{ .row = row, .column = 0 });
+    var chunks = rope.chunksInRange(start, start + prefix.len);
+    var n: usize = 0;
+    while (chunks.next()) |chunk| : (n += chunk.len) if (!std.mem.eql(u8, chunk, prefix[n..][0..chunk.len])) return false;
+    return true;
+}
+
+fn isStop(rope: *const Rope, stop: []const u8, row: u32) bool {
+    return stop.len > 0 and lineStartsWith(rope, row, stop);
+}
+
+/// The paragraph text object (`mip`, `map`) around `cursor_offset`. A line starting with
+/// `stop` (a cell marker; none when empty) ends a paragraph like a blank one, and is never
+/// part of one.
+pub fn paragraphTextObject(rope: *const Rope, cursor_offset: usize, scope: TextObjectScope, stop: []const u8) ?ByteRange {
     const max_row = rope.maxPoint().row;
     var row = rope.offsetToPoint(cursor_offset).row;
+    if (isStop(rope, stop, row)) return null;
     if (isBlankLine(rope, row)) {
         while (row < max_row and isBlankLine(rope, row)) row += 1;
-        if (isBlankLine(rope, row)) return null;
+        if (isBlankLine(rope, row) or isStop(rope, stop, row)) return null;
     }
     var start_row = row;
-    while (start_row > 0 and !isBlankLine(rope, start_row - 1)) start_row -= 1;
+    while (start_row > 0 and !isBlankLine(rope, start_row - 1) and !isStop(rope, stop, start_row - 1)) start_row -= 1;
     var end_row = row;
-    while (end_row < max_row and !isBlankLine(rope, end_row + 1)) end_row += 1;
+    while (end_row < max_row and !isBlankLine(rope, end_row + 1) and !isStop(rope, stop, end_row + 1)) end_row += 1;
 
     const start = lineContentRange(rope, start_row).start;
     var end = if (end_row < max_row) rope.pointToOffset(.init(end_row + 1, 0)) else rope.len();

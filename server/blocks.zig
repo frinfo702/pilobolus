@@ -162,15 +162,7 @@ pub const Blocks = struct {
     }
 };
 
-/// Whether `row` starts with `prefix`.
-pub fn lineStartsWith(rope: *const Rope, row: u32, prefix: []const u8) bool {
-    if (rope.lineLen(row) < prefix.len) return false;
-    const start = rope.pointToOffset(.{ .row = row, .column = 0 });
-    var chunks = rope.chunksInRange(start, start + prefix.len);
-    var n: usize = 0;
-    while (chunks.next()) |chunk| : (n += chunk.len) if (!std.mem.eql(u8, chunk, prefix[n..][0..chunk.len])) return false;
-    return true;
-}
+const lineStartsWith = @import("../core/grapheme.zig").lineStartsWith;
 
 fn isBlank(rope: *const Rope, row: u32) bool {
     const start = rope.pointToOffset(.{ .row = row, .column = 0 });

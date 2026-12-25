@@ -1158,7 +1158,7 @@ pub const Server = struct {
                 m.doc.executeFor(&v.ctx, &s.registers, .{ .history = .commit_transaction });
                 m.doc.retractFor(&v.ctx);
                 s.toNormal(v, m);
-                return s.setStatus(v, "that would join a hidden cell marker to a line", .{});
+                return s.setStatus(v, "that would change a hidden cell marker", .{});
             }
         }
         s.fillCells(arena, v, m);
@@ -1890,6 +1890,8 @@ pub const Server = struct {
 
         const doc_id = v.document_id;
         const m = s.documents.get(doc_id) orelse return o.fail(view_id, "unknown document {f}", .{dfmt(doc_id)});
+        // Set here, as the file's format can change with its path.
+        m.doc.paragraph_stop = if (s.cellSpec(m)) |spec| spec.marker else "";
         var before_version = m.doc.snapshot().version.clone(gpa) catch oom();
         defer before_version.deinit(gpa);
         const before_dirty = m.isDirty();

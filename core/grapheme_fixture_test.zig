@@ -149,7 +149,7 @@ fn checkCase(gpa: Allocator, case: std.json.ObjectMap) !void {
     for (case.get("paragraphs").?.array.items) |v| {
         const q = v.array.items;
         errdefer std.debug.print("paragraph {f}\n", .{std.json.fmt(v, .{})});
-        try t.expectEqual(range(q[2]), g.paragraphTextObject(&rope, int(usize, q[0]), scope(q[1])));
+        try t.expectEqual(range(q[2]), g.paragraphTextObject(&rope, int(usize, q[0]), scope(q[1]), ""));
     }
     const targets = [_]command.VimWordTarget{ .next_start, .next_end, .prev_start, .prev_end };
     const ops = [_]?command.VimMotionOp{ null, .delete, .change, .yank };
