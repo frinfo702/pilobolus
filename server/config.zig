@@ -240,7 +240,14 @@ pub fn keysEql(a: []const input.KeyEvent, b: []const input.KeyEvent) bool {
 /// takes them.
 pub const Theme = struct {
     syntax_colors: bool = true,
+    /// The base theme, used alone unless `light`/`dark` variants are configured.
     styles: view.ThemeWireSpec = .{},
+    /// `theme.mode`: `"light"`, `"dark"` or `"system"`; null for a single static theme.
+    /// When `light` or `dark` is set without a mode, the mode defaults to `"system"`.
+    mode: ?view.ThemeMode = null,
+    /// `theme.light` / `theme.dark`: themes for the terminal's two appearances.
+    light: ?view.ThemeWireSpec = null,
+    dark: ?view.ThemeWireSpec = null,
 };
 
 /// The styles `theme` may set: every style field of the wire spec, by name.
@@ -677,11 +684,17 @@ const Parser = struct {
     /// `theme.palette`: names a theme's colors may use, overriding the built-in names.
     palette: [max_palette]PaletteColor = undefined,
     palette_len: usize = 0,
+    /// The theme table being read, for error messages (`theme`, `theme.light`, ...).
+    theme_prefix: []const u8 = "theme",
 
     const PaletteColor = struct { name: [32]u8, len: u8, color: WireColor };
 
     fn paletteColor(p: *const Parser, name: []const u8) ?WireColor {
-        for (p.palette[0..p.palette_len]) |*e| {
+        // Later entries shadow earlier ones, so a variant's palette can override a shared one.
+        var i = p.palette_len;
+        while (i > 0) {
+            i -= 1;
+            const e = &p.palette[i];
             if (std.mem.eql(u8, e.name[0..e.len], name)) return e.color;
         }
         return null;
@@ -840,7 +853,7 @@ const Parser = struct {
 fn parseColor(p: *Parser, raw: []const u8, field: []const u8, sub: ?[]const u8) error{Config}!WireColor {
     const s = std.mem.trim(u8, raw, " \t\r\n");
     if (p.paletteColor(s)) |c| return c;
-    const at = if (sub) |x| std.fmt.allocPrint(p.gpa(), "theme.{s}.{s}", .{ field, x }) catch oom() else std.fmt.allocPrint(p.gpa(), "theme.{s}", .{field}) catch oom();
+    const at = if (sub) |x| std.fmt.allocPrint(p.gpa(), "{s}.{s}.{s}", .{ p.theme_prefix, field, x }) catch oom() else std.fmt.allocPrint(p.gpa(), "{s}.{s}", .{ p.theme_prefix, field }) catch oom();
     defer p.gpa().free(at);
     if (std.ascii.eqlIgnoreCase(s, "default")) return .default;
     var buf: [24]u8 = undefined;
@@ -893,7 +906,7 @@ fn colorField(p: *Parser, idx: c_int, name: []const u8, field: []const u8) error
     defer p.vm.pop(1);
     if (p.vm.isNil(-1)) return null;
     if (lua.lua_type(p.vm.L, -1) != lua.tstring)
-        return p.fail("`theme.{s}.{s}` must be a color string, got {s}", .{ field, name, p.typeNameAt(-1) });
+        return p.fail("`{s}.{s}.{s}` must be a color string, got {s}", .{ p.theme_prefix, field, name, p.typeNameAt(-1) });
     var len: usize = 0;
     const s = p.vm.string(-1, &len).?;
     return try parseColor(p, s, field, name);
@@ -911,7 +924,7 @@ fn style(p: *Parser, idx: c_int, name: []const u8) error{Config}!?WireCellStyle 
             return .{ .fg = try parseColor(p, s, name, null) };
         },
         lua.ttable => {},
-        else => return p.fail("`theme.{s}` must be a color or a style table, got {s}", .{ name, p.typeNameAt(-1) }),
+        else => return p.fail("`{s}.{s}` must be a color or a style table, got {s}", .{ p.theme_prefix, name, p.typeNameAt(-1) }),
     }
     const abs = lua.lua_absindex(p.vm.L, -1);
     try p.checkKeys(abs, &.{ "fg", "bg", "bold", "dim", "italic", "underline", "reverse" });
@@ -933,15 +946,15 @@ fn readPalette(p: *Parser) error{Config}!void {
     while (lua.lua_next(p.vm.L, abs) != 0) {
         defer p.vm.pop(1);
         if (lua.lua_type(p.vm.L, -2) != lua.tstring)
-            return p.fail("`theme.palette` keys must be color names", .{});
+            return p.fail("`{s}.palette` keys must be color names", .{p.theme_prefix});
         var len: usize = 0;
         const name = p.vm.string(-2, &len).?;
         if (lua.lua_type(p.vm.L, -1) != lua.tstring)
-            return p.fail("`theme.palette.{s}` must be a color string, got {s}", .{ name, p.typeNameAt(-1) });
+            return p.fail("`{s}.palette.{s}` must be a color string, got {s}", .{ p.theme_prefix, name, p.typeNameAt(-1) });
         if (name.len == 0 or name.len > 32)
-            return p.fail("`theme.palette` names must be 1 to 32 bytes, got \"{s}\"", .{name});
+            return p.fail("`{s}.palette` names must be 1 to 32 bytes, got \"{s}\"", .{ p.theme_prefix, name });
         if (p.palette_len == max_palette)
-            return p.fail("`theme.palette` may name at most {d} colors", .{max_palette});
+            return p.fail("`{s}.palette` may name at most {d} colors", .{ p.theme_prefix, max_palette });
         var vlen: usize = 0;
         const value = p.vm.string(-1, &vlen).?;
         // A palette entry is a plain color: it cannot name another entry, whose order
@@ -955,6 +968,76 @@ fn readPalette(p: *Parser) error{Config}!void {
         p.palette[p.palette_len] = e;
         p.palette_len += 1;
     }
+}
+
+/// Reads `theme.preset` of the table at `idx`; null when absent.
+fn parseThemePreset(p: *Parser, idx: c_int) error{Config}!?view.ThemePreset {
+    p.vm.getfield(idx, "preset");
+    defer p.vm.pop(1);
+    if (p.vm.isNil(-1)) return null;
+    var len: usize = 0;
+    const name = p.vm.string(-1, &len) orelse
+        return p.fail("`{s}.preset` must be \"quiet\", \"bare\" or \"zed\", got {s}", .{ p.theme_prefix, p.typeNameAt(-1) });
+    return std.meta.stringToEnum(view.ThemePreset, name) orelse
+        return p.fail("`{s}.preset` must be \"quiet\", \"bare\" or \"zed\", got \"{s}\"", .{ p.theme_prefix, name });
+}
+
+/// Reads the theme fields of the table at `idx` over `styles`: `preset`, `palette`,
+/// `diagnostic_text` and every style. `syntax_colors` is accepted in a variant (a copy of a
+/// complete theme file keeps working) but the top-level setting controls syntax colors.
+fn readThemeBody(p: *Parser, idx: c_int, styles: *view.ThemeWireSpec, accept_syntax_colors: bool) error{Config}!void {
+    const abs = lua.lua_absindex(p.vm.L, idx);
+    if (accept_syntax_colors) {
+        var ignored = true;
+        try p.boolean(abs, "syntax_colors", &ignored);
+    }
+    if (try parseThemePreset(p, abs)) |preset| styles.preset = preset;
+    p.vm.getfield(abs, "palette");
+    switch (lua.lua_type(p.vm.L, -1)) {
+        lua.tnil => p.vm.pop(1),
+        lua.ttable => {
+            defer p.vm.pop(1);
+            try readPalette(p);
+        },
+        else => {
+            const got = p.typeNameAt(-1);
+            p.vm.pop(1);
+            return p.fail("`{s}.palette` must be a table, got {s}", .{ p.theme_prefix, got });
+        },
+    }
+    try p.optBoolean(abs, "diagnostic_text", &styles.diagnostic_text);
+    inline for (theme_style_names) |name| @field(styles, name) = try style(p, abs, name);
+}
+
+/// Reads `theme.<name>`: a theme table or a preset name. The table builds on
+/// `default_preset` and can use the shared `theme.palette`.
+fn readThemeVariant(p: *Parser, idx: c_int, name: []const u8, default_preset: ?view.ThemePreset) error{Config}!?view.ThemeWireSpec {
+    const table_idx = lua.lua_absindex(p.vm.L, idx);
+    p.vm.getfield(table_idx, name);
+    defer p.vm.pop(1);
+    if (p.vm.isNil(-1)) return null;
+    const saved_prefix = p.theme_prefix;
+    const path = std.fmt.allocPrint(p.gpa(), "{s}.{s}", .{ saved_prefix, name }) catch oom();
+    defer p.gpa().free(path);
+    p.theme_prefix = path;
+    defer p.theme_prefix = saved_prefix;
+    switch (lua.lua_type(p.vm.L, -1)) {
+        lua.tstring => {
+            var len: usize = 0;
+            const s = p.vm.string(-1, &len).?;
+            return .{ .preset = std.meta.stringToEnum(view.ThemePreset, s) orelse
+                return p.fail("`{s}` must be \"quiet\", \"bare\" or \"zed\", got \"{s}\"", .{ path, s }) };
+        },
+        lua.ttable => {},
+        else => return p.fail("`{s}` must be a table or a preset name, got {s}", .{ path, p.typeNameAt(-1) }),
+    }
+    const abs = lua.lua_absindex(p.vm.L, -1);
+    try p.checkKeys(abs, &(.{ "syntax_colors", "preset", "diagnostic_text", "palette" } ++ theme_style_names[0..].*));
+    var spec: view.ThemeWireSpec = .{ .preset = default_preset };
+    const saved_palette = p.palette_len;
+    defer p.palette_len = saved_palette;
+    try readThemeBody(p, abs, &spec, true);
+    return spec;
 }
 
 /// The `editor` keys a language may set under `languages.<language>`.
@@ -1227,24 +1310,23 @@ fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
     }
     if (try p.table(root, "theme")) {
         defer vm.pop(1);
-        try p.checkKeys(-1, &(.{ "syntax_colors", "preset", "diagnostic_text", "palette" } ++ theme_style_names[0..].*));
+        try p.checkKeys(-1, &(.{ "syntax_colors", "preset", "diagnostic_text", "palette", "mode", "light", "dark" } ++ theme_style_names[0..].*));
         try p.boolean(-1, "syntax_colors", &c.theme.syntax_colors);
-        const styles = &c.theme.styles;
-        try p.optBoolean(-1, "diagnostic_text", &styles.diagnostic_text);
-        vm.getfield(-1, "preset");
+        vm.getfield(-1, "mode");
         if (!vm.isNil(-1)) {
             var len: usize = 0;
             const name = vm.string(-1, &len) orelse
-                return p.fail("`theme.preset` must be \"quiet\", \"bare\" or \"zed\", got {s}", .{p.typeNameAt(-1)});
-            styles.preset = std.meta.stringToEnum(view.ThemePreset, name) orelse
-                return p.fail("`theme.preset` must be \"quiet\", \"bare\" or \"zed\", got \"{s}\"", .{name});
+                return p.fail("`theme.mode` must be \"light\", \"dark\" or \"system\", got {s}", .{p.typeNameAt(-1)});
+            c.theme.mode = std.meta.stringToEnum(view.ThemeMode, name) orelse
+                return p.fail("`theme.mode` must be \"light\", \"dark\" or \"system\", got \"{s}\"", .{name});
         }
         vm.pop(1);
-        if (try p.table(-1, "palette")) {
-            defer vm.pop(1);
-            try readPalette(&p);
-        }
-        inline for (theme_style_names) |name| @field(styles, name) = try style(&p, -1, name);
+        const styles = &c.theme.styles;
+        try readThemeBody(&p, -1, styles, false);
+        const default_preset = styles.preset;
+        c.theme.light = try readThemeVariant(&p, -1, "light", default_preset);
+        c.theme.dark = try readThemeVariant(&p, -1, "dark", default_preset);
+        if (c.theme.mode == null and (c.theme.light != null or c.theme.dark != null)) c.theme.mode = .system;
     }
     if (try p.table(root, "keymap")) {
         defer vm.pop(1);
@@ -1944,6 +2026,57 @@ test "a theme starts from a preset and names its colors in a palette" {
     try expectRejected("return { theme = { palette = { a = 'red', b = 'a' } } }", "invalid theme.palette.b color");
     try expectRejected("return { theme = { palette = { a = 3 } } }", "must be a color string");
     try expectRejected("return { theme = { prompt = 'accent' } }", "invalid theme.prompt color");
+}
+
+test "light and dark themes are selected by mode" {
+    var c = try evalOk(
+        \\return { theme = {
+        \\    palette = { accent = "#89b4fa" },
+        \\    light = { preset = "zed", keyword = "accent" },
+        \\    dark = "quiet",
+        \\} }
+    );
+    defer c.deinit();
+    try t.expectEqual(@as(?view.ThemeMode, .system), c.theme.mode);
+    try t.expectEqual(view.ThemePreset.zed, c.theme.light.?.preset.?);
+    try t.expectEqual(WireColor{ .rgb = .{ 0x89, 0xb4, 0xfa } }, c.theme.light.?.keyword.?.fg.?);
+    try t.expectEqual(view.ThemePreset.quiet, c.theme.dark.?.preset.?);
+    try t.expectEqual(@as(?WireCellStyle, null), c.theme.dark.?.keyword);
+
+    // A variant's palette shadows the shared one, and its preset comes from the base.
+    var c2 = try evalOk(
+        \\return { theme = {
+        \\    palette = { accent = "red" },
+        \\    mode = "dark",
+        \\    dark = { palette = { accent = "#00ff00" }, keyword = "accent" },
+        \\} }
+    );
+    defer c2.deinit();
+    try t.expectEqual(@as(?view.ThemeMode, .dark), c2.theme.mode);
+    try t.expectEqual(view.ThemePreset.zed, c2.theme.dark.?.preset.?);
+    try t.expectEqual(WireColor{ .rgb = .{ 0, 0xff, 0 } }, c2.theme.dark.?.keyword.?.fg.?);
+
+    // A nested table accepts a complete theme file's syntax_colors key.
+    var c3 = try evalOk("return { theme = { mode = 'light', light = { syntax_colors = true, diagnostic_text = false } } }");
+    defer c3.deinit();
+    try t.expectEqual(@as(?view.ThemeMode, .light), c3.theme.mode);
+    try t.expectEqual(@as(?bool, false), c3.theme.light.?.diagnostic_text);
+
+    // A config without light/dark variants keeps the single static theme.
+    var d = try evalOk("return { theme = { preset = 'bare' } }");
+    defer d.deinit();
+    try t.expectEqual(@as(?view.ThemeMode, null), d.theme.mode);
+    try t.expect(d.theme.light == null);
+    try t.expectEqual(view.ThemePreset.bare, d.theme.styles.preset.?);
+
+    try expectRejected("return { theme = { mode = 'auto' } }", "`theme.mode` must be");
+    try expectRejected("return { theme = { mode = 3 } }", "`theme.mode` must be");
+    try expectRejected("return { theme = { light = 'loud' } }", "`theme.light` must be");
+    try expectRejected("return { theme = { light = 3 } }", "`theme.light` must be");
+    try expectRejected("return { theme = { dark = { preset = 'loud' } } }", "`theme.dark.preset` must be");
+    try expectRejected("return { theme = { dark = { keyword = 'nope' } } }", "invalid theme.dark.keyword color");
+    try expectRejected("return { theme = { dark = { light = {} } } }", "unknown field");
+    try expectRejected("return { theme = { dark = { palette = { a = 'nope' } } } }", "invalid theme.dark.palette.a color");
 }
 
 test "theme colors follow parse_color and its errors" {

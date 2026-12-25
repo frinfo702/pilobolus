@@ -23,6 +23,8 @@ const CellStyle = style_mod.CellStyle;
 const Theme = style_mod.Theme;
 const AnsiRenderer = @import("renderer.zig").AnsiRenderer;
 const InputDecoder = @import("input_decoder.zig").InputDecoder;
+const DecodedInput = @import("input_decoder.zig").DecodedInput;
+const appearance = @import("appearance.zig");
 
 const StatusSegment = struct { start: usize, end: usize, style: CellStyle };
 
@@ -1525,7 +1527,20 @@ pub const TuiClient = struct {
     grid: ?ScreenGrid = null,
     /// A transient client-side statusline notice.
     notice: ?[]const u8 = null,
+    /// The theme being drawn: `theme_base`, or the light/dark one selected by `theme_mode`
+    /// and the terminal's appearance.
     theme: Theme = .{},
+    theme_base: Theme = .{},
+    theme_light: ?Theme = null,
+    theme_dark: ?Theme = null,
+    /// `theme.mode`: null uses one static theme (`theme_base`).
+    theme_mode: ?view.ThemeMode = null,
+    /// What the terminal reported (or `COLORFGBG` said); null until learned.
+    terminal_appearance: ?appearance.Appearance = null,
+    /// Ask the terminal for its color scheme before the next frame (or now).
+    pending_terminal_query: bool = false,
+    /// A color-scheme report changed the theme while reading input; `flush` redraws.
+    theme_dirty: bool = false,
     layout: layout.LayoutOptions = .default,
     display: Display = .{},
     syntax_colors: bool = true,
@@ -1587,12 +1602,71 @@ pub const TuiClient = struct {
 
     /// Decodes terminal input and handles each event.
     pub fn onStdin(c: *TuiClient, bytes: []const u8) !Action {
-        for (try c.decoder.feedComplete(bytes)) |item| switch (item) {
+        return c.handleDecoded(try c.decoder.feedComplete(bytes));
+    }
+
+    /// No more input came in right now: resolves an ambiguous escape prefix.
+    pub fn onStdinTimeout(c: *TuiClient) !Action {
+        return c.handleDecoded(try c.decoder.flushPendingEscape());
+    }
+
+    fn handleDecoded(c: *TuiClient, items: []const DecodedInput) !Action {
+        for (items) |item| switch (item) {
             .event => |ev| if (try c.onInputEvent(ev) == .quit) return .quit,
             .ignored_release => {},
             .mouse => |m| try c.onMouse(m),
+            .background => |rgb| c.setTerminalAppearance(appearance.fromRgb(rgb)),
+            .color_scheme => |a| c.setTerminalAppearance(a),
+            .color_scheme_changed => {
+                if (c.theme_mode == .system and c.hasThemeVariants()) c.pending_terminal_query = true;
+            },
         };
         return .@"continue";
+    }
+
+    fn hasThemeVariants(c: *const TuiClient) bool {
+        return c.theme_light != null or c.theme_dark != null;
+    }
+
+    fn selectTheme(c: *const TuiClient) Theme {
+        const mode = c.theme_mode orelse return c.theme_base;
+        return switch (mode) {
+            .light => c.theme_light orelse c.theme_base,
+            .dark => c.theme_dark orelse c.theme_base,
+            .system => {
+                // Until the terminal answers, prefer the dark theme: most terminals are dark.
+                const a = c.terminal_appearance orelse return c.theme_dark orelse c.theme_light orelse c.theme_base;
+                return switch (a) {
+                    .light => c.theme_light orelse c.theme_base,
+                    .dark => c.theme_dark orelse c.theme_base,
+                };
+            },
+        };
+    }
+
+    fn setTerminalAppearance(c: *TuiClient, a: appearance.Appearance) void {
+        if (c.terminal_appearance) |old| if (old == a) return;
+        c.terminal_appearance = a;
+        if (c.theme_mode != .system) return;
+        const next = c.selectTheme();
+        if (!std.meta.eql(next, c.theme)) {
+            c.theme = next;
+            c.theme_dirty = true;
+        }
+    }
+
+    /// Writes a pending terminal query and redraws when a color-scheme report changed the
+    /// theme while reading stdin. The input loop calls this after terminal input.
+    pub fn flush(c: *TuiClient, out: *Writer) !void {
+        if (c.pending_terminal_query) {
+            c.pending_terminal_query = false;
+            try out.writeAll(appearance.query);
+            try out.flush();
+        }
+        if (c.theme_dirty) {
+            c.theme_dirty = false;
+            if (c.view_state != null) _ = try c.render(false, out);
+        }
     }
 
     /// `Ctrl+Q` quits and `Ctrl+S` saves; everything else goes to the server.
@@ -1698,7 +1772,16 @@ pub const TuiClient = struct {
                 return .@"continue";
             },
             .client_config => |cfg| {
-                c.theme = .fromWire(cfg.theme);
+                c.theme_base = .fromWire(cfg.theme);
+                c.theme_light = if (cfg.theme_light) |spec| .fromWire(spec) else null;
+                c.theme_dark = if (cfg.theme_dark) |spec| .fromWire(spec) else null;
+                c.theme_mode = cfg.theme_mode;
+                if (c.terminal_appearance == null) if (c.env) |env| {
+                    if (env.get("COLORFGBG")) |v| c.terminal_appearance = appearance.fromColorFgbg(v);
+                };
+                c.theme = c.selectTheme();
+                const wants_query = c.theme_mode == .system and c.hasThemeVariants();
+                c.pending_terminal_query = wants_query;
                 c.layout = cfg.layout;
                 c.syntax_colors = cfg.syntax_colors;
                 for (c.env_vars.items) |v| c.gpa.free(v.name);
@@ -1711,11 +1794,19 @@ pub const TuiClient = struct {
                 const display: Display = .fromSpec(cfg.display);
                 if (display.mouse != c.display.mouse) try out.writeAll(if (display.mouse) mouse_on else mouse_off);
                 c.display = display;
-                const s = if (c.view_state) |*s| s else return .@"continue";
-                s.layout = c.layout;
-                s.display = c.display;
-                s.syntax_colors = c.syntax_colors;
-                return c.render(force_full, out);
+                const has_view = c.view_state != null;
+                if (c.view_state) |*s| {
+                    s.layout = c.layout;
+                    s.display = c.display;
+                    s.syntax_colors = c.syntax_colors;
+                    _ = try c.render(force_full, out);
+                }
+                if (c.pending_terminal_query) {
+                    c.pending_terminal_query = false;
+                    try out.writeAll(appearance.query);
+                    try out.flush();
+                }
+                return if (has_view) .rendered else .@"continue";
             },
             .view_attached => |m| {
                 const size = if (c.view_state) |s| s.viewport.size else c.initial_size;
@@ -2375,6 +2466,166 @@ test "a float fills the terminal with its popup, wrapped and scrolled" {
     try expectRow(&dgrid, 1, " three    ");
     try expectRow(&dgrid, 2, " last     ");
     try expectRow(&dgrid, 3, "          ");
+}
+
+test "a system theme follows the terminal's dark and light color scheme" {
+    var to_server: Writer.Allocating = .init(testing.allocator);
+    defer to_server.deinit();
+    var c: TuiClient = .init(testing.allocator, &to_server.writer);
+    defer c.deinit();
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    const light_spec: view.ThemeWireSpec = .{ .preset = .zed };
+    const dark_spec: view.ThemeWireSpec = .{ .preset = .quiet, .text = .{ .fg = .{ .rgb = .{ 1, 2, 3 } } } };
+    _ = try c.onServer(.{ .client_config = .{
+        .layout = .default,
+        .syntax_colors = true,
+        .theme = .{},
+        .theme_mode = .system,
+        .theme_light = light_spec,
+        .theme_dark = dark_spec,
+    } }, false, &out.writer);
+    // Until the terminal answers, the dark theme is shown, and the terminal is asked.
+    try testing.expectEqualDeep(Theme.fromWire(dark_spec), c.theme);
+    try testing.expect(std.mem.indexOf(u8, out.written(), appearance.query) != null);
+    try testing.expectEqual(0, to_server.written().len);
+
+    // A view exists so an appearance change can redraw.
+    _ = try c.onServer(.{ .view_attached = .{ .view_id = @fromBackingInt(@intCast(1)), .document_id = @fromBackingInt(@intCast(1)) } }, false, &out.writer);
+    out.clearRetainingCapacity();
+    _ = try c.onStdin("\x1b]11;rgb:fafa/fafa/fafa\x1b\\");
+    try testing.expectEqualDeep(Theme.fromWire(light_spec), c.theme);
+    try testing.expectEqual(@as(?appearance.Appearance, .light), c.terminal_appearance);
+    try c.flush(&out.writer);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\x1b[?2026h") != null);
+    try testing.expectEqual(0, to_server.written().len);
+
+    // A DEC mode 2031 report switches back; a bare report asks the terminal again.
+    out.clearRetainingCapacity();
+    _ = try c.onStdin("\x1b[?997;1n");
+    try testing.expectEqualDeep(Theme.fromWire(dark_spec), c.theme);
+    try c.flush(&out.writer);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\x1b[?2026h") != null);
+    out.clearRetainingCapacity();
+    _ = try c.onStdin("\x1b[?997n");
+    try c.flush(&out.writer);
+    try testing.expectEqualStrings(appearance.query, out.written());
+
+    // A color report split across reads types nothing until it is complete, then switches
+    // the theme without sending a byte to the server.
+    out.clearRetainingCapacity();
+    _ = try c.onStdin("\x1b]1");
+    try testing.expectEqualDeep(Theme.fromWire(dark_spec), c.theme);
+    try c.flush(&out.writer);
+    try testing.expectEqual(@as(usize, 0), out.written().len);
+    try testing.expectEqual(0, to_server.written().len);
+    _ = try c.onStdin("1;rgb:fafa/fafa/fafa\x07");
+    try testing.expectEqualDeep(Theme.fromWire(light_spec), c.theme);
+    try testing.expectEqual(@as(?appearance.Appearance, .light), c.terminal_appearance);
+    try c.flush(&out.writer);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\x1b[?2026h") != null);
+    try testing.expectEqual(0, to_server.written().len);
+}
+
+test "fixed light and dark theme modes do not query the terminal" {
+    var to_server: Writer.Allocating = .init(testing.allocator);
+    defer to_server.deinit();
+    var c: TuiClient = .init(testing.allocator, &to_server.writer);
+    defer c.deinit();
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    const light_spec: view.ThemeWireSpec = .{ .preset = .bare };
+    const dark_spec: view.ThemeWireSpec = .{ .preset = .quiet };
+    _ = try c.onServer(.{ .client_config = .{
+        .layout = .default,
+        .syntax_colors = true,
+        .theme = .{},
+        .theme_mode = .light,
+        .theme_light = light_spec,
+        .theme_dark = dark_spec,
+    } }, false, &out.writer);
+    try testing.expectEqualDeep(Theme.fromWire(light_spec), c.theme);
+    try testing.expectEqual(@as(usize, 0), out.written().len);
+    // Terminal reports and environment changes do not override a fixed mode.
+    _ = try c.onStdin("\x1b[?997;1n");
+    try testing.expectEqualDeep(Theme.fromWire(light_spec), c.theme);
+
+    out.clearRetainingCapacity();
+    _ = try c.onServer(.{ .client_config = .{
+        .layout = .default,
+        .syntax_colors = true,
+        .theme = .{},
+        .theme_mode = .dark,
+        .theme_light = light_spec,
+        .theme_dark = dark_spec,
+    } }, false, &out.writer);
+    try testing.expectEqualDeep(Theme.fromWire(dark_spec), c.theme);
+    try testing.expectEqual(@as(usize, 0), out.written().len);
+}
+
+test "COLORFGBG picks the theme when the terminal has not answered yet" {
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("COLORFGBG", "0;15");
+    var to_server: Writer.Allocating = .init(testing.allocator);
+    defer to_server.deinit();
+    var c: TuiClient = .init(testing.allocator, &to_server.writer);
+    defer c.deinit();
+    c.env = &env;
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    const light_spec: view.ThemeWireSpec = .{ .preset = .zed };
+    const dark_spec: view.ThemeWireSpec = .{ .preset = .quiet };
+    _ = try c.onServer(.{ .client_config = .{
+        .layout = .default,
+        .syntax_colors = true,
+        .theme = .{},
+        .theme_mode = .system,
+        .theme_light = light_spec,
+        .theme_dark = dark_spec,
+    } }, false, &out.writer);
+    try testing.expectEqualDeep(Theme.fromWire(light_spec), c.theme);
+    try testing.expectEqual(@as(?appearance.Appearance, .light), c.terminal_appearance);
+
+    // The terminal's own report wins over the environment.
+    _ = try c.onStdin("\x1b[?997;1n");
+    try testing.expectEqualDeep(Theme.fromWire(dark_spec), c.theme);
+}
+
+test "a null theme mode uses the static theme even with light and dark variants" {
+    var to_server: Writer.Allocating = .init(testing.allocator);
+    defer to_server.deinit();
+    var c: TuiClient = .init(testing.allocator, &to_server.writer);
+    defer c.deinit();
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+
+    const static_spec: view.ThemeWireSpec = .{ .preset = .bare, .text = .{ .fg = .{ .rgb = .{ 4, 5, 6 } } } };
+    const light_spec: view.ThemeWireSpec = .{ .preset = .zed };
+    const dark_spec: view.ThemeWireSpec = .{ .preset = .quiet };
+    _ = try c.onServer(.{ .client_config = .{
+        .layout = .default,
+        .syntax_colors = true,
+        .theme = static_spec,
+        .theme_mode = null,
+        .theme_light = light_spec,
+        .theme_dark = dark_spec,
+    } }, false, &out.writer);
+    try testing.expectEqualDeep(Theme.fromWire(static_spec), c.theme);
+    try testing.expectEqual(@as(?view.ThemeMode, null), c.theme_mode);
+    try testing.expectEqual(@as(usize, 0), out.written().len);
+
+    // Terminal reports do not switch away from the static theme.
+    _ = try c.onStdin("\x1b[?997;1n");
+    try testing.expectEqualDeep(Theme.fromWire(static_spec), c.theme);
+    _ = try c.onStdin("\x1b]11;rgb:fafa/fafa/fafa\x07");
+    try testing.expectEqualDeep(Theme.fromWire(static_spec), c.theme);
+    try c.flush(&out.writer);
+    try testing.expectEqual(@as(usize, 0), out.written().len);
+    try testing.expectEqual(0, to_server.written().len);
 }
 
 test "a float's picker reaches every edge of the terminal" {

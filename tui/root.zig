@@ -6,6 +6,7 @@ pub const grid = @import("grid.zig");
 pub const renderer = @import("renderer.zig");
 pub const vt = @import("vt.zig");
 pub const input_decoder = @import("input_decoder.zig");
+pub const appearance = @import("appearance.zig");
 pub const num = @import("num.zig");
 pub const client = @import("client.zig");
 pub const terminal = @import("terminal.zig");
