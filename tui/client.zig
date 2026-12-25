@@ -341,8 +341,11 @@ pub const ClientViewState = struct {
             const base = if (in_section) section_base else if (on_cursorline) over(theme.cursorline, theme.text) else theme.text;
 
             const active = if (active_cell) |r| logical_line >= r.start and logical_line <= r.end else false;
-            const edge = over(base, if (active) theme.gutter_active else theme.gutter);
             const part: ?view.CellLine.Part = if (line.cell) |c| c.part else null;
+            // In a cell the cursorline stops at its frame: the frame and the gutter beside it
+            // stay on the text.
+            const outer = if (in_section or part == null) base else theme.text;
+            const edge = over(outer, if (active) theme.gutter_active else theme.gutter);
 
             for (wrapped.rows, 0..) |row, sub_row| {
                 if (sub_row < skip_rows) continue;
@@ -356,11 +359,16 @@ pub const ClientViewState = struct {
                     screen_row += 1;
                     continue;
                 }
-                if (on_cursorline) grid.fillRect(screen_row, gutter_w, text_w, 1, base);
+                if (on_cursorline) {
+                    if (framed and part == .body)
+                        grid.fillRect(screen_row, number_w + 1, text_end - number_w - 1, 1, base)
+                    else
+                        grid.fillRect(screen_row, gutter_w, text_w, 1, base);
+                }
 
                 // 1. The line number gutter, colored by the line's worst diagnostic.
                 if (number_w > 0) {
-                    var g_style = over(base, if (in_section or primary_line == logical_line) theme.gutter_active else theme.gutter);
+                    var g_style = over(outer, if (in_section or primary_line == logical_line) theme.gutter_active else theme.gutter);
                     if (line.gutter) |sev| g_style.fg = theme.diagnostic(sev).fg;
                     if (sub_row == 0 and (part == null or part == .body)) {
                         const display_num = if (s.layout.relative_line_numbers and primary_line != null and primary_line.? != logical_line)
@@ -2288,6 +2296,14 @@ test "cells are framed, with their label, line numbers and output" {
     try testing.expectEqual(top + 1, grid.cursor_pos.?.row);
     try testing.expectEqual(4, grid.cursor_pos.?.col);
     try testing.expectEqual(TextPoint{ .line = 1, .column_byte = 2 }, s.pointAt(top + 1, 6).?);
+    // The cursorline fills the cell's inside only: not its gutter, frame or the rows around it.
+    var theme = Theme.zed;
+    theme.text.bg = .default;
+    var lit = try s.renderGrid(&theme);
+    defer lit.deinit();
+    for ([_]u16{ 0, 2, 23 }) |col| try testing.expectEqual(.default, lit.cell(top + 1, col).?.style.bg);
+    for ([_]u16{ 3, 10, 22 }) |col| try testing.expectEqual(theme.cursorline.bg, lit.cell(top + 1, col).?.style.bg);
+    for ([_]u16{ 2, 10 }) |col| try testing.expectEqual(.default, lit.cell(top + 2, col).?.style.bg);
 }
 
 test "only the variables the server asks for are sent, once attached" {
