@@ -68,6 +68,7 @@ export fn pb_init(ptr: u32, len: u32) u64 {
         _ = hostCall("ui.claim_surface", "{\"surface\":\"popup\"}");
     }
     if (std.mem.indexOf(u8, cfg, "\"trap_init\":true") != null) {
+        _ = hostCall("backend.register_format", "{\"extensions\":[\"fake\"],\"language\":\"fake\"}");
         @trap();
     }
     return pack(allocCopy("{\"status\":\"ready\"}"));

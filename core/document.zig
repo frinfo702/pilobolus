@@ -223,6 +223,9 @@ pub const Document = struct {
     /// bracket or quote before the same character steps over it, and Backspace between an
     /// empty pair deletes both. Off by default; the server turns it on from config.
     auto_pairs: bool = false,
+    /// A line starting with this ends a paragraph and is never part of one: the cell
+    /// markers of a buffer shown as cells. The server sets it.
+    paragraph_stop: []const u8 = "",
 
     // Human modal transaction tracking.
     human_undo_selections: std.AutoHashMapUnmanaged(TransactionId, UndoCheckpoints) = .empty,
@@ -715,7 +718,7 @@ pub const Document = struct {
                     const found: ?ByteRange = switch (t.object) {
                         .word => |kind| g.wordTextObject(r_, cur, kind, t.scope),
                         .surrounding_pair => |p| g.surroundingPairTextObject(r_, cur, p.open, p.close, t.scope),
-                        .paragraph => g.paragraphTextObject(r_, cur, t.scope),
+                        .paragraph => g.paragraphTextObject(r_, cur, t.scope, d.paragraph_stop),
                         .syntax => |kind| (if (d.syntax) |s| s.syntaxObjectRange(r_, cur, kind, t.scope) else null) orelse
                             d.doc_syntax.syntaxObjectRange(r_, cur, kind, t.scope),
                     };
@@ -1303,8 +1306,9 @@ pub const Document = struct {
 
     /// `:s`: replaces the matches of `re` on rows `first_row..=last_row` (all of them with
     /// `global`, else the first on each line) with `pieces`, as one human edit. The
-    /// selections move with the text. Returns how many matches it replaced.
-    pub fn substituteFor(d: *Document, ctx: *ViewContext, re: *const search.Regex, first_row: u32, last_row: u32, global: bool, pieces: []const search.Piece) usize {
+    /// selections move with the text. A match on a row of `keep`, or on a line break around
+    /// one, is left. Returns how many matches it replaced.
+    pub fn substituteFor(d: *Document, ctx: *ViewContext, re: *const search.Regex, first_row: u32, last_row: u32, global: bool, pieces: []const search.Piece, keep: []const u32) usize {
         const gpa = d.gpa;
         const r_ = d.rope();
         const max_row = r_.maxPoint().row;
@@ -1324,6 +1328,10 @@ pub const Document = struct {
         var edits: std.ArrayList(EditSpec) = .empty;
         var row_done: ?u32 = null;
         for (found.items) |m| {
+            const rows = .{ r_.offsetToPoint(m.start).row, r_.offsetToPoint(m.end).row };
+            if (for (keep) |k| {
+                if (k >= rows[0] and k <= rows[1]) break true;
+            } else false) continue;
             if (!global) {
                 const row = r_.offsetToPoint(m.start).row;
                 if (row_done == row) continue;
@@ -1651,6 +1659,28 @@ pub const Document = struct {
                 return true;
             },
         }
+    }
+
+    /// Takes back the view's last human transaction for good: undone, and not left to redo.
+    pub fn retractFor(d: *Document, ctx: *ViewContext) void {
+        if (!d.undoActorFor(ctx, .human)) return;
+        if (d.buffer.peekRedoStack()) |top| d.forgetHuman(top.transactionId());
+    }
+
+    /// Applies `point_edits` as `applyPointEditsFor` does, but leaves them out of the undo
+    /// history: for a change in how the text is stored rather than an edit to it.
+    pub fn applyPointEditsUnrecordedFor(d: *Document, ctx: *ViewContext, point_edits: []const PointEdit) PointEditError!usize {
+        const n = try d.applyPointEditsFor(ctx, point_edits);
+        if (n > 0) if (d.buffer.peekUndoStack()) |top| d.forgetHuman(top.transactionId());
+        return n;
+    }
+
+    fn forgetHuman(d: *Document, id: TransactionId) void {
+        var t = d.buffer.forgetTransaction(id) orelse return;
+        t.deinit(d.gpa);
+        var e = (d.human_undo_selections.fetchRemove(id) orelse return).value;
+        e.pre.deinit(d.gpa);
+        e.post.deinit(d.gpa);
     }
 
     /// Redoes the most recently undone transaction belonging to `actor` alone.

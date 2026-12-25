@@ -11,6 +11,7 @@ const document = @import("../core/document.zig");
 const Document = document.Document;
 const ViewContext = document.ViewContext;
 const syntax = @import("../core/syntax/syntax.zig");
+const cells_ = @import("cells.zig");
 
 pub const Snapshot = struct {
     total_lines: u32,
@@ -38,6 +39,14 @@ pub const Options = struct {
     scrolloff: u16 = 0,
 };
 
+/// Virtual rows under one document line.
+pub const Block = struct {
+    line: u32,
+    rows: []const view.BlockLine,
+    /// Shown as the label of the cell the line is in.
+    badge: []const u8 = "",
+};
+
 /// The rows `ctx` shows of `doc` at `size`, after scrolling `scroll` to its primary cursor.
 /// Everything returned is allocated in `arena`.
 pub fn compute(
@@ -47,11 +56,16 @@ pub fn compute(
     size: view.ViewportSize,
     opts: Options,
     scroll: *Scroll,
+    /// Sorted by line, one per line.
+    under: []const Block,
+    /// How the document is framed; none when it is shown as text.
+    cells: []cells_.Cell,
 ) Snapshot {
     const rope = doc.rope();
     const total_lines = rope.maxPoint().row + 1;
     const ed_rows = layout.editorRowsForLayout(size.width, size.height, opts.layout);
-    const text_w = layout.textAreaWidthFor(total_lines, size.width, opts.layout.line_numbers);
+    const text_w = layout.textAreaFor(total_lines, size.width, opts.layout.line_numbers, cells.len > 0).width;
+    const blocks = if (cells.len > 0) cells_.frame(arena, cells, under) else under;
     const tab_size: u32 = @max(opts.layout.tab_width, 1);
     const wrap: layout.Wrap = .of(text_w, tab_size, opts.wrap_indent, opts.soft_wrap);
 
@@ -71,7 +85,7 @@ pub fn compute(
         };
     }
 
-    var lines_: Lines = .{ .gpa = arena, .rope = rope, .total = total_lines, .wrap = wrap };
+    var lines_: Lines = .{ .gpa = arena, .rope = rope, .total = total_lines, .wrap = wrap, .blocks = blocks, .cells = cells };
     scrollIntoView(&lines_, ed_rows, opts.scrolloff, primary_cursor, scroll);
     if (opts.soft_wrap) {
         scroll.left_col = 0;
@@ -86,7 +100,7 @@ pub fn compute(
     var row = scroll.top_line;
     while (row < total_lines and acc_rows < ed_rows) : (row += 1) {
         const text = lines_.read(row);
-        const vrows = layout.visualRowCountWith(text, wrap);
+        const vrows = layout.visualRowCountWith(text, wrap) + @as(u32, @intCast(lines_.below(row).len));
         const shown = if (row == scroll.top_line) vrows -| scroll.sub_line_row_offset else vrows;
         acc_rows +|= shown;
         rows.append(arena, arena.dupe(u8, text) catch oom()) catch oom();
@@ -96,10 +110,18 @@ pub fn compute(
     defer syntax.freeLines(doc.gpa, spans);
     const lines = arena.alloc(view.VisibleLine, rows.items.len) catch oom();
     for (rows.items, lines, 0..) |text, *line, ix| {
-        line.* = .{
-            .text = text,
-            .spans = if (ix < spans.len) arena.dupe(view.SemanticSpan, spans[ix]) catch oom() else &.{},
-        };
+        const line_row = scroll.top_line + @as(u32, @intCast(ix));
+        line.* = .{ .text = text, .spans = &.{}, .below = lines_.below(line_row) };
+        const cell = cells_.at(cells, line_row);
+        if (cell) |c| line.cell = if (c.head == line_row)
+            .{ .part = .head }
+        else if (c.holds(line_row))
+            .{ .part = .body, .number = line_row - c.first + 1 }
+        else
+            .{ .part = .gap };
+        // The buffer's language says nothing about a plain cell.
+        if (ix < spans.len and (cell == null or (line.cell.?.part == .body and !cell.?.plain)))
+            line.spans = arena.dupe(view.SemanticSpan, spans[ix]) catch oom();
     }
     return .{ .total_lines = total_lines, .visible_lines = lines, .selections = selections };
 }
@@ -114,20 +136,42 @@ const Lines = struct {
     rope: *const Rope,
     total: u32,
     wrap: layout.Wrap,
+    blocks: []const Block,
+    cells: []const cells_.Cell,
     scratch: std.ArrayList(u8) = .empty,
 
-    /// Line `row` without its newline (valid until the next `read`).
+    /// The block rows under line `row`.
+    fn below(l: *const Lines, row: u32) []const view.BlockLine {
+        const order = struct {
+            fn f(want: u32, b: Block) std.math.Order {
+                return std.math.order(want, b.line);
+            }
+        }.f;
+        const i = std.sort.binarySearch(Block, l.blocks, row, order) orelse return &.{};
+        return l.blocks[i].rows;
+    }
+
+    /// Line `row` without its newline (valid until the next `read`); a cell's label for
+    /// its marker, cut to one row.
     fn read(l: *Lines, row: u32) []const u8 {
         l.scratch.clearRetainingCapacity();
+        if (cells_.at(l.cells, row)) |c| if (c.head == row) {
+            l.scratch.appendSlice(l.gpa, c.label) catch oom();
+            if (c.title.len > 0) l.scratch.print(l.gpa, " {s}", .{c.title}) catch oom();
+            while (layout.visualRowCountWith(l.scratch.items, l.wrap) > 1) {
+                while (l.scratch.pop().? & 0xc0 == 0x80) {}
+            }
+            return l.scratch.items;
+        };
         const start = l.rope.pointToOffset(.{ .row = row, .column = 0 });
         var chunks = l.rope.chunksInRange(start, start + l.rope.lineLen(row));
         while (chunks.next()) |chunk| l.scratch.appendSlice(l.gpa, chunk) catch oom();
         return l.scratch.items;
     }
 
-    /// Visual rows line `row` takes.
+    /// Visual rows line `row` takes, its block's included.
     fn rows(l: *Lines, row: u32) u32 {
-        return layout.visualRowCountWith(l.read(row), l.wrap);
+        return layout.visualRowCountWith(l.read(row), l.wrap) + @as(u32, @intCast(l.below(row).len));
     }
 
     /// The row `n` visual rows above `p`, or the document's first.

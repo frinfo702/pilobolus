@@ -23,6 +23,7 @@ Official Wasm plugins. LSP tool plugins are per tool rather than per language, s
 | [`metals`](metals/) | `metals` | `metals` | `scala` |
 | [`neocmakelsp`](neocmakelsp/) | `neocmakelsp` | `neocmakelsp stdio` | `cmake` |
 | [`nixd`](nixd/) | `nixd` | `nixd` | `nix` |
+| [`notebook`](notebook/) | — | `python3` | Edits `.ipynb` files and runs `# %%` cells in a Jupyter kernel |
 | [`ocamllsp`](ocamllsp/) | `ocamllsp` | `ocamllsp` | `ocaml` |
 | [`omnisharp`](omnisharp/) | `omnisharp` | `OmniSharp --languageserver` | `csharp` |
 | [`pyright`](pyright/) | `pyright` | `pyright-langserver --stdio` | `python` |

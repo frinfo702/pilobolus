@@ -173,6 +173,62 @@ extern "pb" fn pb_host_take(out_ptr: u32, out_cap: u32) i32;
 - `backend.exec` *(requires exact command match or `"*"` in `permissions.exec`; 5 s timeout; `cwd` outside the workspace requires `permissions.fs_read = true`)*:
   `{"command": "zig", "args": ["fmt", "--stdin"], "cwd": "..."}` → `{"ok": true, "exit_code": 0, "stdout": "...", "stderr": "..."}`
 
+- `backend.register_format` *(init only)*: `{"extensions": ["ipynb"], "language": "python"}`. Files with these extensions are edited as what the plugin makes of them, shown as `cells` when that is given; see [File formats](#file-formats).
+- `backend.spawn` *(requires the command in `permissions.exec`)*: `{"command": "python3", "args": ["-u", "-c", "…"], "cwd": null}` → `{"ok": true, "process_id": 1}`. A long-running child; see [Processes](#processes).
+- `backend.process_write`: `{"process_id": 1, "data": "…\n"}`, to its standard input.
+- `backend.process_kill`: `{"process_id": 1}` (`SIGTERM` to its process group).
+
+### File formats
+
+A format turns a file into the buffer's text and back. Its two events run in a second instance of the plugin that has not run `pb_init` and cannot make host calls, so they must depend only on the event. They have 5 seconds.
+
+```json
+{"kind":"format_decode","path":"…","text":"<the file>"}
+→ {"ok":true,"text":"<the buffer>","blocks":[{"line":0,"until":"# %%","lines":[{"text":"…"}],"data":"…"}]}
+
+{"kind":"format_encode","path":"…","text":"<the buffer>","previous":"<the file as last read or written>","blocks":[{"id":1,"line":0,"data":"…"}]}
+→ {"ok":true,"text":"<the new file>","blocks":[{"line":0,"data":"…"}]}
+```
+
+The blocks an encode answers are optional: unseen ones (no `lines`, no `badge`) the save puts on those lines of the buffer in place of the unseen block they have, such as a new cell's id. Answer only for the lines whose block should change; the others keep theirs.
+
+A format can have its buffers shown as framed cells:
+
+```json
+"cells": {"marker": "# %%", "label": "[ ]", "comment": "# ", "plain": [{"tag": "[markdown]", "label": "Markdown"}]}
+```
+
+A line starting with `marker` heads each cell. It stays in the buffer, for plugins and the codec, but views draw the top of a frame in its place, with the cell's label and the title after the marker, and the cursor stays off it. The label is the `badge` of a block on the marker's line, else `label`. Lines are numbered per cell, one blank line before the next marker is left out of the cell, and blocks are drawn under the frame. After an edit every cell keeps a line and that blank line, and a normal-mode command that would change a marker or join it to another line is undone; a visual selection may still take one. `plain` names the cells, by the tag after the marker, that are not in the format's language: they are not highlighted, language servers see them as comments, and `comment` is put before their lines when the buffer is saved to a file without the format (and taken off the other way).
+
+When decoding fails the file opens as its own text and is saved as it is. When encoding fails, the save fails.
+
+### Processes
+
+Each line a spawned process writes to standard output arrives as `{"kind":"process_output","process_id":1,"data":"…"}` (lines over 3 MiB are dropped), and `{"kind":"process_exit","process_id":1}` follows the last. Standard error is discarded. When the server stops, the group gets `SIGTERM` and the input is closed; what is left after 2 seconds is killed.
+
+### Keys and modes
+
+A plugin can bind keys in the files it is about, and add modes of its own.
+
+```json
+ui.register_mode   {"name": "cell", "label": "CELL", "section": "# %%"}
+ui.register_keymap {"mode": "normal", "files": {"extensions": ["py"], "line_prefix": "# %%"}, "bindings": [
+  {"keys": "<esc>", "mode": "cell"},
+  {"keys": "<S-ret>", "command": "nb-run-next", "mode": "cell"},
+  {"keys": "<space>r", "command": "nb-run", "label": "run cell"}]}
+ui.register_keymap {"mode": "cell", "bindings": [
+  {"keys": "<ret>", "mode": "normal"}, {"keys": "dd", "command": "nb-cut"}, {"keys": "u", "send": "u"}]}
+```
+
+- A keymap is for `normal` (the default), `select`, `insert` or a mode the plugin registered before it. `files` limits it to files with one of `extensions`, and with `line_prefix` to while the buffer has a line starting with it; without `files` it is for every buffer.
+- A binding enters `mode` (`normal`, `insert` or one of the plugin's), then runs `command` (a command line, as after `:`) or else types the keys of `send` into normal mode. `label` is what the key hints show. In insert mode a binding is one key with a modifier.
+- Bindings under `<space>` appear in the space menu of those files, and replace its entry for the same key.
+- The user's `keymap` wins over plugins'. One binding of a keymap cannot be the start of another.
+- A plugin's mode sits on top of normal mode, in the buffer it was entered in. Keys it does not bind do nothing, except `:`, `/`, `<space>` and keys with Ctrl or Alt, which work as in normal mode. It shows `label` in the statusline and, with `section`, highlights the lines from the last one starting with it to the end of that section. A click into the text leaves it.
+- `ui.set_mode`: `{"view_id": 1, "mode": "cell"}` enters a mode from a command.
+
+A refused mode or keymap answers with the reason, which the server also logs.
+
 ### UI & Editor API
 
 For operations that accept an optional `view_id`, omitting it (or passing `null`) targets the most
@@ -180,6 +236,7 @@ recently attached view—not necessarily the view the user is focused on when mu
 Plugins handling `pb_handle` events should forward the `view_id` provided in the event payload.
 
 - `ui.register_command`: `{"name": "hello", "detail": "say hello"}` (appears in `:` completion and can be bound in `keymap`)
+- `ui.register_mode` *(init only)*, `ui.register_keymap` *(init only)* and `ui.set_mode`: see [Keys and modes](#keys-and-modes).
 - `ui.set_status`: `{"view_id": 1, "text": "..."}`
 - `ui.post_message`: `{"level": "info", "text": "...", "show": true}`
 - `ui.set_indicator`: `{"id": "status", "text": "zig", "level": "normal"}` (`text: null` clears it)
@@ -193,6 +250,10 @@ Plugins handling `pb_handle` events should forward the `view_id` provided in the
 - `editor.get_buffer_text`: `{"document_id": 1, "start_line": null, "end_line": null}`
 - `editor.apply_edits`: `{"document_id": 1, "edits": [{"start": {"line": 0, "col": 0}, "end": {"line": 0, "col": 3}, "new_text": "foo"}]}` (edits must be in-bounds, land on UTF-8 character boundaries, and be pairwise disjoint; returns an error if the document does not exist or is read-only)
 - `editor.open_file`: `{"view_id": 1, "path": "...", "line": 0, "col": 0}` (paths outside the workspace root require `permissions.fs_read = true`; files larger than 4 MiB are rejected)
+- `editor.set_block`: `{"document_id": 1, "id": null, "line": 4, "until": "# %%", "badge": "[1]", "lines": [{"text": "…", "style": "normal"}], "data": "…"}` → `{"ok": true, "id": 1}`. Rows drawn under a line that are not part of the text; the cursor passes over them. The block follows its line through edits and hides while the line is deleted. With `until`, `line` heads a section and the rows come after its last non-blank line, before the next line starting with `until`. `style` is `normal`, `muted` or `error`; control characters are removed and at most 200 rows are kept. `badge` labels the cell in a buffer [shown as cells](#file-formats). `data` is never shown: the buffer's format gets it on save. Passing `id` replaces that block where it is (`line` is ignored).
+- `editor.remove_blocks`: `{"document_id": 1, "id": null}` (every block of this plugin when `id` is null).
+- `editor.get_blocks`: `{"document_id": 1, "from": 0, "to": 10, "data": true}` → `{"ok": true, "blocks": [{"id": 1, "line": 4, "badge": "[1]", "data": "…"}]}`, this plugin's only. `from` and `to` (optional) keep the blocks on those rows, `to` excluded; `"data": false` leaves every `data` empty. A reply over 4 MiB fails, so ask for less when the data may be large.
+- `editor.set_cursor`: `{"view_id": 1, "line": 4, "col": 0}`.
 - `editor.open_virtual_buffer`: `{"view_id": 1, "title": "*plugin*", "text": "...", "read_only": true}`
 
 ## Windows

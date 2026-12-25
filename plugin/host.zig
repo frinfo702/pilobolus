@@ -12,6 +12,10 @@ const manifest_mod = @import("manifest.zig");
 const sup = @import("../lsp/supervisor.zig");
 const lsp_manager = @import("../lsp/manager.zig");
 const protocol = @import("../protocol/root.zig");
+const process = @import("process.zig");
+const blocks = @import("../server/blocks.zig");
+const cells = @import("../server/cells.zig");
+const plugin_keys = @import("../server/plugin_keys.zig");
 const rope_mod = @import("../rope/rope.zig");
 const oom = @import("../sum_tree/sum_tree.zig").oom;
 const Surface = @import("../server/server.zig").Surface;
@@ -172,6 +176,40 @@ pub const ServerInfo = struct {
     workspace_root: ?[]const u8,
 };
 
+/// A file format a plugin reads and writes (`backend.register_format`).
+pub const Format = struct {
+    plugin_id: []const u8,
+    /// What the buffer is edited as.
+    language: []const u8,
+    /// Set when views show the buffer as cells.
+    cells: ?cells.Spec = null,
+};
+
+const RegisteredFormat = struct {
+    plugin_id: []u8,
+    language: []u8,
+    extension: []u8,
+    cells: ?std.json.Parsed(cells.Spec),
+
+    fn deinit(f: RegisteredFormat, gpa: Allocator) void {
+        if (f.cells) |c| c.deinit();
+        gpa.free(f.plugin_id);
+        gpa.free(f.language);
+        gpa.free(f.extension);
+    }
+};
+
+/// What a `format_decode` answers, the buffer's text and its blocks; and what a
+/// `format_encode` answers, the file's text and the blocks it changes.
+pub const Decoded = struct {
+    text: []const u8,
+    blocks: []const blocks.Spec = &.{},
+};
+
+/// Whole files cross into a codec, so it may exchange more than other calls.
+const max_format_bytes: u32 = 64 * 1024 * 1024;
+const format_timeout_ms = 5000;
+
 pub const ApplyEditsResult = union(enum) {
     ok: usize,
     err: []const u8,
@@ -202,6 +240,14 @@ pub const HostCallbacks = struct {
     claim_surface: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, surface: Surface) void = null,
     client_env: ?*const fn (ctx: ?*anyopaque, arena: Allocator, view_id: ?u64) ?[]const protocol.view.EnvVar = null,
     server_info: ?*const fn (ctx: ?*anyopaque, arena: Allocator) ServerInfo = null,
+    set_block: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, doc_id: u64, id: ?u64, spec: blocks.Spec) ?u64 = null,
+    remove_blocks: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, doc_id: u64, id: ?u64) bool = null,
+    get_blocks: ?*const fn (ctx: ?*anyopaque, arena: Allocator, plugin_id: []const u8, doc_id: u64) ?[]const blocks.Info = null,
+    set_cursor: ?*const fn (ctx: ?*anyopaque, view_id: ?u64, line: u32, col: u32) bool = null,
+    /// Why the mode or keymap was refused, or null.
+    register_mode: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, spec: plugin_keys.ModeSpec) ?[]const u8 = null,
+    register_keymap: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, spec: plugin_keys.KeymapSpec) ?[]const u8 = null,
+    set_mode: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, view_id: ?u64, name: []const u8) bool = null,
 };
 
 const LoadedPlugin = struct {
@@ -209,8 +255,14 @@ const LoadedPlugin = struct {
     inst: *runtime.Instance,
     /// Serializes Wasm calls into this single instance.
     mutex: Io.Mutex = .init,
+    /// A second instance for `format_decode`/`format_encode`. They are asked for while the
+    /// server is locked, so they must not wait for `inst`, which may itself be waiting for
+    /// the server; in exchange they cannot make host calls.
+    codec: ?*runtime.Instance = null,
+    codec_mutex: Io.Mutex = .init,
 
     fn deinit(p: *LoadedPlugin, gpa: Allocator) void {
+        if (p.codec) |c| c.destroy();
         p.inst.destroy();
         p.manifest.deinit(gpa);
     }
@@ -226,6 +278,10 @@ pub const Manager = struct {
     plugins: std.ArrayList(*LoadedPlugin) = .empty,
     lsp_specs: std.ArrayList(RegisteredLsp) = .empty,
     lsp_tools: std.ArrayList(RegisteredLspTool) = .empty,
+    formats: std.ArrayList(RegisteredFormat) = .empty,
+    /// Every process spawned and not yet freed, ended ones included.
+    processes: std.ArrayList(*process.Process) = .empty,
+    next_process_id: u64 = 1,
 
     pub fn init(gpa: Allocator, io: Io, workspace_root: ?[]const u8, callbacks: HostCallbacks) Manager {
         return .{
@@ -241,6 +297,8 @@ pub const Manager = struct {
         m.plugins.deinit(m.gpa);
         m.lsp_specs.deinit(m.gpa);
         m.lsp_tools.deinit(m.gpa);
+        m.formats.deinit(m.gpa);
+        m.processes.deinit(m.gpa);
         if (m.workspace_root) |r| m.gpa.free(r);
     }
 
@@ -251,9 +309,26 @@ pub const Manager = struct {
         m.lock.lockUncancelable(m.io);
         defer m.lock.unlock(m.io);
         for (m.plugins.items) |p| p.inst.terminate();
+        for (m.processes.items) |p| p.terminate();
+    }
+
+    /// Ends every process and joins its reader, which calls into plugins and the server: the
+    /// server must outlive this. Leaves `shutting_down` set.
+    pub fn endProcesses(m: *Manager) void {
+        m.shutting_down.store(true, .release);
+        // Taken out under `lock`, so a spawn either sees the flag or is in the list; ended
+        // outside it, as the readers take it.
+        m.lock.lockUncancelable(m.io);
+        var processes = m.processes;
+        m.processes = .empty;
+        m.lock.unlock(m.io);
+        for (processes.items) |p| p.destroy();
+        processes.deinit(m.gpa);
     }
 
     pub fn unloadAll(m: *Manager) void {
+        m.endProcesses();
+        defer m.shutting_down.store(false, .release);
         m.lock.lockUncancelable(m.io);
         defer m.lock.unlock(m.io);
         for (m.plugins.items) |p| {
@@ -265,6 +340,8 @@ pub const Manager = struct {
         m.lsp_specs.clearRetainingCapacity();
         for (m.lsp_tools.items) |*t| t.deinit(m.gpa);
         m.lsp_tools.clearRetainingCapacity();
+        for (m.formats.items) |f| f.deinit(m.gpa);
+        m.formats.clearRetainingCapacity();
     }
 
     /// Loads one plugin, runs its `pb_init(config_json)`, and registers it in the manager.
@@ -288,10 +365,10 @@ pub const Manager = struct {
         const prev_lsp = blk: {
             m.lock.lockUncancelable(m.io);
             defer m.lock.unlock(m.io);
-            break :blk .{ m.lsp_specs.items.len, m.lsp_tools.items.len };
+            break :blk .{ m.lsp_specs.items.len, m.lsp_tools.items.len, m.formats.items.len };
         };
         errdefer {
-            // Roll back any LSP specs/tools, languages, commands, or indicators registered
+            // Roll back any LSP specs/tools, formats, languages, commands, or indicators registered
             // before `pb_init` trapped or timed out.
             {
                 m.lock.lockUncancelable(m.io);
@@ -304,6 +381,7 @@ pub const Manager = struct {
                     var removed = m.lsp_tools.pop().?;
                     removed.deinit(m.gpa);
                 }
+                while (m.formats.items.len > prev_lsp[2]) m.formats.pop().?.deinit(m.gpa);
             }
             if (m.callbacks.unregister_plugin) |cb| cb(m.callbacks.ctx, loaded.manifest.id);
         }
@@ -311,6 +389,15 @@ pub const Manager = struct {
         var dispatch_ctx: DispatchCtx = .{ .manager = m, .plugin = loaded, .in_init = true };
         const resp = try loaded.inst.callInit(m.gpa, config_json, dispatch_ctx.handler());
         m.gpa.free(resp);
+
+        const has_format = for (m.formats.items) |f| {
+            if (std.mem.eql(u8, f.plugin_id, loaded.manifest.id)) break true;
+        } else false;
+        if (has_format) {
+            const codec = try runtime.Instance.load(m.gpa, m.io, wasm_bytes);
+            codec.max_payload = max_format_bytes;
+            loaded.codec = codec;
+        }
 
         m.lock.lockUncancelable(m.io);
         defer m.lock.unlock(m.io);
@@ -342,6 +429,95 @@ pub const Manager = struct {
             .settings = src.settings,
         };
         return out;
+    }
+
+    /// The format of the file at `path`; the strings live until `unloadAll`.
+    pub fn formatFor(m: *Manager, path: []const u8) ?Format {
+        const ext = std.fs.path.extension(path);
+        if (ext.len < 2) return null;
+        m.lock.lockUncancelable(m.io);
+        defer m.lock.unlock(m.io);
+        var i = m.formats.items.len;
+        while (i > 0) {
+            i -= 1;
+            const f = m.formats.items[i];
+            if (std.ascii.eqlIgnoreCase(f.extension, ext[1..])) return .{ .plugin_id = f.plugin_id, .language = f.language, .cells = if (f.cells) |c| c.value else null };
+        }
+        return null;
+    }
+
+    /// The buffer's text and blocks for a file's text; null when the format cannot read it.
+    pub fn decodeFormat(m: *Manager, arena: Allocator, path: []const u8, file_text: []const u8) ?Decoded {
+        const payload = std.json.Stringify.valueAlloc(arena, .{
+            .kind = "format_decode",
+            .path = path,
+            .text = file_text,
+        }, .{}) catch oom();
+        const answer = m.callCodec(arena, path, payload) orelse return null;
+        return std.json.parseFromValueLeaky(Decoded, arena, answer, .{ .ignore_unknown_fields = true }) catch null;
+    }
+
+    /// The file's new text, from the buffer's text, the file's old text and the blocks; and
+    /// blocks, on the buffer's lines, that the format adds to lines that had none or puts in
+    /// place of theirs.
+    pub fn encodeFormat(m: *Manager, arena: Allocator, path: []const u8, buffer_text: []const u8, previous: []const u8, infos: []const blocks.Info) ?Decoded {
+        const payload = std.json.Stringify.valueAlloc(arena, .{
+            .kind = "format_encode",
+            .path = path,
+            .text = buffer_text,
+            .previous = previous,
+            .blocks = infos,
+        }, .{}) catch oom();
+        const answer = m.callCodec(arena, path, payload) orelse return null;
+        return std.json.parseFromValueLeaky(Decoded, arena, answer, .{ .ignore_unknown_fields = true }) catch null;
+    }
+
+    /// The codec's answer when it says `ok`.
+    fn callCodec(m: *Manager, arena: Allocator, path: []const u8, payload: []const u8) ?Value {
+        const format = m.formatFor(path) orelse return null;
+        const p: *LoadedPlugin = blk: {
+            m.lock.lockUncancelable(m.io);
+            defer m.lock.unlock(m.io);
+            for (m.plugins.items) |p| {
+                if (std.mem.eql(u8, p.manifest.id, format.plugin_id)) break :blk p;
+            }
+            return null;
+        };
+        const codec = p.codec orelse return null;
+        p.codec_mutex.lockUncancelable(m.io);
+        defer p.codec_mutex.unlock(m.io);
+        const no_host: runtime.HostHandler = .{ .func = struct {
+            fn f(_: ?*anyopaque, a: Allocator, _: []const u8, _: []const u8) []const u8 {
+                return errJson(a, "a format codec cannot make host calls");
+            }
+        }.f };
+        const res = codec.callHandleWithTimeout(arena, payload, no_host, format_timeout_ms) catch |e| {
+            log.warn("(plugin.Manager) codec of '{s}' failed: {s}", .{ p.manifest.id, codec.last_error orelse @errorName(e) });
+            return null;
+        };
+        const answer = std.json.parseFromSliceLeaky(Value, arena, res, .{}) catch return null;
+        return if (boolField(answer, "ok") == true) answer else null;
+    }
+
+    fn onProcessLine(ctx: *anyopaque, p: *process.Process, line: ?[]const u8) void {
+        const m: *Manager = @ptrCast(@alignCast(ctx));
+        var arena_state: std.heap.ArenaAllocator = .init(m.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const payload = (if (line) |data|
+            std.json.Stringify.valueAlloc(a, .{ .kind = "process_output", .process_id = p.id, .data = data }, .{})
+        else
+            std.json.Stringify.valueAlloc(a, .{ .kind = "process_exit", .process_id = p.id }, .{})) catch oom();
+        m.callPlugin(p.plugin_id, payload);
+    }
+
+    fn findProcess(m: *Manager, plugin_id: []const u8, id: u64) ?*process.Process {
+        m.lock.lockUncancelable(m.io);
+        defer m.lock.unlock(m.io);
+        for (m.processes.items) |p| {
+            if (p.id == id and std.mem.eql(u8, p.plugin_id, plugin_id)) return p;
+        }
+        return null;
     }
 
     pub fn dispatchCommand(
@@ -520,12 +696,85 @@ pub const Manager = struct {
             return m.runExec(arena, cmd, args, cwd);
         }
 
+        if (std.mem.eql(u8, op, "backend.register_format")) {
+            if (!in_init) return errJson(arena, "backend.register_format is only allowed during pb_init");
+            const language = strField(parsed, "language") orelse return errJson(arena, "missing language");
+            const extensions = strArrayField(arena, parsed, "extensions");
+            const shown: ?[]const u8 = if (objField(parsed, "cells")) |v| std.json.Stringify.valueAlloc(arena, v, .{}) catch oom() else null;
+            if (shown) |json| {
+                const spec = std.json.parseFromSliceLeaky(cells.Spec, arena, json, .{ .ignore_unknown_fields = true }) catch return errJson(arena, "invalid cells");
+                if (spec.marker.len == 0 or std.mem.indexOfScalar(u8, spec.marker, '\n') != null) return errJson(arena, "invalid cells marker");
+            }
+            m.lock.lockUncancelable(m.io);
+            defer m.lock.unlock(m.io);
+            for (extensions) |ext| m.formats.append(m.gpa, .{
+                // Its own copy: the request's strings go with the call.
+                .cells = if (shown) |json| std.json.parseFromSlice(cells.Spec, m.gpa, json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch oom() else null,
+                .plugin_id = m.gpa.dupe(u8, p.manifest.id) catch oom(),
+                .language = m.gpa.dupe(u8, language) catch oom(),
+                .extension = m.gpa.dupe(u8, std.mem.trimStart(u8, ext, ".")) catch oom(),
+            }) catch oom();
+            return "{\"ok\":true}";
+        }
+        if (std.mem.eql(u8, op, "backend.spawn")) {
+            const cmd = strField(parsed, "command") orelse return errJson(arena, "missing command");
+            if (!p.manifest.permissions.allowsExec(cmd)) return errJson(arena, "permission denied: exec");
+            const args = strArrayField(arena, parsed, "args");
+            const argv = arena.alloc([]const u8, args.len + 1) catch oom();
+            argv[0] = cmd;
+            @memcpy(argv[1..], args);
+            const cwd = if (strField(parsed, "cwd")) |raw_cwd|
+                m.checkCwdAllowed(arena, p, raw_cwd) catch return errJson(arena, "invalid cwd")
+            else
+                m.workspace_root;
+            m.lock.lockUncancelable(m.io);
+            defer m.lock.unlock(m.io);
+            // Under the lock: see `endProcesses`.
+            if (m.shutting_down.load(.acquire)) return errJson(arena, "shutting down");
+            const proc = process.Process.spawn(m.gpa, m.io, m.next_process_id, p.manifest.id, argv, cwd, .{ .ctx = m, .line = onProcessLine }) catch |e|
+                return errJson(arena, std.fmt.allocPrint(arena, "spawn failed: {t}", .{e}) catch oom());
+            m.next_process_id += 1;
+            m.processes.append(m.gpa, proc) catch oom();
+            return std.json.Stringify.valueAlloc(arena, .{ .ok = true, .process_id = proc.id }, .{}) catch oom();
+        }
+        if (std.mem.eql(u8, op, "backend.process_write") or std.mem.eql(u8, op, "backend.process_kill")) {
+            const id = u64Field(parsed, "process_id") orelse return errJson(arena, "missing process_id");
+            // Processes are freed only by `unloadAll`, so the pointer stays good.
+            const proc = m.findProcess(p.manifest.id, id) orelse return errJson(arena, "unknown process");
+            if (std.mem.eql(u8, op, "backend.process_kill")) {
+                proc.terminate();
+            } else {
+                const data = strField(parsed, "data") orelse return errJson(arena, "missing data");
+                proc.write(data) catch return errJson(arena, "cannot write to the process");
+            }
+            return "{\"ok\":true}";
+        }
+
         // --- UI API ---
         if (std.mem.eql(u8, op, "ui.register_command")) {
             const name = strField(parsed, "name") orelse return errJson(arena, "missing name");
             const detail = strField(parsed, "detail") orelse "";
             const ok = if (m.callbacks.register_command) |cb| cb(m.callbacks.ctx, p.manifest.id, name, detail) else true;
             return if (ok) "{\"ok\":true}" else errJson(arena, "cannot override built-in command");
+        }
+        if (std.mem.eql(u8, op, "ui.register_mode")) {
+            if (!in_init) return errJson(arena, "ui.register_mode is only allowed during pb_init");
+            const spec = std.json.parseFromValueLeaky(plugin_keys.ModeSpec, arena, parsed, .{ .ignore_unknown_fields = true }) catch
+                return errJson(arena, "invalid mode");
+            const cb = m.callbacks.register_mode orelse return errJson(arena, "unavailable");
+            return m.registered(arena, p, op, cb(m.callbacks.ctx, p.manifest.id, spec));
+        }
+        if (std.mem.eql(u8, op, "ui.register_keymap")) {
+            if (!in_init) return errJson(arena, "ui.register_keymap is only allowed during pb_init");
+            const spec = std.json.parseFromValueLeaky(plugin_keys.KeymapSpec, arena, parsed, .{ .ignore_unknown_fields = true }) catch
+                return errJson(arena, "invalid keymap");
+            const cb = m.callbacks.register_keymap orelse return errJson(arena, "unavailable");
+            return m.registered(arena, p, op, cb(m.callbacks.ctx, p.manifest.id, spec));
+        }
+        if (std.mem.eql(u8, op, "ui.set_mode")) {
+            const mode = strField(parsed, "mode") orelse return errJson(arena, "missing mode");
+            const cb = m.callbacks.set_mode orelse return errJson(arena, "unavailable");
+            return if (cb(m.callbacks.ctx, p.manifest.id, u64Field(parsed, "view_id"), mode)) "{\"ok\":true}" else errJson(arena, "no active view, or no such mode");
         }
         if (std.mem.eql(u8, op, "ui.set_status")) {
             const text = strField(parsed, "text") orelse return errJson(arena, "missing text");
@@ -659,7 +908,50 @@ pub const Manager = struct {
             return std.json.Stringify.valueAlloc(arena, .{ .ok = true, .document_id = doc_id }, .{}) catch errJson(arena, "oom");
         }
 
+        if (std.mem.eql(u8, op, "editor.set_block")) {
+            const doc_id = u64Field(parsed, "document_id") orelse return errJson(arena, "missing document_id");
+            const spec = std.json.parseFromValueLeaky(blocks.Spec, arena, parsed, .{ .ignore_unknown_fields = true }) catch
+                return errJson(arena, "invalid block");
+            const cb = m.callbacks.set_block orelse return errJson(arena, "unavailable");
+            const id = cb(m.callbacks.ctx, p.manifest.id, doc_id, u64Field(parsed, "id"), spec) orelse return errJson(arena, "unknown document or block");
+            return std.json.Stringify.valueAlloc(arena, .{ .ok = true, .id = id }, .{}) catch oom();
+        }
+        if (std.mem.eql(u8, op, "editor.remove_blocks")) {
+            const doc_id = u64Field(parsed, "document_id") orelse return errJson(arena, "missing document_id");
+            const cb = m.callbacks.remove_blocks orelse return errJson(arena, "unavailable");
+            return if (cb(m.callbacks.ctx, p.manifest.id, doc_id, u64Field(parsed, "id"))) "{\"ok\":true}" else errJson(arena, "unknown document");
+        }
+        if (std.mem.eql(u8, op, "editor.get_blocks")) {
+            const doc_id = u64Field(parsed, "document_id") orelse return errJson(arena, "missing document_id");
+            const cb = m.callbacks.get_blocks orelse return errJson(arena, "unavailable");
+            const all = cb(m.callbacks.ctx, arena, p.manifest.id, doc_id) orelse return errJson(arena, "unknown document");
+            // Rows `from` to `to`, and without data when asked: the answer must fit in a reply.
+            const from = u32Field(parsed, "from") orelse 0;
+            const to = u32Field(parsed, "to") orelse std.math.maxInt(u32);
+            const with_data = boolField(parsed, "data") orelse true;
+            var infos: std.ArrayList(blocks.Info) = .empty;
+            for (all) |info| if (info.line >= from and info.line < to) {
+                var got = info;
+                if (!with_data) got.data = "";
+                infos.append(arena, got) catch oom();
+            };
+            return std.json.Stringify.valueAlloc(arena, .{ .ok = true, .blocks = infos.items }, .{}) catch oom();
+        }
+        if (std.mem.eql(u8, op, "editor.set_cursor")) {
+            const line = u32Field(parsed, "line") orelse return errJson(arena, "missing line");
+            const cb = m.callbacks.set_cursor orelse return errJson(arena, "unavailable");
+            const ok = cb(m.callbacks.ctx, u64Field(parsed, "view_id"), line, u32Field(parsed, "col") orelse 0);
+            return if (ok) "{\"ok\":true}" else errJson(arena, "no active view");
+        }
+
         return errJson(arena, "unknown host op");
+    }
+
+    /// The answer to a registration, logging a refusal: it is a mistake in the plugin.
+    fn registered(_: *Manager, arena: Allocator, p: *const LoadedPlugin, op: []const u8, refused: ?[]const u8) []const u8 {
+        const why = refused orelse return "{\"ok\":true}";
+        std.log.warn("plugin '{s}': {s}: {s}", .{ p.manifest.id, op, why });
+        return errJson(arena, why);
     }
 
     fn recordLspSpec(

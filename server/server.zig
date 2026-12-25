@@ -37,6 +37,10 @@ const services = @import("services.zig");
 const chars = @import("../unicode/chars.zig");
 const cmdline = @import("cmdline.zig");
 const viewport = @import("viewport.zig");
+const blocks_ = @import("blocks.zig");
+const cells_ = @import("cells.zig");
+const plugin_keys = @import("plugin_keys.zig");
+const plugin_host = @import("../plugin/host.zig");
 const line_ops = @import("line_ops.zig");
 const rope_types = @import("../rope/types.zig");
 const rope_mod = @import("../rope/rope.zig");
@@ -181,6 +185,25 @@ const ManagedDocument = struct {
     settings: editor_settings.Settings = .{},
     /// The line endings and byte order mark its file had, which a save writes back.
     encoding: editor_settings.Encoding = .{},
+    /// What plugins show under its lines.
+    blocks: blocks_.Blocks = .{},
+    /// Blocks its format writes to the file changed since the last save.
+    blocks_dirty: bool = false,
+    /// Its format could not read the file: the buffer holds the file's own text, and is
+    /// saved as it is.
+    raw: bool = false,
+    /// The formatted file as last read or written: it tells an outside write from our own,
+    /// and gives a save what the buffer does not hold (metadata), whatever path it saves to.
+    file_text: []u8 = &.{},
+
+    fn setFileText(m: *ManagedDocument, gpa: Allocator, text: []const u8) void {
+        gpa.free(m.file_text);
+        m.file_text = gpa.dupe(u8, text) catch oom();
+    }
+
+    fn isDirty(m: *const ManagedDocument) bool {
+        return m.blocks_dirty or m.doc.isDirty();
+    }
 };
 
 /// A directory the file watcher should start or stop observing (the path is owned by the
@@ -325,6 +348,8 @@ const ViewSession = struct {
     dialect: Dialect,
     size: view_.ViewportSize,
     scroll: viewport.Scroll = .{},
+    /// The row the cursor was last left on in a document shown as cells.
+    cell_row: u32 = 0,
     revision: u64 = 0,
     ack_seq: u64 = 0,
     sent: ?Sent = null,
@@ -333,6 +358,8 @@ const ViewSession = struct {
     nav: nav.NavState,
     /// Keys typed that may start a `keymap` binding.
     keys_pending: std.ArrayList(input.KeyEvent) = .empty,
+    /// The plugin mode on top of normal mode, in the buffer it was entered in.
+    plugin_mode: ?struct { mode: *const plugin_keys.Mode, document_id: DocumentId } = null,
     /// Owned.
     status_message: ?[]u8 = null,
     /// The first and last row of the last visual selection a command line was opened on
@@ -603,12 +630,16 @@ pub const Server = struct {
     indicator_strings: std.ArrayList([]const u8) = .empty,
     /// What the language servers were last told of each document.
     lsp: lsp_sync.Tracking,
+    /// The plugins that read and write file formats, when plugins are loaded.
+    formats: ?*plugin_host.Manager = null,
     /// The captured commands' buffer and records.
     capture: capture.Store = .{},
     /// Dynamic language mappings (built-ins + plugin-registered languages).
     lang_registry: lang_registry.LanguageRegistry,
     /// Dynamic `:` commands registered by plugins.
     plugin_commands: std.ArrayList(PluginCommand) = .empty,
+    /// Keymaps and modes registered by plugins.
+    plugin_keys: plugin_keys.PluginKeys,
     /// Statusline indicators set by plugins, appended to `indicators` in `ViewDiff`.
     plugin_indicators: std.ArrayList(PluginIndicator) = .empty,
     /// The plugin that shows each overlay in a window of its own (ids owned).
@@ -625,6 +656,7 @@ pub const Server = struct {
             .io = io,
             .lsp = .init(gpa),
             .lang_registry = .init(gpa, io),
+            .plugin_keys = .init(gpa),
         };
     }
 
@@ -647,6 +679,7 @@ pub const Server = struct {
         s.lang_registry.deinit();
         for (s.plugin_commands.items) |*c| c.deinit(gpa);
         s.plugin_commands.deinit(gpa);
+        s.plugin_keys.deinit();
         for (s.plugin_indicators.items) |*ind| ind.deinit(gpa);
         s.plugin_indicators.deinit(gpa);
         for (s.surface_owners.values) |owner| if (owner) |id| gpa.free(id);
@@ -695,8 +728,10 @@ pub const Server = struct {
     fn freeDocument(gpa: Allocator, m: *ManagedDocument) void {
         if (m.path) |p| gpa.free(p);
         gpa.free(m.title);
+        gpa.free(m.file_text);
         for (m.diagnostics.items) |d| gpa.free(d.message);
         m.diagnostics.deinit(gpa);
+        m.blocks.deinit(gpa);
         m.doc.deinit();
         gpa.destroy(m);
     }
@@ -835,14 +870,16 @@ pub const Server = struct {
                 if (!sent.version.eql(&snapshot.version)) {
                     sent.version.deinit(gpa);
                     sent.version = snapshot.version.clone(gpa) catch oom();
-                    out.append(gpa, .{ .change = .{ .doc = id, .snapshot = snapshot.clone(gpa) } }) catch oom();
+                    out.append(gpa, .{ .change = .{ .doc = id, .snapshot = snapshot.clone(gpa), .masked = s.maskedText(m) } }) catch oom();
                 }
             } else {
                 s.lsp.synced.put(gpa, id, .{
                     .path = gpa.dupe(u8, path) catch oom(),
                     .version = snapshot.version.clone(gpa) catch oom(),
                 }) catch oom();
-                out.append(gpa, sup.DocSync.opened(gpa, id, path, lang_name, snapshot)) catch oom();
+                var opened = sup.DocSync.opened(gpa, id, path, lang_name, snapshot);
+                opened.open.masked = s.maskedText(m);
+                out.append(gpa, opened) catch oom();
             }
         }
         for (s.lsp.saved.items) |id| {
@@ -919,9 +956,20 @@ pub const Server = struct {
         }
         const decoded = editor_settings.decode(gpa, raw);
         defer gpa.free(decoded.text);
-        const m = s.newDocument(decoded.text, canonical, titleOf(gpa, canonical));
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const format = if (s.formats) |f| f.formatFor(canonical) else null;
+        const notebook = if (format != null) s.formats.?.decodeFormat(arena_state.allocator(), canonical, decoded.text) else null;
+        const m = s.newDocument(if (notebook) |n| n.text else decoded.text, canonical, titleOf(gpa, canonical));
         m.encoding = decoded.encoding;
-        m.doc.setLanguage(LanguageId.fromPath(canonical));
+        m.doc.setLanguage(if (notebook != null) s.syntaxFor(canonical) else LanguageId.fromPath(canonical));
+        if (notebook) |n| {
+            m.setFileText(gpa, decoded.text);
+            s.setFormatBlocks(m, format.?.plugin_id, n.blocks);
+        } else if (format) |f| {
+            m.raw = true;
+            if (s.messages) |log| _ = log.post(.@"error", f.plugin_id, "cannot read the file's format; showing its text", true);
+        }
         s.applySettings(m);
         s.watchDirOf(canonical);
         s.path_index.put(gpa, canonical, m.id) catch oom();
@@ -1032,16 +1080,160 @@ pub const Server = struct {
     pub fn ingestDiskChange(s: *Server, o: *Outcome, target: DiskWatchTarget, disk_text: []const u8) void {
         const m = s.documents.get(target.document_id) orelse return;
         if (!m.disk_synced or m.disk_generation != target.generation) return;
-        if (m.doc.applyExternalDiskWrite(disk_text) == null) return;
+        const changed = s.mergeDisk(m, disk_text) catch {
+            for (s.views.values()) |v| if (v.document_id == m.id) s.setStatus(v, "{s} changed on disk but cannot be read; saving will refuse", .{m.title});
+            s.buildDiffsForDocument(o, target.document_id);
+            return;
+        };
+        if (!changed) return;
         m.disk_generation += 1;
         s.buildDiffsForDocument(o, target.document_id);
+    }
+
+    /// Merges the file's text into the buffer, through its format; whether what views show
+    /// changed. error.Format: the format cannot read the file (say, conflict markers).
+    fn mergeDisk(s: *Server, m: *ManagedDocument, disk_text: []const u8) error{Format}!bool {
+        const format = if (s.formats) |f| if (m.path) |p| f.formatFor(p) else null else null;
+        if (format == null or m.raw) return m.doc.applyExternalDiskWrite(disk_text) != null;
+        // Its blocks say nothing new, and their line numbers are the file's, not the buffer's.
+        if (std.mem.eql(u8, disk_text, m.file_text)) return false;
+        var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena_state.deinit();
+        const n = s.formats.?.decodeFormat(arena_state.allocator(), m.path.?, disk_text) orelse return error.Format;
+        m.setFileText(s.gpa, disk_text);
+        const changed = m.doc.applyExternalDiskWrite(n.text) != null;
+        // Unsaved edits and outputs stay; otherwise take the file's outputs.
+        if (m.isDirty()) return changed;
+        _ = m.blocks.remove(s.gpa, format.?.plugin_id, null);
+        s.setFormatBlocks(m, format.?.plugin_id, n.blocks);
+        return true;
+    }
+
+    /// The language of the buffer of the file at `path`: its format's, else its own.
+    fn syntaxFor(s: *const Server, path: []const u8) ?LanguageId {
+        if (s.formats) |f| if (f.formatFor(path)) |format| return std.meta.stringToEnum(LanguageId, format.language);
+        return LanguageId.fromPath(path);
+    }
+
+    /// How `m`'s format shows it as cells; null for text.
+    fn cellSpec(s: *const Server, m: *const ManagedDocument) ?cells_.Spec {
+        const formats = s.formats orelse return null;
+        if (m.raw) return null;
+        return (formats.formatFor(m.path orelse return null) orelse return null).cells;
+    }
+
+    fn cellsOf(s: *const Server, arena: Allocator, m: *const ManagedDocument) []cells_.Cell {
+        const spec = s.cellSpec(m) orelse return &.{};
+        return cells_.find(arena, m.doc.rope(), &spec);
+    }
+
+    /// What a language server sees of `m`, when it is not its text.
+    fn maskedText(s: *const Server, m: *const ManagedDocument) ?[]u8 {
+        const spec = s.cellSpec(m) orelse return null;
+        return cells_.masked(s.gpa, m.doc.text(s.gpa), m.doc.rope(), &spec);
+    }
+
+    /// Gives every cell a line to type in and a blank line under it, and takes a cursor the
+    /// edit left between cells back into the cell it came from.
+    fn fillCells(s: *Server, arena: Allocator, v: *ViewSession, m: *ManagedDocument) void {
+        const edits = cells_.fillEdits(arena, m.doc.rope(), s.cellsOf(arena, m));
+        _ = m.doc.applyPointEditsFor(&v.ctx, edits) catch |e| std.log.warn("cannot fill the cells of {s}: {t}", .{ m.title, e });
+        var sel = m.doc.selectionsFor(&v.ctx);
+        defer sel.deinit(s.gpa);
+        if (sel.items().len > 1 or v.dialect.mode() == .select) return;
+        const r_ = m.doc.rope();
+        const row = r_.offsetToPoint(sel.primary().cursor(r_)).row;
+        const to = cells_.home(s.cellsOf(arena, m), row) orelse return;
+        m.doc.setCursorFor(&v.ctx, r_.pointToOffset(.{ .row = to, .column = 0 }));
+        v.cell_row = to;
+    }
+
+    /// Runs `cmds`, which edit `m`, as one undo step with the refill of its cells. A command
+    /// typed in normal mode (`from`) that breaks a marker, which is not on screen, is taken
+    /// back; in insert mode `breaksCell` has looked at the key, and a selection is the user's
+    /// to delete.
+    fn editCells(s: *Server, arena: Allocator, v: *ViewSession, m: *ManagedDocument, spec: *const cells_.Spec, cmds: []const Command, from: command.Mode) void {
+        const check = from == .normal;
+        const before = cells_.marks(arena, m.doc.rope(), cells_.find(arena, m.doc.rope(), spec));
+        var version = m.doc.snapshot().version.clone(s.gpa) catch oom();
+        defer version.deinit(s.gpa);
+        m.doc.executeFor(&v.ctx, &s.registers, .{ .history = .begin_transaction });
+        m.doc.executeAllFor(&v.ctx, &s.registers, cmds);
+        if (check) {
+            var edits: std.ArrayList(cells_.Edit) = .empty;
+            var it = m.doc.snapshot().editsSince(rope_mod.dim.Offset, arena, &version);
+            defer it.deinit();
+            while (it.next()) |e| edits.append(arena, e) catch oom();
+            if (cells_.broken(m.doc.rope(), before, edits.items)) {
+                m.doc.executeFor(&v.ctx, &s.registers, .{ .history = .commit_transaction });
+                m.doc.retractFor(&v.ctx);
+                s.toNormal(v, m);
+                return s.setStatus(v, "that would change a hidden cell marker", .{});
+            }
+        }
+        s.fillCells(arena, v, m);
+        m.doc.executeFor(&v.ctx, &s.registers, .{ .history = .commit_transaction });
+    }
+
+    /// Takes a cursor that is between cells into the next one its way.
+    fn settleCursor(s: *Server, v: *ViewSession, m: *ManagedDocument, cells: []const cells_.Cell) void {
+        if (cells.len == 0) return;
+        const r_ = m.doc.rope();
+        var sel = m.doc.selectionsFor(&v.ctx);
+        defer sel.deinit(s.gpa);
+        const row = r_.offsetToPoint(sel.primary().cursor(r_)).row;
+        // Where the cursor ends up, so the next move's way is from there.
+        var to = row;
+        defer v.cell_row = to;
+        // A selection may well span cells.
+        const p = sel.primary();
+        if (sel.items().len > 1 or v.dialect.mode() == .select or r_.offsetToPoint(p.to()).row - r_.offsetToPoint(p.from()).row > 1) return;
+        to = cells_.nearest(cells, row, row >= v.cell_row) orelse row;
+        if (to != row) m.doc.setCursorFor(&v.ctx, r_.pointToOffset(.{ .row = to, .column = 0 }));
+    }
+
+    /// Whether typing `key` in insert mode, or pasting (`key` null), would change a cell's
+    /// marker, which is not shown, or join it to a line, at any cursor. Other modes have
+    /// their edits checked after the fact: see `editCells`.
+    fn breaksCell(s: *const Server, arena: Allocator, v: *ViewSession, m: *ManagedDocument, key: ?input.KeyEvent) bool {
+        if (key) |k| switch (k.code) {
+            .escape, .up, .down, .left, .right, .home, .end, .page_up, .page_down => return false,
+            else => if (v.dialect.mode() != .insert) return false,
+        };
+        const cells = s.cellsOf(arena, m);
+        if (cells.len == 0) return false;
+        const r_ = m.doc.rope();
+        var sel = m.doc.selectionsFor(&v.ctx);
+        defer sel.deinit(s.gpa);
+        const back = if (key) |k| k.code == .backspace else false;
+        const delete = if (key) |k| k.code == .delete else false;
+        for (sel.items()) |range| {
+            const at = r_.offsetToPoint(range.cursor(r_));
+            const cell = cells_.at(cells, at.row) orelse continue;
+            if (cell.head == at.row or
+                (back and cell.head != null and at.row == cell.first and at.column == 0) or
+                (delete and at.row == cell.last and at.column == r_.lineLen(at.row))) return true;
+        }
+        return false;
+    }
+
+    /// The buffer text of `disk_text` when `m`'s file has a format; null when it has none.
+    fn decodeFor(s: *Server, arena: Allocator, m: *const ManagedDocument, disk_text: []const u8) error{Format}!?plugin_host.Decoded {
+        const formats = s.formats orelse return null;
+        const path = m.path orelse return null;
+        if (m.raw or formats.formatFor(path) == null) return null;
+        return formats.decodeFormat(arena, path, disk_text) orelse error.Format;
+    }
+
+    fn setFormatBlocks(s: *Server, m: *ManagedDocument, plugin_id: []const u8, specs: []const blocks_.Spec) void {
+        for (specs) |spec| _ = m.blocks.set(s.gpa, m.doc.snapshot(), plugin_id, null, spec);
     }
 
     /// Merges an outside rewrite of the file behind `doc_id` and adds the updates of every
     /// view showing it to `o`.
     pub fn applyExternalWrite(s: *Server, o: *Outcome, doc_id: DocumentId, new_disk_text: []const u8) void {
         const m = s.documents.get(doc_id) orelse return;
-        if (m.doc.applyExternalDiskWrite(new_disk_text) == null) return;
+        if (!(s.mergeDisk(m, new_disk_text) catch false)) return;
         m.disk_generation += 1;
         s.buildDiffsForDocument(o, doc_id);
     }
@@ -1097,20 +1289,37 @@ pub const Server = struct {
         if (m.disk_synced) {
             if (s.readDiskText(path)) |on_disk| {
                 defer gpa.free(on_disk);
-                _ = m.doc.applyExternalDiskWrite(on_disk);
+                // Writing over a file the format cannot read would lose what is in it.
+                _ = s.mergeDisk(m, on_disk) catch
+                    return failWith(o, why, "{s} on disk cannot be read as its format; not saved (fix it, or :e! to reload)", .{path});
             }
         }
         s.cleanUpForSave(m);
         const text = m.doc.text(gpa);
         defer gpa.free(text);
-        const bytes = editor_settings.encode(gpa, text, .{
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const encoded: ?plugin_host.Decoded = blk: {
+            const formats = s.formats orelse break :blk null;
+            if (m.raw) break :blk null;
+            const format = formats.formatFor(path) orelse break :blk null;
+            // Writing the buffer's text instead would destroy the file.
+            break :blk formats.encodeFormat(arena, path, text, m.file_text, m.blocks.infos(arena, m.doc.snapshot(), format.plugin_id)) orelse
+                return failWith(o, why, "failed to convert {s} to its file format; not saved", .{path});
+        };
+        const bytes = if (encoded) |e| e.text else editor_settings.encode(arena, text, .{
             .end_of_line = m.settings.end_of_line orelse m.encoding.end_of_line,
             .bom = m.settings.bom orelse m.encoding.bom,
         });
-        defer gpa.free(bytes);
         writeFileAtomic(s, path, bytes) catch
             return failWith(o, why, "failed to write {s}", .{path});
         m.doc.resetDiskSnapshotToBuffer();
+        m.blocks_dirty = false;
+        if (encoded) |e| {
+            m.setFileText(gpa, e.text);
+            s.addSavedBlocks(arena, m, path, e.blocks);
+        }
         m.disk_generation += 1;
         m.disk_synced = true;
         s.lsp.noteSaved(@backingInt(doc_id));
@@ -1120,6 +1329,23 @@ pub const Server = struct {
             for (s.watch_changes.items) |c| {
                 if (c == .watch and std.mem.eql(u8, c.watch, dir)) break;
             } else s.watch_changes.append(gpa, .{ .watch = gpa.dupe(u8, dir) catch oom() }) catch oom();
+        }
+    }
+
+    /// Gives the buffer the unseen blocks (no rows, no badge) a save answered, in place of its
+    /// own on the same lines: what the format keeps besides the text, such as a new notebook
+    /// cell's id, then stays with its line as it does after a read. The format answers only
+    /// for the lines whose block should change.
+    fn addSavedBlocks(s: *Server, arena: Allocator, m: *ManagedDocument, path: []const u8, specs: []const blocks_.Spec) void {
+        const formats = s.formats orelse return;
+        const plugin_id = (formats.formatFor(path) orelse return).plugin_id;
+        const have = m.blocks.infos(arena, m.doc.snapshot(), plugin_id);
+        for (specs) |spec| {
+            if (spec.lines.len > 0 or spec.badge.len > 0) continue;
+            const same: ?u64 = for (have) |b| {
+                if (b.line == spec.line and b.badge.len == 0) break b.id;
+            } else null;
+            _ = m.blocks.set(s.gpa, m.doc.snapshot(), plugin_id, same, spec);
         }
     }
 
@@ -1198,9 +1424,12 @@ pub const Server = struct {
             gpa.free(canonical);
             return failWith(o, why, "unknown document {f}", .{dfmt(doc_id)});
         };
+        const cells_before = s.cellSpec(m);
         gpa.free(m.title);
         m.title = titleOf(gpa, canonical);
-        m.doc.setLanguage(LanguageId.fromPath(canonical));
+        // Under a name without a format it is plain text like any other.
+        if (s.formats == null or s.formats.?.formatFor(canonical) == null) m.raw = false;
+        m.doc.setLanguage(if (m.raw) LanguageId.fromPath(canonical) else s.syntaxFor(canonical));
         if (m.path) |old| {
             // `:w <its own path>` keeps the binding; unwatching first would drop the
             // directory's count to zero and make the watcher reinstall the watch.
@@ -1213,10 +1442,29 @@ pub const Server = struct {
             gpa.free(old);
         }
         m.path = canonical;
+        // `raw` stays under a format's name: the buffer still holds a file's own text, which a format's encode
+        // would wrap in a cell (a merge conflict fixed and saved under another name).
+        // ponytail: the cells show on the next open; decode here to show them at once.
         m.disk_synced = false;
         s.watchDirOf(canonical);
         s.path_index.put(gpa, canonical, doc_id) catch oom();
         s.paths_generation += 1;
+
+        // Only a format with cells holds their plain text as it is.
+        const cells_now = s.cellSpec(m);
+        if ((cells_before == null) != (cells_now == null)) {
+            const spec = cells_before orelse cells_now.?;
+            const edits = cells_.commentEdits(o.arena(), m.doc.rope(), &spec, cells_now == null);
+            var ctx = m.doc.newViewContext();
+            defer ctx.deinit(gpa);
+            defer m.doc.closeViewContext(&ctx);
+            _ = m.doc.applyPointEditsUnrecordedFor(&ctx, edits) catch |e| std.log.warn("cannot convert the cells of {s}: {t}", .{ m.title, e });
+            // Cells shown need their lines to type in and the blank lines between them.
+            if (cells_now != null) {
+                const fill = cells_.fillEdits(o.arena(), m.doc.rope(), cells_.find(o.arena(), m.doc.rope(), &spec));
+                _ = m.doc.applyPointEditsUnrecordedFor(&ctx, fill) catch |e| std.log.warn("cannot fill the cells of {s}: {t}", .{ m.title, e });
+            }
+        }
     }
 
     // ----------------------------------------------------------------------------------
@@ -1339,7 +1587,7 @@ pub const Server = struct {
                 .path = a.dupe(u8, path) catch oom(),
                 .version = m.doc.snapshot().version.clone(a) catch oom(),
                 .rope = m.doc.rope().clone(s.gpa),
-                .dirty = m.doc.isDirty(),
+                .dirty = m.isDirty(),
             }) catch oom();
         }
         job.ctx.docs = docs.items;
@@ -1417,7 +1665,7 @@ pub const Server = struct {
         if (parent.nav.picker != null) {
             // The replies are the parent's, whose client is another one than sent this.
             const first = o.direct_replies.items.len;
-            s.handleInputWith(o, parent.id, parent.ack_seq, event, false);
+            s.handleInputWith(o, parent.id, parent.ack_seq, event, .replayed);
             for (o.direct_replies.items[first..]) |msg| o.broadcast(parent.id, msg);
             o.direct_replies.shrinkRetainingCapacity(first);
             return;
@@ -1561,11 +1809,19 @@ pub const Server = struct {
 
     fn handleInput(s: *Server, o: *Outcome, view_id: ViewId, seq: u64, event: input.InputEvent) void {
         if (s.floats.getPtr(view_id)) |f| return s.handleFloatInput(o, f, seq, event);
-        s.handleInputWith(o, view_id, seq, event, true);
+        s.handleInputWith(o, view_id, seq, event, .typed);
     }
 
-    /// Handles `event`, matching keys against `keymap` first when `keymap` is set.
-    fn handleInputWith(s: *Server, o: *Outcome, view_id: ViewId, seq: u64, event: input.InputEvent, keymap: bool) void {
+    const KeySource = enum {
+        /// Matched against the keymaps first.
+        typed,
+        /// Keys that started a binding but did not finish one.
+        replayed,
+        /// A binding's `send`: for the editor, whatever mode a plugin put on top.
+        sent,
+    };
+
+    fn handleInputWith(s: *Server, o: *Outcome, view_id: ViewId, seq: u64, event: input.InputEvent, source: KeySource) void {
         const gpa = s.gpa;
         const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
         v.ack_seq = seq;
@@ -1607,17 +1863,27 @@ pub const Server = struct {
                     s.clearCompletion(v);
                     return s.replyViewDiff(o, view_id);
                 },
-                .enter, .tab => return s.acceptCompletion(o, v),
+                .tab => return s.acceptCompletion(o, v),
+                .enter => if (event.key.modifiers.isEmpty()) return s.acceptCompletion(o, v),
                 else => {},
             }
         }
-        if (keymap and event == .key and !v.dialect.hasPendingInput()) {
+        if (source == .typed and event == .key and !v.dialect.hasPendingInput()) {
             v.keys_pending.append(gpa, event.key) catch oom();
-            switch (s.config.keymap.lookup(keymapDialect(v), keymapMode(v), v.keys_pending.items)) {
+            switch (s.lookupKeys(v, v.keys_pending.items)) {
                 .command => |line| {
                     v.keys_pending.clearRetainingCapacity();
                     s.clearCompletion(v);
                     return s.executeCommandPrompt(o, view_id, line);
+                },
+                .plugin => |found| {
+                    const b, const plugin_id = found;
+                    v.keys_pending.clearRetainingCapacity();
+                    s.clearCompletion(v);
+                    if (b.mode) |name| _ = s.enterMode(v, plugin_id, name);
+                    if (b.command) |line| return s.executeCommandPrompt(o, view_id, line);
+                    for (b.send) |k| s.handleInputWith(o, view_id, seq, .{ .key = k }, .sent);
+                    return s.replyViewDiff(o, view_id);
                 },
                 .prefix => return s.replyViewDiff(o, view_id),
                 .none => {
@@ -1625,13 +1891,25 @@ pub const Server = struct {
                     if (v.keys_pending.items.len > 0) {
                         // Keys that started a binding but did not finish one go to the
                         // editor as typed; the last may start another binding.
-                        for (v.keys_pending.items) |k| s.handleInputWith(o, view_id, seq, .{ .key = k }, false);
+                        for (v.keys_pending.items) |k| s.handleInputWith(o, view_id, seq, .{ .key = k }, .replayed);
                         v.keys_pending.clearRetainingCapacity();
-                        return s.handleInputWith(o, view_id, seq, event, true);
+                        return s.handleInputWith(o, view_id, seq, event, .typed);
                     }
                 },
             }
         }
+        // A plugin's mode takes plain keys, so it does not type; keys with Ctrl or Alt
+        // still reach normal mode, and a click into the text leaves the mode.
+        if (source != .sent and !v.dialect.hasPendingInput()) if (pluginMode(v)) |mode| switch (event) {
+            .key => |key| if (!plugin_keys.passes(key)) return s.replyViewDiff(o, view_id),
+            .paste => {
+                s.setStatus(v, "cannot paste in {s} mode", .{mode.label});
+                return s.replyViewDiff(o, view_id);
+            },
+            .mouse => |me| if (me.kind == .press) {
+                v.plugin_mode = null;
+            },
+        };
         if (v.dialect.mode() == .normal and !v.dialect.hasPendingInput() and event == .key) {
             const key = event.key;
             if (!key.modifiers.ctrl and !key.modifiers.alt and key.code == .char) {
@@ -1650,17 +1928,21 @@ pub const Server = struct {
 
         const doc_id = v.document_id;
         const m = s.documents.get(doc_id) orelse return o.fail(view_id, "unknown document {f}", .{dfmt(doc_id)});
+        // Set here, as the file's format can change with its path.
+        m.doc.paragraph_stop = if (s.cellSpec(m)) |spec| spec.marker else "";
         var before_version = m.doc.snapshot().version.clone(gpa) catch oom();
         defer before_version.deinit(gpa);
-        const before_dirty = m.doc.isDirty();
+        const before_dirty = m.isDirty();
 
         var navs: std.ArrayList(command.NavCommand) = .empty;
         defer navs.deinit(gpa);
         var prompt_request: ?command.PromptRequest = null;
         switch (event) {
             .key => |key| {
+                if (s.breaksCell(o.arena(), v, m, key)) return s.replyViewDiff(o, view_id);
                 var cmds: std.ArrayList(Command) = .empty;
                 defer cmds.deinit(gpa);
+                const mode_before = v.dialect.mode();
                 v.dialect.onKey(gpa, key, &cmds);
                 if (m.read_only) {
                     const before = cmds.items.len;
@@ -1692,13 +1974,22 @@ pub const Server = struct {
                         kept += 1;
                     },
                 };
-                s.fillClipboardRegisters(v, cmds.items[0..kept]);
+                const run = cmds.items[0..kept];
+                s.fillClipboardRegisters(v, run);
                 const clip_seq = s.registers.clipboard_seq;
-                m.doc.executeAllFor(&v.ctx, &s.registers, cmds.items[0..kept]);
+                // Not after an undo, which would then have the refill to undo next.
+                const edits = for (run) |c| {
+                    if (c == .edit) break true;
+                } else false;
+                if (if (edits) s.cellSpec(m) else null) |spec| {
+                    s.editCells(o.arena(), v, m, &spec, run, mode_before);
+                } else m.doc.executeAllFor(&v.ctx, &s.registers, run);
                 if (s.registers.clipboard_seq != clip_seq) s.publishClipboard(o);
             },
             .paste => |text| if (m.read_only) {
                 s.setStatus(v, "{s} is read-only", .{m.title});
+            } else if (s.breaksCell(o.arena(), v, m, null)) {
+                s.setStatus(v, "a cursor is on a hidden cell marker", .{});
             } else if (text.len > 0) {
                 if (v.dialect.mode() == .insert) {
                     m.doc.executeFor(&v.ctx, &s.registers, .{ .edit = .{ .insert_text = text } });
@@ -1712,7 +2003,7 @@ pub const Server = struct {
             },
             .mouse => |me| s.handleMouse(v, m, me),
         }
-        const doc_changed = !m.doc.snapshot().version.eql(&before_version) or m.doc.isDirty() != before_dirty;
+        const doc_changed = !m.doc.snapshot().version.eql(&before_version) or m.isDirty() != before_dirty;
         for (navs.items) |n| s.runNav(o, v, m, n);
         if (prompt_request) |r| s.openPrompt(v, m, r);
         if (v.prompt != null or v.nav.picker != null) {
@@ -1724,6 +2015,86 @@ pub const Server = struct {
         const diff = s.buildViewDiff(o, view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
         o.reply(.{ .view_update = diff });
         if (doc_changed) s.broadcastsForOtherViews(o, doc_id, view_id);
+    }
+
+    /// The plugin mode `v` is in. Another buffer, or insert or select mode, hides it.
+    fn pluginMode(v: *const ViewSession) ?*const plugin_keys.Mode {
+        const pm = v.plugin_mode orelse return null;
+        return if (pm.document_id == v.document_id and v.dialect.mode() == .normal) pm.mode else null;
+    }
+
+    const KeyMatch = union(enum) {
+        /// The user's binding: a command line.
+        command: []const u8,
+        /// A plugin's, with the plugin's id.
+        plugin: struct { *const plugin_keys.Binding, []const u8 },
+        prefix,
+        none,
+    };
+
+    fn keyBuffer(s: *const Server, v: *const ViewSession) ?plugin_keys.Buffer {
+        const m = s.documents.get(v.document_id) orelse return null;
+        return .{ .path = m.path, .rope = m.doc.rope() };
+    }
+
+    /// What `keys` are bound to: by the plugin mode on top, then, for the keys that mode
+    /// leaves to the editor, by the user, then by plugins.
+    fn lookupKeys(s: *const Server, v: *const ViewSession, keys: []const input.KeyEvent) KeyMatch {
+        const buffer = s.keyBuffer(v) orelse return .none;
+        if (pluginMode(v)) |mode| {
+            const match, const id = s.plugin_keys.lookup(mode, "", buffer, keys);
+            switch (match) {
+                .binding => |b| return .{ .plugin = .{ b, id } },
+                .prefix => return .prefix,
+                .none => if (!plugin_keys.passes(keys[0])) return .none,
+            }
+        }
+        const user = s.config.keymap.lookup(keymapDialect(v), keymapMode(v), keys);
+        if (user == .command) return .{ .command = user.command };
+        const match, const id = s.plugin_keys.lookup(null, @tagName(keymapMode(v)), buffer, keys);
+        // The user's longer binding waits for the rest of its keys.
+        if (user == .prefix or match == .prefix) return .prefix;
+        return if (match == .binding) .{ .plugin = .{ match.binding, id } } else .none;
+    }
+
+    /// Puts `v` in `normal`, `insert` or a mode of `plugin_id`; false when there is no such
+    /// mode or the buffer cannot be typed in.
+    fn enterMode(s: *Server, v: *ViewSession, plugin_id: []const u8, name: []const u8) bool {
+        const insert = std.mem.eql(u8, name, "insert");
+        const mode = s.plugin_keys.findMode(plugin_id, name);
+        if (mode == null and !insert and !std.mem.eql(u8, name, "normal")) return false;
+        const m = s.documents.get(v.document_id) orelse return false;
+        if (insert and m.read_only) return false;
+        v.keys_pending.clearRetainingCapacity();
+        s.clearCompletion(v);
+        s.toNormal(v, m);
+        v.plugin_mode = if (mode) |x| .{ .mode = x, .document_id = v.document_id } else null;
+        if (insert) s.feedDialect(v, m, .char('i'));
+        return true;
+    }
+
+    fn toNormal(s: *Server, v: *ViewSession, m: *ManagedDocument) void {
+        // One Escape ends a sequence, the next the mode.
+        for (0..3) |_| {
+            if (v.dialect.mode() == .normal and !v.dialect.hasPendingInput()) break;
+            s.feedDialect(v, m, .key(.escape));
+        }
+    }
+
+    /// Has the dialect take `key` as typed, for a key that only changes the mode.
+    fn feedDialect(s: *Server, v: *ViewSession, m: *ManagedDocument, key: input.KeyEvent) void {
+        var cmds: std.ArrayList(Command) = .empty;
+        defer cmds.deinit(s.gpa);
+        v.dialect.onKey(s.gpa, key, &cmds);
+        m.doc.executeAllFor(&v.ctx, &s.registers, cmds.items);
+    }
+
+    /// `ui.set_mode`.
+    pub fn setModeForView(s: *Server, o: *Outcome, plugin_id: []const u8, view_id: ?ViewId, name: []const u8) bool {
+        const v = s.resolveView(view_id) orelse return false;
+        if (!s.enterMode(v, plugin_id, name)) return false;
+        if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
+        return true;
     }
 
     /// Rows the wheel scrolls at a time.
@@ -2032,7 +2403,7 @@ pub const Server = struct {
                 .path = arena.dupe(u8, path) catch oom(),
                 .version = m.doc.snapshot().version.clone(arena) catch oom(),
                 .rope = m.doc.rope().clone(s.gpa),
-                .dirty = m.doc.isDirty(),
+                .dirty = m.isDirty(),
             }) catch oom();
         }
         return .{ .docs = docs.items, .capture = s.captureStatus() };
@@ -2159,6 +2530,7 @@ pub const Server = struct {
         const m = s.documents.get(v.document_id) orelse return;
         if (m.read_only) return s.setStatus(v, "buffer is read-only", .{});
         const path = m.path orelse return s.setStatus(v, "buffer has no file path", .{});
+        if (s.cellSpec(m) != null) return s.setStatus(v, "cannot format a buffer shown as cells", .{});
         const token = s.nextToken(o, v, .{ .format = .{
             .doc_id = v.document_id,
             .version = m.doc.snapshot().version.clone(s.gpa) catch oom(),
@@ -2208,7 +2580,7 @@ pub const Server = struct {
                 .label = s.bufferName(arena, m),
                 .detail = std.fmt.allocPrint(arena, "{d}{s}{s}{s}", .{
                     @backingInt(id),
-                    if (m.doc.isDirty()) " [+]" else "",
+                    if (m.isDirty()) " [+]" else "",
                     if (m.read_only) " [RO]" else "",
                     if (id == v.document_id) " (current)" else "",
                 }) catch oom(),
@@ -2268,7 +2640,7 @@ pub const Server = struct {
         const doc = v.document_id;
         const m = s.documents.get(doc) orelse return o.fail(view_id, "unknown document {f}", .{dfmt(doc)});
         if (s.isCaptureDoc(doc)) return o.fail(view_id, "the capture buffer stays open", .{});
-        if (m.doc.isDirty() and !force) return o.fail(view_id, "unsaved changes (add ! to override)", .{});
+        if (m.isDirty() and !force) return o.fail(view_id, "unsaved changes (add ! to override)", .{});
         var scratch: ?DocumentId = null;
         for (s.views.values()) |other| {
             if (other.document_id != doc) continue;
@@ -2298,7 +2670,17 @@ pub const Server = struct {
         if (m.read_only) return o.fail(view_id, "{s} is read-only", .{m.title});
         const disk = s.readDiskText(path) orelse return o.fail(view_id, "cannot read {s}", .{path});
         defer s.gpa.free(disk);
-        m.doc.revertFor(&v.ctx, disk);
+        var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena_state.deinit();
+        const notebook = s.decodeFor(arena_state.allocator(), m, disk) catch return o.fail(view_id, "cannot read the format of {s}", .{path});
+        m.doc.revertFor(&v.ctx, if (notebook) |n| n.text else disk);
+        if (notebook) |n| {
+            const format = s.formats.?.formatFor(path).?;
+            _ = m.blocks.remove(s.gpa, format.plugin_id, null);
+            s.setFormatBlocks(m, format.plugin_id, n.blocks);
+            m.blocks_dirty = false;
+            m.setFileText(s.gpa, disk);
+        }
         m.disk_generation += 1;
         m.disk_synced = true;
         s.setStatus(v, "reverted {s}", .{m.title});
@@ -2314,7 +2696,7 @@ pub const Server = struct {
         const ids = o.arena().dupe(DocumentId, s.documents.keys()) catch oom();
         for (ids) |id| {
             const m = s.documents.get(id) orelse continue;
-            if (m.path == null or m.read_only or !m.doc.isDirty()) continue;
+            if (m.path == null or m.read_only or !m.isDirty()) continue;
             s.saveDocument(o, id, &why) catch {
                 o.fail(view_id, "{s}", .{why});
                 return false;
@@ -2332,7 +2714,7 @@ pub const Server = struct {
 
     /// The first buffer with a file and unsaved changes, for `:qa`.
     fn firstUnsaved(s: *const Server) ?*ManagedDocument {
-        for (s.documents.values()) |m| if (m.path != null and m.doc.isDirty()) return m;
+        for (s.documents.values()) |m| if (m.path != null and m.isDirty()) return m;
         return null;
     }
 
@@ -3239,7 +3621,10 @@ pub const Server = struct {
         var re = core_search.compileWith(s.gpa, sub.pattern, sub.case_insensitive) catch |e|
             return o.fail(view_id, "invalid regex {s}: {t}", .{ sub.pattern, e });
         defer re.deinit();
-        const n = m.doc.substituteFor(&v.ctx, &re, @min(rows[0], rows[1]), @max(rows[0], rows[1]), sub.global, sub.replacement);
+        // Cell markers are not shown, so a pattern does not change them.
+        var heads: std.ArrayList(u32) = .empty;
+        for (s.cellsOf(o.arena(), m)) |c| if (c.head) |h| heads.append(o.arena(), h) catch oom();
+        const n = m.doc.substituteFor(&v.ctx, &re, @min(rows[0], rows[1]), @max(rows[0], rows[1]), sub.global, sub.replacement, heads.items);
         if (n == 0) {
             s.setStatus(v, "pattern not found: {s}", .{sub.pattern});
         } else {
@@ -3399,7 +3784,8 @@ pub const Server = struct {
     fn finishSaveForView(s: *Server, o: *Outcome, view_id: ViewId, doc_id: DocumentId, detach_after: bool) void {
         const m = s.documents.get(doc_id) orelse return o.fail(view_id, "unknown document {f}", .{dfmt(doc_id)});
         const has_lsp = s.config.lsp_specs.len > 0 or s.config.lsp_server_refs.len > 0;
-        if (m.settings.format_on_save and has_lsp and m.path != null and !m.read_only) {
+        // Language servers see a buffer shown as cells masked; formatting would write that back.
+        if (m.settings.format_on_save and has_lsp and m.path != null and !m.read_only and s.cellSpec(m) == null) {
             if (s.views.get(view_id)) |v| if (v.document_id == doc_id) {
                 s.requestFormat(o, v, .{ .detach = detach_after });
                 return s.replyViewDiff(o, view_id);
@@ -3430,7 +3816,7 @@ pub const Server = struct {
     fn abandonsUnsavedChanges(s: *const Server, view_id: ViewId) bool {
         const v = s.views.get(view_id) orelse return false;
         const m = s.documents.get(v.document_id) orelse return false;
-        if (!m.doc.isDirty()) return false;
+        if (!m.isDirty()) return false;
         for (s.views.values()) |other| {
             if (other.document_id == v.document_id and other.id != view_id) return false;
         }
@@ -3478,7 +3864,7 @@ pub const Server = struct {
         const v = s.views.get(view_id) orelse return null;
         const m = s.documents.get(v.document_id) orelse return null;
         var scroll = v.scroll;
-        const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, s.viewOptions(m), &scroll);
+        const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, s.viewOptions(m), &scroll, m.blocks.layout(arena, m.doc.snapshot()), s.cellsOf(arena, m));
         applyDiagnostics(arena, m, scroll.top_line, snap);
         const ops = arena.alloc(view_.LinePatchOp, 1) catch oom();
         ops[0] = .{ .splice = .{ .index = 0, .delete_count = 0, .insert = snap.visible_lines } };
@@ -3493,7 +3879,9 @@ pub const Server = struct {
         const v = s.views.get(view_id) orelse return null;
         const m = s.documents.get(v.document_id) orelse return null;
         s.syncSurface(o, v);
-        const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, s.viewOptions(m), &v.scroll);
+        const cells = s.cellsOf(arena, m);
+        s.settleCursor(v, m, cells);
+        const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, s.viewOptions(m), &v.scroll, m.blocks.layout(arena, m.doc.snapshot()), cells);
         applyDiagnostics(arena, m, v.scroll.top_line, snap);
         const float = s.floatOf(v.id);
         if (v.nav.picker) |*p| if (float) |f| {
@@ -3641,7 +4029,7 @@ pub const Server = struct {
             out.append(arena, .{
                 .title = arena.dupe(u8, dm.title) catch oom(),
                 .active = id == active,
-                .dirty = dm.doc.isDirty(),
+                .dirty = dm.isDirty(),
             }) catch oom();
         }
         return out.items;
@@ -3668,27 +4056,28 @@ pub const Server = struct {
         var menu: ?DialectMenu = null;
         if (v.keys_pending.items.len > 0) {
             typed = v.keys_pending.items;
-            const bindings = s.config.keymap.bindingsFor(keymapDialect(v), keymapMode(v));
-            for (bindings) |b| {
+            const buffer = s.keyBuffer(v) orelse return null;
+            const top = pluginMode(v);
+            const own = if (top) |mode| s.plugin_keys.continuing(arena, mode, "", buffer, typed) else &.{};
+            for (own) |b| addHint(arena, &hints, &next_keys, b.keys[typed.len..], b.label);
+            // What the plugin's mode does not leave to the editor ends here.
+            if (top != null and !plugin_keys.passes(typed[0])) {
+                if (hints.items.len == 0) return null;
+                return .{ .title = keysLabel(arena, typed), .hints = hints.items };
+            }
+            const first_user = hints.items.len;
+            for (s.config.keymap.bindingsFor(keymapDialect(v), keymapMode(v))) |b| {
                 if (b.keys.len <= typed.len or !server_config.keysEql(b.keys[0..typed.len], typed)) continue;
-                const next = b.keys[typed.len];
-                const seen = for (next_keys.items) |k| {
-                    if (std.meta.eql(k, next)) break true;
-                } else false;
-                if (seen) continue;
-                next_keys.append(arena, next) catch oom();
-                const label = if (b.keys.len == typed.len + 1)
-                    std.mem.trim(u8, b.command, " \t\r\n")
-                else
-                    "+more";
-                hints.append(arena, .{ .key = keyLabel(arena, next), .label = label }) catch oom();
+                addHint(arena, &hints, &next_keys, b.keys[typed.len..], std.mem.trim(u8, b.command, " \t\r\n"));
             }
             // The keymap is a Lua table, whose order means nothing: list it by key.
-            std.mem.sort(view_.KeyHint, hints.items, {}, struct {
+            std.mem.sort(view_.KeyHint, hints.items[first_user..], {}, struct {
                 fn lt(_: void, a: view_.KeyHint, b: view_.KeyHint) bool {
                     return std.mem.order(u8, a.key, b.key) == .lt;
                 }
             }.lt);
+            for (s.plugin_keys.continuing(arena, null, @tagName(keymapMode(v)), buffer, typed)) |b|
+                addHint(arena, &hints, &next_keys, b.keys[typed.len..], b.label);
             // Keys that started a binding but did not finish one are replayed into the
             // dialect, which may leave the space menu waiting for the next key.
             menu = v.dialect.menuAfterKeys(arena, typed);
@@ -3704,12 +4093,23 @@ pub const Server = struct {
             if (!taken) hints.append(arena, .{ .key = keyLabel(arena, key), .label = entry.label }) catch oom();
         };
         if (hints.items.len == 0) return null;
+        return .{ .title = keysLabel(arena, typed), .hints = hints.items };
+    }
+
+    /// Adds the hint of a binding `rest` keys away, unless its next key has one.
+    fn addHint(arena: Allocator, hints: *std.ArrayList(view_.KeyHint), next_keys: *std.ArrayList(input.KeyEvent), rest: []const input.KeyEvent, label: []const u8) void {
+        for (next_keys.items) |k| if (std.meta.eql(k, rest[0])) return;
+        next_keys.append(arena, rest[0]) catch oom();
+        hints.append(arena, .{ .key = keyLabel(arena, rest[0]), .label = if (rest.len == 1) label else "+more" }) catch oom();
+    }
+
+    fn keysLabel(arena: Allocator, keys: []const input.KeyEvent) []const u8 {
         var title: std.Io.Writer.Allocating = .init(arena);
-        for (typed, 0..) |k, i| {
+        for (keys, 0..) |k, i| {
             if (i > 0) title.writer.writeByte(' ') catch oom();
             title.writer.writeAll(keyLabel(arena, k)) catch oom();
         }
-        return .{ .title = title.written(), .hints = hints.items };
+        return title.written();
     }
 
     /// `key` in key notation, a plain named key without its brackets (`space`, `esc`).
@@ -3759,7 +4159,7 @@ pub const Server = struct {
                 .rulers = arena.dupe(u16, m.settings.rulers.slice()) catch oom(),
             },
             .mode = v.ctx.mode,
-            .dirty = m.doc.isDirty(),
+            .dirty = m.isDirty(),
             .title = title,
             .line_ops = ops,
             .selections = snap.selections,
@@ -3786,6 +4186,14 @@ pub const Server = struct {
             .indicators = s.allIndicators(arena),
             .read_only = m.read_only,
             .diagnostics = diagnosticCounts(m),
+            .mode_label = if (pluginMode(v)) |mode| arena.dupe(u8, mode.label) catch oom() else null,
+            .section = if (pluginMode(v)) |mode| if (mode.section) |prefix| blk: {
+                const row = for (snap.selections) |sel| {
+                    if (sel.is_primary) break sel.cursor.line;
+                } else 0;
+                if (cells_.at(s.cellsOf(arena, m), row)) |c| break :blk .{ .start = c.head orelse c.first, .end = c.bottom() };
+                break :blk blocks_.section(m.doc.rope(), @min(row, m.doc.rope().maxPoint().row), prefix);
+            } else null else null,
         };
     }
 
@@ -3856,6 +4264,10 @@ pub const Server = struct {
     /// `pb_init` traps or times out).
     pub fn unregisterPlugin(s: *Server, plugin_id: []const u8) void {
         s.lang_registry.unregisterPlugin(plugin_id);
+        s.plugin_keys.unregister(plugin_id);
+        for (s.views.values()) |v| if (v.plugin_mode) |pm| if (std.mem.eql(u8, pm.mode.plugin_id, plugin_id)) {
+            v.plugin_mode = null;
+        };
         for (&s.surface_owners.values) |*owner| if (owner.*) |id| if (std.mem.eql(u8, id, plugin_id)) {
             s.gpa.free(id);
             owner.* = null;
@@ -4074,6 +4486,51 @@ pub const Server = struct {
                 m.doc.setCursorFor(&v.ctx, r_.pointToOffset(.{ .row = clamped_row, .column = clamped_col }));
             }
         }
+        if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
+        return true;
+    }
+
+    /// `editor.set_block`: the block's id, or null for an unknown document or block.
+    pub fn setBlock(s: *Server, o: *Outcome, plugin_id: []const u8, doc_id: DocumentId, id: ?u64, spec: blocks_.Spec) ?u64 {
+        const m = s.documents.get(doc_id) orelse return null;
+        const block = m.blocks.set(s.gpa, m.doc.snapshot(), plugin_id, id, spec) orelse return null;
+        s.blocksChanged(o, m, plugin_id);
+        return block;
+    }
+
+    pub fn removeBlocks(s: *Server, o: *Outcome, plugin_id: []const u8, doc_id: DocumentId, id: ?u64) bool {
+        const m = s.documents.get(doc_id) orelse return false;
+        if (m.blocks.remove(s.gpa, plugin_id, id)) s.blocksChanged(o, m, plugin_id);
+        return true;
+    }
+
+    pub fn getBlocks(s: *Server, arena: Allocator, plugin_id: []const u8, doc_id: DocumentId) ?[]const blocks_.Info {
+        const m = s.documents.get(doc_id) orelse return null;
+        const infos = m.blocks.infos(arena, m.doc.snapshot(), plugin_id);
+        for (infos) |*info| info.* = .{
+            .id = info.id,
+            .line = info.line,
+            .badge = arena.dupe(u8, info.badge) catch oom(),
+            .data = arena.dupe(u8, info.data) catch oom(),
+        };
+        return infos;
+    }
+
+    fn blocksChanged(s: *Server, o: *Outcome, m: *ManagedDocument, plugin_id: []const u8) void {
+        // Only a format keeps blocks in the file, and only its own plugin's.
+        if (s.formats) |f| if (m.path) |p| if (!m.raw) if (f.formatFor(p)) |format| {
+            if (std.mem.eql(u8, format.plugin_id, plugin_id)) m.blocks_dirty = true;
+        };
+        s.buildDiffsForDocument(o, m.id);
+    }
+
+    /// `editor.set_cursor`.
+    pub fn setCursorForView(s: *Server, o: *Outcome, view_id: ?ViewId, line: u32, col: u32) bool {
+        const v = s.resolveView(view_id) orelse return false;
+        const m = s.documents.get(v.document_id) orelse return false;
+        const r_ = m.doc.rope();
+        const row = @min(line, r_.maxPoint().row);
+        m.doc.setCursorFor(&v.ctx, r_.pointToOffset(.{ .row = row, .column = @min(col, r_.lineLen(row)) }));
         if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
         return true;
     }

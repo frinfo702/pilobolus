@@ -453,7 +453,7 @@ test "Plugin E2E: picker open -> Enter -> picker_select callback and cleanup" {
     try t.expect(saw_picked_status);
 }
 
-test "Plugin E2E: pb_init trap rolls back language, LSP, and commands" {
+test "Plugin E2E: pb_init trap rolls back language, LSP, formats, and commands" {
     if (!@hasDecl(build_options, "test_plugin_wasm")) return;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -499,6 +499,7 @@ test "Plugin E2E: pb_init trap rolls back language, LSP, and commands" {
     try t.expectError(error.Trap, socket.loadPlugin(m, wasm_bytes, cfg_json));
     try t.expectEqual(@as(usize, 0), socket.plugins.?.lsp_specs.items.len);
     try t.expectEqual(@as(usize, 0), socket.plugins.?.lsp_tools.items.len);
+    try t.expectEqual(@as(usize, 0), socket.plugins.?.formats.items.len);
     try t.expectEqual(@as(?[]const u8, null), socket.server.lang_registry.languageForPath("sample.fake"));
     try t.expectEqual(@as(usize, 0), socket.server.plugin_commands.items.len);
 }
@@ -805,4 +806,305 @@ fn waitClosed(h: *Harness, id: view_.ViewId) !void {
         try Io.sleep(t.io, .fromMilliseconds(10), .awake);
     }
     return error.StillOpen;
+}
+
+fn sendKeys(s: *server_.Server, view_id: view_.ViewId, keys: []const u8) !void {
+    const events = try protocol.input.parseKeyNotation(gpa, keys);
+    defer gpa.free(events);
+    for (events, 1..) |ev, seq| {
+        var o = s.handle(.{ .input = .{ .view_id = view_id, .seq = seq, .event = .{ .key = ev } } });
+        o.deinit();
+    }
+}
+
+test "Plugin: the notebook plugin reads and writes .ipynb through its format" {
+    if (!@hasDecl(build_options, "notebook_wasm")) return;
+    const plugin_host = @import("../plugin/host.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", gpa);
+    defer gpa.free(root);
+
+    var plugins = plugin_host.Manager.init(gpa, t.io, root, .{});
+    defer plugins.deinit();
+    const wasm = try Io.Dir.cwd().readFileAlloc(t.io, build_options.notebook_wasm, gpa, .limited(4 * 1024 * 1024));
+    defer gpa.free(wasm);
+    var manifest = try plugin_manifest.Manifest.defaultForId(gpa, "notebook", "plugin.wasm");
+    defer manifest.deinit(gpa);
+    try plugins.loadPlugin(manifest, wasm, "{}");
+
+    var server: server_.Server = .init(gpa, t.io);
+    defer server.deinit();
+    server.formats = &plugins;
+    var o: server_.Outcome = .init(gpa);
+    defer o.deinit();
+
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.ipynb", .data =
+        \\{"cells":[{"cell_type":"code","execution_count":null,"metadata":{},"outputs":[],"source":["1+1"]}],"metadata":{},"nbformat":4,"nbformat_minor":4}
+    });
+    const path = try std.fs.path.join(gpa, &.{ root, "a.ipynb" });
+    defer gpa.free(path);
+    var why: []const u8 = "";
+    const doc = try server.openFile(&o, path, &why);
+    const opened = server.document(doc).?.text(gpa);
+    defer gpa.free(opened);
+    try t.expectEqualStrings("# %%\n1+1\n", opened);
+
+    _ = server.setBlock(&o, "notebook", doc, null, .{
+        .line = 0,
+        .until = "# %%",
+        .lines = &.{.{ .text = "2" }},
+        .data =
+        \\{"execution_count":1,"outputs":[{"data":{"text/plain":["2"]},"execution_count":1,"metadata":{},"output_type":"execute_result"}]}
+        ,
+    }).?;
+    try server.saveDocument(&o, doc, &why);
+    const saved = try tmp.dir.readFileAlloc(t.io, "a.ipynb", gpa, .limited(64 * 1024));
+    defer gpa.free(saved);
+    try t.expect(std.mem.indexOf(u8, saved, "\"execution_count\": 1") != null);
+    try t.expect(std.mem.indexOf(u8, saved, "\"text/plain\"") != null);
+
+    // Another plugin's block is none of the format's business: it neither makes the buffer
+    // modified nor reaches the codec, whose JSON it is not.
+    _ = server.setBlock(&o, "other", doc, null, .{ .line = 0, .data = "not json" }).?;
+    try t.expect(!server.documents.get(doc).?.blocks_dirty);
+    _ = server.setBlock(&o, "notebook", doc, null, .{ .line = 0, .data = "" }).?;
+    try server.saveDocument(&o, doc, &why);
+
+    // A file the format cannot read now (a merge's conflict markers) is not written over.
+    const conflicted = try std.mem.concat(gpa, u8, &.{ "<<<<<<< HEAD\n", saved });
+    defer gpa.free(conflicted);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.ipynb", .data = conflicted });
+    _ = server.setBlock(&o, "notebook", doc, null, .{ .line = 0, .data = "" }).?;
+    if (server.saveDocument(&o, doc, &why)) |_| return error.TestUnexpectedResult else |_| {}
+    const untouched = try tmp.dir.readFileAlloc(t.io, "a.ipynb", gpa, .limited(64 * 1024));
+    defer gpa.free(untouched);
+    try t.expectEqualStrings(conflicted, untouched);
+
+    // Views get cells: never a marker, the prompt from the block, a line number per cell.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "c.ipynb", .data =
+        \\{"cells":[{"cell_type":"code","execution_count":7,"metadata":{},"outputs":[{"name":"stdout","output_type":"stream","text":["out"]}],"source":["1"]},
+        \\{"cell_type":"markdown","metadata":{},"source":["it's (\n","b"]}],"metadata":{},"nbformat":4,"nbformat_minor":4}
+    });
+    const cells = try std.fs.path.join(gpa, &.{ root, "c.ipynb" });
+    defer gpa.free(cells);
+    server.config.dialect = .vim;
+    server.setLspTracking(true);
+    var attached = server.handle(.{ .attach_view = .{ .document = cells, .size = .{ .width = 40, .height = 20 } } });
+    defer attached.deinit();
+    const v = attached.attached_view.?;
+    var diff = server.fullViewDiff(o.arena(), v).?;
+    const lines = diff.line_ops[0].splice.insert;
+    try t.expectEqualStrings("[7]", lines[0].text);
+    try t.expectEqual(.head, lines[0].cell.?.part);
+    try t.expectEqual(1, lines[1].cell.?.number);
+    try t.expectEqual(.frame, lines[1].below[0].style);
+    try t.expectEqualStrings("out", lines[1].below[1].text);
+    try t.expectEqual(.gap, lines[2].cell.?.part);
+    try t.expectEqualStrings("Markdown", lines[3].text);
+    try t.expectEqualStrings("it's (", lines[4].text);
+    try t.expectEqual(2, lines[5].cell.?.number);
+    try t.expectEqual(protocol.view.TextPoint{ .line = 1, .column_byte = 0 }, diff.selections[0].cursor);
+    // Language servers see the markdown as comments.
+    const syncs = server.takeLspSync();
+    defer {
+        for (syncs) |*sync| sync.deinit(gpa);
+        gpa.free(syncs);
+    }
+    for (syncs) |sync| if (std.mem.eql(u8, sync.open.path, cells))
+        try t.expectEqualStrings("# %%\n1\n\n# %% [markdown]\n#t's (\n#\n", sync.open.masked.?);
+
+    // The cursor passes over what is between cells, and a marker cannot be joined.
+    try sendKeys(&server, v, "j");
+    diff = server.fullViewDiff(o.arena(), v).?;
+    try t.expectEqual(4, diff.selections[0].cursor.line);
+    try sendKeys(&server, v, "i<backspace><esc>k");
+    diff = server.fullViewDiff(o.arena(), v).?;
+    try t.expectEqual(1, diff.selections[0].cursor.line);
+    // And back the way it came.
+    for ([_]u32{ 4, 1, 4, 1 }, "jkjk") |want, key| {
+        try sendKeys(&server, v, &[_]u8{key});
+        try t.expectEqual(want, server.fullViewDiff(o.arena(), v).?.selections[0].cursor.line);
+    }
+    // A cell always has a line and a blank one under it, and one undo brings back what it had.
+    const id = server.path_index.get(cells).?;
+    const original = "# %%\n1\n\n# %% [markdown]\nit's (\nb\n";
+    const emptied = "# %%\n\n\n# %% [markdown]\nit's (\nb\n";
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "dd", emptied },
+        .{ "u", original },
+        .{ "dddd", emptied },
+        .{ "uu", original },
+        // What is typed in a cleared cell stays in it.
+        .{ "ddix<ret>y<esc>", "# %%\nx\ny\n\n# %% [markdown]\nit's (\nb\n" },
+        .{ "uu", original },
+        .{ "dddj", emptied },
+        // Nothing takes the marker of the next cell, which is not shown, with a line.
+        .{ "d2j", emptied },
+        .{ "uu", original },
+        .{ "3J", original },
+        .{ "<C-r>", original },
+        .{ "c2j<esc>", original },
+        // A selection is the user's to delete, markers and all.
+        .{ "Vjjd", "# %%\nit's (\nb\n" },
+        .{ "u", original },
+        .{ ":%s/%%/x/g<ret>", original },
+        // Paragraphs end at markers, so they take a cell's text and never its marker.
+        .{ "ggdip", emptied },
+        .{ "u", original },
+        .{ "ggdap", emptied },
+        .{ "u", original },
+        .{ "ggcipz<esc>", "# %%\nz\n\n# %% [markdown]\nit's (\nb\n" },
+        .{ "u", original },
+        .{ "Gdip", "# %%\n1\n\n# %% [markdown]\n" },
+        .{ "u", original },
+        // As at the end of any file, `cip` takes the last line break.
+        .{ "Gcipz<esc>", "# %%\n1\n\n# %% [markdown]\nz" },
+        .{ "u", original },
+        // A blank line's paragraph stops at the marker below it.
+        .{ "ggo<ret><esc>cipZ<esc>", "# %%\n1\n\nZ\n\n# %% [markdown]\nit's (\nb\n" },
+        .{ "uu", original },
+        .{ "ggyipP", "# %%\n1\n1\n\n# %% [markdown]\nit's (\nb\n" },
+        .{ "u", original },
+    }) |case| {
+        try sendKeys(&server, v, case[0]);
+        const now = server.document(id).?.text(gpa);
+        defer gpa.free(now);
+        t.expectEqualStrings(case[1], now) catch |e| {
+            std.debug.print("after {s}\n", .{case[0]});
+            return e;
+        };
+    }
+    // Saved as Python, the markdown is a comment; as a notebook, text again. Undo does not
+    // take the comments back.
+    try sendKeys(&server, v, "ggA2<esc>");
+    for ([_][]const u8{ "py", "ipynb" }) |ext| {
+        const line = try std.fmt.allocPrint(gpa, ":w {s}/d.{s}<ret>", .{ root, ext });
+        defer gpa.free(line);
+        try sendKeys(&server, v, line);
+        if (std.mem.eql(u8, ext, "py")) {
+            try sendKeys(&server, v, "u");
+            const now = server.document(id).?.text(gpa);
+            defer gpa.free(now);
+            try t.expectEqualStrings("# %%\n1\n\n# %% [markdown]\n# it's (\n# b\n", now);
+        }
+    }
+    const script = try tmp.dir.readFileAlloc(t.io, "d.py", gpa, .limited(1024));
+    defer gpa.free(script);
+    try t.expectEqualStrings("# %%\n12\n\n# %% [markdown]\n# it's (\n# b\n", script);
+    const back = try tmp.dir.readFileAlloc(t.io, "d.ipynb", gpa, .limited(4096));
+    defer gpa.free(back);
+    try t.expect(std.mem.indexOf(u8, back, "\"it's (\\n\"") != null);
+    // Its metadata is c.ipynb's, not a new notebook's.
+    try t.expect(std.mem.indexOf(u8, back, "kernelspec") == null);
+
+    // A script saved as a notebook gets its cells filled, so Enter adds a line to the cell.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "e.py", .data = "# %%\na\n# %%\nb\n" });
+    const py = try std.fs.path.join(gpa, &.{ root, "e.py" });
+    defer gpa.free(py);
+    var py_view = server.handle(.{ .attach_view = .{ .document = py, .size = .{ .width = 40, .height = 20 } } });
+    defer py_view.deinit();
+    const pv = py_view.attached_view.?;
+    const save_as = try std.fmt.allocPrint(gpa, ":w {s}/e.ipynb<ret>", .{root});
+    defer gpa.free(save_as);
+    try sendKeys(&server, pv, save_as);
+    try sendKeys(&server, pv, "ggA<ret>X<esc>");
+    const py_id = server.views.get(pv).?.document_id;
+    const typed = server.document(py_id).?.text(gpa);
+    defer gpa.free(typed);
+    try t.expectEqualStrings("# %%\na\nX\n\n# %%\nb\n", typed);
+
+    // A new cell keeps the id its first save gave it, however it is edited after.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "f.ipynb", .data =
+        \\{"cells":[{"cell_type":"code","execution_count":null,"id":"x","metadata":{},"outputs":[],"source":["a"]}],"metadata":{},"nbformat":4,"nbformat_minor":5}
+    });
+    const ids_path = try std.fs.path.join(gpa, &.{ root, "f.ipynb" });
+    defer gpa.free(ids_path);
+    const ids_doc = try server.openFile(&o, ids_path, &why);
+    // A cell added below, and an empty one at the end (the file reads back without its
+    // line), saved; it edited, saved; the first one edited, saved.
+    const rounds = [_]@import("../lsp/manager.zig").TextEdit{
+        .{ .start = .init(2, 0), .end = .init(2, 0), .new_text = "\n# %%\nb = 1\n\n# %%\n\n" },
+        .{ .start = .init(4, 4), .end = .init(4, 5), .new_text = "2" },
+        .{ .start = .init(1, 1), .end = .init(1, 1), .new_text = "0" },
+    };
+    var first_id: [16]u8 = undefined;
+    for (rounds, 0..) |change, round| {
+        _ = try server.applyTextEdits(&o, ids_doc, &.{change});
+        try server.saveDocument(&o, ids_doc, &why);
+        const file = try tmp.dir.readFileAlloc(t.io, "f.ipynb", gpa, .limited(4096));
+        defer gpa.free(file);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, file, .{});
+        defer parsed.deinit();
+        const saved_cells = parsed.value.object.get("cells").?.array.items;
+        try t.expectEqual(3, saved_cells.len);
+        try t.expectEqualStrings("x", saved_cells[0].object.get("id").?.string);
+        const new_id = saved_cells[1].object.get("id").?.string;
+        if (round == 0) @memcpy(&first_id, new_id) else try t.expectEqualStrings(&first_id, new_id);
+    }
+
+    // A markdown cell made a code cell and saved, then made markdown again and saved, keeps
+    // its attachments, which the code cell in the file could not hold.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "g.ipynb", .data =
+        \\{"cells":[{"attachments":{"i.png":{}},"cell_type":"markdown","id":"m","metadata":{},"source":["![](attachment:i.png)"]}],"metadata":{},"nbformat":4,"nbformat_minor":5}
+    });
+    const att_path = try std.fs.path.join(gpa, &.{ root, "g.ipynb" });
+    defer gpa.free(att_path);
+    const att_doc = try server.openFile(&o, att_path, &why);
+    const turns = [_]@import("../lsp/manager.zig").TextEdit{
+        .{ .start = .init(0, 4), .end = .init(0, 15), .new_text = "" },
+        .{ .start = .init(0, 4), .end = .init(0, 4), .new_text = " [markdown]" },
+    };
+    for (turns) |turn| {
+        _ = try server.applyTextEdits(&o, att_doc, &.{turn});
+        try server.saveDocument(&o, att_doc, &why);
+    }
+    const att_file = try tmp.dir.readFileAlloc(t.io, "g.ipynb", gpa, .limited(4096));
+    defer gpa.free(att_file);
+    const att = try std.json.parseFromSlice(std.json.Value, gpa, att_file, .{});
+    defer att.deinit();
+    const att_cell = att.value.object.get("cells").?.array.items[0].object;
+    try t.expectEqualStrings("markdown", att_cell.get("cell_type").?.string);
+    try t.expect(att_cell.get("attachments") != null);
+
+    // A file the format cannot read stays as it is, and is saved as text.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "bad.ipynb", .data = "not json\n" });
+    const bad = try std.fs.path.join(gpa, &.{ root, "bad.ipynb" });
+    defer gpa.free(bad);
+    const raw = try server.openFile(&o, bad, &why);
+    try server.saveDocument(&o, raw, &why);
+    const kept = try tmp.dir.readFileAlloc(t.io, "bad.ipynb", gpa, .limited(1024));
+    defer gpa.free(kept);
+    try t.expectEqualStrings("not json\n", kept);
+
+    // Its text repaired and saved under another notebook name is written as it is, not
+    // wrapped in a cell.
+    const notebook = "{\"cells\":[],\"metadata\":{},\"nbformat\":4,\"nbformat_minor\":5}\n";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "conflict.ipynb", .data = "<<<<<<< HEAD\n" ++ notebook });
+    const conflict = try std.fs.path.join(gpa, &.{ root, "conflict.ipynb" });
+    defer gpa.free(conflict);
+    var conflict_view = server.handle(.{ .attach_view = .{ .document = conflict, .size = .{ .width = 40, .height = 20 } } });
+    defer conflict_view.deinit();
+    const fixed_cmd = try std.fmt.allocPrint(gpa, "ggdd:w {s}/fixed.ipynb<ret>", .{root});
+    defer gpa.free(fixed_cmd);
+    try sendKeys(&server, conflict_view.attached_view.?, fixed_cmd);
+    const fixed = try tmp.dir.readFileAlloc(t.io, "fixed.ipynb", gpa, .limited(1024));
+    defer gpa.free(fixed);
+    try t.expectEqualStrings(notebook, fixed);
+    // It is JSON, not the format's Python.
+    const fixed_path = try std.fs.path.join(gpa, &.{ root, "fixed.ipynb" });
+    defer gpa.free(fixed_path);
+    const fixed_doc = server.documents.get(try server.openFile(&o, fixed_path, &why)).?;
+    try t.expect(fixed_doc.raw);
+    try t.expectEqual(null, fixed_doc.doc.language());
+
+    // Under a name without a format it is plain text, which a notebook's name then converts.
+    const script_cmd = try std.fmt.allocPrint(gpa, "ggdd:w {s}/plain.py<ret>i# %%<ret>x = 1<esc>:w {s}/again.ipynb<ret>", .{ root, root });
+    defer gpa.free(script_cmd);
+    try sendKeys(&server, conflict_view.attached_view.?, script_cmd);
+    const again = try tmp.dir.readFileAlloc(t.io, "again.ipynb", gpa, .limited(4096));
+    defer gpa.free(again);
+    const again_json = try std.json.parseFromSlice(std.json.Value, gpa, again, .{});
+    defer again_json.deinit();
+    try t.expectEqual(1, again_json.value.object.get("cells").?.array.items.len);
 }

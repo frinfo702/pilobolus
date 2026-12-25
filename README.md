@@ -73,7 +73,8 @@ trust it; see [docs/project-config.md](docs/project-config.md).
 ## Test
 
 ```sh
-zig build test                       # all tests, including the fixtures in testdata/
+zig build test                       # all tests, including the fixtures in testdata/ (needs python3
+                                     # for the notebook bridge's check; the Nix shell has it)
 zig build test -Dtest-filter=<text>  # only tests whose names contain <text>
 PB_UPDATE_FIXTURES=1 zig build test  # rewrite the fixtures (dialect, document, server, .snap, TUI)
 zig fmt --check build.zig build.zig.zon *.zig app bench capture clock core diff index \

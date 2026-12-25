@@ -187,6 +187,8 @@ pub const Instance = struct {
     fn_handle: ?*wamr.FunctionInst,
     /// Last trap/load error message for diagnostics (owned).
     last_error: ?[]u8 = null,
+    /// Largest request and response of a call.
+    max_payload: u32 = abi.max_payload_bytes,
 
     pub fn load(gpa: Allocator, io: Io, wasm_bytes: []const u8) LoadError!*Instance {
         try ensureRuntimeInit(io);
@@ -326,7 +328,7 @@ pub const Instance = struct {
         handler: HostHandler,
         timeout_ms: u64,
     ) CallError![]u8 {
-        if (req_json.len > abi.max_payload_bytes) return error.PayloadTooLarge;
+        if (req_json.len > inst.max_payload) return error.PayloadTooLarge;
 
         var call_ctx: CallContext = .{ .inst = inst, .handler = handler };
         defer call_ctx.clearPending();
@@ -369,7 +371,7 @@ pub const Instance = struct {
         const packed_ret: u64 = (@as(u64, argv[1]) << 32) | @as(u64, argv[0]);
         const ret_slice = GuestSlice.unpack(packed_ret);
         if (ret_slice.len == 0) return allocator.dupe(u8, "");
-        if (ret_slice.len > abi.max_payload_bytes) return error.PayloadTooLarge;
+        if (ret_slice.len > inst.max_payload) return error.PayloadTooLarge;
 
         const guest_bytes = inst.readGuestSlice(ret_slice.ptr, ret_slice.len) orelse return error.InvalidGuestMemory;
         const out = try allocator.dupe(u8, guest_bytes);

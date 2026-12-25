@@ -18,13 +18,16 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     mod.addOptions("build_options", buildOptions(b, true));
-    const tree_sitter = treeSitter(b, target, optimize);
+    // Compiling the grammars' queries takes unoptimized tree-sitter seconds, at every server
+    // start and in many tests; plugins run in WAMR's interpreter. Debug builds get both fast.
+    const vendored: std.builtin.OptimizeMode = if (optimize == .debug) .ReleaseFast else optimize;
+    const tree_sitter = treeSitter(b, target, vendored);
     tree_sitter.addTo(mod);
     const sqlite = sqlite3(b, target, optimize);
     mod.linkLibrary(sqlite);
     const lua_lib = lua(b, target, optimize);
     mod.linkLibrary(lua_lib);
-    const wamr_lib = wamr(b, target, optimize);
+    const wamr_lib = wamr(b, target, vendored);
     mod.linkLibrary(wamr_lib);
 
     // `pb`: the client, and with `--server` the workspace server.
@@ -86,6 +89,7 @@ pub fn build(b: *std.Build) void {
     test_options.addOptionPath("fake_lsp", fake_lsp.getEmittedBin());
     test_options.addOptionPath("index_child", index_child.getEmittedBin());
     test_options.addOptionPath("test_plugin_wasm", test_plugin_wasm.getEmittedBin());
+    test_options.addOptionPath("notebook_wasm", buildTestPlugin(b, "official-plugins/notebook/plugin.zig", "notebook").getEmittedBin());
     const test_mod = b.createModule(.{
         .root_source_file = b.path("root.zig"),
         .target = target,
@@ -100,6 +104,14 @@ pub fn build(b: *std.Build) void {
     for ([_]*std.Build.Module{ test_mod, exe_mod }) |m| {
         const tests = b.addTest(.{ .root_module = m, .filters = filters });
         test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
+    // The notebook bridge's own check needs no Jupyter, only a Python to run it.
+    if (test_filter == null) {
+        const bridge = b.addSystemCommand(&.{ "python3", "-I" });
+        bridge.addFileArg(b.path("official-plugins/notebook/bridge.py"));
+        bridge.addArg("--check");
+        bridge.expectStdOutEqual("ok\n");
+        test_step.dependOn(&bridge.step);
     }
 
     // The same module with the sizes the shipping build uses, for the tests that compare

@@ -1005,6 +1005,66 @@ test "key hints put keymap bindings under a prefix before the space menu" {
     try t.expect(s.views.get(v).?.nav.picker != null);
 }
 
+test "a plugin mode sits on normal mode, takes the editing keys and marks its section" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.dialect = .vim;
+    try t.expectEqual(null, s.plugin_keys.addMode("nb", .{ .name = "cell", .label = "CELL", .section = "# %%" }));
+    try t.expectEqual(null, s.plugin_keys.addKeymap("nb", .{
+        .files = .{ .line_prefix = "# %%" },
+        .bindings = &.{
+            .{ .keys = "<esc>", .mode = "cell" },
+            .{ .keys = "<space>f", .command = "buffers", .label = "cells" },
+            .{ .keys = "<space>r", .command = "buffers", .label = "run" },
+        },
+    }));
+    try t.expectEqual(null, s.plugin_keys.addKeymap("nb", .{ .mode = "insert", .bindings = &.{.{ .keys = "<S-ret>", .mode = "cell" }} }));
+    try t.expectEqual(null, s.plugin_keys.addKeymap("nb", .{ .mode = "cell", .bindings = &.{
+        .{ .keys = "<ret>", .mode = "normal" },
+        .{ .keys = "e", .mode = "insert" },
+        .{ .keys = "z", .send = "u" },
+        .{ .keys = "dd", .command = "s/one/two/", .label = "change" },
+    } }));
+
+    const v = try attachScratch(&s, "# %%\none\n\n# %%\nlast\n");
+    // One Escape ends insert mode, the next enters the plugin's.
+    try sendKeys(&s, v, "ji<esc>");
+    try t.expectEqual(null, viewOf(&s, v).mode_label);
+    try sendKeys(&s, v, "<esc>");
+    var o: Outcome = .init(t.allocator);
+    defer o.deinit();
+    const diff = s.fullViewDiff(o.arena(), v).?;
+    try t.expectEqualStrings("CELL", diff.mode_label.?);
+    try t.expectEqual(protocol.view.LineRange{ .start = 0, .end = 1 }, diff.section.?);
+    // Unbound keys and a sequence left unfinished do not edit; `send` does.
+    try sendKeys(&s, v, "xDdx<esc>");
+    try expectText(&s, v, "# %%\none\n\n# %%\nlast\n");
+    try sendKeys(&s, v, "d");
+    try t.expectEqualStrings("change", s.fullViewDiff(o.arena(), v).?.key_hints.?.hints[0].label);
+    try sendKeys(&s, v, "d");
+    try expectText(&s, v, "# %%\ntwo\n\n# %%\nlast\n");
+    try sendKeys(&s, v, "z");
+    try expectText(&s, v, "# %%\none\n\n# %%\nlast\n");
+    // The space menu is the editor's, with the plugin's entries over it.
+    try sendKeys(&s, v, "<space>");
+    const hints = s.fullViewDiff(o.arena(), v).?.key_hints.?.hints;
+    try t.expectEqualStrings("cells", hints[0].label);
+    try t.expectEqualStrings("run", hints[1].label);
+    try t.expectEqualStrings("buffer picker", hints[2].label);
+    try sendKeys(&s, v, "<esc>");
+
+    try sendKeys(&s, v, "e<S-ret>");
+    try t.expect(viewOf(&s, v).mode_label != null);
+    try sendKeys(&s, v, "eX<esc>");
+    try t.expectEqual(null, viewOf(&s, v).mode_label);
+    try sendKeys(&s, v, "<esc><ret>x");
+    try expectText(&s, v, "# %%\none\n\n# %%\nlast\n");
+
+    // A buffer without cells has none of this.
+    try sendKeys(&s, v, ":%s/# %%/x/<ret><esc>");
+    try t.expectEqual(null, viewOf(&s, v).mode_label);
+}
+
 test "key hints see the menu through a multi-key prefix ending in space" {
     const config = @import("config.zig");
     var why: []const u8 = "";

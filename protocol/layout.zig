@@ -94,6 +94,19 @@ pub fn textAreaWidthFor(total_lines: u32, viewport_width: u16, line_numbers: boo
     return w - gutterWidthFor(total_lines, w, line_numbers);
 }
 
+/// Where text goes on a row: its first column and how many there are.
+pub const TextArea = struct { left: u16, width: u16 };
+
+/// The text beside the gutter and, in a document shown as cells (`framed`), inside the
+/// frame: its left edge and a space, and its right edge in the last column. A narrow view
+/// has no side edges.
+pub fn textAreaFor(total_lines: u32, viewport_width: u16, line_numbers: bool, framed: bool) TextArea {
+    const left = gutterWidthFor(total_lines, @max(viewport_width, 1), line_numbers);
+    const text_w = textAreaWidthFor(total_lines, viewport_width, line_numbers);
+    if (!framed or text_w < 16) return .{ .left = left, .width = text_w };
+    return .{ .left = left + 2, .width = text_w - 3 };
+}
+
 /// One grapheme cluster placed on a visual row.
 pub const Cell = struct {
     byte_start: u32,

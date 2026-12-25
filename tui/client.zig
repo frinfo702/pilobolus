@@ -53,6 +53,8 @@ const Overlay = struct {
     tabs: []const view.TabView = &.{},
     breadcrumb: ?[]const u8 = null,
     indicators: []const view.StatusIndicator = &.{},
+    mode_label: ?[]const u8 = null,
+    section: ?view.LineRange = null,
 };
 
 /// A short string copied inline, so `Display` copies by value.
@@ -210,6 +212,8 @@ pub const ClientViewState = struct {
             .tabs = diff.tabs,
             .breadcrumb = diff.breadcrumb,
             .indicators = diff.indicators,
+            .mode_label = diff.mode_label,
+            .section = diff.section,
         });
         errdefer clone.free(Overlay, s.gpa, overlay);
         const title = if (diff.title) |t| try s.gpa.dupe(u8, t) else null;
@@ -276,10 +280,12 @@ pub const ClientViewState = struct {
         const scratch = scratch_state.allocator();
         if (s.float) return s.renderFloat(grid, theme, scratch);
 
+        const number_w = layout.gutterWidthFor(s.viewport.total_lines, w, s.layout.line_numbers);
         const ed_rows = layout.editorRowsForLayout(w, h, s.layout);
         const header_rows = layout.headerRowsFor(w, h, s.layout);
-        const gutter_w = layout.gutterWidthFor(s.viewport.total_lines, w, s.layout.line_numbers);
-        const text_w = layout.textAreaWidthFor(s.viewport.total_lines, w, s.layout.line_numbers);
+        const area = s.textArea(w);
+        const gutter_w = area.left;
+        const text_w = area.width;
         const wrap = s.wrapFor(text_w);
         const left = s.leftCol();
         const indicator = s.display.wrap_indicator.slice();
@@ -312,6 +318,12 @@ pub const ClientViewState = struct {
             false;
 
         const cursorline_on = !theme.cursorline.eql(.{});
+        // A section shows even in a theme without a cursorline: its mode acts on it.
+        const section_base = over(theme.text, if (cursorline_on) theme.cursorline else theme.selection_secondary);
+
+        const text_end = gutter_w + text_w;
+        const framed = gutter_w > number_w;
+        const active_cell = s.cellAround(primary_line);
 
         var screen_row: u16 = top_row;
         for (s.visible_lines.items, 0..) |*line, vis_idx| {
@@ -323,30 +335,59 @@ pub const ClientViewState = struct {
             const trailing_from = std.mem.trimEnd(u8, line.text, " \t").len;
             const skip_rows: usize = if (vis_idx == 0) s.viewport.sub_line_row_offset else 0;
             const line_len: u32 = @truncate(line.text.len);
-            const on_cursorline = cursorline_on and primary_line == logical_line;
+            const in_section = if (s.overlay.section) |r| logical_line >= r.start and logical_line <= r.end else false;
+            const on_cursorline = in_section or (cursorline_on and primary_line == logical_line);
             // What the line's cells start from: the text, over the cursorline on its line.
-            const base = if (on_cursorline) over(theme.cursorline, theme.text) else theme.text;
+            const base = if (in_section) section_base else if (on_cursorline) over(theme.cursorline, theme.text) else theme.text;
+
+            const active = if (active_cell) |r| logical_line >= r.start and logical_line <= r.end else false;
+            const part: ?view.CellLine.Part = if (line.cell) |c| c.part else null;
+            // In a cell the cursorline stops at its frame: the frame and the gutter beside it
+            // stay on the text.
+            const outer = if (in_section or part == null) base else theme.text;
+            const edge = over(outer, if (active) theme.gutter_active else theme.gutter);
 
             for (wrapped.rows, 0..) |row, sub_row| {
                 if (sub_row < skip_rows) continue;
                 if (screen_row >= ed_end) break;
-                if (on_cursorline) grid.fillRect(screen_row, gutter_w, text_w, 1, base);
+                if (framed and part == .head) {
+                    if (in_section) grid.fillRect(screen_row, 0, w, 1, base);
+                    try drawEdge(grid, screen_row, number_w, w, "╭", "╮", edge);
+                    try grid.putGrapheme(screen_row, gutter_w, " ", 1, edge);
+                    const used = try writeTruncatedText(grid, screen_row, gutter_w + 1, text_w - 2, line.text, edge);
+                    try grid.putGrapheme(screen_row, gutter_w + 1 + used, " ", 1, edge);
+                    screen_row += 1;
+                    continue;
+                }
+                if (on_cursorline) {
+                    if (framed and part == .body)
+                        grid.fillRect(screen_row, number_w + 1, text_end - number_w - 1, 1, base)
+                    else
+                        grid.fillRect(screen_row, gutter_w, text_w, 1, base);
+                }
 
                 // 1. The line number gutter, colored by the line's worst diagnostic.
-                if (gutter_w > 0) {
-                    var g_style = over(base, if (primary_line == logical_line) theme.gutter_active else theme.gutter);
+                if (number_w > 0) {
+                    var g_style = over(outer, if (in_section or primary_line == logical_line) theme.gutter_active else theme.gutter);
                     if (line.gutter) |sev| g_style.fg = theme.diagnostic(sev).fg;
-                    if (sub_row == 0) {
+                    if (sub_row == 0 and (part == null or part == .body)) {
                         const display_num = if (s.layout.relative_line_numbers and primary_line != null and primary_line.? != logical_line)
                             @max(logical_line, primary_line.?) - @min(logical_line, primary_line.?)
+                        else if (line.cell) |c|
+                            c.number
                         else
                             logical_line +% 1;
                         var buf: [32]u8 = undefined;
-                        const label = std.fmt.bufPrint(&buf, "{d: >[1]} ", .{ display_num, gutter_w - 1 }) catch unreachable;
-                        _ = try writeClippedText(grid, screen_row, 0, gutter_w, label, g_style);
+                        const label = std.fmt.bufPrint(&buf, "{d: >[1]} ", .{ display_num, number_w - 1 }) catch unreachable;
+                        _ = try writeClippedText(grid, screen_row, 0, number_w, label, g_style);
                     } else {
-                        grid.fillRect(screen_row, 0, gutter_w, 1, g_style);
+                        grid.fillRect(screen_row, 0, number_w, 1, g_style);
                     }
+                }
+                if (framed and part == .body) {
+                    if (in_section) grid.fillRect(screen_row, number_w, w - number_w, 1, base);
+                    try grid.putGrapheme(screen_row, number_w, "│", 1, edge);
+                    try grid.putGrapheme(screen_row, w - 1, "│", 1, edge);
                 }
 
                 // 2. The wrap indicator at the start of a continuation row.
@@ -380,7 +421,7 @@ pub const ClientViewState = struct {
                 // mark, then the line's diagnostic after it.
                 if (row.has_eol_slot and row.eol_col >= left) {
                     const eol_col = gutter_w +| @as(u16, @intCast(@min(row.eol_col - left, std.math.maxInt(u16))));
-                    if (eol_col < w and row.eol_col - left < text_w) {
+                    if (eol_col < text_end and row.eol_col - left < text_w) {
                         const st = s.selectionStyle(base, .{ .line = logical_line, .column_byte = line_len }, highlight_primary, theme);
                         if (ws_eol) |m| {
                             try grid.putGrapheme(screen_row, eol_col, m.text, 1, over(st, theme.whitespace));
@@ -390,14 +431,14 @@ pub const ClientViewState = struct {
                         const dst = over(base, theme.diagnosticText(d.severity));
                         if (dst.bg != .default) {
                             const at = eol_col +| 2;
-                            if (at +| 4 < w) {
+                            if (at +| 4 < text_end) {
                                 _ = try writeClippedText(grid, screen_row, at, 1, " ", dst);
-                                const tw = try writeTruncatedText(grid, screen_row, at + 1, w -| at -| 2, d.message, dst);
-                                if (at + 1 + tw < w) try grid.putGrapheme(screen_row, at + 1 + tw, " ", 1, dst);
+                                const tw = try writeTruncatedText(grid, screen_row, at + 1, text_end -| at -| 2, d.message, dst);
+                                if (at + 1 + tw < text_end) try grid.putGrapheme(screen_row, at + 1 + tw, " ", 1, dst);
                             }
                         } else {
                             const at = eol_col +| 3;
-                            if (at +| 4 < w) _ = try writeTruncatedText(grid, screen_row, at, w - at, d.message, dst);
+                            if (at +| 4 < text_end) _ = try writeTruncatedText(grid, screen_row, at, text_end - at, d.message, dst);
                         }
                     };
                 }
@@ -408,6 +449,27 @@ pub const ClientViewState = struct {
                     if (pos.row == sub_row and pos.col >= left) grid.cursor_pos = .{ .row = screen_row, .col = @intCast(@min(gutter_w + (pos.col - left), w - 1)) };
                 };
 
+                screen_row += 1;
+            }
+
+            // The line's block: rows that are shown but are not part of the text.
+            for (line.below, wrapped.rows.len..) |block, sub_row| {
+                if (sub_row < skip_rows) continue;
+                if (screen_row >= ed_end) break;
+                const under = if (in_section) base else theme.text;
+                if (block.style == .frame) {
+                    if (in_section) grid.fillRect(screen_row, 0, w, 1, under);
+                    if (framed) try drawEdge(grid, screen_row, number_w, w, "╰", "╯", edge);
+                    screen_row += 1;
+                    continue;
+                }
+                const st = switch (block.style) {
+                    .normal, .frame => under,
+                    .muted => over(under, theme.comment),
+                    .@"error" => over(under, .{ .fg = theme.diagnostic(.@"error").fg }),
+                };
+                if (in_section) grid.fillRect(screen_row, 0, w, 1, under);
+                _ = try writeTruncatedText(grid, screen_row, gutter_w, text_w, block.text, st);
                 screen_row += 1;
             }
         }
@@ -482,7 +544,7 @@ pub const ClientViewState = struct {
         var row: u32 = 0;
         var i: u32 = 0;
         while (i < target) : (i += 1) {
-            const n = layout.visualRowCountWith(s.visible_lines.items[i].text, wrap);
+            const n = layout.visualRowCountWith(s.visible_lines.items[i].text, wrap) +| @as(u32, @intCast(s.visible_lines.items[i].below.len));
             const skip: u32 = if (i == 0) s.viewport.sub_line_row_offset else 0;
             row +|= n -| skip;
         }
@@ -492,6 +554,24 @@ pub const ClientViewState = struct {
         if (pos.row < skip or row + (pos.row - skip) >= ed_rows) return null;
         const col: u16 = @intCast(@min(pos.col -| s.leftCol(), text_w -| 1));
         return .{ .row = @intCast(row + (pos.row - skip)), .col = col };
+    }
+
+    /// Where the document's text goes on a row `w` wide.
+    fn textArea(s: *const ClientViewState, w: u16) layout.TextArea {
+        const lines = s.visible_lines.items;
+        return layout.textAreaFor(s.viewport.total_lines, w, s.layout.line_numbers, lines.len > 0 and lines[0].cell != null);
+    }
+
+    /// The shown lines of the cell that `line` is in.
+    fn cellAround(s: *const ClientViewState, line: ?u32) ?view.LineRange {
+        const lines = s.visible_lines.items;
+        const at = (line orelse return null) -% s.viewport.top_line;
+        if (at >= lines.len or lines[at].cell == null) return null;
+        var first = at;
+        while (first > 0 and lines[first].cell.?.part != .head) first -= 1;
+        var last = at;
+        while (last + 1 < lines.len and lines[last + 1].cell.?.part == .body) last += 1;
+        return .{ .start = s.viewport.top_line + first, .end = s.viewport.top_line + last };
     }
 
     /// The document's tab size.
@@ -518,8 +598,9 @@ pub const ClientViewState = struct {
         const top_row = layout.headerRowsFor(w, h, s.layout);
         const ed_rows = layout.editorRowsForLayout(w, h, s.layout);
         if (row < top_row or row >= top_row + ed_rows) return null;
-        const gutter_w = layout.gutterWidthFor(s.viewport.total_lines, w, s.layout.line_numbers);
-        const text_w = layout.textAreaWidthFor(s.viewport.total_lines, w, s.layout.line_numbers);
+        const area = s.textArea(w);
+        const gutter_w = area.left;
+        const text_w = area.width;
         if (col < gutter_w) return null;
         const x: u32 = @as(u32, col - gutter_w) + s.leftCol();
         const wrap = s.wrapFor(text_w);
@@ -543,6 +624,9 @@ pub const ClientViewState = struct {
                 },
             };
             want -= sub;
+            // A click on a block row lands on its line's end.
+            if (want < line.below.len) return .{ .line = s.viewport.top_line + @as(u32, @intCast(i)), .column_byte = @intCast(line.text.len) };
+            want -= @intCast(line.below.len);
         }
         return null;
     }
@@ -754,7 +838,10 @@ pub const ClientViewState = struct {
         grid.fillRect(row, 0, w, 1, bar);
         const tab_size: u32 = @max(s.layout.tab_width, 1);
 
-        const mode_label, const mode_style = switch (s.mode) {
+        var label_buf: [24]u8 = undefined;
+        const mode_label, const mode_style = if (s.overlay.mode_label) |name| .{
+            std.fmt.bufPrint(&label_buf, " {s} ", .{name}) catch " ... ", theme.statusline_select,
+        } else switch (s.mode) {
             .normal => .{ " NOR ", theme.statusline_normal },
             .select => .{ " SEL ", theme.statusline_select },
             .insert => .{ " INS ", theme.statusline_insert },
@@ -927,11 +1014,20 @@ pub const ClientViewState = struct {
                 break :col sel.cursor.column_byte +% 1;
             };
             const start = tw.buffered().len;
-            try tw.print("{d}:{d} ", .{ sel.cursor.line +% 1, disp_col });
+            const at = sel.cursor.line -% s.viewport.top_line;
+            const cell = if (at < s.visible_lines.items.len) s.visible_lines.items[at].cell else null;
+            try tw.print("{d}:{d} ", .{ if (cell) |c| c.number else sel.cursor.line +% 1, disp_col });
             try segs.append(scratch, .{ .start = start, .end = tw.buffered().len, .style = theme.statusline_position });
         }
     }
 };
+
+/// The top or bottom of a cell's frame, from column `from` to the last.
+fn drawEdge(grid: *ScreenGrid, row: u16, from: u16, w: u16, left: []const u8, right: []const u8, st: CellStyle) Allocator.Error!void {
+    try grid.putGrapheme(row, from, left, 1, st);
+    for (from + 1..w - 1) |col| try grid.putGrapheme(row, @intCast(col), "─", 1, st);
+    try grid.putGrapheme(row, w - 1, right, 1, st);
+}
 
 /// Greedy word wrapping for the documentation pane.
 const WrapIter = struct {
@@ -2125,6 +2221,89 @@ test "a cramped completion menu still draws inside the text area" {
     defer out.deinit();
     try grid.writeFramedSnapshot(&out.writer);
     try testing.expect(std.mem.indexOf(u8, out.written(), "seek") != null);
+}
+
+test "a plugin mode names itself and highlights its section, in a theme with a text background" {
+    var s: ClientViewState = .initEmpty(testing.allocator, @fromBackingInt(@intCast(1)), @fromBackingInt(@intCast(1)), .{ .width = 30, .height = 6 });
+    defer s.deinit();
+    var vp = s.viewport;
+    vp.total_lines = 3;
+    try s.applyDiff(.{
+        .view_id = @fromBackingInt(@intCast(1)),
+        .document_id = @fromBackingInt(@intCast(1)),
+        .revision = 1,
+        .ack_seq = 0,
+        .is_full = true,
+        .viewport = vp,
+        .mode = .normal,
+        .dirty = false,
+        .title = "a.py",
+        .line_ops = &.{.{ .splice = .{ .index = 0, .delete_count = 0, .insert = &.{
+            .{ .text = "# %%", .spans = &.{} },
+            .{ .text = "x", .spans = &.{}, .below = &.{.{ .text = "out" }} },
+            .{ .text = "y", .spans = &.{} },
+        } } }},
+        .selections = &.{.{ .start = .{ .line = 0, .column_byte = 0 }, .end = .{ .line = 0, .column_byte = 0 }, .cursor = .{ .line = 0, .column_byte = 0 }, .is_primary = true }},
+        .mode_label = "CELL",
+        .section = .{ .start = 0, .end = 1 },
+    });
+    var grid = try s.renderGrid(&Theme.zed);
+    defer grid.deinit();
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try grid.writeFramedSnapshot(&out.writer);
+    try testing.expect(std.mem.indexOf(u8, out.written(), " CELL ") != null);
+    const top = layout.headerRowsFor(30, 6, s.layout);
+    // Two lines and the output under the second, then a line outside.
+    for ([_]style_mod.Color{ Theme.zed.cursorline.bg, Theme.zed.cursorline.bg, Theme.zed.cursorline.bg, Theme.zed.text.bg }, top..) |bg, row|
+        try testing.expectEqual(bg, grid.cell(@intCast(row), 20).?.style.bg);
+}
+
+test "cells are framed, with their label, line numbers and output" {
+    var s: ClientViewState = .initEmpty(testing.allocator, @fromBackingInt(@intCast(1)), @fromBackingInt(@intCast(1)), .{ .width = 24, .height = 7 });
+    defer s.deinit();
+    var vp = s.viewport;
+    vp.total_lines = 4;
+    try s.applyDiff(.{
+        .view_id = @fromBackingInt(@intCast(1)),
+        .document_id = @fromBackingInt(@intCast(1)),
+        .revision = 1,
+        .ack_seq = 0,
+        .is_full = true,
+        .viewport = vp,
+        .mode = .normal,
+        .dirty = false,
+        .title = "a.ipynb",
+        .line_ops = &.{.{ .splice = .{ .index = 0, .delete_count = 0, .insert = &.{
+            .{ .text = "[1]", .spans = &.{}, .cell = .{ .part = .head } },
+            .{ .text = "x = 1", .spans = &.{}, .cell = .{ .part = .body, .number = 1 }, .below = &.{ .{ .text = "", .style = .frame }, .{ .text = "out" } } },
+            .{ .text = "", .spans = &.{}, .cell = .{ .part = .gap } },
+            .{ .text = "Markdown", .spans = &.{}, .cell = .{ .part = .head } },
+        } } }},
+        .selections = &.{.{ .start = .{ .line = 1, .column_byte = 0 }, .end = .{ .line = 1, .column_byte = 0 }, .cursor = .{ .line = 1, .column_byte = 0 }, .is_primary = true }},
+    });
+    var grid = try s.renderGrid(&Theme.zed);
+    defer grid.deinit();
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try grid.writeFramedSnapshot(&out.writer);
+    const top = layout.headerRowsFor(24, 7, s.layout);
+    for ([_][]const u8{ "╭─ [1] ──────────────╮", "1 │ x = 1", "╰────────────────────╯", "    out", "╭─ Markdown" }) |want|
+        testing.expect(std.mem.indexOf(u8, out.written(), want) != null) catch |e| {
+            std.debug.print("no {s} in\n{s}\n", .{ want, out.written() });
+            return e;
+        };
+    try testing.expectEqual(top + 1, grid.cursor_pos.?.row);
+    try testing.expectEqual(4, grid.cursor_pos.?.col);
+    try testing.expectEqual(TextPoint{ .line = 1, .column_byte = 2 }, s.pointAt(top + 1, 6).?);
+    // The cursorline fills the cell's inside only: not its gutter, frame or the rows around it.
+    var theme = Theme.zed;
+    theme.text.bg = .default;
+    var lit = try s.renderGrid(&theme);
+    defer lit.deinit();
+    for ([_]u16{ 0, 2, 23 }) |col| try testing.expectEqual(.default, lit.cell(top + 1, col).?.style.bg);
+    for ([_]u16{ 3, 10, 22 }) |col| try testing.expectEqual(theme.cursorline.bg, lit.cell(top + 1, col).?.style.bg);
+    for ([_]u16{ 2, 10 }) |col| try testing.expectEqual(.default, lit.cell(top + 2, col).?.style.bg);
 }
 
 test "only the variables the server asks for are sent, once attached" {

@@ -8,7 +8,7 @@ const input = @import("input.zig");
 const query = @import("query.zig");
 const LayoutOptions = @import("layout.zig").LayoutOptions;
 
-pub const protocol_version: u32 = 5;
+pub const protocol_version: u32 = 6;
 
 pub const ViewId = enum(u64) { _ };
 pub const DocumentId = enum(u64) { _ };
@@ -210,14 +210,53 @@ pub const LineDiagnostic = struct {
     message: []const u8,
 };
 
+/// How a block line is drawn.
+pub const BlockStyle = enum {
+    normal,
+    muted,
+    @"error",
+    /// The bottom edge of the cell above (no text).
+    frame,
+
+    pub const serde: wire.Options = .{ .case = .lower };
+};
+
+/// What a line is in a document shown as cells.
+pub const CellLine = struct {
+    part: Part,
+    /// The line's number in its cell (of a body line).
+    number: u32 = 0,
+
+    pub const Part = enum {
+        /// The top edge; the line's text is the cell's label, not the document's.
+        head,
+        body,
+        /// Between two cells.
+        gap,
+
+        pub const serde: wire.Options = .{ .case = .lower };
+    };
+};
+
+/// A virtual row under a document line (cell output and the like): shown, never part of
+/// the text, and the cursor passes over it.
+pub const BlockLine = struct {
+    text: []const u8,
+    style: BlockStyle = .normal,
+};
+
 pub const VisibleLine = struct {
     text: []const u8,
     spans: []const SemanticSpan,
     marks: []const MarkSpan = &.{},
     gutter: ?events.Severity = null,
     diagnostic: ?LineDiagnostic = null,
+    /// Rows drawn under the line's own.
+    below: []const BlockLine = &.{},
+    /// Set on every line of a document shown as cells.
+    cell: ?CellLine = null,
 
-    pub const serde: wire.Options = .{ .skip_if_empty = &.{ "marks", "gutter", "diagnostic" } };
+    pub const serde: wire.Options = .{ .skip_if_empty = &.{ "marks", "gutter", "diagnostic", "below", "cell" } };
 };
 
 /// How many diagnostics of each severity the whole document has.
@@ -387,11 +426,18 @@ pub const ViewDiff = struct {
     read_only: bool = false,
     /// The document's diagnostic counts; null when it has none.
     diagnostics: ?DiagnosticCounts = null,
+    /// The name of the plugin mode on top of normal mode.
+    mode_label: ?[]const u8 = null,
+    /// The lines that mode acts on, highlighted like the cursor's.
+    section: ?LineRange = null,
 
     pub const serde: wire.Options = .{
-        .skip_if_empty = &.{ "prompt", "status_message", "picker", "popup", "completion", "key_hints", "tabs", "breadcrumb", "indicators", "diagnostics" },
+        .skip_if_empty = &.{ "mode_label", "section", "prompt", "status_message", "picker", "popup", "completion", "key_hints", "tabs", "breadcrumb", "indicators", "diagnostics" },
     };
 };
+
+/// Lines `start` to `end`, both included.
+pub const LineRange = struct { start: u32, end: u32 };
 
 pub const EnvVar = struct { name: []const u8, value: []const u8 };
 

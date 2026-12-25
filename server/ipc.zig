@@ -34,6 +34,8 @@ const lsp_manager = @import("../lsp/manager.zig");
 const syntax = @import("../core/syntax/syntax.zig");
 const nav = @import("nav.zig");
 const plugin_host = @import("../plugin/host.zig");
+const blocks_ = @import("blocks.zig");
+const plugin_keys = @import("plugin_keys.zig");
 
 /// The language of the server covering `path`.
 fn languageOf(_: ?*anyopaque, path: []const u8) ?[]const u8 {
@@ -98,7 +100,79 @@ const PluginBridge = struct {
             .claim_surface = claimSurface,
             .client_env = clientEnv,
             .server_info = serverInfo,
+            .set_block = setBlock,
+            .remove_blocks = removeBlocks,
+            .get_blocks = getBlocks,
+            .set_cursor = setCursor,
+            .register_mode = registerMode,
+            .register_keymap = registerKeymap,
+            .set_mode = setMode,
         };
+    }
+
+    fn setBlock(ctx: ?*anyopaque, plugin_id: []const u8, doc_id: u64, id: ?u64, spec: blocks_.Spec) ?u64 {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        var o: Outcome = .init(s.gpa);
+        defer o.deinit();
+        const block = s.server.setBlock(&o, plugin_id, @fromBackingInt(doc_id), id, spec);
+        s.deliver(&o);
+        return block;
+    }
+
+    fn removeBlocks(ctx: ?*anyopaque, plugin_id: []const u8, doc_id: u64, id: ?u64) bool {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        var o: Outcome = .init(s.gpa);
+        defer o.deinit();
+        const ok = s.server.removeBlocks(&o, plugin_id, @fromBackingInt(doc_id), id);
+        s.deliver(&o);
+        return ok;
+    }
+
+    fn getBlocks(ctx: ?*anyopaque, arena: Allocator, plugin_id: []const u8, doc_id: u64) ?[]const blocks_.Info {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        return s.server.getBlocks(arena, plugin_id, @fromBackingInt(doc_id));
+    }
+
+    fn setCursor(ctx: ?*anyopaque, view_id: ?u64, line: u32, col: u32) bool {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        var o: Outcome = .init(s.gpa);
+        defer o.deinit();
+        const ok = s.server.setCursorForView(&o, if (view_id) |v| @fromBackingInt(v) else null, line, col);
+        s.deliver(&o);
+        return ok;
+    }
+
+    fn registerMode(ctx: ?*anyopaque, plugin_id: []const u8, spec: plugin_keys.ModeSpec) ?[]const u8 {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        return s.server.plugin_keys.addMode(plugin_id, spec);
+    }
+
+    fn registerKeymap(ctx: ?*anyopaque, plugin_id: []const u8, spec: plugin_keys.KeymapSpec) ?[]const u8 {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        return s.server.plugin_keys.addKeymap(plugin_id, spec);
+    }
+
+    fn setMode(ctx: ?*anyopaque, plugin_id: []const u8, view_id: ?u64, name: []const u8) bool {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        var o: Outcome = .init(s.gpa);
+        defer o.deinit();
+        const ok = s.server.setModeForView(&o, plugin_id, if (view_id) |v| @fromBackingInt(v) else null, name);
+        s.deliver(&o);
+        return ok;
     }
 
     fn selfOf(ctx: ?*anyopaque) *SocketServer {
@@ -513,6 +587,8 @@ pub const SocketServer = struct {
         gpa.free(s.socket_path);
         for (s.syntax.jobs.items) |j| s.server.cancelSyntaxJob(j.document_id, j.job);
         s.syntax.jobs.deinit(gpa);
+        // Their readers call into the server (`set_block`).
+        if (s.plugins) |pm| pm.endProcesses();
         s.server.deinit();
         if (s.merged_lsp_specs.len > 0) gpa.free(s.merged_lsp_specs);
         s.lsp_spec_arena.deinit();
@@ -733,6 +809,7 @@ pub const SocketServer = struct {
         const pm = s.gpa.create(plugin_host.Manager) catch oom();
         pm.* = plugin_host.Manager.init(s.gpa, s.io, s.server.workspace_root, bridge.callbacks());
         s.plugins = pm;
+        s.server.formats = pm;
         return pm;
     }
 

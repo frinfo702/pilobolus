@@ -6,7 +6,8 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const paths = @import("paths.zig");
 
-/// Connects to the server on `socket`, or starts one and waits up to two seconds for it.
+/// Connects to the server on `socket`, or starts one and waits for it, up to ten seconds or until it
+/// exits.
 pub fn connectOrSpawn(gpa: Allocator, io: Io, socket: []const u8, config: ?[]const u8, server_exe: []const u8) !Io.net.Stream {
     const addr: Io.net.UnixAddress = try .init(socket);
     if (addr.connect(io)) |s| return s else |_| {}
@@ -27,16 +28,22 @@ pub fn connectOrSpawn(gpa: Allocator, io: Io, socket: []const u8, config: ?[]con
     defer argv.deinit(gpa);
     try argv.appendSlice(gpa, &.{ server_exe, "--server", "--socket", socket });
     if (config) |c| try argv.appendSlice(gpa, &.{ "--config", c });
-    _ = try std.process.spawn(io, .{
+    const child = try std.process.spawn(io, .{
         .argv = argv.items,
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = if (log) |f| .{ .file = f } else .ignore,
     });
 
+    var exited = false;
     var tries: usize = 0;
-    while (tries < 1000) : (tries += 1) {
+    while (tries < 5000) : (tries += 1) {
         if (addr.connect(io)) |s| return s else |_| {}
+        // It may have lost the socket to a server started at the same time, which the
+        // connection just tried after its exit would have reached.
+        if (exited) break;
+        var status: c_int = 0;
+        exited = std.c.waitpid(child.id.?, &status, std.c.W.NOHANG) == child.id.?;
         try Io.sleep(io, .fromMilliseconds(2), .awake);
     }
     return error.ServerDidNotStart;
