@@ -978,6 +978,8 @@ test "Plugin: the notebook plugin reads and writes .ipynb through its format" {
     const back = try tmp.dir.readFileAlloc(t.io, "d.ipynb", gpa, .limited(4096));
     defer gpa.free(back);
     try t.expect(std.mem.indexOf(u8, back, "\"it's (\\n\"") != null);
+    // Its metadata is c.ipynb's, not a new notebook's.
+    try t.expect(std.mem.indexOf(u8, back, "kernelspec") == null);
 
     // A script saved as a notebook gets its cells filled, so Enter adds a line to the cell.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "e.py", .data = "# %%\na\n# %%\nb\n" });

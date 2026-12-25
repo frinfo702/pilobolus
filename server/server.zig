@@ -192,9 +192,14 @@ const ManagedDocument = struct {
     /// Its format could not read the file: the buffer holds the file's own text, and is
     /// saved as it is.
     raw: bool = false,
-    /// A hash of the formatted file as last read or written, to tell an outside write from
-    /// our own.
-    file_hash: u64 = 0,
+    /// The formatted file as last read or written: it tells an outside write from our own,
+    /// and gives a save what the buffer does not hold (metadata), whatever path it saves to.
+    file_text: []u8 = &.{},
+
+    fn setFileText(m: *ManagedDocument, gpa: Allocator, text: []const u8) void {
+        gpa.free(m.file_text);
+        m.file_text = gpa.dupe(u8, text) catch oom();
+    }
 
     fn isDirty(m: *const ManagedDocument) bool {
         return m.blocks_dirty or m.doc.isDirty();
@@ -723,6 +728,7 @@ pub const Server = struct {
     fn freeDocument(gpa: Allocator, m: *ManagedDocument) void {
         if (m.path) |p| gpa.free(p);
         gpa.free(m.title);
+        gpa.free(m.file_text);
         for (m.diagnostics.items) |d| gpa.free(d.message);
         m.diagnostics.deinit(gpa);
         m.blocks.deinit(gpa);
@@ -958,7 +964,7 @@ pub const Server = struct {
         m.encoding = decoded.encoding;
         m.doc.setLanguage(if (notebook != null) s.syntaxFor(canonical) else LanguageId.fromPath(canonical));
         if (notebook) |n| {
-            m.file_hash = std.hash.Wyhash.hash(0, decoded.text);
+            m.setFileText(gpa, decoded.text);
             s.setFormatBlocks(m, format.?.plugin_id, n.blocks);
         } else if (format) |f| {
             m.raw = true;
@@ -1082,15 +1088,14 @@ pub const Server = struct {
     /// Merges the file's text into the buffer, through its format; whether what views show
     /// changed.
     fn mergeDisk(s: *Server, m: *ManagedDocument, disk_text: []const u8) bool {
-        const hash = std.hash.Wyhash.hash(0, disk_text);
         const format = if (s.formats) |f| if (m.path) |p| f.formatFor(p) else null else null;
         if (format == null or m.raw) return m.doc.applyExternalDiskWrite(disk_text) != null;
         // Its blocks say nothing new, and their line numbers are the file's, not the buffer's.
-        if (hash == m.file_hash) return false;
+        if (std.mem.eql(u8, disk_text, m.file_text)) return false;
         var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
         defer arena_state.deinit();
         const n = s.formats.?.decodeFormat(arena_state.allocator(), m.path.?, disk_text) orelse return false;
-        m.file_hash = hash;
+        m.setFileText(s.gpa, disk_text);
         const changed = m.doc.applyExternalDiskWrite(n.text) != null;
         // Unsaved edits and outputs stay; otherwise take the file's outputs.
         if (m.isDirty()) return changed;
@@ -1294,10 +1299,8 @@ pub const Server = struct {
         const formatted: ?[]const u8 = blk: {
             const formats = s.formats orelse break :blk null;
             if (m.raw or formats.formatFor(path) == null) break :blk null;
-            const previous = s.readDiskText(path) orelse gpa.dupe(u8, "") catch oom();
-            defer gpa.free(previous);
             // Writing the buffer's text instead would destroy the file.
-            break :blk formats.encodeFormat(arena, path, text, previous, m.blocks.infos(arena, m.doc.snapshot(), null)) orelse
+            break :blk formats.encodeFormat(arena, path, text, m.file_text, m.blocks.infos(arena, m.doc.snapshot(), null)) orelse
                 return failWith(o, why, "failed to convert {s} to its file format; not saved", .{path});
         };
         const bytes = formatted orelse editor_settings.encode(arena, text, .{
@@ -1308,7 +1311,7 @@ pub const Server = struct {
             return failWith(o, why, "failed to write {s}", .{path});
         m.doc.resetDiskSnapshotToBuffer();
         m.blocks_dirty = false;
-        if (formatted) |f| m.file_hash = std.hash.Wyhash.hash(0, f);
+        if (formatted) |f| m.setFileText(gpa, f);
         m.disk_generation += 1;
         m.disk_synced = true;
         s.lsp.noteSaved(@backingInt(doc_id));
@@ -2647,7 +2650,7 @@ pub const Server = struct {
             m.blocks.clear(s.gpa);
             s.setFormatBlocks(m, format.plugin_id, n.blocks);
             m.blocks_dirty = false;
-            m.file_hash = std.hash.Wyhash.hash(0, disk);
+            m.setFileText(s.gpa, disk);
         }
         m.disk_generation += 1;
         m.disk_synced = true;
