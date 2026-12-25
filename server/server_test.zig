@@ -884,6 +884,27 @@ fn clipboardReplies(s: *Server, view_id: protocol.view.ViewId, keys: []const u8)
     return out.toOwnedSlice(t.allocator);
 }
 
+test "a plugin's reconnect goes to the client of the view" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "x");
+    var o: Outcome = .init(t.allocator);
+    defer o.deinit();
+    try s.reconnectView(&o, v, &.{ "docker", "exec", "-i", "c1", "pb", "proxy" }, "/w/a.zig");
+    try t.expectEqual(1, o.broadcasts.items.len);
+    try t.expectEqual(v, o.broadcasts.items[0].view_id);
+    const r = o.broadcasts.items[0].msg.reconnect;
+    try t.expectEqualStrings("docker", r.command[0]);
+    try t.expectEqualStrings("/w/a.zig", r.document.?);
+
+    // Unsaved changes would stay behind in this server, so the client stays too.
+    try sendKeys(&s, v, "iy<esc>");
+    var o2: Outcome = .init(t.allocator);
+    defer o2.deinit();
+    try t.expectError(error.Unsaved, s.reconnectView(&o2, v, &.{"docker"}, null));
+    try t.expectEqual(0, o2.broadcasts.items.len);
+}
+
 test "a yank into + or * is sent to the client for the system clipboard" {
     var s: Server = .init(t.allocator, t.io);
     defer s.deinit();

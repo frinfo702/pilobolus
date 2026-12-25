@@ -504,6 +504,7 @@ pub const ActiveViewInfo = struct {
     language: ?[]const u8,
     line: u32,
     column_byte: u32,
+    dirty: bool,
 };
 
 /// Work a message hands out to run without the server lock.
@@ -4397,6 +4398,18 @@ pub const Server = struct {
         return if (s.views.count() > 0) s.views.values()[s.views.count() - 1] else null;
     }
 
+    /// Tells the client of the view to leave for the server `argv` reaches, attaching to
+    /// `path` there (`editor.reconnect`). Refused while the view's buffer has unsaved
+    /// changes: they would stay behind, out of sight, in this server.
+    pub fn reconnectView(s: *Server, o: *Outcome, view_id: ?ViewId, argv: []const []const u8, path: ?[]const u8) error{ NoView, Unsaved }!void {
+        const v = s.resolveView(view_id) orelse return error.NoView;
+        if (s.documents.get(v.document_id)) |m| if (m.isDirty()) return error.Unsaved;
+        const a = o.arena();
+        const owned = clone.clone([]const []const u8, a, argv) catch oom();
+        const doc = if (path) |p| a.dupe(u8, p) catch oom() else null;
+        o.broadcast(v.id, .{ .reconnect = .{ .command = owned, .document = doc } });
+    }
+
     pub fn setStatusForView(s: *Server, o: *Outcome, view_id: ?ViewId, text: []const u8) bool {
         const v = s.resolveView(view_id) orelse return false;
         if (v.status_message) |cur| if (std.mem.eql(u8, cur, text)) return true;
@@ -4555,6 +4568,7 @@ pub const Server = struct {
             .language = if (lang_name) |ln| arena.dupe(u8, ln) catch oom() else null,
             .line = pt.row,
             .column_byte = pt.column,
+            .dirty = m.isDirty(),
         };
     }
 

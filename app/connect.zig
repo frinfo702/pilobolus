@@ -52,3 +52,41 @@ pub fn connectOrSpawn(gpa: Allocator, io: Io, socket: []const u8, config: ?[]con
 test {
     @import("std").testing.refAllDecls(@This());
 }
+
+/// A stream to a server reached through a command: one end of a socket pair, the other
+/// end the stdin and stdout of `argv` (such as `docker exec -i <container> pb proxy`),
+/// which relays the protocol. Its standard error goes to ours. Closing the stream ends the
+/// command's input; wait for `child` then.
+pub fn throughCommand(io: Io, argv: []const []const u8) !struct { stream: Io.net.Stream, child: std.process.Child } {
+    var fds: [2]std.posix.fd_t = undefined;
+    if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
+    errdefer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+    // Or the command inherits our end too, and never sees its input end. Its stdin and
+    // stdout are dups, which do not keep the flag.
+    for (fds) |fd| if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.posix.FD_CLOEXEC)) != 0) return error.SocketPairFailed;
+    const end: Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+    const child = try std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .{ .file = end },
+        .stdout = .{ .file = end },
+        .stderr = .inherit,
+    });
+    return .{ .stream = .{ .socket = .{ .handle = fds[0], .address = .{ .ip4 = .loopback(0) } } }, .child = child };
+}
+
+test "a command's stdin and stdout are the stream, and closing it ends the command" {
+    const io = std.testing.io;
+    var through = try throughCommand(io, &.{"cat"});
+    const stream = through.stream;
+    var wbuf: [16]u8 = undefined;
+    var w = stream.writer(io, &wbuf);
+    try w.interface.writeAll("hello");
+    try w.interface.flush();
+    var rbuf: [16]u8 = undefined;
+    var r = stream.reader(io, &rbuf);
+    try std.testing.expectEqualStrings("hello", try r.interface.take(5));
+    // `cat` sees its input end only if it holds no copy of our end: this hangs otherwise.
+    stream.close(io);
+    _ = try through.child.wait(io);
+}

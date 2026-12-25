@@ -26,11 +26,15 @@ const usage =
     \\    pb run [--socket <path>] [--config <path>] -- <cmd> [args]
     \\    pb shell [--socket <path>] [--config <path>]
     \\    pb plugin <list|install|remove> [args]
+    \\    pb proxy   (the server on stdin and stdout, for plugins that reconnect the client)
     \\    pb update [--check] [<tag>]   (see pb update --help)
     \\    pb --version
     \\
     \\Attaches to the workspace's server, starting `pb --server` when none is running.
     \\--server-exe names the server to start (default: this binary, or $PB_SERVER_EXE).
+    \\
+    \\`proxy` relays the workspace's server over stdin and stdout, for a client that reaches
+    \\it through a command such as `docker exec -i <container> pb proxy` (editor.reconnect).
     \\
     \\`run` runs one command under a pseudo-terminal and records it in the editor's
     \\*capture* buffer (see :output); `shell` runs your shell the same way.
@@ -152,6 +156,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "shell")) return captureMain(init, argv[2..], .shell);
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "plugin")) return pb.app.plugin_cli.main(gpa, io, init.environ_map, argv[2..]);
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "update")) return updateMain(init, argv[2..]);
+    if (argv.len > 1 and std.mem.eql(u8, argv[1], "proxy")) return proxyMain(init);
     if (argv.len == 2 and (std.mem.eql(u8, argv[1], "--version") or std.mem.eql(u8, argv[1], "-V"))) {
         var out = Io.File.stdout().writerStreaming(io, &.{});
         try out.interface.print("pb {s}\n", .{pb.app.update.current_version});
@@ -199,18 +204,20 @@ pub fn main(init: std.process.Init) !u8 {
     // A window opened from a running editor has nothing to ask about.
     if (args.beside == null and args.float_of == null) try reviewProjectConfig(gpa, io, config, init.environ_map, root, socket);
 
+    const file = if (args.file) |f| try std.fs.path.resolve(gpa, &.{ cwd, f }) else null;
+    defer if (file) |f| gpa.free(f);
+
     // Connect before raw mode, so startup errors print normally.
     const stream = connectOrSpawn(gpa, io, socket, config, server_exe) catch |err| {
         std.log.err("cannot reach a server at {s}: {t}", .{ socket, err });
         return 1;
     };
-    defer stream.close(io);
-
-    const file = if (args.file) |f| try std.fs.path.resolve(gpa, &.{ cwd, f }) else null;
-    defer if (file) |f| gpa.free(f);
 
     var client_session: Session = undefined;
-    try client_session.init(gpa, io, stream);
+    client_session.init(gpa, io, stream) catch |err| {
+        stream.close(io);
+        return err;
+    };
     defer client_session.deinit();
     client_session.client.beside = args.beside;
     client_session.client.float_of = args.float_of;
@@ -224,6 +231,8 @@ pub fn main(init: std.process.Init) !u8 {
     const result = client_session.run(file);
     raw.leave();
     result catch |err| {
+        if (err == error.ReconnectFailed)
+            std.log.err("the reconnect command ended before reaching a server; its output, if any, is above", .{});
         if (client_session.client.fatal_message) |m| {
             std.log.err("server error: {s}", .{m});
             // After `pb update`, the server started before it is the old version.
@@ -231,6 +240,28 @@ pub fn main(init: std.process.Init) !u8 {
                 std.log.err("the running server is another version of pb; restart it with `pb server stop`, then run pb again", .{});
         }
         return err;
+    };
+    return 0;
+}
+
+/// `pb proxy`: relays stdio to the workspace's server, starting one when none runs.
+fn proxyMain(init: std.process.Init) !u8 {
+    const gpa = init.gpa;
+    const io = init.io;
+    const cwd = try Io.Dir.cwd().realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(cwd);
+    const root = try paths.detectWorkspaceRoot(gpa, io, cwd);
+    defer gpa.free(root);
+    const socket = if (envValue(init.environ_map, "PB_SOCKET")) |s|
+        try gpa.dupe(u8, s)
+    else
+        try paths.defaultSocketPath(gpa, io, root, init.environ_map.get("XDG_RUNTIME_DIR"));
+    defer gpa.free(socket);
+    const self_exe = try std.process.executablePathAlloc(io, gpa);
+    defer gpa.free(self_exe);
+    pb.app.proxy.proxy(gpa, io, socket, envValue(init.environ_map, "PB_CONFIG"), self_exe) catch |err| {
+        std.log.err("pb proxy: {t}", .{err});
+        return 1;
     };
     return 0;
 }
@@ -653,11 +684,14 @@ const shell_usage =
     \\
 ;
 
-/// The client, its connection and the terminal, driven by one `poll` loop.
+/// The client, its connection (which it owns) and the terminal, driven by one `poll` loop.
 const Session = struct {
     gpa: Allocator,
     io: Io,
     stream: Io.net.Stream,
+    /// The command the stream goes through, after a reconnect.
+    child: ?std.process.Child = null,
+    notice_buf: [256]u8 = undefined,
     to_server_buf: [4096]u8,
     to_server: Io.net.Stream.Writer,
     stdout_buf: [16 * 1024]u8,
@@ -686,6 +720,39 @@ const Session = struct {
     fn deinit(s: *Session) void {
         s.client.deinit();
         s.inbox.deinit(s.gpa);
+        s.closeStream();
+    }
+
+    /// Closes the connection, and waits for the command it went through to see that and end.
+    fn closeStream(s: *Session) void {
+        s.stream.close(s.io);
+        if (s.child) |*c| _ = c.wait(s.io) catch {};
+        s.child = null;
+    }
+
+    /// Leaves this server for the one `r.command` reaches (`editor.reconnect`), attaching
+    /// to `r.document` there. The terminal stays as it is; the new client redraws it all.
+    /// When the command cannot start, stays and says why.
+    fn reconnect(s: *Session, r: pb.tui.client.Reconnect, size: protocol.view.ViewportSize) !void {
+        const through = pb.app.connect.throughCommand(s.io, r.command) catch |err| {
+            s.client.notice = std.fmt.bufPrint(&s.notice_buf, "! cannot run {s} to reconnect: {t}", .{ r.command[0], err }) catch "! cannot reconnect";
+            s.client.sendRequestFullSync() catch {}; // to show it
+            return;
+        };
+        s.client.sendDetach() catch {};
+        const env = s.client.env;
+        const notice = s.client.notice;
+        s.client.deinit();
+        s.closeStream();
+        s.inbox.clearRetainingCapacity();
+        s.stream = through.stream;
+        s.child = through.child;
+        const stream = through.stream;
+        s.to_server = stream.writer(s.io, &s.to_server_buf);
+        s.client = .init(s.gpa, &s.to_server.interface);
+        s.client.env = env;
+        s.client.notice = notice;
+        try s.client.startSession("pb", r.document, size);
     }
 
     fn run(s: *Session, file: ?[]const u8) !void {
@@ -708,9 +775,23 @@ const Session = struct {
             }
             if (fds[1].revents != 0) {
                 const n = posix.read(s.stream.socket.handle, &buf) catch 0;
-                if (n == 0) return; // The server went away.
+                if (n == 0) {
+                    // The server went away; after a reconnect, maybe before there was one.
+                    if (s.child != null and s.client.view_state == null) return error.ReconnectFailed;
+                    return;
+                }
                 try s.inbox.appendSlice(s.gpa, buf[0..n]);
-                if (try s.handleFrames() == .quit) return;
+                switch (try s.handleFrames()) {
+                    .quit => return,
+                    .reconnect => {
+                        var r = s.client.reconnect_to.?;
+                        s.client.reconnect_to = null;
+                        defer r.deinit(s.gpa);
+                        try s.reconnect(r, size);
+                        fds[1].fd = s.stream.socket.handle;
+                    },
+                    .@"continue", .rendered => {},
+                }
             }
 
             if (terminal.currentSize()) |now| if (!std.meta.eql(now, size)) {
@@ -738,7 +819,10 @@ const Session = struct {
             pos += 4 + len;
             const msg = try protocol.serde.parse(protocol.ServerMessage, s.gpa, payload);
             defer msg.deinit();
-            if (try s.client.onServer(msg.value, false, &s.stdout.interface) == .quit) return .quit;
+            switch (try s.client.onServer(msg.value, false, &s.stdout.interface)) {
+                .quit, .reconnect => |a| return a,
+                .@"continue", .rendered => {},
+            }
         }
         return .@"continue";
     }

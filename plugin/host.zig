@@ -167,6 +167,7 @@ pub const ActiveViewResult = struct {
     language: ?[]const u8 = null,
     line: u32 = 0,
     column_byte: u32 = 0,
+    dirty: bool = false,
 };
 
 pub const ServerInfo = struct {
@@ -174,6 +175,8 @@ pub const ServerInfo = struct {
     /// The `pb` binary the server runs, for starting clients of the same version.
     executable: ?[]const u8,
     workspace_root: ?[]const u8,
+    /// This pb's version, as `pb --version` prints it.
+    version: []const u8 = "",
 };
 
 /// A file format a plugin reads and writes (`backend.register_format`).
@@ -240,6 +243,9 @@ pub const HostCallbacks = struct {
     claim_surface: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, surface: Surface) void = null,
     client_env: ?*const fn (ctx: ?*anyopaque, arena: Allocator, view_id: ?u64) ?[]const protocol.view.EnvVar = null,
     server_info: ?*const fn (ctx: ?*anyopaque, arena: Allocator) ServerInfo = null,
+    /// Sends the view's client to the server `argv` reaches (`editor.reconnect`); why it
+    /// refused, or null.
+    reconnect: ?*const fn (ctx: ?*anyopaque, view_id: ?u64, argv: []const []const u8, path: ?[]const u8) ?[]const u8 = null,
     set_block: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, doc_id: u64, id: ?u64, spec: blocks.Spec) ?u64 = null,
     remove_blocks: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, doc_id: u64, id: ?u64) bool = null,
     get_blocks: ?*const fn (ctx: ?*anyopaque, arena: Allocator, plugin_id: []const u8, doc_id: u64) ?[]const blocks.Info = null,
@@ -852,7 +858,20 @@ pub const Manager = struct {
                 .socket = info.socket,
                 .executable = info.executable,
                 .workspace_root = info.workspace_root,
+                .version = info.version,
             }, .{}) catch errJson(arena, "oom");
+        }
+        if (std.mem.eql(u8, op, "editor.reconnect")) {
+            // The command runs on the client's machine, so it is held to the exec list too.
+            const cmd = strField(parsed, "command") orelse return errJson(arena, "missing command");
+            if (!p.manifest.permissions.allowsExec(cmd)) return errJson(arena, "permission denied: exec");
+            const args = strArrayField(arena, parsed, "args");
+            const argv = arena.alloc([]const u8, args.len + 1) catch oom();
+            argv[0] = cmd;
+            @memcpy(argv[1..], args);
+            const cb = m.callbacks.reconnect orelse return errJson(arena, "unavailable");
+            if (cb(m.callbacks.ctx, u64Field(parsed, "view_id"), argv, strField(parsed, "path"))) |why| return errJson(arena, why);
+            return "{\"ok\":true}";
         }
         if (std.mem.eql(u8, op, "editor.get_active_view")) {
             const vid = u64Field(parsed, "view_id");
@@ -866,6 +885,7 @@ pub const Manager = struct {
                 .language = info.language,
                 .line = info.line,
                 .column_byte = info.column_byte,
+                .dirty = info.dirty,
             }, .{}) catch errJson(arena, "oom");
         }
         if (std.mem.eql(u8, op, "editor.get_buffer_text")) {
@@ -1323,4 +1343,49 @@ test "plugin.Manager: enforces fs_read boundary and init-only registration" {
     const all_views = mgr.collectLspTools(a);
     try testing.expectEqual(@as(usize, 2), all_views.len);
     try testing.expectEqualStrings("perm-test", all_views[1].id);
+}
+
+test "plugin.Manager: editor.reconnect holds the command to the exec list" {
+    const build_options = @import("build_options");
+    if (!@hasDecl(build_options, "test_plugin_wasm")) return;
+
+    const Seen = struct {
+        argv: [8][]const u8 = undefined,
+        len: usize = 0,
+        path: ?[]const u8 = null,
+        fn cb(ctx: ?*anyopaque, _: ?u64, argv: []const []const u8, path: ?[]const u8) ?[]const u8 {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            @memcpy(s.argv[0..argv.len], argv);
+            s.len = argv.len;
+            s.path = path;
+            return null;
+        }
+    };
+    var seen: Seen = .{};
+    var mgr = Manager.init(testing.allocator, testing.io, "/", .{ .ctx = &seen, .reconnect = Seen.cb });
+    defer mgr.deinit();
+
+    const wasm_bytes = try Io.Dir.cwd().readFileAlloc(testing.io, build_options.test_plugin_wasm, testing.allocator, .limited(4 * 1024 * 1024));
+    defer testing.allocator.free(wasm_bytes);
+    var m = try Manifest.defaultForId(testing.allocator, "reconnect-test", "plugin.wasm");
+    defer m.deinit(testing.allocator);
+    try mgr.loadPlugin(m, wasm_bytes, "{}");
+    const loaded = mgr.plugins.items[0];
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const req = "{\"view_id\":1,\"command\":\"docker\",\"args\":[\"exec\",\"-i\",\"c1\",\"pb\",\"proxy\"],\"path\":\"/w/a.zig\"}";
+    const denied = mgr.handleHostCall(loaded, false, a, "editor.reconnect", req);
+    try testing.expect(std.mem.indexOf(u8, denied, "permission denied: exec") != null);
+    try testing.expectEqual(0, seen.len);
+
+    const exec = try testing.allocator.alloc([]u8, 1);
+    exec[0] = try testing.allocator.dupe(u8, "docker");
+    loaded.manifest.permissions.exec = exec;
+    try testing.expectEqualStrings("{\"ok\":true}", mgr.handleHostCall(loaded, false, a, "editor.reconnect", req));
+    try testing.expectEqual(6, seen.len);
+    try testing.expectEqualStrings("docker", seen.argv[0]);
+    try testing.expectEqualStrings("proxy", seen.argv[5]);
+    try testing.expectEqualStrings("/w/a.zig", seen.path.?);
 }

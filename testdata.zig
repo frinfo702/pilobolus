@@ -108,6 +108,6 @@ test "protocol fixtures parse and cover every message variant" {
         "Welcome",      "ClientConfig", "ViewAttached", "ViewDetached",
         "ViewUpdate",   "Saved",        "Error",        "ShutdownAck",
         "QueryResult",  "QueryError",   "Event",        "LspResponse",
-        "SetClipboard",
+        "SetClipboard", "Reconnect",
     });
 }

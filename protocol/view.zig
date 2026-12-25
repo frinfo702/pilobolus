@@ -8,7 +8,7 @@ const input = @import("input.zig");
 const query = @import("query.zig");
 const LayoutOptions = @import("layout.zig").LayoutOptions;
 
-pub const protocol_version: u32 = 6;
+pub const protocol_version: u32 = 7;
 
 pub const ViewId = enum(u64) { _ };
 pub const DocumentId = enum(u64) { _ };
@@ -484,6 +484,15 @@ pub const ServerMessage = union(enum) {
     event: events.Event,
     /// Put `text` on the system clipboard (the client writes OSC 52 to its terminal).
     set_clipboard: struct { text: []const u8 },
+    /// Leave this server for the one reached through `command` (its stdin and stdout carry
+    /// the protocol, as `pb proxy` does), and attach to `document` there. Sent for a plugin's
+    /// `editor.reconnect`.
+    reconnect: struct {
+        command: []const []const u8,
+        document: ?[]const u8 = null,
+
+        pub const serde: wire.Options = .{ .skip_if_empty = &.{"document"} };
+    },
     lsp_response: struct {
         id: u64,
         result: ?std.json.Value = null,
