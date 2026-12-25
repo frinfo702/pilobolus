@@ -14,6 +14,8 @@ const lsp_manager = @import("../lsp/manager.zig");
 const protocol = @import("../protocol/root.zig");
 const process = @import("process.zig");
 const blocks = @import("../server/blocks.zig");
+const cells = @import("../server/cells.zig");
+const plugin_keys = @import("../server/plugin_keys.zig");
 const rope_mod = @import("../rope/rope.zig");
 const oom = @import("../sum_tree/sum_tree.zig").oom;
 const Surface = @import("../server/server.zig").Surface;
@@ -179,14 +181,18 @@ pub const Format = struct {
     plugin_id: []const u8,
     /// What the buffer is edited as.
     language: []const u8,
+    /// Set when views show the buffer as cells.
+    cells: ?cells.Spec = null,
 };
 
 const RegisteredFormat = struct {
     plugin_id: []u8,
     language: []u8,
     extension: []u8,
+    cells: ?std.json.Parsed(cells.Spec),
 
     fn deinit(f: RegisteredFormat, gpa: Allocator) void {
+        if (f.cells) |c| c.deinit();
         gpa.free(f.plugin_id);
         gpa.free(f.language);
         gpa.free(f.extension);
@@ -237,6 +243,10 @@ pub const HostCallbacks = struct {
     remove_blocks: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, doc_id: u64, id: ?u64) bool = null,
     get_blocks: ?*const fn (ctx: ?*anyopaque, arena: Allocator, plugin_id: []const u8, doc_id: u64) ?[]const blocks.Info = null,
     set_cursor: ?*const fn (ctx: ?*anyopaque, view_id: ?u64, line: u32, col: u32) bool = null,
+    /// Why the mode or keymap was refused, or null.
+    register_mode: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, spec: plugin_keys.ModeSpec) ?[]const u8 = null,
+    register_keymap: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, spec: plugin_keys.KeymapSpec) ?[]const u8 = null,
+    set_mode: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, view_id: ?u64, name: []const u8) bool = null,
 };
 
 const LoadedPlugin = struct {
@@ -418,7 +428,7 @@ pub const Manager = struct {
         while (i > 0) {
             i -= 1;
             const f = m.formats.items[i];
-            if (std.ascii.eqlIgnoreCase(f.extension, ext[1..])) return .{ .plugin_id = f.plugin_id, .language = f.language };
+            if (std.ascii.eqlIgnoreCase(f.extension, ext[1..])) return .{ .plugin_id = f.plugin_id, .language = f.language, .cells = if (f.cells) |c| c.value else null };
         }
         return null;
     }
@@ -675,9 +685,16 @@ pub const Manager = struct {
             if (!in_init) return errJson(arena, "backend.register_format is only allowed during pb_init");
             const language = strField(parsed, "language") orelse return errJson(arena, "missing language");
             const extensions = strArrayField(arena, parsed, "extensions");
+            const shown: ?[]const u8 = if (objField(parsed, "cells")) |v| std.json.Stringify.valueAlloc(arena, v, .{}) catch oom() else null;
+            if (shown) |json| {
+                const spec = std.json.parseFromSliceLeaky(cells.Spec, arena, json, .{ .ignore_unknown_fields = true }) catch return errJson(arena, "invalid cells");
+                if (spec.marker.len == 0 or std.mem.indexOfScalar(u8, spec.marker, '\n') != null) return errJson(arena, "invalid cells marker");
+            }
             m.lock.lockUncancelable(m.io);
             defer m.lock.unlock(m.io);
             for (extensions) |ext| m.formats.append(m.gpa, .{
+                // Its own copy: the request's strings go with the call.
+                .cells = if (shown) |json| std.json.parseFromSlice(cells.Spec, m.gpa, json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch oom() else null,
                 .plugin_id = m.gpa.dupe(u8, p.manifest.id) catch oom(),
                 .language = m.gpa.dupe(u8, language) catch oom(),
                 .extension = m.gpa.dupe(u8, std.mem.trimStart(u8, ext, ".")) catch oom(),
@@ -723,6 +740,25 @@ pub const Manager = struct {
             const detail = strField(parsed, "detail") orelse "";
             const ok = if (m.callbacks.register_command) |cb| cb(m.callbacks.ctx, p.manifest.id, name, detail) else true;
             return if (ok) "{\"ok\":true}" else errJson(arena, "cannot override built-in command");
+        }
+        if (std.mem.eql(u8, op, "ui.register_mode")) {
+            if (!in_init) return errJson(arena, "ui.register_mode is only allowed during pb_init");
+            const spec = std.json.parseFromValueLeaky(plugin_keys.ModeSpec, arena, parsed, .{ .ignore_unknown_fields = true }) catch
+                return errJson(arena, "invalid mode");
+            const cb = m.callbacks.register_mode orelse return errJson(arena, "unavailable");
+            return m.registered(arena, p, op, cb(m.callbacks.ctx, p.manifest.id, spec));
+        }
+        if (std.mem.eql(u8, op, "ui.register_keymap")) {
+            if (!in_init) return errJson(arena, "ui.register_keymap is only allowed during pb_init");
+            const spec = std.json.parseFromValueLeaky(plugin_keys.KeymapSpec, arena, parsed, .{ .ignore_unknown_fields = true }) catch
+                return errJson(arena, "invalid keymap");
+            const cb = m.callbacks.register_keymap orelse return errJson(arena, "unavailable");
+            return m.registered(arena, p, op, cb(m.callbacks.ctx, p.manifest.id, spec));
+        }
+        if (std.mem.eql(u8, op, "ui.set_mode")) {
+            const mode = strField(parsed, "mode") orelse return errJson(arena, "missing mode");
+            const cb = m.callbacks.set_mode orelse return errJson(arena, "unavailable");
+            return if (cb(m.callbacks.ctx, p.manifest.id, u64Field(parsed, "view_id"), mode)) "{\"ok\":true}" else errJson(arena, "no active view, or no such mode");
         }
         if (std.mem.eql(u8, op, "ui.set_status")) {
             const text = strField(parsed, "text") orelse return errJson(arena, "missing text");
@@ -883,6 +919,13 @@ pub const Manager = struct {
         }
 
         return errJson(arena, "unknown host op");
+    }
+
+    /// The answer to a registration, logging a refusal: it is a mistake in the plugin.
+    fn registered(_: *Manager, arena: Allocator, p: *const LoadedPlugin, op: []const u8, refused: ?[]const u8) []const u8 {
+        const why = refused orelse return "{\"ok\":true}";
+        std.log.warn("plugin '{s}': {s}: {s}", .{ p.manifest.id, op, why });
+        return errJson(arena, why);
     }
 
     fn recordLspSpec(

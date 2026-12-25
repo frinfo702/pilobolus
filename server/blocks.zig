@@ -23,6 +23,8 @@ pub const Spec = struct {
     line: u32,
     lines: []const view.BlockLine = &.{},
     until: ?[]const u8 = null,
+    /// Labels the cell the line is in, in a document shown as cells ("[3]").
+    badge: []const u8 = "",
     /// Never shown; the codec gets it on save.
     data: []const u8 = "",
 };
@@ -35,6 +37,7 @@ const Block = struct {
     anchor: text_mod.Anchor,
     lines: []view.BlockLine,
     until: ?[]u8,
+    badge: []u8,
     data: []u8,
 
     fn deinit(b: *Block, gpa: Allocator) void {
@@ -42,6 +45,7 @@ const Block = struct {
         for (b.lines) |l| gpa.free(l.text);
         gpa.free(b.lines);
         if (b.until) |u| gpa.free(u);
+        gpa.free(b.badge);
         gpa.free(b.data);
     }
 };
@@ -72,6 +76,7 @@ pub const Blocks = struct {
             .anchor = if (offset == snapshot.len()) snapshot.anchorBefore(offset) else snapshot.anchorAfter(offset),
             .lines = lines,
             .until = if (spec.until) |u| gpa.dupe(u8, u) catch oom() else null,
+            .badge = sanitize(gpa, spec.badge),
             .data = gpa.dupe(u8, spec.data) catch oom(),
         };
         if (old) |i| {
@@ -125,12 +130,12 @@ pub const Blocks = struct {
         const rope = &snapshot.visible_text;
         var out: std.ArrayList(viewport.Block) = .empty;
         for (s.list.items) |*b| {
-            if (b.lines.len == 0) continue;
+            if (b.lines.len == 0 and b.badge.len == 0) continue;
             var row = rowOf(snapshot, b) orelse continue;
             if (b.until) |prefix| row = sectionEnd(rope, row, prefix);
             const rows = arena.alloc(view.BlockLine, b.lines.len) catch oom();
             for (rows, b.lines) |*dst, src| dst.* = .{ .text = arena.dupe(u8, src.text) catch oom(), .style = src.style };
-            out.append(arena, .{ .line = row, .rows = rows }) catch oom();
+            out.append(arena, .{ .line = row, .rows = rows, .badge = arena.dupe(u8, b.badge) catch oom() }) catch oom();
         }
         std.mem.sort(viewport.Block, out.items, {}, struct {
             fn f(_: void, a: viewport.Block, b: viewport.Block) bool {
@@ -142,6 +147,7 @@ pub const Blocks = struct {
         for (out.items) |b| {
             if (n > 0 and out.items[n - 1].line == b.line) {
                 out.items[n - 1].rows = std.mem.concat(arena, view.BlockLine, &.{ out.items[n - 1].rows, b.rows }) catch oom();
+                if (b.badge.len > 0) out.items[n - 1].badge = b.badge;
             } else {
                 out.items[n] = b;
                 n += 1;
@@ -154,35 +160,48 @@ pub const Blocks = struct {
         if (!b.anchor.isValid(snapshot)) return null;
         return snapshot.visible_text.offsetToPoint(snapshot.offsetForAnchor(&b.anchor)).row;
     }
-
-    // ponytail: scans the section on every view update; cache by buffer version if long
-    // sections ever show up in a profile.
-    fn sectionEnd(rope: *const Rope, head: u32, prefix: []const u8) u32 {
-        var last = head;
-        var row = head + 1;
-        while (row <= rope.maxPoint().row) : (row += 1) {
-            var buf: [128]u8 = undefined;
-            const start = rope.pointToOffset(.{ .row = row, .column = 0 });
-            const len = rope.lineLen(row);
-            var n: usize = 0;
-            var blank = true;
-            var chunks = rope.chunksInRange(start, start + len);
-            while (chunks.next()) |chunk| {
-                const take = @min(chunk.len, buf.len - n);
-                @memcpy(buf[n..][0..take], chunk[0..take]);
-                n += take;
-                if (std.mem.indexOfNone(u8, chunk, " \t") != null) blank = false;
-            }
-            if (std.mem.startsWith(u8, buf[0..n], prefix)) break;
-            if (!blank) last = row;
-        }
-        return last;
-    }
 };
+
+/// Whether `row` starts with `prefix`.
+pub fn lineStartsWith(rope: *const Rope, row: u32, prefix: []const u8) bool {
+    if (rope.lineLen(row) < prefix.len) return false;
+    const start = rope.pointToOffset(.{ .row = row, .column = 0 });
+    var chunks = rope.chunksInRange(start, start + prefix.len);
+    var n: usize = 0;
+    while (chunks.next()) |chunk| : (n += chunk.len) if (!std.mem.eql(u8, chunk, prefix[n..][0..chunk.len])) return false;
+    return true;
+}
+
+fn isBlank(rope: *const Rope, row: u32) bool {
+    const start = rope.pointToOffset(.{ .row = row, .column = 0 });
+    var chunks = rope.chunksInRange(start, start + rope.lineLen(row));
+    while (chunks.next()) |chunk| if (std.mem.indexOfNone(u8, chunk, " \t") != null) return false;
+    return true;
+}
+
+/// The last non-blank line of the section that `head` starts.
+// ponytail: scans the section on every view update; cache by buffer version if long
+// sections ever show up in a profile.
+fn sectionEnd(rope: *const Rope, head: u32, prefix: []const u8) u32 {
+    var last = head;
+    var row = head + 1;
+    while (row <= rope.maxPoint().row and !lineStartsWith(rope, row, prefix)) : (row += 1) {
+        if (!isBlank(rope, row)) last = row;
+    }
+    return last;
+}
+
+/// The section holding `row`: from the line starting with `prefix` at or above it (or the
+/// first line) to its last non-blank line.
+pub fn section(rope: *const Rope, row: u32, prefix: []const u8) view.LineRange {
+    var head = row;
+    while (head > 0 and !lineStartsWith(rope, head, prefix)) head -= 1;
+    return .{ .start = head, .end = sectionEnd(rope, head, prefix) };
+}
 
 /// `text` as it may reach a terminal: tabs expanded and control characters dropped, so a
 /// program's output cannot send escape sequences to the client.
-fn sanitize(gpa: Allocator, text: []const u8) []u8 {
+pub fn sanitize(gpa: Allocator, text: []const u8) []u8 {
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < text.len and out.items.len < max_row_bytes) {

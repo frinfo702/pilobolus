@@ -1,4 +1,4 @@
-//! Jupyter notebooks: edits `.ipynb` files as `# %%` cells, runs the cells of those and of
+//! Jupyter notebooks: edits `.ipynb` files as cells, runs the cells of those and of
 //! Python files in a Jupyter kernel (`bridge.py`), and shows their output under them.
 
 const std = @import("std");
@@ -15,11 +15,13 @@ var call_arena: std.heap.ArenaAllocator = .init(gpa);
 
 const Kernel = struct { document_id: u64, process_id: u64 };
 /// A cell waiting for output.
-const Run = struct { request: u64, document_id: u64, process_id: u64, block: u64 };
+const Run = struct { request: u64, document_id: u64, process_id: u64, block: u64, form: nb.Form };
 
 var kernels: std.ArrayList(Kernel) = .empty;
 var runs: std.ArrayList(Run) = .empty;
 var next_request: u64 = 1;
+/// The cell cut or copied last.
+var clipboard: ?struct { text: []const u8, kind: nb.Kind, form: nb.Form } = null;
 
 export fn pb_abi_version() u32 {
     return 1;
@@ -67,11 +69,23 @@ fn number(v: Value, name: []const u8) u64 {
 const commands = [_]struct { []const u8, []const u8 }{
     .{ "nb-run", "run the cell" },
     .{ "nb-run-next", "run the cell and go to the next" },
+    .{ "nb-run-add", "run the cell and type in a new one below" },
     .{ "nb-run-all", "run every code cell" },
     .{ "nb-next", "go to the next cell" },
     .{ "nb-prev", "go to the previous cell" },
+    .{ "nb-first", "go to the first cell" },
+    .{ "nb-last", "go to the last cell" },
     .{ "nb-add", "add a code cell below" },
+    .{ "nb-add-above", "add a code cell above" },
     .{ "nb-add-markdown", "add a markdown cell below" },
+    .{ "nb-cut", "cut the cell" },
+    .{ "nb-copy", "copy the cell" },
+    .{ "nb-paste", "paste the cell below" },
+    .{ "nb-paste-above", "paste the cell above" },
+    .{ "nb-merge", "merge the cell with the one below" },
+    .{ "nb-to-code", "make it a code cell" },
+    .{ "nb-to-markdown", "make it a markdown cell" },
+    .{ "nb-to-raw", "make it a raw cell" },
     .{ "nb-clear", "clear every output" },
     .{ "nb-output", "show the cell's whole output in a buffer" },
     .{ "nb-open", "open the cell's image" },
@@ -79,10 +93,84 @@ const commands = [_]struct { []const u8, []const u8 }{
     .{ "nb-restart", "restart the kernel" },
 };
 
+const Binding = struct {
+    keys: []const u8,
+    command: ?[]const u8 = null,
+    mode: ?[]const u8 = null,
+    send: ?[]const u8 = null,
+    label: ?[]const u8 = null,
+};
+
+/// As in JupyterLab, running a cell leaves its text.
+const run_keys = [_]Binding{
+    .{ .keys = "<S-ret>", .command = "nb-run-next", .mode = "cell" },
+    .{ .keys = "<C-ret>", .command = "nb-run", .mode = "cell" },
+    .{ .keys = "<A-ret>", .command = "nb-run-add", .mode = "normal" },
+};
+
+const normal_keys = run_keys ++ [_]Binding{
+    .{ .keys = "<esc>", .mode = "cell" },
+    .{ .keys = "<space>r", .command = "nb-run", .label = "run cell" },
+    .{ .keys = "<space>R", .command = "nb-run-all", .label = "run all cells" },
+    .{ .keys = "<space>a", .command = "nb-add", .label = "add cell below" },
+    .{ .keys = "<space>m", .command = "nb-add-markdown", .label = "add markdown below" },
+    .{ .keys = "<space>o", .command = "nb-output", .label = "show whole output" },
+    .{ .keys = "<space>i", .command = "nb-open", .label = "open image" },
+    .{ .keys = "<space>c", .command = "nb-clear", .label = "clear outputs" },
+    .{ .keys = "<space>x", .command = "nb-interrupt", .label = "interrupt kernel" },
+    .{ .keys = "<space>0", .command = "nb-restart", .label = "restart kernel" },
+};
+
+/// JupyterLab's command mode, with Vim's `gg` and `G`.
+const cell_keys = run_keys ++ [_]Binding{
+    .{ .keys = "<ret>", .mode = "normal" },
+    .{ .keys = "j", .command = "nb-next" },
+    .{ .keys = "<down>", .command = "nb-next" },
+    .{ .keys = "k", .command = "nb-prev" },
+    .{ .keys = "<up>", .command = "nb-prev" },
+    .{ .keys = "gg", .command = "nb-first" },
+    .{ .keys = "G", .command = "nb-last" },
+    .{ .keys = "a", .command = "nb-add-above" },
+    .{ .keys = "b", .command = "nb-add" },
+    .{ .keys = "x", .command = "nb-cut" },
+    .{ .keys = "dd", .command = "nb-cut" },
+    .{ .keys = "c", .command = "nb-copy" },
+    .{ .keys = "v", .command = "nb-paste" },
+    .{ .keys = "V", .command = "nb-paste-above" },
+    .{ .keys = "M", .command = "nb-merge" },
+    .{ .keys = "y", .command = "nb-to-code" },
+    .{ .keys = "m", .command = "nb-to-markdown" },
+    .{ .keys = "r", .command = "nb-to-raw" },
+    .{ .keys = "z", .send = "u", .label = "undo" },
+    .{ .keys = "u", .send = "u", .label = "undo" },
+    .{ .keys = "o", .command = "nb-output" },
+    .{ .keys = "s", .command = "write" },
+    .{ .keys = "ii", .command = "nb-interrupt" },
+    .{ .keys = "00", .command = "nb-restart" },
+};
+
 export fn pb_init(_: u32, _: u32) u64 {
     defer _ = call_arena.reset(.retain_capacity);
-    _ = host("backend.register_format", .{ .extensions = [_][]const u8{"ipynb"}, .language = "python" });
+    _ = host("backend.register_format", .{ .extensions = [_][]const u8{"ipynb"}, .language = "python", .cells = .{
+        .marker = nb.marker,
+        .label = "[ ]",
+        .comment = "# ",
+        .plain = [_]struct { tag: []const u8, label: []const u8 }{
+            .{ .tag = "[markdown]", .label = "Markdown" },
+            .{ .tag = "[md]", .label = "Markdown" },
+            .{ .tag = "[raw]", .label = "Raw" },
+        },
+    } });
     for (commands) |c| _ = host("ui.register_command", .{ .name = c[0], .detail = c[1] });
+    _ = host("ui.register_mode", .{ .name = "cell", .label = "CELL", .section = nb.marker });
+    _ = host("ui.register_keymap", .{ .mode = "cell", .bindings = &cell_keys });
+    // A Python file is a notebook while it has a cell.
+    const Files = struct { extensions: [1][]const u8, line_prefix: ?[]const u8 = null };
+    for ([_]Files{ .{ .extensions = .{"ipynb"} }, .{ .extensions = .{"py"}, .line_prefix = nb.marker } }) |files| {
+        _ = host("ui.register_keymap", .{ .mode = "normal", .files = files, .bindings = &normal_keys });
+        for ([_][]const u8{ "insert", "select" }) |mode|
+            _ = host("ui.register_keymap", .{ .mode = mode, .files = files, .bindings = &run_keys });
+    }
     return 0;
 }
 
@@ -131,7 +219,8 @@ const Here = struct {
     document_id: u64,
     line: u32,
     cells: []const nb.Cell,
-    lines: u32,
+    text: []const u8,
+    form: nb.Form,
 };
 
 fn here(view_id: u64) !?Here {
@@ -140,12 +229,14 @@ fn here(view_id: u64) !?Here {
     const document_id = number(view, "document_id");
     const buffer = host("editor.get_buffer_text", .{ .document_id = document_id }) orelse return null;
     const source = text(buffer, "text");
+    const form: nb.Form = .of(text(view, "path"));
     return .{
         .view_id = view_id,
         .document_id = document_id,
         .line = @intCast(number(view, "line")),
-        .cells = try nb.parse(a, source),
-        .lines = @intCast(std.mem.count(u8, source, "\n")),
+        .cells = try nb.parse(a, source, form),
+        .text = source,
+        .form = form,
     };
 }
 
@@ -153,10 +244,15 @@ fn command(name: []const u8, view_id: u64) !void {
     const h = try here(view_id) orelse return;
     const current = nb.cellAt(h.cells, h.line);
 
-    if (std.mem.eql(u8, name, "nb-run") or std.mem.eql(u8, name, "nb-run-next")) {
+    if (std.mem.startsWith(u8, name, "nb-run") and !std.mem.eql(u8, name, "nb-run-all")) {
         const i = current orelse return status(view_id, "not in a cell");
         run(h, h.cells[i]);
-        if (std.mem.eql(u8, name, "nb-run-next")) move(h, i + 1);
+        if (std.mem.eql(u8, name, "nb-run-add")) {
+            try insert(h, h.cells[i].end, new_code);
+            _ = host("ui.set_mode", .{ .view_id = view_id, .mode = "insert" });
+        } else if (std.mem.eql(u8, name, "nb-run-next")) {
+            if (i + 1 < h.cells.len) move(h, i + 1) else try insert(h, h.cells[i].end, new_code);
+        }
     } else if (std.mem.eql(u8, name, "nb-run-all")) {
         for (h.cells) |c| run(h, c);
     } else if (std.mem.eql(u8, name, "nb-next")) {
@@ -164,8 +260,44 @@ fn command(name: []const u8, view_id: u64) !void {
     } else if (std.mem.eql(u8, name, "nb-prev")) {
         const i = current orelse return;
         move(h, i -| 1);
-    } else if (std.mem.startsWith(u8, name, "nb-add")) {
-        add(h, current, std.mem.endsWith(u8, name, "markdown"));
+    } else if (std.mem.eql(u8, name, "nb-first")) {
+        move(h, 0);
+    } else if (std.mem.eql(u8, name, "nb-last")) {
+        move(h, h.cells.len -| 1);
+    } else if (std.mem.startsWith(u8, name, "nb-add") or std.mem.startsWith(u8, name, "nb-paste")) {
+        const cell = if (std.mem.startsWith(u8, name, "nb-paste")) blk: {
+            const got = clipboard orelse return status(view_id, "no cell was cut or copied");
+            // ponytail: its lines would need commenting out, or back in.
+            if (got.form != h.form and got.kind != .code) return status(view_id, "only code cells paste between a notebook and a script");
+            break :blk got.text;
+        } else if (!std.mem.endsWith(u8, name, "markdown"))
+            new_code
+        else if (h.form == .notebook) "# %% [markdown]\n\n" else "# %% [markdown]\n# \n";
+        const above = std.mem.endsWith(u8, name, "above");
+        const at: u32 = if (current) |i| (if (above) h.cells[i].head else h.cells[i].end) else if (above) 0 else std.math.maxInt(u32);
+        try insert(h, at, cell);
+    } else if (std.mem.eql(u8, name, "nb-cut") or std.mem.eql(u8, name, "nb-copy")) {
+        const i = current orelse return status(view_id, "not in a cell");
+        const copy = try gpa.dupe(u8, try nb.cellText(call_arena.allocator(), h.text, h.cells[i]));
+        if (clipboard) |old| gpa.free(old.text);
+        clipboard = .{ .text = copy, .kind = h.cells[i].kind, .form = h.form };
+        if (std.mem.eql(u8, name, "nb-copy")) return status(view_id, "copied the cell");
+        // The one after it moves up; the last one leaves the one before.
+        const line = if (i + 1 < h.cells.len) h.cells[i].head + 1 else if (i > 0) h.cells[i - 1].head + 1 else 0;
+        if (edit(h, &.{try nb.removeCell(call_arena.allocator(), h.text, h.cells[i])})) place(h, line, 0);
+    } else if (std.mem.eql(u8, name, "nb-merge")) {
+        const i = current orelse return status(view_id, "not in a cell");
+        if (i + 1 >= h.cells.len) return status(view_id, "no cell below");
+        const next = h.cells[i + 1];
+        if (next.kind != h.cells[i].kind) return status(view_id, "the cell below is of another kind");
+        _ = edit(h, &.{.{ .start = .{ .line = next.head }, .end = .{ .line = next.head + 1 }, .new_text = "" }});
+    } else if (std.mem.startsWith(u8, name, "nb-to-")) {
+        const i = current orelse return status(view_id, "not in a cell");
+        const to = std.meta.stringToEnum(nb.Kind, name["nb-to-".len..]) orelse return;
+        if (!edit(h, try nb.convertCell(call_arena.allocator(), h.text, h.cells[i], to, h.form))) return;
+        if (to != .code) for (cellBlocks(h, h.cells[i])) |b| {
+            _ = host("editor.remove_blocks", .{ .document_id = h.document_id, .id = number(b, "id") });
+        };
     } else if (std.mem.eql(u8, name, "nb-clear")) {
         _ = host("editor.remove_blocks", .{ .document_id = h.document_id });
         forget(h.document_id);
@@ -183,22 +315,28 @@ fn command(name: []const u8, view_id: u64) !void {
     }
 }
 
+const running: nb.Line = .{ .text = "└ [*] running…", .style = .muted };
+const new_code = nb.marker ++ "\n\n";
+
 fn move(h: Here, cell: usize) void {
     if (cell >= h.cells.len) return;
     const c = h.cells[cell];
-    _ = host("editor.set_cursor", .{ .view_id = h.view_id, .line = @min(c.head + 1, c.end -| 1) });
+    place(h, @min(c.head + 1, c.end -| 1), 0);
 }
 
-fn add(h: Here, current: ?usize, markdown: bool) void {
-    const at = if (current) |i| h.cells[i].end else h.lines;
-    // Before the next cell's marker, or after the last line.
-    const head = if (markdown) "# %% [markdown]\n# " else "# %%\n";
-    const a = call_arena.allocator();
-    const last = at >= h.lines;
-    const new_text = std.mem.concat(a, u8, &.{ if (last) "\n" else "", head, "\n", if (last) "" else "\n" }) catch return;
-    const point = .{ .line = at, .col = @as(u32, 0) };
-    _ = host("editor.apply_edits", .{ .document_id = h.document_id, .edits = .{.{ .start = point, .end = point, .new_text = new_text }} }) orelse return;
-    _ = host("editor.set_cursor", .{ .view_id = h.view_id, .line = at + 1 + @intFromBool(last), .col = @as(u32, if (markdown) 2 else 0) });
+fn place(h: Here, line: u32, col: u32) void {
+    _ = host("editor.set_cursor", .{ .view_id = h.view_id, .line = line, .col = col });
+}
+
+/// Whether the buffer changed.
+fn edit(h: Here, edits: []const nb.Edit) bool {
+    return edits.len > 0 and host("editor.apply_edits", .{ .document_id = h.document_id, .edits = edits }) != null;
+}
+
+/// Puts a cell at row `at` and the cursor in it, after a comment mark.
+fn insert(h: Here, at: u32, cell: []const u8) !void {
+    const got = try nb.insertCell(call_arena.allocator(), h.text, at, cell);
+    if (edit(h, &.{got.edit})) place(h, got.head + 1, if (h.form == .script and std.mem.startsWith(u8, cell, "# %% [")) 2 else 0);
 }
 
 fn kernelOf(document_id: u64) ?Kernel {
@@ -245,11 +383,12 @@ fn run(h: Here, c: nb.Cell) void {
         .document_id = h.document_id,
         .line = c.head,
         .until = nb.marker,
-        .lines = [_]nb.Line{.{ .text = "└ [*] running…", .style = .muted }},
+        .badge = "[*]",
+        .lines = if (h.form == .script) &[_]nb.Line{running} else &.{},
     }) orelse return;
     const request = next_request;
     next_request += 1;
-    runs.append(gpa, .{ .request = request, .document_id = h.document_id, .process_id = k.process_id, .block = number(set, "id") }) catch return;
+    runs.append(gpa, .{ .request = request, .document_id = h.document_id, .process_id = k.process_id, .block = number(set, "id"), .form = h.form }) catch return;
     send(k.process_id, .{ .op = "execute", .id = request, .code = c.source });
 }
 
@@ -265,14 +404,15 @@ fn output(process_id: u64, line: []const u8) !void {
     if (done) _ = runs.swapRemove(i);
     const outputs = field(message, "outputs") orelse return;
     const count = field(message, "count") orelse .null;
-    var rows = try nb.render(a, outputs.array.items, count, false);
-    if (!done) rows = try std.mem.concat(a, nb.Line, &.{ rows[0 .. rows.len - 1], &.{.{ .text = "└ [*] running…", .style = .muted }} });
+    var rows = try nb.render(a, outputs.array.items, count, false, r.form);
+    if (!done and r.form == .script) rows = try std.mem.concat(a, nb.Line, &.{ rows[0 .. rows.len - 1], &.{running} });
     // Keeps its place: the line given here is ignored for an existing block.
     _ = host("editor.set_block", .{
         .document_id = r.document_id,
         .id = r.block,
         .line = @as(u32, 0),
         .until = nb.marker,
+        .badge = if (done) try nb.badge(a, count) else "[*]",
         .lines = rows,
         .data = try std.json.Stringify.valueAlloc(a, .{ .execution_count = count, .outputs = outputs }, .{}),
     });
@@ -289,7 +429,7 @@ fn show(h: Here, c: nb.Cell, open: bool) !void {
             return send(k.process_id, .{ .op = "open", .kind = found.kind, .base64 = found.base64 });
         }
         var all: std.ArrayList(u8) = .empty;
-        for (try nb.render(a, outputs.array.items, field(data, "execution_count") orelse .null, true)) |row| {
+        for (try nb.render(a, outputs.array.items, field(data, "execution_count") orelse .null, true, .notebook)) |row| {
             try all.appendSlice(a, row.text);
             try all.append(a, '\n');
         }
@@ -322,7 +462,8 @@ fn drop(process_id: u64) void {
             .id = r.block,
             .line = @as(u32, 0),
             .until = nb.marker,
-            .lines = [_]nb.Line{.{ .text = "└ kernel stopped", .style = .@"error" }},
+            .badge = "[ ]",
+            .lines = [_]nb.Line{.{ .text = if (r.form == .script) "└ kernel stopped" else "kernel stopped", .style = .@"error" }},
         });
         _ = runs.swapRemove(i);
     }

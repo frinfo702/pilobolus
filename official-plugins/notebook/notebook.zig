@@ -1,8 +1,9 @@
 //! The notebook plugin's formats and rendering, free of host calls (tested natively).
 //!
 //! A buffer is in the "percent" format (`# %%` starts a cell, `# %% [markdown]` a markdown
-//! one, its lines commented out), which is what a `.py` file with cells already is and what
-//! a `.ipynb` is edited as. Outputs are not text: they travel as blocks.
+//! one, its lines commented out), which is what a `.py` file with cells already is. A
+//! `.ipynb` is edited as the same without the comment marks, and its marker lines are never
+//! shown: views draw cells instead. Outputs are not text: they travel as blocks.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -10,6 +11,16 @@ const Value = std.json.Value;
 const ObjectMap = std.json.ObjectMap;
 
 pub const marker = "# %%";
+
+/// Which of the two a buffer is.
+pub const Form = enum {
+    script,
+    notebook,
+
+    pub fn of(path: []const u8) Form {
+        return if (std.ascii.endsWithIgnoreCase(path, ".ipynb")) .notebook else .script;
+    }
+};
 
 pub const Style = enum { normal, muted, @"error" };
 pub const Line = struct { text: []const u8, style: Style = .normal };
@@ -33,7 +44,7 @@ pub const Cell = struct {
 /// The cells of a percent-format `text`.
 // ponytail: a line starting with `# %%` inside a string literal also splits, as in jupytext
 // without escaping; a tokenizer would be needed to tell.
-pub fn parse(a: Allocator, text: []const u8) ![]Cell {
+pub fn parse(a: Allocator, text: []const u8, form: Form) ![]Cell {
     var lines: std.ArrayList([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |l| try lines.append(a, l);
@@ -66,7 +77,7 @@ pub fn parse(a: Allocator, text: []const u8) ![]Cell {
         var source: std.ArrayList(u8) = .empty;
         for (body, 0..) |line, i| {
             if (i > 0) try source.append(a, '\n');
-            try source.appendSlice(a, if (kind == .code) line else uncomment(line));
+            try source.appendSlice(a, if (kind == .code or form == .notebook) line else uncomment(line));
         }
         // Blank lines above the first marker are not a cell.
         if (marked or std.mem.trim(u8, source.items, " \t\r\n").len > 0)
@@ -76,10 +87,92 @@ pub fn parse(a: Allocator, text: []const u8) ![]Cell {
     return cells.items;
 }
 
-/// The cell holding row `line`.
+/// The cell holding row `line`; the last one also has the empty row after the final newline.
 pub fn cellAt(cells: []const Cell, line: u32) ?usize {
-    for (cells, 0..) |c, i| if (line >= c.head and line < c.end) return i;
+    for (cells, 0..) |c, i| if (line >= c.head and (line < c.end or i + 1 == cells.len)) return i;
     return null;
+}
+
+// ---------------------------------------------------------------------------------------
+// Edits to the buffer. They leave the marker lines of the cells that stay in place, since
+// the outputs are attached to those.
+
+pub const Point = struct { line: u32, col: u32 = 0 };
+/// As `editor.apply_edits` takes it.
+pub const Edit = struct { start: Point, end: Point, new_text: []const u8 };
+
+fn rowsOf(a: Allocator, text: []const u8) ![]const []const u8 {
+    var rows: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |row| try rows.append(a, row);
+    return rows.items;
+}
+
+/// The cell as text, without the blank lines after it: what copying takes.
+pub fn cellText(a: Allocator, text: []const u8, c: Cell) ![]const u8 {
+    const rows = try rowsOf(a, text);
+    const body = std.mem.trimEnd(u8, try std.mem.join(a, "\n", rows[c.head..c.end]), " \t\r\n");
+    const marked = std.mem.startsWith(u8, body, marker);
+    return std.mem.concat(a, u8, &.{ if (marked) "" else marker ++ "\n", body, "\n" });
+}
+
+pub const Inserted = struct { edit: Edit, head: u32 };
+
+/// Puts `cell` (its marker first, a newline last) at row `at`, where a cell starts or the
+/// text ends.
+pub fn insertCell(a: Allocator, text: []const u8, at: u32, cell: []const u8) !Inserted {
+    const rows = try rowsOf(a, text);
+    if (at < rows.len and !(at + 1 == rows.len and rows[at].len == 0)) return .{
+        .edit = .{ .start = .{ .line = at }, .end = .{ .line = at }, .new_text = try std.mem.concat(a, u8, &.{ cell, "\n" }) },
+        .head = at,
+    };
+    // After the last line: end it if need be, and leave a blank one between.
+    const last: u32 = @intCast(rows.len - 1);
+    const end: Point = .{ .line = last, .col = @intCast(rows[last].len) };
+    const ended = rows[last].len == 0;
+    const blank = text.len == 0 or (ended and last > 0 and rows[last - 1].len == 0);
+    const gap = if (blank) "" else if (ended) "\n" else "\n\n";
+    return .{
+        .edit = .{ .start = end, .end = end, .new_text = try std.mem.concat(a, u8, &.{ gap, cell }) },
+        .head = last + @as(u32, @intCast(gap.len)),
+    };
+}
+
+pub fn removeCell(a: Allocator, text: []const u8, c: Cell) !Edit {
+    const rows = try rowsOf(a, text);
+    if (c.end < rows.len) return .{ .start = .{ .line = c.head }, .end = .{ .line = c.end }, .new_text = "" };
+    const last: u32 = @intCast(rows.len - 1);
+    return .{ .start = .{ .line = c.head }, .end = .{ .line = last, .col = @intCast(rows[last].len) }, .new_text = "" };
+}
+
+/// Makes `c` a cell of kind `to`, in a script commenting its lines out or back in.
+pub fn convertCell(a: Allocator, text: []const u8, c: Cell, to: Kind, form: Form) ![]const Edit {
+    if (c.kind == to) return &.{};
+    const rows = try rowsOf(a, text);
+    var edits: std.ArrayList(Edit) = .empty;
+    const marked = std.mem.startsWith(u8, rows[c.head], marker);
+    const head = try std.mem.concat(a, u8, &.{
+        if (to == .code) "" else try std.fmt.allocPrint(a, " [{t}]", .{to}),
+        if (c.title.len > 0) " " else "",
+        c.title,
+    });
+    if (marked) {
+        try edits.append(a, .{ .start = .{ .line = c.head, .col = marker.len }, .end = .{ .line = c.head, .col = @intCast(rows[c.head].len) }, .new_text = head });
+    } else {
+        try edits.append(a, .{ .start = .{ .line = c.head }, .end = .{ .line = c.head }, .new_text = try std.mem.concat(a, u8, &.{ marker, head, "\n" }) });
+    }
+    if (form == .notebook or (c.kind != .code and to != .code)) return edits.items;
+    var end = c.end;
+    while (end > c.head + 1 and rows[end - 1].len == 0) end -= 1;
+    for (rows[0..end], 0..) |row, i| {
+        if (i < c.head + @intFromBool(marked)) continue;
+        const line: u32 = @intCast(i);
+        const cut: u32 = if (to == .code) @intCast(row.len - uncomment(row).len) else 0;
+        const add = if (to == .code) "" else if (row.len > 0) "# " else "#";
+        if (cut == 0 and add.len == 0) continue;
+        try edits.append(a, .{ .start = .{ .line = line }, .end = .{ .line = line, .col = cut }, .new_text = add });
+    }
+    return edits.items;
 }
 
 fn uncomment(line: []const u8) []const u8 {
@@ -95,6 +188,7 @@ pub const Block = struct {
     line: u32,
     lines: []const Line,
     until: []const u8 = marker,
+    badge: []const u8,
     /// `{"execution_count": …, "outputs": […]}`
     data: []const u8,
 };
@@ -146,11 +240,14 @@ pub fn decode(a: Allocator, ipynb: []const u8) !Decoded {
         if (source.len > 0) {
             var it = std.mem.splitScalar(u8, source, '\n');
             while (it.next()) |line| {
-                if (kind != .code) try out.appendSlice(a, if (line.len > 0) "# " else "#");
                 try out.appendSlice(a, line);
                 try out.append(a, '\n');
                 row += 1;
             }
+        } else if (i + 1 < cells.array.items.len) {
+            // A line to type in.
+            try out.append(a, '\n');
+            row += 1;
         }
         if (kind != .code) continue;
         const outputs = get(cell, "outputs") orelse continue;
@@ -158,7 +255,8 @@ pub fn decode(a: Allocator, ipynb: []const u8) !Decoded {
         if (outputs != .array or (outputs.array.items.len == 0 and count == .null)) continue;
         try blocks.append(a, .{
             .line = head,
-            .lines = try render(a, outputs.array.items, count, false),
+            .lines = try render(a, outputs.array.items, count, false, .notebook),
+            .badge = try badge(a, count),
             .data = try std.json.Stringify.valueAlloc(a, .{ .execution_count = count, .outputs = outputs }, .{}),
         });
     }
@@ -182,7 +280,7 @@ pub fn encode(a: Allocator, text: []const u8, previous: []const u8, blocks: []co
     const minor = get(root, "nbformat_minor") orelse .null;
     const wants_ids = minor == .integer and minor.integer >= 5;
 
-    const cells = try parse(a, text);
+    const cells = try parse(a, text, .notebook);
     // Each new cell's old one: the same kind and source first, else the next of its kind.
     const from = try a.alloc(?usize, cells.len);
     const taken = try a.alloc(bool, old.len);
@@ -272,11 +370,18 @@ fn plain(a: Allocator, text: []const u8) ![]const u8 {
 
 fn addText(a: Allocator, rows: *std.ArrayList(Line), text: []const u8, style: Style) !void {
     var it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, try plain(a, text), "\n"), '\n');
-    while (it.next()) |line| try rows.append(a, .{ .text = try std.fmt.allocPrint(a, "│ {s}", .{line}), .style = style });
+    while (it.next()) |line| try rows.append(a, .{ .text = line, .style = style });
 }
 
-/// The rows under a cell for its nbformat `outputs`; all of them when `full`.
-pub fn render(a: Allocator, outputs: []const Value, count: Value, full: bool) ![]const Line {
+/// JupyterLab's prompt, for an `execution_count`.
+pub fn badge(a: Allocator, count: Value) ![]const u8 {
+    return if (count == .integer) std.fmt.allocPrint(a, "[{d}]", .{count.integer}) else "[ ]";
+}
+
+/// The rows under a cell for its nbformat `outputs`; all of them when `full`. In a script
+/// they stand out from the text by a bar, with the count at its foot; a notebook's cells
+/// are framed and carry the count themselves.
+pub fn render(a: Allocator, outputs: []const Value, count: Value, full: bool, form: Form) ![]const Line {
     var rows: std.ArrayList(Line) = .empty;
     for (outputs) |o| {
         const kind = str(get(o, "output_type"));
@@ -295,22 +400,21 @@ pub fn render(a: Allocator, outputs: []const Value, count: Value, full: bool) ![
             var types = data.object.iterator();
             while (types.next()) |e| if (std.mem.startsWith(u8, e.key_ptr.*, "image/")) {
                 has_image = true;
-                try rows.append(a, .{ .text = try std.fmt.allocPrint(a, "│ [{s}]  :nb-open shows it", .{e.key_ptr.*}), .style = .muted });
+                try rows.append(a, .{ .text = try std.fmt.allocPrint(a, "[{s}]  :nb-open shows it", .{e.key_ptr.*}), .style = .muted });
             };
             // A figure's text is only its repr.
             if (!has_image) try addText(a, &rows, try joined(a, data.object.get("text/plain")), .normal);
         }
     }
-    const label = if (count == .integer)
-        try std.fmt.allocPrint(a, "└ [{d}]", .{count.integer})
-    else
-        "└ [ ]";
     if (!full and rows.items.len > shown_rows) {
         const hidden = rows.items.len - shown_rows;
         rows.shrinkRetainingCapacity(shown_rows);
-        try rows.append(a, .{ .text = try std.fmt.allocPrint(a, "│ … {d} more lines (:nb-output)", .{hidden}), .style = .muted });
+        try rows.append(a, .{ .text = try std.fmt.allocPrint(a, "… {d} more lines (:nb-output)", .{hidden}), .style = .muted });
     }
-    try rows.append(a, .{ .text = label, .style = .muted });
+    if (form == .script) {
+        for (rows.items) |*row| row.text = try std.mem.concat(a, u8, &.{ "│ ", row.text });
+        try rows.append(a, .{ .text = try std.mem.concat(a, u8, &.{ "└ ", try badge(a, count) }), .style = .muted });
+    }
     return rows.items;
 }
 
@@ -388,9 +492,9 @@ test "a notebook comes back byte for byte" {
     const got = try decode(a, sample);
     try testing.expectEqualStrings(
         \\# %% [markdown]
-        \\# # Title
-        \\#
-        \\# text
+        \\# Title
+        \\
+        \\text
         \\
         \\# %%
         \\x = 1
@@ -402,7 +506,11 @@ test "a notebook comes back byte for byte" {
     , got.text);
     try testing.expectEqual(1, got.blocks.len);
     try testing.expectEqual(5, got.blocks[0].line);
-    try testing.expectEqualStrings("│ 1", got.blocks[0].lines[0].text);
+    try testing.expectEqualStrings("1", got.blocks[0].lines[0].text);
+    try testing.expectEqualStrings("[3]", got.blocks[0].badge);
+    const script = try render(a, (try std.json.parseFromSliceLeaky(Value, a, got.blocks[0].data, .{})).object.get("outputs").?.array.items, .{ .integer = 3 }, false, .script);
+    try testing.expectEqualStrings("│ 1", script[0].text);
+    try testing.expectEqualStrings("└ [3]", script[1].text);
     const saved = [_]Saved{.{ .line = got.blocks[0].line, .data = got.blocks[0].data }};
     try testing.expectEqualStrings(sample, try encode(a, got.text, sample, &saved));
 }
@@ -411,7 +519,7 @@ test "editing keeps ids and metadata, and a removed block clears the output" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const out = try encode(a, "# %%\ny = 2\n\n# %% [markdown]\n# # Title\n#\n# text\n", sample, &.{});
+    const out = try encode(a, "# %%\ny = 2\n\n# %% [markdown]\n# Title\n\ntext\n", sample, &.{});
     const root = try std.json.parseFromSliceLeaky(Value, a, out, .{});
     const cells = root.object.get("cells").?.array.items;
     try testing.expectEqual(2, cells.len);
@@ -422,10 +530,24 @@ test "editing keeps ids and metadata, and a removed block clears the output" {
     try testing.expectEqualStrings("a", str(get(cells[1], "id")));
 }
 
+test "a notebook's markdown is not commented, and an empty cell has a line" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const got = try decode(a,
+        \\{"cells":[{"cell_type":"code","source":[]},{"cell_type":"markdown","source":["# a"]}]}
+    );
+    try testing.expectEqualStrings("# %%\n\n\n# %% [markdown]\n# a\n", got.text);
+    const cells = try parse(a, got.text, .notebook);
+    try testing.expectEqualStrings("", cells[0].source);
+    try testing.expectEqualStrings("# a", cells[1].source);
+    try testing.expectEqual(1, (try convertCell(a, got.text, cells[1], .code, .notebook)).len);
+}
+
 test "a python file's cells" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const cells = try parse(arena.allocator(), "import os\n\n# %% load\na = 1\n# %%\nb\n");
+    const cells = try parse(arena.allocator(), "import os\n\n# %% load\na = 1\n# %%\nb\n", .script);
     try testing.expectEqual(3, cells.len);
     try testing.expectEqualStrings("import os", cells[0].source);
     try testing.expectEqualStrings("load", cells[1].title);
@@ -436,4 +558,53 @@ test "output loses escapes and keeps a progress bar's last state" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     try testing.expectEqualStrings("red\n100%\n", try plain(arena.allocator(), "\x1b[31mred\x1b[0m\r\n10%\r100%\n"));
+}
+
+/// `text` with `edits`, whose places are all in `text`, in order.
+fn applied(a: Allocator, text: []const u8, edits: []const Edit) ![]const u8 {
+    const rows = try rowsOf(a, text);
+    var out: std.ArrayList(u8) = .empty;
+    var at: usize = 0;
+    for (edits) |e| {
+        var ends: [2]usize = undefined;
+        for (&ends, [_]Point{ e.start, e.end }) |*offset, p| {
+            offset.* = p.col;
+            for (rows[0..p.line]) |row| offset.* += row.len + 1;
+        }
+        try out.appendSlice(a, text[at..ends[0]]);
+        try out.appendSlice(a, e.new_text);
+        at = ends[1];
+    }
+    try out.appendSlice(a, text[at..]);
+    return out.items;
+}
+
+test "cells are added, removed and converted in place" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const eql = std.testing.expectEqualStrings;
+    const two = "# %%\na\n\n# %% t\nb\n";
+    const cells = try parse(a, two, .script);
+
+    const above = try insertCell(a, two, cells[1].head, "# %%\nx\n");
+    try eql("# %%\na\n\n# %%\nx\n\n# %% t\nb\n", try applied(a, two, &.{above.edit}));
+    for ([_][]const u8{ two, two[0 .. two.len - 1], two ++ "\n" }) |text| {
+        const below = try insertCell(a, text, (try parse(a, text, .script))[1].end, "# %%\nx\n");
+        const got = try applied(a, text, &.{below.edit});
+        try eql(two ++ "\n# %%\nx\n", got);
+        try std.testing.expectEqual(@as(u32, 6), below.head);
+    }
+    try eql("# %%\nx\n", try applied(a, "", &.{(try insertCell(a, "", 0, "# %%\nx\n")).edit}));
+
+    try eql("# %% t\nb\n", try applied(a, two, &.{try removeCell(a, two, cells[0])}));
+    try eql("# %%\na\n\n", try applied(a, two, &.{try removeCell(a, two, cells[1])}));
+    try eql("# %%\na\n", try cellText(a, two, cells[0]));
+
+    const markdown = try applied(a, two, try convertCell(a, two, cells[1], .markdown, .script));
+    try eql("# %%\na\n\n# %% [markdown] t\n# b\n", markdown);
+    try eql(two, try applied(a, markdown, try convertCell(a, markdown, (try parse(a, markdown, .script))[1], .code, .script)));
+    // Code above the first marker gets one.
+    try eql("# %% [raw]\n# a\n", try applied(a, "a\n", try convertCell(a, "a\n", (try parse(a, "a\n", .script))[0], .raw, .script)));
+    try std.testing.expectEqual(@as(?usize, 1), cellAt(cells, 5));
 }

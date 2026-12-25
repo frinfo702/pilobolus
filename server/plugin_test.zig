@@ -807,6 +807,15 @@ fn waitClosed(h: *Harness, id: view_.ViewId) !void {
     return error.StillOpen;
 }
 
+fn sendKeys(s: *server_.Server, view_id: view_.ViewId, keys: []const u8) !void {
+    const events = try protocol.input.parseKeyNotation(gpa, keys);
+    defer gpa.free(events);
+    for (events, 1..) |ev, seq| {
+        var o = s.handle(.{ .input = .{ .view_id = view_id, .seq = seq, .event = .{ .key = ev } } });
+        o.deinit();
+    }
+}
+
 test "Plugin: the notebook plugin reads and writes .ipynb through its format" {
     if (!@hasDecl(build_options, "notebook_wasm")) return;
     const plugin_host = @import("../plugin/host.zig");
@@ -853,6 +862,104 @@ test "Plugin: the notebook plugin reads and writes .ipynb through its format" {
     defer gpa.free(saved);
     try t.expect(std.mem.indexOf(u8, saved, "\"execution_count\": 1") != null);
     try t.expect(std.mem.indexOf(u8, saved, "\"text/plain\"") != null);
+
+    // Views get cells: never a marker, the prompt from the block, a line number per cell.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "c.ipynb", .data =
+        \\{"cells":[{"cell_type":"code","execution_count":7,"metadata":{},"outputs":[{"name":"stdout","output_type":"stream","text":["out"]}],"source":["1"]},
+        \\{"cell_type":"markdown","metadata":{},"source":["it's (\n","b"]}],"metadata":{},"nbformat":4,"nbformat_minor":4}
+    });
+    const cells = try std.fs.path.join(gpa, &.{ root, "c.ipynb" });
+    defer gpa.free(cells);
+    server.config.dialect = .vim;
+    server.setLspTracking(true);
+    var attached = server.handle(.{ .attach_view = .{ .document = cells, .size = .{ .width = 40, .height = 20 } } });
+    defer attached.deinit();
+    const v = attached.attached_view.?;
+    var diff = server.fullViewDiff(o.arena(), v).?;
+    const lines = diff.line_ops[0].splice.insert;
+    try t.expectEqualStrings("[7]", lines[0].text);
+    try t.expectEqual(.head, lines[0].cell.?.part);
+    try t.expectEqual(1, lines[1].cell.?.number);
+    try t.expectEqual(.frame, lines[1].below[0].style);
+    try t.expectEqualStrings("out", lines[1].below[1].text);
+    try t.expectEqual(.gap, lines[2].cell.?.part);
+    try t.expectEqualStrings("Markdown", lines[3].text);
+    try t.expectEqualStrings("it's (", lines[4].text);
+    try t.expectEqual(2, lines[5].cell.?.number);
+    try t.expectEqual(protocol.view.TextPoint{ .line = 1, .column_byte = 0 }, diff.selections[0].cursor);
+    // Language servers see the markdown as comments.
+    const syncs = server.takeLspSync();
+    defer {
+        for (syncs) |*sync| sync.deinit(gpa);
+        gpa.free(syncs);
+    }
+    for (syncs) |sync| if (std.mem.eql(u8, sync.open.path, cells))
+        try t.expectEqualStrings("# %%\n1\n\n# %% [markdown]\n#t's (\n#\n", sync.open.masked.?);
+
+    // The cursor passes over what is between cells, and a marker cannot be joined.
+    try sendKeys(&server, v, "j");
+    diff = server.fullViewDiff(o.arena(), v).?;
+    try t.expectEqual(4, diff.selections[0].cursor.line);
+    try sendKeys(&server, v, "i<backspace><esc>k");
+    diff = server.fullViewDiff(o.arena(), v).?;
+    try t.expectEqual(1, diff.selections[0].cursor.line);
+    // And back the way it came.
+    for ([_]u32{ 4, 1, 4, 1 }, "jkjk") |want, key| {
+        try sendKeys(&server, v, &[_]u8{key});
+        try t.expectEqual(want, server.fullViewDiff(o.arena(), v).?.selections[0].cursor.line);
+    }
+    // A cell always has a line and a blank one under it, and one undo brings back what it had.
+    const id = server.path_index.get(cells).?;
+    const original = "# %%\n1\n\n# %% [markdown]\nit's (\nb\n";
+    const emptied = "# %%\n\n\n# %% [markdown]\nit's (\nb\n";
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "dd", emptied },
+        .{ "u", original },
+        .{ "dddd", emptied },
+        .{ "uu", original },
+        // What is typed in a cleared cell stays in it.
+        .{ "ddix<ret>y<esc>", "# %%\nx\ny\n\n# %% [markdown]\nit's (\nb\n" },
+        .{ "uu", original },
+        .{ "dddj", emptied },
+        // Nothing takes the marker of the next cell, which is not shown, with a line.
+        .{ "d2j", emptied },
+        .{ "uu", original },
+        .{ "3J", original },
+        .{ "<C-r>", original },
+        .{ "c2j<esc>", original },
+        // A selection is the user's to delete, markers and all.
+        .{ "Vjjd", "# %%\nit's (\nb\n" },
+        .{ "u", original },
+        .{ ":%s/%%/x/g<ret>", original },
+    }) |case| {
+        try sendKeys(&server, v, case[0]);
+        const now = server.document(id).?.text(gpa);
+        defer gpa.free(now);
+        t.expectEqualStrings(case[1], now) catch |e| {
+            std.debug.print("after {s}\n", .{case[0]});
+            return e;
+        };
+    }
+    // Saved as Python, the markdown is a comment; as a notebook, text again. Undo does not
+    // take the comments back.
+    try sendKeys(&server, v, "ggA2<esc>");
+    for ([_][]const u8{ "py", "ipynb" }) |ext| {
+        const line = try std.fmt.allocPrint(gpa, ":w {s}/d.{s}<ret>", .{ root, ext });
+        defer gpa.free(line);
+        try sendKeys(&server, v, line);
+        if (std.mem.eql(u8, ext, "py")) {
+            try sendKeys(&server, v, "u");
+            const now = server.document(id).?.text(gpa);
+            defer gpa.free(now);
+            try t.expectEqualStrings("# %%\n1\n\n# %% [markdown]\n# it's (\n# b\n", now);
+        }
+    }
+    const script = try tmp.dir.readFileAlloc(t.io, "d.py", gpa, .limited(1024));
+    defer gpa.free(script);
+    try t.expectEqualStrings("# %%\n12\n\n# %% [markdown]\n# it's (\n# b\n", script);
+    const back = try tmp.dir.readFileAlloc(t.io, "d.ipynb", gpa, .limited(4096));
+    defer gpa.free(back);
+    try t.expect(std.mem.indexOf(u8, back, "\"it's (\\n\"") != null);
 
     // A file the format cannot read stays as it is, and is saved as text.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "bad.ipynb", .data = "not json\n" });

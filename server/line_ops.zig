@@ -15,6 +15,7 @@ pub fn lineEql(a: VisibleLine, b: VisibleLine) bool {
         sliceEql(view.MarkSpan, a.marks, b.marks) and
         a.gutter == b.gutter and
         blocksEql(a.below, b.below) and
+        std.meta.eql(a.cell, b.cell) and
         diagnosticEql(a.diagnostic, b.diagnostic);
 }
 

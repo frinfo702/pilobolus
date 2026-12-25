@@ -35,6 +35,7 @@ const syntax = @import("../core/syntax/syntax.zig");
 const nav = @import("nav.zig");
 const plugin_host = @import("../plugin/host.zig");
 const blocks_ = @import("blocks.zig");
+const plugin_keys = @import("plugin_keys.zig");
 
 /// The language of the server covering `path`.
 fn languageOf(_: ?*anyopaque, path: []const u8) ?[]const u8 {
@@ -103,6 +104,9 @@ const PluginBridge = struct {
             .remove_blocks = removeBlocks,
             .get_blocks = getBlocks,
             .set_cursor = setCursor,
+            .register_mode = registerMode,
+            .register_keymap = registerKeymap,
+            .set_mode = setMode,
         };
     }
 
@@ -142,6 +146,31 @@ const PluginBridge = struct {
         var o: Outcome = .init(s.gpa);
         defer o.deinit();
         const ok = s.server.setCursorForView(&o, if (view_id) |v| @fromBackingInt(v) else null, line, col);
+        s.deliver(&o);
+        return ok;
+    }
+
+    fn registerMode(ctx: ?*anyopaque, plugin_id: []const u8, spec: plugin_keys.ModeSpec) ?[]const u8 {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        return s.server.plugin_keys.addMode(plugin_id, spec);
+    }
+
+    fn registerKeymap(ctx: ?*anyopaque, plugin_id: []const u8, spec: plugin_keys.KeymapSpec) ?[]const u8 {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        return s.server.plugin_keys.addKeymap(plugin_id, spec);
+    }
+
+    fn setMode(ctx: ?*anyopaque, plugin_id: []const u8, view_id: ?u64, name: []const u8) bool {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        var o: Outcome = .init(s.gpa);
+        defer o.deinit();
+        const ok = s.server.setModeForView(&o, plugin_id, if (view_id) |v| @fromBackingInt(v) else null, name);
         s.deliver(&o);
         return ok;
     }

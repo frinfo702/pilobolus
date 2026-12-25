@@ -68,8 +68,10 @@ pub const DocSync = union(enum) {
     save: DocKey,
     close: DocKey,
 
-    pub const Open = struct { doc: DocKey, path: []u8, language: []u8, snapshot: BufferSnapshot };
-    pub const Change = struct { doc: DocKey, snapshot: BufferSnapshot };
+    pub const Open = struct { doc: DocKey, path: []u8, language: []u8, snapshot: BufferSnapshot, masked: ?[]u8 = null };
+    /// `masked` is what the server gets instead of the snapshot's text: the same lines, of
+    /// the same lengths, some made comments.
+    pub const Change = struct { doc: DocKey, snapshot: BufferSnapshot, masked: ?[]u8 = null };
 
     /// Opening `path` in `language`, with a copy of `snapshot`.
     pub fn opened(gpa: Allocator, doc: DocKey, path: []const u8, language: []const u8, snapshot: *const BufferSnapshot) DocSync {
@@ -92,8 +94,12 @@ pub const DocSync = union(enum) {
                 gpa.free(o.path);
                 gpa.free(o.language);
                 o.snapshot.deinit(gpa);
+                if (o.masked) |m| gpa.free(m);
             },
-            .change => |*c| c.snapshot.deinit(gpa),
+            .change => |*c| {
+                c.snapshot.deinit(gpa);
+                if (c.masked) |m| gpa.free(m);
+            },
             .save, .close => {},
         }
     }
@@ -431,11 +437,17 @@ const ServerDoc = struct {
     path: []u8,
     language: []u8,
     snapshot: BufferSnapshot,
+    masked: ?[]u8 = null,
     version: i32 = 0,
     /// Recent versions, oldest first.
     history: std.ArrayList(Version) = .empty,
 
     const Version = struct { version: i32, snapshot: BufferSnapshot };
+
+    /// What the server is to see.
+    fn text(d: *const ServerDoc, arena: Allocator) []const u8 {
+        return d.masked orelse d.snapshot.text(arena);
+    }
 
     /// Records the current snapshot as `version`, forgetting the oldest past `history_len`.
     fn record(d: *ServerDoc, gpa: Allocator) void {
@@ -463,6 +475,7 @@ const ServerDoc = struct {
         d.clearHistory(gpa);
         d.history.deinit(gpa);
         d.snapshot.deinit(gpa);
+        if (d.masked) |m| gpa.free(m);
         gpa.free(d.path);
         gpa.free(d.language);
     }
@@ -570,7 +583,7 @@ const Supervisor = struct {
                 sv.shared.setText(o.path, o.snapshot.asRope());
                 const e = sv.docs.getOrPut(sv.gpa, o.doc) catch oom();
                 if (e.found_existing) e.value_ptr.deinit(sv.gpa);
-                e.value_ptr.* = .{ .path = o.path, .language = o.language, .snapshot = o.snapshot };
+                e.value_ptr.* = .{ .path = o.path, .language = o.language, .snapshot = o.snapshot, .masked = o.masked };
                 if (sv.mayStart()) {
                     sv.start();
                 } else if (sv.server != null) {
@@ -579,7 +592,12 @@ const Supervisor = struct {
             },
             .change => |c| {
                 var snapshot = c.snapshot;
-                const d = sv.docs.getPtr(c.doc) orelse return snapshot.deinit(sv.gpa);
+                const d = sv.docs.getPtr(c.doc) orelse {
+                    if (c.masked) |m| sv.gpa.free(m);
+                    return snapshot.deinit(sv.gpa);
+                };
+                if (d.masked) |m| sv.gpa.free(m);
+                d.masked = c.masked;
                 sv.shared.setText(d.path, snapshot.asRope());
                 if (sv.server != null) {
                     sv.sendChange(c.doc, snapshot);
@@ -597,7 +615,7 @@ const Supervisor = struct {
                 const a = arena_state.allocator();
                 const document = .{ .uri = uriOf(a, d.path) };
                 if (include_text) {
-                    sv.notify("textDocument/didSave", .{ .textDocument = document, .text = d.snapshot.text(a) });
+                    sv.notify("textDocument/didSave", .{ .textDocument = document, .text = d.text(a) });
                 } else {
                     sv.notify("textDocument/didSave", .{ .textDocument = document });
                 }
@@ -629,7 +647,7 @@ const Supervisor = struct {
             .uri = uriOf(a, d.path),
             .languageId = d.language,
             .version = d.version,
-            .text = d.snapshot.text(a),
+            .text = d.text(a),
         } });
     }
 
@@ -644,7 +662,10 @@ const Supervisor = struct {
         var arena_state: std.heap.ArenaAllocator = .init(sv.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
-        const changes = protocol.contentChanges(a, &old, &d.snapshot, s.caps.encoding, s.caps.change == .full);
+        const changes: []const protocol.Change = if (d.masked) |m|
+            &.{.{ .text = m }}
+        else
+            protocol.contentChanges(a, &old, &d.snapshot, s.caps.encoding, s.caps.change == .full);
         d.version += 1;
         d.record(sv.gpa);
         sv.notify("textDocument/didChange", .{
