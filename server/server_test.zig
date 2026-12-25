@@ -549,6 +549,152 @@ test "keymap bindings run command lines and keep other keys typing" {
     try expectText(&s, v, "heyhello");
 }
 
+/// Runs `:line<ret>` and returns the outcome of its final key.
+fn runCommand(s: *Server, view_id: protocol.view.ViewId, line: []const u8) !Outcome {
+    const keys = try std.fmt.allocPrint(t.allocator, ":{s}<ret>", .{line});
+    defer t.allocator.free(keys);
+    const events = try input.parseKeyNotation(t.allocator, keys);
+    defer t.allocator.free(events);
+    var i: usize = 0;
+    while (i < events.len) : (i += 1) {
+        var o = s.handle(.{ .input = .{ .view_id = view_id, .seq = @intCast(i + 1), .event = .{ .key = events[i] } } });
+        if (i + 1 == events.len) return o;
+        o.deinit();
+    }
+    unreachable;
+}
+
+test ":theme switches modes and presets, and its picker lists them" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.theme_mode = .system;
+    s.config.theme_light = .{ .preset = .zed };
+    s.config.theme_dark = .{ .preset = .quiet };
+    const v = try attachScratch(&s, "hello");
+    const v2 = try attachScratch(&s, "other");
+
+    // Hello carries the configured mode and both themes.
+    var hello = s.handle(.{ .hello = .{ .protocol_version = protocol.protocol_version, .client_name = "test" } });
+    defer hello.deinit();
+    const cfg = hello.direct_replies.items[1].client_config;
+    try t.expectEqual(@as(?protocol.view.ThemeMode, .system), cfg.theme_mode);
+    try t.expectEqual(protocol.view.ThemePreset.zed, cfg.theme_light.?.preset.?);
+    try t.expectEqual(protocol.view.ThemePreset.quiet, cfg.theme_dark.?.preset.?);
+
+    // `:theme dark` changes the mode and sends the new config to every view.
+    var o = try runCommand(&s, v, "theme dark");
+    defer o.deinit();
+    try t.expectEqualStrings("theme: dark", s.views.get(v).?.status_message.?);
+    try t.expectEqual(@as(?protocol.view.ThemeMode, .dark), s.theme_mode_override);
+    try t.expectEqual(@as(?protocol.view.ThemePreset, null), s.theme_preset_override);
+    var saw_v = false;
+    var saw_v2 = false;
+    for (o.broadcasts.items) |b| switch (b.msg) {
+        .client_config => |bc| {
+            try t.expectEqual(@as(?protocol.view.ThemeMode, .dark), bc.theme_mode);
+            if (b.view_id == v) saw_v = true;
+            if (b.view_id == v2) saw_v2 = true;
+        },
+        else => {},
+    };
+    try t.expect(saw_v and saw_v2);
+
+    // A preset override changes every configured theme's preset and keeps the mode.
+    var o2 = try runCommand(&s, v, "theme quiet");
+    defer o2.deinit();
+    try t.expectEqualStrings("theme: quiet", s.views.get(v).?.status_message.?);
+    try t.expectEqual(@as(?protocol.view.ThemePreset, .quiet), s.theme_preset_override);
+    try t.expectEqual(@as(?protocol.view.ThemeMode, .dark), s.theme_mode_override);
+    var saw_quiet = false;
+    for (o2.broadcasts.items) |b| if (b.view_id == v) switch (b.msg) {
+        .client_config => |bc| {
+            try t.expectEqual(@as(?protocol.view.ThemeMode, .dark), bc.theme_mode);
+            try t.expectEqual(protocol.view.ThemePreset.quiet, bc.theme.preset.?);
+            try t.expectEqual(protocol.view.ThemePreset.quiet, bc.theme_light.?.preset.?);
+            try t.expectEqual(protocol.view.ThemePreset.quiet, bc.theme_dark.?.preset.?);
+            saw_quiet = true;
+        },
+        else => {},
+    };
+    try t.expect(saw_quiet);
+
+    // A later mode change keeps the preset override.
+    var o3 = try runCommand(&s, v, "theme light");
+    defer o3.deinit();
+    try t.expectEqual(@as(?protocol.view.ThemeMode, .light), s.theme_mode_override);
+    try t.expectEqual(@as(?protocol.view.ThemePreset, .quiet), s.theme_preset_override);
+    var saw_light = false;
+    for (o3.broadcasts.items) |b| if (b.view_id == v) switch (b.msg) {
+        .client_config => |bc| {
+            try t.expectEqual(@as(?protocol.view.ThemeMode, .light), bc.theme_mode);
+            try t.expectEqual(protocol.view.ThemePreset.quiet, bc.theme.preset.?);
+            try t.expectEqual(protocol.view.ThemePreset.quiet, bc.theme_light.?.preset.?);
+            try t.expectEqual(protocol.view.ThemePreset.quiet, bc.theme_dark.?.preset.?);
+            saw_light = true;
+        },
+        else => {},
+    };
+    try t.expect(saw_light);
+
+    // `:theme` without an argument opens a picker with all six entries, starting on the
+    // current mode; choosing an entry applies it.
+    var o4 = try runCommand(&s, v, "theme");
+    defer o4.deinit();
+    const picker = s.views.get(v).?.nav.picker.?;
+    try t.expectEqualStrings("theme", picker.title);
+    try t.expectEqual(@as(usize, 6), picker.entries.items.len);
+    try t.expectEqual(@as(usize, 1), picker.selected);
+    try t.expectEqualStrings("light", picker.entries.items[picker.selected].label);
+    try t.expectEqualStrings("dark", picker.entries.items[2].label);
+    try sendKeys(&s, v, "dark<ret>");
+    try t.expectEqualStrings("theme: dark", s.views.get(v).?.status_message.?);
+    try t.expectEqual(@as(?protocol.view.ThemeMode, .dark), s.theme_mode_override);
+    try t.expectEqual(@as(?protocol.view.ThemePreset, .quiet), s.theme_preset_override);
+
+    // Unknown arguments are refused.
+    var o5 = try runCommand(&s, v, "theme nope");
+    defer o5.deinit();
+    try t.expectEqual(1, o5.direct_replies.items.len);
+    const msg = o5.direct_replies.items[0].@"error".message;
+    try t.expect(std.mem.startsWith(u8, msg, "usage: :theme"));
+}
+
+test ":theme on a static theme refuses modes and lists only presets" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.theme = .{ .preset = .quiet };
+    const v = try attachScratch(&s, "hello");
+
+    // `:theme dark` needs light/dark variants and changes nothing.
+    var o = try runCommand(&s, v, "theme dark");
+    defer o.deinit();
+    try t.expectEqual(@as(usize, 1), o.direct_replies.items.len);
+    const msg = o.direct_replies.items[0].@"error".message;
+    try t.expect(std.mem.indexOf(u8, msg, "theme.light") != null);
+    try t.expectEqual(@as(?protocol.view.ThemeMode, null), s.theme_mode_override);
+    try t.expectEqual(@as(?protocol.view.ThemePreset, null), s.theme_preset_override);
+
+    // The picker lists the three presets and starts on the configured one.
+    var o2 = try runCommand(&s, v, "theme");
+    defer o2.deinit();
+    const picker = s.views.get(v).?.nav.picker.?;
+    try t.expectEqual(@as(usize, 3), picker.entries.items.len);
+    try t.expectEqualStrings("zed", picker.entries.items[0].label);
+    try t.expectEqualStrings("quiet", picker.entries.items[1].label);
+    try t.expectEqualStrings("bare", picker.entries.items[2].label);
+    try t.expectEqual(@as(usize, 1), picker.selected);
+    try sendKeys(&s, v, "<esc>");
+
+    // A preset command works, and reopening the picker selects it.
+    var o3 = try runCommand(&s, v, "theme bare");
+    defer o3.deinit();
+    try t.expectEqualStrings("theme: bare", s.views.get(v).?.status_message.?);
+    try t.expectEqual(@as(?protocol.view.ThemePreset, .bare), s.theme_preset_override);
+    var o4 = try runCommand(&s, v, "theme");
+    defer o4.deinit();
+    try t.expectEqual(@as(usize, 2), s.views.get(v).?.nav.picker.?.selected);
+}
+
 test "the statusline indicators reach every view when they change" {
     var s: Server = .init(t.allocator, t.io);
     defer s.deinit();

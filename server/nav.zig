@@ -81,6 +81,12 @@ pub const JumpList = struct {
 /// What a live picker asks the index again about.
 pub const LiveKind = enum { symbols, grep };
 
+/// A runtime theme choice from `:theme`: a mode (`light`/`dark`/`system`) or a preset.
+pub const ThemeChoice = union(enum) {
+    mode: view.ThemeMode,
+    preset: view.ThemePreset,
+};
+
 pub const PickerEntry = struct {
     /// Owned by the picker.
     label: []const u8,
@@ -91,6 +97,8 @@ pub const PickerEntry = struct {
     doc: ?DocumentId = null,
     /// Optional plugin-defined item identifier (owned by the picker when set).
     item_id: ?[]const u8 = null,
+    /// A theme the picker applies (the `:theme` picker) instead of jumping to `loc`.
+    theme: ?ThemeChoice = null,
 };
 
 /// What a goto command is called in a picker's title and the "no … found" status.
@@ -200,6 +208,7 @@ pub const Picker = struct {
                 .loc = .{ .path = p.gpa.dupe(u8, e.loc.path) catch oom(), .line = e.loc.line, .col = e.loc.col },
                 .doc = e.doc,
                 .item_id = if (e.item_id) |id| p.gpa.dupe(u8, id) catch oom() else null,
+                .theme = e.theme,
             }) catch oom();
         }
         p.loading = false;
@@ -504,6 +513,8 @@ pub const PickerAction = union(enum) {
     plugin_select: struct { plugin_id: []u8, callback_id: u64, item_id: []u8 },
     /// A live picker's query changed and it needs a new job.
     requery,
+    /// The `:theme` picker's choice.
+    theme: ThemeChoice,
 };
 
 const t = std.testing;

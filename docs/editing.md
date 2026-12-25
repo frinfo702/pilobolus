@@ -84,6 +84,12 @@ turns the highlighting off, and `theme.syntax_colors = false` leaves the text un
 The style of each kind of span is set under `theme` (see
 [docs/themes/README.md](themes/README.md)).
 
+`:theme` switches themes while editing: `:theme light`, `:theme dark` and
+`:theme system` choose how the configured themes are selected when `theme.light` or
+`theme.dark` is configured, `:theme zed|quiet|bare` switches the preset, and `:theme`
+alone opens a picker listing the available modes and presets. Mode and preset choices
+are independent: choosing one keeps the other.
+
 ## Search and replace
 
 Patterns are regular expressions (the `regex/` engine, Rust `regex` syntax) with smart

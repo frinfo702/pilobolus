@@ -30,6 +30,7 @@ pub const commands = [_]Command{
     .{ .name = "output", .detail = "show *capture*" },
     .{ .name = "ext", .detail = "undo or redo an outside write" },
     .{ .name = "dialect", .detail = "switch keys: helix or vim" },
+    .{ .name = "theme", .detail = "switch theme: light, dark, system or a preset" },
     .{ .name = "format", .detail = "format the buffer with its language server" },
     .{ .name = "reload", .detail = "reload init.lua" },
 };
@@ -49,6 +50,7 @@ pub const Builtin = enum {
     bprev,
     bdelete,
     dialect,
+    theme,
     format,
     reload,
     output,
@@ -101,6 +103,7 @@ const builtin_table = [_]BuiltinEntry{
     .{ .name = "bd", .kind = .bdelete, .allows_bang = true },
     .{ .name = "bdelete", .kind = .bdelete, .allows_bang = true },
     .{ .name = "dialect", .kind = .dialect },
+    .{ .name = "theme", .kind = .theme },
     .{ .name = "format", .kind = .format },
     .{ .name = "reload", .kind = .reload },
     .{ .name = "output", .kind = .output },
@@ -195,5 +198,7 @@ test "every completion command resolves in builtin_table" {
     try testing.expect(resolveBuiltin("q!").?.bang);
     try testing.expectEqual(@as(?ResolvedBuiltin, null), resolveBuiltin("w!"));
     try testing.expect(isBuiltin("w!"));
+    try testing.expect(isBuiltin("theme"));
+    try testing.expectEqual(Builtin.theme, resolveBuiltin("theme").?.kind);
     try testing.expect(!isBuiltin("zig-check"));
 }
