@@ -20,8 +20,8 @@ const Run = struct { request: u64, document_id: u64, process_id: u64, block: u64
 var kernels: std.ArrayList(Kernel) = .empty;
 var runs: std.ArrayList(Run) = .empty;
 var next_request: u64 = 1;
-/// The cell cut or copied last.
-var clipboard: ?struct { text: []const u8, kind: nb.Kind, form: nb.Form } = null;
+/// The cell cut or copied last; a cut one keeps what it was (`nb.isIdentity`).
+var clipboard: ?struct { text: []const u8, kind: nb.Kind, form: nb.Form, identity: []const u8 = "" } = null;
 
 export fn pb_abi_version() u32 {
     return 1;
@@ -221,6 +221,7 @@ const Here = struct {
     cells: []const nb.Cell,
     text: []const u8,
     form: nb.Form,
+    path: []const u8,
 };
 
 fn here(view_id: u64) !?Here {
@@ -237,6 +238,7 @@ fn here(view_id: u64) !?Here {
         .cells = try nb.parse(a, source, form),
         .text = source,
         .form = form,
+        .path = text(view, "path"),
     };
 }
 
@@ -246,15 +248,17 @@ fn command(name: []const u8, view_id: u64) !void {
 
     if (std.mem.startsWith(u8, name, "nb-run") and !std.mem.eql(u8, name, "nb-run-all")) {
         const i = current orelse return status(view_id, "not in a cell");
-        run(h, h.cells[i]);
+        run(h, h.cells[i], 0);
         if (std.mem.eql(u8, name, "nb-run-add")) {
-            try insert(h, h.cells[i].end, new_code);
+            _ = try insert(h, h.cells[i].end, new_code);
             _ = host("ui.set_mode", .{ .view_id = view_id, .mode = "insert" });
         } else if (std.mem.eql(u8, name, "nb-run-next")) {
-            if (i + 1 < h.cells.len) move(h, i + 1) else try insert(h, h.cells[i].end, new_code);
+            if (i + 1 < h.cells.len) move(h, i + 1) else _ = try insert(h, h.cells[i].end, new_code);
         }
     } else if (std.mem.eql(u8, name, "nb-run-all")) {
-        for (h.cells) |c| run(h, c);
+        // Its cells share a batch, which stops at the first that fails.
+        const batch = next_request;
+        for (h.cells) |c| run(h, c, batch);
     } else if (std.mem.eql(u8, name, "nb-next")) {
         move(h, if (current) |i| i + 1 else 0);
     } else if (std.mem.eql(u8, name, "nb-prev")) {
@@ -265,23 +269,39 @@ fn command(name: []const u8, view_id: u64) !void {
     } else if (std.mem.eql(u8, name, "nb-last")) {
         move(h, h.cells.len -| 1);
     } else if (std.mem.startsWith(u8, name, "nb-add") or std.mem.startsWith(u8, name, "nb-paste")) {
-        const cell = if (std.mem.startsWith(u8, name, "nb-paste")) blk: {
+        const pasted = if (std.mem.startsWith(u8, name, "nb-paste")) blk: {
             const got = clipboard orelse return status(view_id, "no cell was cut or copied");
             // ponytail: its lines would need commenting out, or back in.
             if (got.form != h.form and got.kind != .code) return status(view_id, "only code cells paste between a notebook and a script");
-            break :blk got.text;
-        } else if (!std.mem.endsWith(u8, name, "markdown"))
+            break :blk got;
+        } else null;
+        const cell = if (pasted) |got| got.text else if (!std.mem.endsWith(u8, name, "markdown"))
             new_code
         else if (h.form == .notebook) "# %% [markdown]\n\n" else "# %% [markdown]\n# \n";
         const above = std.mem.endsWith(u8, name, "above");
         const at: u32 = if (current) |i| (if (above) h.cells[i].head else h.cells[i].end) else if (above) 0 else std.math.maxInt(u32);
-        try insert(h, at, cell);
+        const head = try insert(h, at, cell) orelse return;
+        // A cut cell goes back with its id and attachments, once: a second paste is a copy.
+        if (pasted) |got| if (got.identity.len > 0 and h.form == .notebook) {
+            _ = host("editor.set_block", .{ .document_id = h.document_id, .line = head, .until = nb.marker, .data = got.identity });
+            gpa.free(got.identity);
+            clipboard.?.identity = "";
+        };
     } else if (std.mem.eql(u8, name, "nb-cut") or std.mem.eql(u8, name, "nb-copy")) {
         const i = current orelse return status(view_id, "not in a cell");
         const copy = try gpa.dupe(u8, try nb.cellText(call_arena.allocator(), h.text, h.cells[i]));
-        if (clipboard) |old| gpa.free(old.text);
+        if (clipboard) |old| {
+            gpa.free(old.text);
+            gpa.free(old.identity);
+        }
         clipboard = .{ .text = copy, .kind = h.cells[i].kind, .form = h.form };
         if (std.mem.eql(u8, name, "nb-copy")) return status(view_id, "copied the cell");
+        const head = h.cells[i].head;
+        if (host("editor.get_blocks", .{ .document_id = h.document_id, .from = head, .to = head + 1 })) |got| {
+            for (field(got, "blocks").?.array.items) |b| if (nb.isIdentity(text(b, "data"))) {
+                clipboard.?.identity = try gpa.dupe(u8, text(b, "data"));
+            };
+        }
         // The one after it moves up; the last one leaves the one before.
         const line = if (i + 1 < h.cells.len) h.cells[i].head + 1 else if (i > 0) h.cells[i - 1].head + 1 else 0;
         if (edit(h, &.{try nb.removeCell(call_arena.allocator(), h.text, h.cells[i])})) place(h, line, 0);
@@ -295,11 +315,11 @@ fn command(name: []const u8, view_id: u64) !void {
         const i = current orelse return status(view_id, "not in a cell");
         const to = std.meta.stringToEnum(nb.Kind, name["nb-to-".len..]) orelse return;
         if (!edit(h, try nb.convertCell(call_arena.allocator(), h.text, h.cells[i], to, h.form))) return;
-        if (to != .code) for (cellBlocks(h, h.cells[i])) |b| {
+        if (to != .code) for (outputBlocks(h, h.cells[i].head, h.cells[i].end, false)) |b| {
             _ = host("editor.remove_blocks", .{ .document_id = h.document_id, .id = number(b, "id") });
         };
     } else if (std.mem.eql(u8, name, "nb-clear")) {
-        _ = host("editor.remove_blocks", .{ .document_id = h.document_id });
+        for (outputBlocks(h, 0, std.math.maxInt(u32), false)) |b| _ = host("editor.remove_blocks", .{ .document_id = h.document_id, .id = number(b, "id") });
         forget(h.document_id);
     } else if (std.mem.eql(u8, name, "nb-output") or std.mem.eql(u8, name, "nb-open")) {
         const i = current orelse return status(view_id, "not in a cell");
@@ -333,10 +353,12 @@ fn edit(h: Here, edits: []const nb.Edit) bool {
     return edits.len > 0 and host("editor.apply_edits", .{ .document_id = h.document_id, .edits = edits }) != null;
 }
 
-/// Puts a cell at row `at` and the cursor in it, after a comment mark.
-fn insert(h: Here, at: u32, cell: []const u8) !void {
+/// Puts a cell at row `at` and the cursor in it, after a comment mark; its marker's row.
+fn insert(h: Here, at: u32, cell: []const u8) !?u32 {
     const got = try nb.insertCell(call_arena.allocator(), h.text, at, cell);
-    if (edit(h, &.{got.edit})) place(h, got.head + 1, if (h.form == .script and std.mem.startsWith(u8, cell, "# %% [")) 2 else 0);
+    if (!edit(h, &.{got.edit})) return null;
+    place(h, got.head + 1, if (h.form == .script and std.mem.startsWith(u8, cell, "# %% [")) 2 else 0);
+    return got.head;
 }
 
 fn kernelOf(document_id: u64) ?Kernel {
@@ -346,13 +368,15 @@ fn kernelOf(document_id: u64) ?Kernel {
 
 // ponytail: one kernel per buffer, kept until the server stops; the host tells plugins
 // nothing about closed buffers yet.
-fn kernelFor(document_id: u64) ?Kernel {
-    if (kernelOf(document_id)) |k| return k;
-    const spawned = host("backend.spawn", .{
-        .command = "python3",
-        .args = [_][]const u8{ "-u", "-c", @embedFile("bridge.py") },
-    }) orelse return null;
-    const k: Kernel = .{ .document_id = document_id, .process_id = number(spawned, "process_id") };
+fn kernelFor(h: Here) ?Kernel {
+    if (kernelOf(h.document_id)) |k| return k;
+    const args = [_][]const u8{ "-u", "-c", @embedFile("bridge.py") };
+    // In the notebook's folder, as Jupyter starts it; the workspace root where the plugin
+    // may not go there.
+    const dir = std.fs.path.dirname(h.path) orelse "";
+    const in_dir = if (dir.len > 0) host("backend.spawn", .{ .command = "python3", .args = args, .cwd = dir }) else null;
+    const spawned = in_dir orelse host("backend.spawn", .{ .command = "python3", .args = args }) orelse return null;
+    const k: Kernel = .{ .document_id = h.document_id, .process_id = number(spawned, "process_id") };
     kernels.append(gpa, k) catch return null;
     return k;
 }
@@ -364,21 +388,23 @@ fn send(process_id: u64, message: anytype) void {
     _ = host("backend.process_write", .{ .process_id = process_id, .data = line });
 }
 
-fn cellBlocks(h: Here, c: nb.Cell) []const Value {
-    const got = host("editor.get_blocks", .{ .document_id = h.document_id }) orelse return &.{};
+/// The output blocks on rows `from` to `to`, with their data only when asked: all of it
+/// may not fit in one reply. A block that carries what a cell is has no badge.
+fn outputBlocks(h: Here, from: u32, to: u32, data: bool) []const Value {
+    const got = host("editor.get_blocks", .{ .document_id = h.document_id, .from = from, .to = to, .data = data }) orelse return &.{};
     const all = field(got, "blocks") orelse return &.{};
     var out: std.ArrayList(Value) = .empty;
     for (all.array.items) |b| {
-        const line = number(b, "line");
-        if (line >= c.head and line < c.end) out.append(call_arena.allocator(), b) catch break;
+        if (text(b, "badge").len == 0) continue;
+        out.append(call_arena.allocator(), b) catch break;
     }
     return out.items;
 }
 
-fn run(h: Here, c: nb.Cell) void {
+fn run(h: Here, c: nb.Cell, batch: u64) void {
     if (c.kind != .code or std.mem.trim(u8, c.source, " \t\r\n").len == 0) return;
-    const k = kernelFor(h.document_id) orelse return status(h.view_id, "cannot start python3 (is the plugin allowed to run it?)");
-    for (cellBlocks(h, c)) |b| _ = host("editor.remove_blocks", .{ .document_id = h.document_id, .id = number(b, "id") });
+    const k = kernelFor(h) orelse return status(h.view_id, "cannot start python3 (is the plugin allowed to run it?)");
+    for (outputBlocks(h, c.head, c.end, false)) |b| _ = host("editor.remove_blocks", .{ .document_id = h.document_id, .id = number(b, "id") });
     const set = host("editor.set_block", .{
         .document_id = h.document_id,
         .line = c.head,
@@ -389,7 +415,7 @@ fn run(h: Here, c: nb.Cell) void {
     const request = next_request;
     next_request += 1;
     runs.append(gpa, .{ .request = request, .document_id = h.document_id, .process_id = k.process_id, .block = number(set, "id"), .form = h.form }) catch return;
-    send(k.process_id, .{ .op = "execute", .id = request, .code = c.source });
+    send(k.process_id, .{ .op = "execute", .id = request, .code = c.source, .batch = batch });
 }
 
 fn output(process_id: u64, line: []const u8) !void {
@@ -420,12 +446,12 @@ fn output(process_id: u64, line: []const u8) !void {
 
 fn show(h: Here, c: nb.Cell, open: bool) !void {
     const a = call_arena.allocator();
-    for (cellBlocks(h, c)) |b| {
+    for (outputBlocks(h, c.head, c.end, true)) |b| {
         const data = std.json.parseFromSliceLeaky(Value, a, text(b, "data"), .{}) catch continue;
         const outputs = field(data, "outputs") orelse continue;
         if (open) {
             const found = try nb.image(a, outputs.array.items) orelse continue;
-            const k = kernelFor(h.document_id) orelse return;
+            const k = kernelFor(h) orelse return;
             return send(k.process_id, .{ .op = "open", .kind = found.kind, .base64 = found.base64 });
         }
         var all: std.ArrayList(u8) = .empty;

@@ -1311,7 +1311,10 @@ pub const Server = struct {
             return failWith(o, why, "failed to write {s}", .{path});
         m.doc.resetDiskSnapshotToBuffer();
         m.blocks_dirty = false;
-        if (formatted) |f| m.setFileText(gpa, f);
+        if (formatted) |f| {
+            m.setFileText(gpa, f);
+            s.addSavedBlocks(arena, m, path, text, f);
+        }
         m.disk_generation += 1;
         m.disk_synced = true;
         s.lsp.noteSaved(@backingInt(doc_id));
@@ -1321,6 +1324,26 @@ pub const Server = struct {
             for (s.watch_changes.items) |c| {
                 if (c == .watch and std.mem.eql(u8, c.watch, dir)) break;
             } else s.watch_changes.append(gpa, .{ .watch = gpa.dupe(u8, dir) catch oom() }) catch oom();
+        }
+    }
+
+    /// Gives the buffer the unseen blocks (no rows, no badge) that reading back the file it
+    /// was just saved to would, in place of its own on the same lines: what the format keeps
+    /// besides the text, such as a new notebook cell's id, then stays with its line as it does
+    /// after a read.
+    fn addSavedBlocks(s: *Server, arena: Allocator, m: *ManagedDocument, path: []const u8, text: []const u8, file: []const u8) void {
+        const formats = s.formats orelse return;
+        const n = formats.decodeFormat(arena, path, file) orelse return;
+        // Their lines are the file's.
+        if (!std.mem.eql(u8, n.text, text)) return;
+        const plugin_id = (formats.formatFor(path) orelse return).plugin_id;
+        const have = m.blocks.infos(arena, m.doc.snapshot(), plugin_id);
+        for (n.blocks) |spec| {
+            if (spec.lines.len > 0 or spec.badge.len > 0) continue;
+            const same: ?u64 = for (have) |b| {
+                if (b.line == spec.line and b.badge.len == 0) break b.id;
+            } else null;
+            _ = m.blocks.set(s.gpa, m.doc.snapshot(), plugin_id, same, spec);
         }
     }
 
@@ -4478,7 +4501,12 @@ pub const Server = struct {
     pub fn getBlocks(s: *Server, arena: Allocator, plugin_id: []const u8, doc_id: DocumentId) ?[]const blocks_.Info {
         const m = s.documents.get(doc_id) orelse return null;
         const infos = m.blocks.infos(arena, m.doc.snapshot(), plugin_id);
-        for (infos) |*info| info.data = arena.dupe(u8, info.data) catch oom();
+        for (infos) |*info| info.* = .{
+            .id = info.id,
+            .line = info.line,
+            .badge = arena.dupe(u8, info.badge) catch oom(),
+            .data = arena.dupe(u8, info.data) catch oom(),
+        };
         return infos;
     }
 

@@ -29,7 +29,7 @@ pub const Spec = struct {
     data: []const u8 = "",
 };
 
-pub const Info = struct { id: u64, line: u32, data: []const u8 };
+pub const Info = struct { id: u64, line: u32, badge: []const u8, data: []const u8 };
 
 const Block = struct {
     id: u64,
@@ -119,7 +119,7 @@ pub const Blocks = struct {
         for (s.list.items) |*b| {
             if (plugin_id) |p| if (!std.mem.eql(u8, b.plugin_id, p)) continue;
             const row = rowOf(snapshot, b) orelse continue;
-            out.append(arena, .{ .id = b.id, .line = row, .data = b.data }) catch oom();
+            out.append(arena, .{ .id = b.id, .line = row, .badge = b.badge, .data = b.data }) catch oom();
         }
         return out.items;
     }

@@ -76,7 +76,7 @@ keys; when selecting cells, these come first.
 
 | Command | |
 | --- | --- |
-| `:nb-run` / `:nb-run-next` / `:nb-run-all` | Run the cell, run it and go on, run every code cell |
+| `:nb-run` / `:nb-run-next` / `:nb-run-all` | Run the cell, run it and go on, run every code cell (stopping at one that fails) |
 | `:nb-run-add` | Run the cell and type in a new one below |
 | `:nb-next` / `:nb-prev` / `:nb-first` / `:nb-last` | Move between cells |
 | `:nb-add` / `:nb-add-above` / `:nb-add-markdown` | Add a cell |
@@ -94,6 +94,9 @@ keys; when selecting cells, these come first.
 - `input()` is not supported.
 - A pasted cell comes without its output.
 - Each buffer has its own kernel, which lives until `:nb-restart` or the server stops.
+  It starts in the file's folder, or in the workspace root when the plugin may not go there.
+- A copied cell, or a cut one pasted a second time, comes without its id and attachments.
+- A cell's output over about 2 MB is dropped, with a note.
 - A line starting with `# %%` always starts a cell, in a notebook too, even inside a string
   or markdown.
 - Only code cells can be pasted between a notebook and a `.py` file.

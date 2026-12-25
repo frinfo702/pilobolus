@@ -997,6 +997,34 @@ test "Plugin: the notebook plugin reads and writes .ipynb through its format" {
     defer gpa.free(typed);
     try t.expectEqualStrings("# %%\na\nX\n\n# %%\nb\n", typed);
 
+    // A new cell keeps the id its first save gave it, however it is edited after.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "f.ipynb", .data =
+        \\{"cells":[{"cell_type":"code","execution_count":null,"id":"x","metadata":{},"outputs":[],"source":["a"]}],"metadata":{},"nbformat":4,"nbformat_minor":5}
+    });
+    const ids_path = try std.fs.path.join(gpa, &.{ root, "f.ipynb" });
+    defer gpa.free(ids_path);
+    const ids_doc = try server.openFile(&o, ids_path, &why);
+    // A cell added below, saved; it edited, saved; the first one edited, saved.
+    const rounds = [_]@import("../lsp/manager.zig").TextEdit{
+        .{ .start = .init(2, 0), .end = .init(2, 0), .new_text = "\n# %%\nb = 1\n" },
+        .{ .start = .init(4, 4), .end = .init(4, 5), .new_text = "2" },
+        .{ .start = .init(1, 1), .end = .init(1, 1), .new_text = "0" },
+    };
+    var first_id: [16]u8 = undefined;
+    for (rounds, 0..) |change, round| {
+        _ = try server.applyTextEdits(&o, ids_doc, &.{change});
+        try server.saveDocument(&o, ids_doc, &why);
+        const file = try tmp.dir.readFileAlloc(t.io, "f.ipynb", gpa, .limited(4096));
+        defer gpa.free(file);
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, file, .{});
+        defer parsed.deinit();
+        const saved_cells = parsed.value.object.get("cells").?.array.items;
+        try t.expectEqual(2, saved_cells.len);
+        try t.expectEqualStrings("x", saved_cells[0].object.get("id").?.string);
+        const new_id = saved_cells[1].object.get("id").?.string;
+        if (round == 0) @memcpy(&first_id, new_id) else try t.expectEqualStrings(&first_id, new_id);
+    }
+
     // A file the format cannot read stays as it is, and is saved as text.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "bad.ipynb", .data = "not json\n" });
     const bad = try std.fs.path.join(gpa, &.{ root, "bad.ipynb" });

@@ -4,10 +4,18 @@ import base64, json, queue, signal, subprocess, sys, tempfile, threading, time
 # A cell's output is resent whole, so it is kept small enough for one message.
 MAX_TEXT = 200_000
 MAX_IMAGES = 2_000_000
+# The host drops a line over 3 MiB, and with it the message's `done`; escaping makes
+# non-ASCII text up to 12 times longer than MAX_TEXT counts it.
+MAX_LINE = 3_000_000
+TOO_LARGE = {"name": "stderr", "output_type": "stream", "text": ["[output too large, dropped]\n"]}
 
 
 def send(**message):
-    sys.stdout.write(json.dumps(message) + "\n")
+    line = json.dumps(message)
+    if len(line) > MAX_LINE:
+        # ponytail: drops the whole output; trimming each stream to fit would keep its end.
+        line = json.dumps(message | {"outputs": [TOO_LARGE]})
+    sys.stdout.write(line + "\n")
     sys.stdout.flush()
 
 
@@ -29,10 +37,14 @@ class Kernel:
         self.manager, self.client = manager, client
 
     def stop(self):
-        if self.manager:
-            self.client.stop_channels()
-            self.manager.shutdown_kernel(now=True)
-            self.manager = self.client = None
+        manager, client = self.manager, self.client
+        self.manager = self.client = None
+        if manager:
+            try:
+                client.stop_channels()
+                manager.shutdown_kernel(now=True)
+            except Exception:  # a dead kernel has nothing left to stop
+                pass
 
 
 def as_saved(outputs):
@@ -91,7 +103,8 @@ def add(outputs, kind, content):
 
 
 def execute(kernel, request, pending):
-    outputs, count, clear = [], None, False
+    """Whether the cell failed; None when the bridge is to quit."""
+    outputs, count, clear, failed = [], None, False, False
     kernel.start()
     msg_id = kernel.client.execute(request["code"], allow_stdin=False)
     dirty, sent = False, 0.0
@@ -101,12 +114,14 @@ def execute(kernel, request, pending):
             if pending.control.get() == "interrupt":
                 kernel.manager.interrupt_kernel()
             else:
-                return False
+                return None
         try:
             message = kernel.client.get_iopub_msg(timeout=0.1)
         except queue.Empty:
             message = None
             if not kernel.manager.is_alive():
+                # The next run starts a new one.
+                kernel.stop()
                 raise RuntimeError("the kernel died")
         if message and message["parent_header"].get("msg_id") == msg_id:
             kind, content = message["msg_type"], message["content"]
@@ -119,6 +134,8 @@ def execute(kernel, request, pending):
             elif kind in ("stream", "error", "display_data", "execute_result"):
                 if clear:
                     outputs, clear = [], False
+                # Known here: `add` may drop the error when the output is too large.
+                failed = failed or kind == "error"
                 add(outputs, kind, content)
                 dirty = True
             elif kind == "status" and content["execution_state"] == "idle":
@@ -127,7 +144,7 @@ def execute(kernel, request, pending):
             send(id=request["id"], count=count, outputs=as_saved(outputs), done=False)
             dirty, sent = False, time.monotonic()
     send(id=request["id"], count=count, outputs=as_saved(outputs), done=True)
-    return True
+    return failed
 
 
 def open_image(request):
@@ -163,15 +180,29 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit())
     kernel, pending = Kernel(), Pending()
     threading.Thread(target=pending.read, daemon=True).start()
+    serve(kernel, pending)
+
+
+def serve(kernel, pending):
+    # As in JupyterLab, running all cells stops at one that fails.
+    failed_batch = None
     try:
         while (request := pending.work.get()) is not None:
             while not pending.control.empty():
                 if pending.control.get() == "quit":
                     return
+            batch = request.get("batch")
+            if batch and batch == failed_batch:
+                send(id=request["id"], count=None, outputs=[], done=True)
+                continue
             try:
-                if not execute(kernel, request, pending):
+                failed = execute(kernel, request, pending)
+                if failed is None:
                     return
+                if failed:
+                    failed_batch = batch
             except Exception as error:  # reported under the cell
+                failed_batch = batch
                 hint = " (pip install jupyter_client ipykernel)" if isinstance(error, ImportError) else ""
                 send(id=request["id"], count=None, done=True, outputs=[{
                     "output_type": "error", "ename": type(error).__name__,
@@ -180,4 +211,43 @@ def main():
         kernel.stop()
 
 
-main()
+def check():
+    """`python3 bridge.py --check`: a cell whose error was dropped for size still fails,
+    its batch stops there, and the next batch runs."""
+    global send
+    sent = []
+    send = lambda **m: sent.append(m)
+
+    class Fake:
+        """A kernel whose cells print too much; "fail" ones then raise."""
+        def __init__(self):
+            self.manager, self.client, self.iopub = self, self, []
+        def start(self):
+            pass
+        stop = start
+        def execute(self, code, allow_stdin):
+            reply = lambda kind, **content: {"parent_header": {"msg_id": code}, "msg_type": kind, "content": content}
+            self.iopub = [reply("stream", name=name, text="x" * MAX_TEXT) for name in ("stdout", "stderr", "stdout")]
+            if code == "fail":
+                self.iopub.append(reply("error", ename="E", evalue="", traceback=[]))
+            self.iopub.append(reply("status", execution_state="idle"))
+            return code
+        def get_iopub_msg(self, timeout):
+            return self.iopub.pop(0)
+
+    pending = Pending()
+    for id, code, batch in [(1, "ok", 9), (2, "fail", 9), (3, "ok", 9), (4, "ok", 10)]:
+        pending.work.put({"op": "execute", "id": id, "code": code, "batch": batch})
+    pending.work.put(None)
+    serve(Fake(), pending)
+    done = [m for m in sent if m["done"]]
+    assert [m["id"] for m in done] == [1, 2, 3, 4], done
+    assert all(o["output_type"] != "error" for o in done[1]["outputs"])  # dropped
+    assert done[2]["outputs"] == [] and done[3]["outputs"], done  # 3 skipped, 4 ran
+    print("ok")
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--check"]:
+    check()
+else:
+    main()

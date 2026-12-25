@@ -909,8 +909,18 @@ pub const Manager = struct {
         if (std.mem.eql(u8, op, "editor.get_blocks")) {
             const doc_id = u64Field(parsed, "document_id") orelse return errJson(arena, "missing document_id");
             const cb = m.callbacks.get_blocks orelse return errJson(arena, "unavailable");
-            const infos = cb(m.callbacks.ctx, arena, p.manifest.id, doc_id) orelse return errJson(arena, "unknown document");
-            return std.json.Stringify.valueAlloc(arena, .{ .ok = true, .blocks = infos }, .{}) catch oom();
+            const all = cb(m.callbacks.ctx, arena, p.manifest.id, doc_id) orelse return errJson(arena, "unknown document");
+            // Rows `from` to `to`, and without data when asked: the answer must fit in a reply.
+            const from = u32Field(parsed, "from") orelse 0;
+            const to = u32Field(parsed, "to") orelse std.math.maxInt(u32);
+            const with_data = boolField(parsed, "data") orelse true;
+            var infos: std.ArrayList(blocks.Info) = .empty;
+            for (all) |info| if (info.line >= from and info.line < to) {
+                var got = info;
+                if (!with_data) got.data = "";
+                infos.append(arena, got) catch oom();
+            };
+            return std.json.Stringify.valueAlloc(arena, .{ .ok = true, .blocks = infos.items }, .{}) catch oom();
         }
         if (std.mem.eql(u8, op, "editor.set_cursor")) {
             const line = u32Field(parsed, "line") orelse return errJson(arena, "missing line");

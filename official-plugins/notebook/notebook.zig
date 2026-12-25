@@ -188,12 +188,35 @@ fn uncomment(line: []const u8) []const u8 {
 
 pub const Block = struct {
     line: u32,
-    lines: []const Line,
+    lines: []const Line = &.{},
     until: []const u8 = marker,
-    badge: []const u8,
-    /// `{"execution_count": …, "outputs": […]}`
+    badge: []const u8 = "",
+    /// `{"execution_count": …, "outputs": […]}`, or the cell's `identity`.
     data: []const u8,
 };
+
+const identity_prefix = "{\"cell\":";
+
+/// Whether a block's data is a cell's `identity`, not its outputs.
+pub fn isIdentity(data: []const u8) bool {
+    return std.mem.startsWith(u8, data, identity_prefix);
+}
+
+/// What a cell is besides its text and outputs (id, attachments, metadata), as
+/// `{"cell": {…}}`. A block on its marker carries it, unseen, so that a save gives it back
+/// to the same cell wherever the cell went.
+fn identity(a: Allocator, cell: Value) ![]const u8 {
+    var copy: ObjectMap = .empty;
+    if (cell == .object) {
+        var it = cell.object.iterator();
+        while (it.next()) |e| {
+            const key = e.key_ptr.*;
+            if (std.mem.eql(u8, key, "source") or std.mem.eql(u8, key, "outputs") or std.mem.eql(u8, key, "execution_count")) continue;
+            try copy.put(a, key, e.value_ptr.*);
+        }
+    }
+    return std.json.Stringify.valueAlloc(a, .{ .cell = Value{ .object = copy } }, .{});
+}
 
 pub const Decoded = struct { text: []const u8, blocks: []const Block };
 
@@ -237,6 +260,7 @@ pub fn decode(a: Allocator, ipynb: []const u8) !Decoded {
         if (title.len > 0) try out.print(a, " {s}", .{title});
         try out.append(a, '\n');
         row += 1;
+        try blocks.append(a, .{ .line = head, .data = try identity(a, cell) });
 
         const source = try joined(a, get(cell, "source"));
         if (source.len > 0) {
@@ -267,8 +291,8 @@ pub fn decode(a: Allocator, ipynb: []const u8) !Decoded {
 
 pub const Saved = struct { line: u32, data: []const u8 };
 
-/// The notebook for buffer `text`: `previous` gives what the text does not say (metadata,
-/// cell ids, attachments), `blocks` the outputs.
+/// The notebook for buffer `text`: `blocks` give the outputs and what the cells were (see
+/// `identity`), `previous` the rest (the notebook's metadata, and cells without a block).
 pub fn encode(a: Allocator, text: []const u8, previous: []const u8, blocks: []const Saved) ![]const u8 {
     var root: Value = if (std.mem.trim(u8, previous, " \t\r\n").len == 0)
         try std.json.parseFromSliceLeaky(Value, a,
@@ -283,52 +307,72 @@ pub fn encode(a: Allocator, text: []const u8, previous: []const u8, blocks: []co
     const wants_ids = minor == .integer and minor.integer >= 5;
 
     const cells = try parse(a, text, .notebook);
-    // Each new cell's old one: the same kind and source first, else the next of its kind.
-    const from = try a.alloc(?usize, cells.len);
+    // A cell's blocks: what it was, carried on its marker, and its outputs. A block waiting
+    // for its first output has no data yet.
+    const prior = try a.alloc(Value, cells.len);
+    const saved = try a.alloc(Value, cells.len);
+    @memset(prior, .null);
+    @memset(saved, .null);
+    var carried: std.StringHashMapUnmanaged(void) = .empty;
+    for (cells, prior, saved) |c, *was, *outputs| for (blocks) |b| {
+        if (b.line < c.head or b.line >= c.end or b.data.len == 0) continue;
+        const v = try std.json.parseFromSliceLeaky(Value, a, b.data, .{});
+        if (get(v, "cell")) |cell| {
+            was.* = cell;
+            try carried.put(a, b.data, {});
+        } else if (c.kind == .code) outputs.* = v;
+    };
+    // A cell without one (new, or pasted back) is the old cell of its kind and source that
+    // no other cell is.
     const taken = try a.alloc(bool, old.len);
-    @memset(taken, false);
-    @memset(from, null);
-    for ([_]bool{ true, false }) |same_source| {
-        for (cells, from) |c, *match| {
-            if (match.* != null) continue;
-            for (old, 0..) |o, i| {
-                if (taken[i] or !std.mem.eql(u8, str(get(o, "cell_type")), @tagName(c.kind))) continue;
-                if (same_source and !std.mem.eql(u8, try joined(a, get(o, "source")), c.source)) continue;
-                match.* = i;
-                taken[i] = true;
-                break;
-            }
+    for (old, taken) |o, *t| t.* = carried.contains(try identity(a, o));
+    for (cells, prior) |c, *was| {
+        if (was.* != .null) continue;
+        for (old, taken) |o, *t| {
+            if (t.* or !std.mem.eql(u8, str(get(o, "cell_type")), @tagName(c.kind))) continue;
+            if (!std.mem.eql(u8, try joined(a, get(o, "source")), c.source)) continue;
+            was.* = o;
+            t.* = true;
+            break;
         }
     }
+    // Ids stay unique, as nbformat 4.5 wants: a new cell's is one no other cell has.
+    var used: std.StringHashMapUnmanaged(void) = .empty;
+    const ids = try a.alloc(?[]const u8, cells.len);
+    for (prior, ids) |was, *id| {
+        const old_id = str(get(was, "id"));
+        id.* = if (old_id.len > 0 and !used.contains(old_id)) old_id else null;
+        if (id.*) |got| try used.put(a, got, {});
+    }
+    if (wants_ids) for (cells, ids, 0..) |c, *id, ix| {
+        if (id.* != null) continue;
+        var attempt: u64 = 0;
+        const got = while (true) : (attempt += 1) {
+            var seed = std.hash.Wyhash.init(ix ^ (attempt << 32));
+            seed.update(c.source);
+            const candidate = try std.fmt.allocPrint(a, "{x:0>16}", .{seed.final()});
+            if (!used.contains(candidate)) break candidate;
+        };
+        try used.put(a, got, {});
+        id.* = got;
+    };
 
     var out: std.json.Array = .init(a);
-    for (cells, from, 0..) |c, match, ix| {
-        const prior: Value = if (match) |i| old[i] else .null;
+    for (cells, prior, saved, ids) |c, was, outputs, id| {
         var cell: ObjectMap = .empty;
-        if (get(prior, "attachments")) |v| try cell.put(a, "attachments", v);
+        // nbformat allows them on markdown and raw cells only.
+        if (c.kind != .code) if (get(was, "attachments")) |v| try cell.put(a, "attachments", v);
         try cell.put(a, "cell_type", .{ .string = @tagName(c.kind) });
+        if (c.kind == .code) try cell.put(a, "execution_count", get(outputs, "execution_count") orelse .null);
+        if (id) |got| try cell.put(a, "id", .{ .string = got });
 
-        var saved: Value = .null;
-        if (c.kind == .code) for (blocks) |b| {
-            if (b.line >= c.head and b.line < c.end) saved = try std.json.parseFromSliceLeaky(Value, a, b.data, .{});
-        };
-        if (c.kind == .code) try cell.put(a, "execution_count", get(saved, "execution_count") orelse .null);
-
-        if (get(prior, "id")) |id| {
-            try cell.put(a, "id", id);
-        } else if (wants_ids) {
-            var seed = std.hash.Wyhash.init(ix);
-            seed.update(c.source);
-            try cell.put(a, "id", .{ .string = try std.fmt.allocPrint(a, "{x:0>16}", .{seed.final()}) });
-        }
-
-        var metadata: ObjectMap = if (get(prior, "metadata")) |m| (if (m == .object) m.object else .empty) else .empty;
+        var metadata: ObjectMap = if (get(was, "metadata")) |m| (if (m == .object) m.object else .empty) else .empty;
         if (c.title.len > 0) {
             try metadata.put(a, "title", .{ .string = c.title });
         } else _ = metadata.orderedRemove("title");
         try cell.put(a, "metadata", .{ .object = metadata });
 
-        if (c.kind == .code) try cell.put(a, "outputs", get(saved, "outputs") orelse .{ .array = .init(a) });
+        if (c.kind == .code) try cell.put(a, "outputs", get(outputs, "outputs") orelse .{ .array = .init(a) });
 
         // The notebook keeps a source as lines, each with its newline.
         var source: std.json.Array = .init(a);
@@ -506,22 +550,91 @@ test "a notebook comes back byte for byte" {
         \\# %%
         \\
     , got.text);
-    try testing.expectEqual(1, got.blocks.len);
-    try testing.expectEqual(5, got.blocks[0].line);
-    try testing.expectEqualStrings("1", got.blocks[0].lines[0].text);
-    try testing.expectEqualStrings("[3]", got.blocks[0].badge);
-    const script = try render(a, (try std.json.parseFromSliceLeaky(Value, a, got.blocks[0].data, .{})).object.get("outputs").?.array.items, .{ .integer = 3 }, false, .script);
+    // One per cell for what it is, and one for the output.
+    try testing.expectEqual(4, got.blocks.len);
+    try testing.expect(isIdentity(got.blocks[0].data));
+    const output = got.blocks[2];
+    try testing.expectEqual(5, output.line);
+    try testing.expectEqualStrings("1", output.lines[0].text);
+    try testing.expectEqualStrings("[3]", output.badge);
+    const script = try render(a, (try std.json.parseFromSliceLeaky(Value, a, output.data, .{})).object.get("outputs").?.array.items, .{ .integer = 3 }, false, .script);
     try testing.expectEqualStrings("│ 1", script[0].text);
     try testing.expectEqualStrings("└ [3]", script[1].text);
-    const saved = [_]Saved{.{ .line = got.blocks[0].line, .data = got.blocks[0].data }};
-    try testing.expectEqualStrings(sample, try encode(a, got.text, sample, &saved));
+    try testing.expectEqualStrings(sample, try encode(a, got.text, sample, try saving(a, got.blocks)));
+}
+
+fn saving(a: Allocator, blocks: []const Block) ![]Saved {
+    const out = try a.alloc(Saved, blocks.len);
+    for (out, blocks) |*o, b| o.* = .{ .line = b.line, .data = b.data };
+    return out;
+}
+
+test "a cell running for the first time saves without output" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const got = try decode(a, sample);
+    var blocks = try saving(a, got.blocks);
+    blocks[2].data = "";
+    const root = try std.json.parseFromSliceLeaky(Value, a, try encode(a, got.text, sample, blocks), .{});
+    try testing.expectEqual(0, get(root.object.get("cells").?.array.items[1], "outputs").?.array.items.len);
+}
+
+test "a cell keeps what it was wherever it goes, and new ids are unique" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const notebook =
+        \\{"cells":[{"attachments":{"i.png":{}},"cell_type":"markdown","id":"m","metadata":{},"source":["![](attachment:i.png)"]}],"metadata":{},"nbformat":4,"nbformat_minor":5}
+    ;
+    const got = try decode(a, notebook);
+    // A markdown cell added above, and both edited: the marker that was row 0 is row 3.
+    const text = "# %% [markdown]\nnew\n\n# %% [markdown]\n![](attachment:i.png) edited\n";
+    const saved = try encode(a, text, notebook, &.{.{ .line = 3, .data = got.blocks[0].data }});
+    const cells = (try std.json.parseFromSliceLeaky(Value, a, saved, .{})).object.get("cells").?.array.items;
+    try testing.expect(get(cells[0], "attachments") == null);
+    try testing.expect(!std.mem.eql(u8, "m", str(get(cells[0], "id"))));
+    try testing.expectEqualStrings("m", str(get(cells[1], "id")));
+    try testing.expect(get(cells[1], "attachments") != null);
+    // Made a code cell, it keeps its id but cannot have attachments.
+    const code = try encode(a, "# %%\n![](attachment:i.png)\n", notebook, &.{.{ .line = 0, .data = got.blocks[0].data }});
+    const as_code = (try std.json.parseFromSliceLeaky(Value, a, code, .{})).object.get("cells").?.array.items[0];
+    try testing.expectEqualStrings("m", str(get(as_code, "id")));
+    try testing.expect(get(as_code, "attachments") == null);
+
+    // A new cell, saved; the blocks a read of the file gives (as the server adds them after
+    // a save); the cell edited and moved below the one with attachments, its block with it.
+    const first = try encode(a, "# %%\na = 1\n\n" ++ text, notebook, &.{.{ .line = 6, .data = got.blocks[0].data }});
+    const reread = try decode(a, first);
+    try testing.expectEqualStrings("# %%\na = 1\n\n" ++ text, reread.text);
+    const moved = try encode(a, text ++ "\n# %%\na = 2\n", first, &.{
+        .{ .line = 3, .data = reread.blocks[2].data },
+        .{ .line = 6, .data = reread.blocks[0].data },
+    });
+    const before = (try std.json.parseFromSliceLeaky(Value, a, first, .{})).object.get("cells").?.array.items;
+    const after = (try std.json.parseFromSliceLeaky(Value, a, moved, .{})).object.get("cells").?.array.items;
+    try testing.expectEqualStrings(str(get(before[0], "id")), str(get(after[2], "id")));
+    try testing.expectEqualStrings("m", str(get(after[1], "id")));
+    try testing.expect(get(after[1], "attachments") != null);
+
+    // Cells a, b and an empty one; a cut; an empty one added at the end.
+    var previous = try encode(a, "# %%\na\n\n# %%\nb\n\n# %%\n", "", &.{});
+    previous = try encode(a, "# %%\nb\n\n# %%\n", previous, &.{});
+    const last = try encode(a, "# %%\nb\n\n# %%\n\n# %%\n", previous, &.{});
+    const ids = (try std.json.parseFromSliceLeaky(Value, a, last, .{})).object.get("cells").?.array.items;
+    try testing.expect(!std.mem.eql(u8, str(get(ids[1], "id")), str(get(ids[2], "id"))));
 }
 
 test "editing keeps ids and metadata, and a removed block clears the output" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const out = try encode(a, "# %%\ny = 2\n\n# %% [markdown]\n# Title\n\ntext\n", sample, &.{});
+    const got = try decode(a, sample);
+    // The cells swapped, each carrying what it was; the output block is gone.
+    const out = try encode(a, "# %%\ny = 2\n\n# %% [markdown]\n# Title\n\ntext\n", sample, &.{
+        .{ .line = 0, .data = got.blocks[1].data },
+        .{ .line = 3, .data = got.blocks[0].data },
+    });
     const root = try std.json.parseFromSliceLeaky(Value, a, out, .{});
     const cells = root.object.get("cells").?.array.items;
     try testing.expectEqual(2, cells.len);
