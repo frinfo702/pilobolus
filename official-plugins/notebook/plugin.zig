@@ -189,8 +189,8 @@ export fn pb_handle(ptr: u32, len: u32) u64 {
     if (std.mem.eql(u8, kind, "format_encode")) {
         const Event = struct { text: []const u8, previous: []const u8, blocks: []const nb.Saved };
         const e = std.json.parseFromValueLeaky(Event, a, event, .{ .ignore_unknown_fields = true }) catch return 0;
-        const bytes = nb.encode(a, e.text, e.previous, e.blocks) catch return 0;
-        return reply(.{ .ok = true, .text = bytes });
+        const got = nb.encode(a, e.text, e.previous, e.blocks) catch return 0;
+        return reply(.{ .ok = true, .text = got.text, .blocks = got.blocks });
     }
     if (std.mem.eql(u8, kind, "command")) {
         command(text(event, "name"), number(event, "view_id")) catch status(number(event, "view_id"), "notebook: out of memory");
@@ -289,19 +289,26 @@ fn command(name: []const u8, view_id: u64) !void {
         };
     } else if (std.mem.eql(u8, name, "nb-cut") or std.mem.eql(u8, name, "nb-copy")) {
         const i = current orelse return status(view_id, "not in a cell");
+        const cut = std.mem.eql(u8, name, "nb-cut");
+        var identity: []const u8 = "";
+        if (cut and h.form == .notebook) {
+            const head = h.cells[i].head;
+            // Refused when too large for one reply: cutting then would lose the id and attachments.
+            const got = host("editor.get_blocks", .{ .document_id = h.document_id, .from = head, .to = head + 1 }) orelse
+                return status(view_id, "the cell's output and attachments are too large to cut (:nb-clear removes outputs)");
+            for (field(got, "blocks").?.array.items) |b| if (nb.isIdentity(text(b, "data"))) {
+                identity = text(b, "data");
+            };
+        }
+        const kept = try gpa.dupe(u8, identity);
+        errdefer gpa.free(kept);
         const copy = try gpa.dupe(u8, try nb.cellText(call_arena.allocator(), h.text, h.cells[i]));
         if (clipboard) |old| {
             gpa.free(old.text);
             gpa.free(old.identity);
         }
-        clipboard = .{ .text = copy, .kind = h.cells[i].kind, .form = h.form };
-        if (std.mem.eql(u8, name, "nb-copy")) return status(view_id, "copied the cell");
-        const head = h.cells[i].head;
-        if (host("editor.get_blocks", .{ .document_id = h.document_id, .from = head, .to = head + 1 })) |got| {
-            for (field(got, "blocks").?.array.items) |b| if (nb.isIdentity(text(b, "data"))) {
-                clipboard.?.identity = try gpa.dupe(u8, text(b, "data"));
-            };
-        }
+        clipboard = .{ .text = copy, .kind = h.cells[i].kind, .form = h.form, .identity = kept };
+        if (!cut) return status(view_id, "copied the cell");
         // The one after it moves up; the last one leaves the one before.
         const line = if (i + 1 < h.cells.len) h.cells[i].head + 1 else if (i > 0) h.cells[i - 1].head + 1 else 0;
         if (edit(h, &.{try nb.removeCell(call_arena.allocator(), h.text, h.cells[i])})) place(h, line, 0);

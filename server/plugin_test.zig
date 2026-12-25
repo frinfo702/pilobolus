@@ -1004,9 +1004,10 @@ test "Plugin: the notebook plugin reads and writes .ipynb through its format" {
     const ids_path = try std.fs.path.join(gpa, &.{ root, "f.ipynb" });
     defer gpa.free(ids_path);
     const ids_doc = try server.openFile(&o, ids_path, &why);
-    // A cell added below, saved; it edited, saved; the first one edited, saved.
+    // A cell added below, and an empty one at the end (the file reads back without its
+    // line), saved; it edited, saved; the first one edited, saved.
     const rounds = [_]@import("../lsp/manager.zig").TextEdit{
-        .{ .start = .init(2, 0), .end = .init(2, 0), .new_text = "\n# %%\nb = 1\n" },
+        .{ .start = .init(2, 0), .end = .init(2, 0), .new_text = "\n# %%\nb = 1\n\n# %%\n\n" },
         .{ .start = .init(4, 4), .end = .init(4, 5), .new_text = "2" },
         .{ .start = .init(1, 1), .end = .init(1, 1), .new_text = "0" },
     };
@@ -1019,11 +1020,35 @@ test "Plugin: the notebook plugin reads and writes .ipynb through its format" {
         const parsed = try std.json.parseFromSlice(std.json.Value, gpa, file, .{});
         defer parsed.deinit();
         const saved_cells = parsed.value.object.get("cells").?.array.items;
-        try t.expectEqual(2, saved_cells.len);
+        try t.expectEqual(3, saved_cells.len);
         try t.expectEqualStrings("x", saved_cells[0].object.get("id").?.string);
         const new_id = saved_cells[1].object.get("id").?.string;
         if (round == 0) @memcpy(&first_id, new_id) else try t.expectEqualStrings(&first_id, new_id);
     }
+
+    // A markdown cell made a code cell and saved, then made markdown again and saved, keeps
+    // its attachments, which the code cell in the file could not hold.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "g.ipynb", .data =
+        \\{"cells":[{"attachments":{"i.png":{}},"cell_type":"markdown","id":"m","metadata":{},"source":["![](attachment:i.png)"]}],"metadata":{},"nbformat":4,"nbformat_minor":5}
+    });
+    const att_path = try std.fs.path.join(gpa, &.{ root, "g.ipynb" });
+    defer gpa.free(att_path);
+    const att_doc = try server.openFile(&o, att_path, &why);
+    const turns = [_]@import("../lsp/manager.zig").TextEdit{
+        .{ .start = .init(0, 4), .end = .init(0, 15), .new_text = "" },
+        .{ .start = .init(0, 4), .end = .init(0, 4), .new_text = " [markdown]" },
+    };
+    for (turns) |turn| {
+        _ = try server.applyTextEdits(&o, att_doc, &.{turn});
+        try server.saveDocument(&o, att_doc, &why);
+    }
+    const att_file = try tmp.dir.readFileAlloc(t.io, "g.ipynb", gpa, .limited(4096));
+    defer gpa.free(att_file);
+    const att = try std.json.parseFromSlice(std.json.Value, gpa, att_file, .{});
+    defer att.deinit();
+    const att_cell = att.value.object.get("cells").?.array.items[0].object;
+    try t.expectEqualStrings("markdown", att_cell.get("cell_type").?.string);
+    try t.expect(att_cell.get("attachments") != null);
 
     // A file the format cannot read stays as it is, and is saved as text.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "bad.ipynb", .data = "not json\n" });
@@ -1034,4 +1059,35 @@ test "Plugin: the notebook plugin reads and writes .ipynb through its format" {
     const kept = try tmp.dir.readFileAlloc(t.io, "bad.ipynb", gpa, .limited(1024));
     defer gpa.free(kept);
     try t.expectEqualStrings("not json\n", kept);
+
+    // Its text repaired and saved under another notebook name is written as it is, not
+    // wrapped in a cell.
+    const notebook = "{\"cells\":[],\"metadata\":{},\"nbformat\":4,\"nbformat_minor\":5}\n";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "conflict.ipynb", .data = "<<<<<<< HEAD\n" ++ notebook });
+    const conflict = try std.fs.path.join(gpa, &.{ root, "conflict.ipynb" });
+    defer gpa.free(conflict);
+    var conflict_view = server.handle(.{ .attach_view = .{ .document = conflict, .size = .{ .width = 40, .height = 20 } } });
+    defer conflict_view.deinit();
+    const fixed_cmd = try std.fmt.allocPrint(gpa, "ggdd:w {s}/fixed.ipynb<ret>", .{root});
+    defer gpa.free(fixed_cmd);
+    try sendKeys(&server, conflict_view.attached_view.?, fixed_cmd);
+    const fixed = try tmp.dir.readFileAlloc(t.io, "fixed.ipynb", gpa, .limited(1024));
+    defer gpa.free(fixed);
+    try t.expectEqualStrings(notebook, fixed);
+    // It is JSON, not the format's Python.
+    const fixed_path = try std.fs.path.join(gpa, &.{ root, "fixed.ipynb" });
+    defer gpa.free(fixed_path);
+    const fixed_doc = server.documents.get(try server.openFile(&o, fixed_path, &why)).?;
+    try t.expect(fixed_doc.raw);
+    try t.expectEqual(null, fixed_doc.doc.language());
+
+    // Under a name without a format it is plain text, which a notebook's name then converts.
+    const script_cmd = try std.fmt.allocPrint(gpa, "ggdd:w {s}/plain.py<ret>i# %%<ret>x = 1<esc>:w {s}/again.ipynb<ret>", .{ root, root });
+    defer gpa.free(script_cmd);
+    try sendKeys(&server, conflict_view.attached_view.?, script_cmd);
+    const again = try tmp.dir.readFileAlloc(t.io, "again.ipynb", gpa, .limited(4096));
+    defer gpa.free(again);
+    const again_json = try std.json.parseFromSlice(std.json.Value, gpa, again, .{});
+    defer again_json.deinit();
+    try t.expectEqual(1, again_json.value.object.get("cells").?.array.items.len);
 }

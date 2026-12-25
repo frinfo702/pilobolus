@@ -1,5 +1,12 @@
 """Runs a Jupyter kernel for the notebook plugin: JSON lines in, JSON lines out."""
-import base64, json, queue, signal, subprocess, sys, tempfile, threading, time
+import sys
+
+# Started with -c in the notebook's folder: a queue.py there would replace the standard one.
+# (-I would also hide packages installed with pip --user.)
+if sys.path and sys.path[0] == "":
+    del sys.path[0]
+
+import base64, json, queue, signal, subprocess, tempfile, threading, time
 
 # A cell's output is resent whole, so it is kept small enough for one message.
 MAX_TEXT = 200_000
@@ -8,6 +15,8 @@ MAX_IMAGES = 2_000_000
 # non-ASCII text up to 12 times longer than MAX_TEXT counts it.
 MAX_LINE = 3_000_000
 TOO_LARGE = {"name": "stderr", "output_type": "stream", "text": ["[output too large, dropped]\n"]}
+# The main thread and the stdin reader both send; large pipe writes can interleave.
+send_lock = threading.Lock()
 
 
 def send(**message):
@@ -15,8 +24,9 @@ def send(**message):
     if len(line) > MAX_LINE:
         # ponytail: drops the whole output; trimming each stream to fit would keep its end.
         line = json.dumps(message | {"outputs": [TOO_LARGE]})
-    sys.stdout.write(line + "\n")
-    sys.stdout.flush()
+    with send_lock:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
 
 
 class Kernel:
@@ -32,8 +42,16 @@ class Kernel:
         # The `python3` kernel spec means "this interpreter".
         manager.start_kernel(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         client = manager.client()
-        client.start_channels()
-        client.wait_for_ready(timeout=30)
+        try:
+            client.start_channels()
+            client.wait_for_ready(timeout=30)
+        except BaseException:
+            # Unset, stop() could not reach it, and each retry would leave one more running.
+            try:
+                client.stop_channels()
+            finally:
+                manager.shutdown_kernel(now=True)
+            raise
         self.manager, self.client = manager, client
 
     def stop(self):
@@ -164,8 +182,12 @@ class Pending:
             if request["op"] == "interrupt":
                 self.control.put("interrupt")
                 # Jupyter stops the queue on an interrupt.
-                while not self.work.empty():
-                    dropped = self.work.get()
+                # get_nowait: the main thread may take the last one first.
+                while True:
+                    try:
+                        dropped = self.work.get_nowait()
+                    except queue.Empty:
+                        break
                     send(id=dropped.get("id"), count=None, outputs=[], done=True)
             elif request["op"] == "open":
                 open_image(request)

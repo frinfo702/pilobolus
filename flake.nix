@@ -17,7 +17,11 @@
       devShells = forAllSystems (pkgs: {
         # build.zig.zon's `minimum_zig_version` must match this pin.
         default = pkgs.mkShell {
-          packages = [ pkgs.zig_0_17 ];
+          # The notebook plugin runs kernels with the python3 on PATH.
+          packages = [
+            pkgs.zig_0_17
+            (pkgs.python3.withPackages (ps: [ ps.jupyter-client ps.ipykernel ]))
+          ];
         };
       });
     };

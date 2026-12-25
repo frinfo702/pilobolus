@@ -199,7 +199,8 @@ const RegisteredFormat = struct {
     }
 };
 
-/// What a `format_decode` answers: the buffer's text and its blocks.
+/// What a `format_decode` answers, the buffer's text and its blocks; and what a
+/// `format_encode` answers, the file's text and the blocks it changes.
 pub const Decoded = struct {
     text: []const u8,
     blocks: []const blocks.Spec = &.{},
@@ -445,8 +446,10 @@ pub const Manager = struct {
         return std.json.parseFromValueLeaky(Decoded, arena, answer, .{ .ignore_unknown_fields = true }) catch null;
     }
 
-    /// The file's new text, from the buffer's text, the file's old text and the blocks.
-    pub fn encodeFormat(m: *Manager, arena: Allocator, path: []const u8, buffer_text: []const u8, previous: []const u8, infos: []const blocks.Info) ?[]const u8 {
+    /// The file's new text, from the buffer's text, the file's old text and the blocks; and
+    /// blocks, on the buffer's lines, that the format adds to lines that had none or puts in
+    /// place of theirs.
+    pub fn encodeFormat(m: *Manager, arena: Allocator, path: []const u8, buffer_text: []const u8, previous: []const u8, infos: []const blocks.Info) ?Decoded {
         const payload = std.json.Stringify.valueAlloc(arena, .{
             .kind = "format_encode",
             .path = path,
@@ -455,7 +458,7 @@ pub const Manager = struct {
             .blocks = infos,
         }, .{}) catch oom();
         const answer = m.callCodec(arena, path, payload) orelse return null;
-        return strField(answer, "text");
+        return std.json.parseFromValueLeaky(Decoded, arena, answer, .{ .ignore_unknown_fields = true }) catch null;
     }
 
     /// The codec's answer when it says `ok`.

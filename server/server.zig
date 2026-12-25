@@ -1296,14 +1296,14 @@ pub const Server = struct {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const formatted: ?[]const u8 = blk: {
+        const encoded: ?plugin_host.Decoded = blk: {
             const formats = s.formats orelse break :blk null;
             if (m.raw or formats.formatFor(path) == null) break :blk null;
             // Writing the buffer's text instead would destroy the file.
             break :blk formats.encodeFormat(arena, path, text, m.file_text, m.blocks.infos(arena, m.doc.snapshot(), null)) orelse
                 return failWith(o, why, "failed to convert {s} to its file format; not saved", .{path});
         };
-        const bytes = formatted orelse editor_settings.encode(arena, text, .{
+        const bytes = if (encoded) |e| e.text else editor_settings.encode(arena, text, .{
             .end_of_line = m.settings.end_of_line orelse m.encoding.end_of_line,
             .bom = m.settings.bom orelse m.encoding.bom,
         });
@@ -1311,9 +1311,9 @@ pub const Server = struct {
             return failWith(o, why, "failed to write {s}", .{path});
         m.doc.resetDiskSnapshotToBuffer();
         m.blocks_dirty = false;
-        if (formatted) |f| {
-            m.setFileText(gpa, f);
-            s.addSavedBlocks(arena, m, path, text, f);
+        if (encoded) |e| {
+            m.setFileText(gpa, e.text);
+            s.addSavedBlocks(arena, m, path, e.blocks);
         }
         m.disk_generation += 1;
         m.disk_synced = true;
@@ -1327,18 +1327,15 @@ pub const Server = struct {
         }
     }
 
-    /// Gives the buffer the unseen blocks (no rows, no badge) that reading back the file it
-    /// was just saved to would, in place of its own on the same lines: what the format keeps
-    /// besides the text, such as a new notebook cell's id, then stays with its line as it does
-    /// after a read.
-    fn addSavedBlocks(s: *Server, arena: Allocator, m: *ManagedDocument, path: []const u8, text: []const u8, file: []const u8) void {
+    /// Gives the buffer the unseen blocks (no rows, no badge) a save answered, in place of its
+    /// own on the same lines: what the format keeps besides the text, such as a new notebook
+    /// cell's id, then stays with its line as it does after a read. The format answers only
+    /// for the lines whose block should change.
+    fn addSavedBlocks(s: *Server, arena: Allocator, m: *ManagedDocument, path: []const u8, specs: []const blocks_.Spec) void {
         const formats = s.formats orelse return;
-        const n = formats.decodeFormat(arena, path, file) orelse return;
-        // Their lines are the file's.
-        if (!std.mem.eql(u8, n.text, text)) return;
         const plugin_id = (formats.formatFor(path) orelse return).plugin_id;
         const have = m.blocks.infos(arena, m.doc.snapshot(), plugin_id);
-        for (n.blocks) |spec| {
+        for (specs) |spec| {
             if (spec.lines.len > 0 or spec.badge.len > 0) continue;
             const same: ?u64 = for (have) |b| {
                 if (b.line == spec.line and b.badge.len == 0) break b.id;
@@ -1425,7 +1422,9 @@ pub const Server = struct {
         const cells_before = s.cellSpec(m);
         gpa.free(m.title);
         m.title = titleOf(gpa, canonical);
-        m.doc.setLanguage(s.syntaxFor(canonical));
+        // Under a name without a format it is plain text like any other.
+        if (s.formats == null or s.formats.?.formatFor(canonical) == null) m.raw = false;
+        m.doc.setLanguage(if (m.raw) LanguageId.fromPath(canonical) else s.syntaxFor(canonical));
         if (m.path) |old| {
             // `:w <its own path>` keeps the binding; unwatching first would drop the
             // directory's count to zero and make the watcher reinstall the watch.
@@ -1438,7 +1437,9 @@ pub const Server = struct {
             gpa.free(old);
         }
         m.path = canonical;
-        m.raw = false;
+        // `raw` stays under a format's name: the buffer still holds a file's own text, which a format's encode
+        // would wrap in a cell (a merge conflict fixed and saved under another name).
+        // ponytail: the cells show on the next open; decode here to show them at once.
         m.disk_synced = false;
         s.watchDirOf(canonical);
         s.path_index.put(gpa, canonical, doc_id) catch oom();

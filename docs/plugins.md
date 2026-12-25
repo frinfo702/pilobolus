@@ -186,9 +186,11 @@ A format turns a file into the buffer's text and back. Its two events run in a s
 {"kind":"format_decode","path":"…","text":"<the file>"}
 → {"ok":true,"text":"<the buffer>","blocks":[{"line":0,"until":"# %%","lines":[{"text":"…"}],"data":"…"}]}
 
-{"kind":"format_encode","path":"…","text":"<the buffer>","previous":"<the file now>","blocks":[{"id":1,"line":0,"data":"…"}]}
-→ {"ok":true,"text":"<the new file>"}
+{"kind":"format_encode","path":"…","text":"<the buffer>","previous":"<the file as last read or written>","blocks":[{"id":1,"line":0,"data":"…"}]}
+→ {"ok":true,"text":"<the new file>","blocks":[{"line":0,"data":"…"}]}
 ```
+
+The blocks an encode answers are optional: unseen ones (no `lines`, no `badge`) the save puts on those lines of the buffer in place of the unseen block they have, such as a new cell's id. Answer only for the lines whose block should change; the others keep theirs.
 
 A format can have its buffers shown as framed cells:
 

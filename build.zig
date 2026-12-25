@@ -105,6 +105,14 @@ pub fn build(b: *std.Build) void {
         const tests = b.addTest(.{ .root_module = m, .filters = filters });
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
+    // The notebook bridge's own check needs no Jupyter, only a Python to run it.
+    if (test_filter == null) {
+        const bridge = b.addSystemCommand(&.{ "python3", "-I" });
+        bridge.addFileArg(b.path("official-plugins/notebook/bridge.py"));
+        bridge.addArg("--check");
+        bridge.expectStdOutEqual("ok\n");
+        test_step.dependOn(&bridge.step);
+    }
 
     // The same module with the sizes the shipping build uses, for the tests that compare
     // with what the Rust code returned at those sizes (the rope's chunks, say).
