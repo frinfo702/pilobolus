@@ -587,6 +587,8 @@ pub const SocketServer = struct {
         gpa.free(s.socket_path);
         for (s.syntax.jobs.items) |j| s.server.cancelSyntaxJob(j.document_id, j.job);
         s.syntax.jobs.deinit(gpa);
+        // Their readers call into the server (`set_block`).
+        if (s.plugins) |pm| pm.endProcesses();
         s.server.deinit();
         if (s.merged_lsp_specs.len > 0) gpa.free(s.merged_lsp_specs);
         s.lsp_spec_arena.deinit();

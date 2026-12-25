@@ -190,7 +190,11 @@ class Pending:
                         break
                     send(id=dropped.get("id"), count=None, outputs=[], done=True)
             elif request["op"] == "open":
-                open_image(request)
+                # Raising here would end this thread, and with it every later run and interrupt.
+                try:
+                    open_image(request)
+                except Exception as error:
+                    send(view_id=request.get("view_id"), status=f"cannot open the image: {error}")
             else:
                 self.work.put(request)
         self.control.put("quit")
@@ -266,6 +270,16 @@ def check():
     assert [m["id"] for m in done] == [1, 2, 3, 4], done
     assert all(o["output_type"] != "error" for o in done[1]["outputs"])  # dropped
     assert done[2]["outputs"] == [] and done[3]["outputs"], done  # 3 skipped, 4 ran
+
+    # No image opener (a headless machine): said, and the reader goes on.
+    def missing(*_, **__):
+        raise FileNotFoundError("xdg-open")
+    subprocess.Popen, sent[:] = missing, []
+    sys.stdin = iter(['{"op": "open", "view_id": 7, "kind": "png", "base64": ""}\n', '{"op": "execute", "id": 5}\n'])
+    pending = Pending()
+    pending.read()
+    assert sent[0]["view_id"] == 7 and "xdg-open" in sent[0]["status"], sent
+    assert pending.work.get()["id"] == 5
     print("ok")
 
 

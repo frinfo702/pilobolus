@@ -864,6 +864,23 @@ test "Plugin: the notebook plugin reads and writes .ipynb through its format" {
     try t.expect(std.mem.indexOf(u8, saved, "\"execution_count\": 1") != null);
     try t.expect(std.mem.indexOf(u8, saved, "\"text/plain\"") != null);
 
+    // Another plugin's block is none of the format's business: it neither makes the buffer
+    // modified nor reaches the codec, whose JSON it is not.
+    _ = server.setBlock(&o, "other", doc, null, .{ .line = 0, .data = "not json" }).?;
+    try t.expect(!server.documents.get(doc).?.blocks_dirty);
+    _ = server.setBlock(&o, "notebook", doc, null, .{ .line = 0, .data = "" }).?;
+    try server.saveDocument(&o, doc, &why);
+
+    // A file the format cannot read now (a merge's conflict markers) is not written over.
+    const conflicted = try std.mem.concat(gpa, u8, &.{ "<<<<<<< HEAD\n", saved });
+    defer gpa.free(conflicted);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.ipynb", .data = conflicted });
+    _ = server.setBlock(&o, "notebook", doc, null, .{ .line = 0, .data = "" }).?;
+    if (server.saveDocument(&o, doc, &why)) |_| return error.TestUnexpectedResult else |_| {}
+    const untouched = try tmp.dir.readFileAlloc(t.io, "a.ipynb", gpa, .limited(64 * 1024));
+    defer gpa.free(untouched);
+    try t.expectEqualStrings(conflicted, untouched);
+
     // Views get cells: never a marker, the prompt from the block, a line number per cell.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "c.ipynb", .data =
         \\{"cells":[{"cell_type":"code","execution_count":7,"metadata":{},"outputs":[{"name":"stdout","output_type":"stream","text":["out"]}],"source":["1"]},

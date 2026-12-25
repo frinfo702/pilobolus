@@ -312,11 +312,22 @@ pub const Manager = struct {
         for (m.processes.items) |p| p.terminate();
     }
 
-    pub fn unloadAll(m: *Manager) void {
-        // The readers call into plugins, taking `lock`: end them before holding it.
+    /// Ends every process and joins its reader, which calls into plugins and the server: the
+    /// server must outlive this. Leaves `shutting_down` set.
+    pub fn endProcesses(m: *Manager) void {
         m.shutting_down.store(true, .release);
-        for (m.processes.items) |p| p.destroy();
-        m.processes.clearRetainingCapacity();
+        // Taken out under `lock`, so a spawn either sees the flag or is in the list; ended
+        // outside it, as the readers take it.
+        m.lock.lockUncancelable(m.io);
+        var processes = m.processes;
+        m.processes = .empty;
+        m.lock.unlock(m.io);
+        for (processes.items) |p| p.destroy();
+        processes.deinit(m.gpa);
+    }
+
+    pub fn unloadAll(m: *Manager) void {
+        m.endProcesses();
         defer m.shutting_down.store(false, .release);
         m.lock.lockUncancelable(m.io);
         defer m.lock.unlock(m.io);
@@ -716,9 +727,10 @@ pub const Manager = struct {
                 m.checkCwdAllowed(arena, p, raw_cwd) catch return errJson(arena, "invalid cwd")
             else
                 m.workspace_root;
-            if (m.shutting_down.load(.acquire)) return errJson(arena, "shutting down");
             m.lock.lockUncancelable(m.io);
             defer m.lock.unlock(m.io);
+            // Under the lock: see `endProcesses`.
+            if (m.shutting_down.load(.acquire)) return errJson(arena, "shutting down");
             const proc = process.Process.spawn(m.gpa, m.io, m.next_process_id, p.manifest.id, argv, cwd, .{ .ctx = m, .line = onProcessLine }) catch |e|
                 return errJson(arena, std.fmt.allocPrint(arena, "spawn failed: {t}", .{e}) catch oom());
             m.next_process_id += 1;

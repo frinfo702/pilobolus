@@ -107,11 +107,6 @@ pub const Blocks = struct {
         return removed;
     }
 
-    pub fn clear(s: *Blocks, gpa: Allocator) void {
-        for (s.list.items) |*b| b.deinit(gpa);
-        s.list.clearRetainingCapacity();
-    }
-
     /// The blocks whose line is still there (of `plugin_id`, or everyone's), with the line
     /// each is on now. Data is borrowed.
     pub fn infos(s: *const Blocks, arena: Allocator, snapshot: *const text_mod.BufferSnapshot, plugin_id: ?[]const u8) []Info {

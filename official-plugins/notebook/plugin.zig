@@ -63,7 +63,7 @@ fn text(v: Value, name: []const u8) []const u8 {
 
 fn number(v: Value, name: []const u8) u64 {
     const f = field(v, name) orelse return 0;
-    return if (f == .integer) std.math.cast(u64, f.integer) orelse 0 else 0;
+    return std.math.cast(u64, nb.int(f) orelse 0) orelse 0;
 }
 
 const commands = [_]struct { []const u8, []const u8 }{
@@ -300,6 +300,8 @@ fn command(name: []const u8, view_id: u64) !void {
                 identity = text(b, "data");
             };
         }
+        // Computed first: once the clipboard owns `kept`, nothing here may fail.
+        const removal = if (cut) try nb.removeCell(call_arena.allocator(), h.text, h.cells[i]) else undefined;
         const kept = try gpa.dupe(u8, identity);
         errdefer gpa.free(kept);
         const copy = try gpa.dupe(u8, try nb.cellText(call_arena.allocator(), h.text, h.cells[i]));
@@ -311,7 +313,7 @@ fn command(name: []const u8, view_id: u64) !void {
         if (!cut) return status(view_id, "copied the cell");
         // The one after it moves up; the last one leaves the one before.
         const line = if (i + 1 < h.cells.len) h.cells[i].head + 1 else if (i > 0) h.cells[i - 1].head + 1 else 0;
-        if (edit(h, &.{try nb.removeCell(call_arena.allocator(), h.text, h.cells[i])})) place(h, line, 0);
+        if (edit(h, &.{removal})) place(h, line, 0);
     } else if (std.mem.eql(u8, name, "nb-merge")) {
         const i = current orelse return status(view_id, "not in a cell");
         if (i + 1 >= h.cells.len) return status(view_id, "no cell below");
@@ -427,7 +429,8 @@ fn run(h: Here, c: nb.Cell, batch: u64) void {
 
 fn output(process_id: u64, line: []const u8) !void {
     const a = call_arena.allocator();
-    const message = try std.json.parseFromSliceLeaky(Value, a, line, .{});
+    const message = try std.json.parseFromSliceLeaky(Value, a, line, nb.keep_numbers);
+    if (field(message, "status") != null) return status(number(message, "view_id"), text(message, "status"));
     const request = number(message, "id");
     const i = for (runs.items, 0..) |r, i| {
         if (r.request == request and r.process_id == process_id) break i;
@@ -454,12 +457,12 @@ fn output(process_id: u64, line: []const u8) !void {
 fn show(h: Here, c: nb.Cell, open: bool) !void {
     const a = call_arena.allocator();
     for (outputBlocks(h, c.head, c.end, true)) |b| {
-        const data = std.json.parseFromSliceLeaky(Value, a, text(b, "data"), .{}) catch continue;
+        const data = std.json.parseFromSliceLeaky(Value, a, text(b, "data"), nb.keep_numbers) catch continue;
         const outputs = field(data, "outputs") orelse continue;
         if (open) {
             const found = try nb.image(a, outputs.array.items) orelse continue;
             const k = kernelFor(h) orelse return;
-            return send(k.process_id, .{ .op = "open", .kind = found.kind, .base64 = found.base64 });
+            return send(k.process_id, .{ .op = "open", .view_id = h.view_id, .kind = found.kind, .base64 = found.base64 });
         }
         var all: std.ArrayList(u8) = .empty;
         for (try nb.render(a, outputs.array.items, field(data, "execution_count") orelse .null, true, .notebook)) |row| {

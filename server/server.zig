@@ -1080,26 +1080,31 @@ pub const Server = struct {
     pub fn ingestDiskChange(s: *Server, o: *Outcome, target: DiskWatchTarget, disk_text: []const u8) void {
         const m = s.documents.get(target.document_id) orelse return;
         if (!m.disk_synced or m.disk_generation != target.generation) return;
-        if (!s.mergeDisk(m, disk_text)) return;
+        const changed = s.mergeDisk(m, disk_text) catch {
+            for (s.views.values()) |v| if (v.document_id == m.id) s.setStatus(v, "{s} changed on disk but cannot be read; saving will refuse", .{m.title});
+            s.buildDiffsForDocument(o, target.document_id);
+            return;
+        };
+        if (!changed) return;
         m.disk_generation += 1;
         s.buildDiffsForDocument(o, target.document_id);
     }
 
     /// Merges the file's text into the buffer, through its format; whether what views show
-    /// changed.
-    fn mergeDisk(s: *Server, m: *ManagedDocument, disk_text: []const u8) bool {
+    /// changed. error.Format: the format cannot read the file (say, conflict markers).
+    fn mergeDisk(s: *Server, m: *ManagedDocument, disk_text: []const u8) error{Format}!bool {
         const format = if (s.formats) |f| if (m.path) |p| f.formatFor(p) else null else null;
         if (format == null or m.raw) return m.doc.applyExternalDiskWrite(disk_text) != null;
         // Its blocks say nothing new, and their line numbers are the file's, not the buffer's.
         if (std.mem.eql(u8, disk_text, m.file_text)) return false;
         var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
         defer arena_state.deinit();
-        const n = s.formats.?.decodeFormat(arena_state.allocator(), m.path.?, disk_text) orelse return false;
+        const n = s.formats.?.decodeFormat(arena_state.allocator(), m.path.?, disk_text) orelse return error.Format;
         m.setFileText(s.gpa, disk_text);
         const changed = m.doc.applyExternalDiskWrite(n.text) != null;
         // Unsaved edits and outputs stay; otherwise take the file's outputs.
         if (m.isDirty()) return changed;
-        m.blocks.clear(s.gpa);
+        _ = m.blocks.remove(s.gpa, format.?.plugin_id, null);
         s.setFormatBlocks(m, format.?.plugin_id, n.blocks);
         return true;
     }
@@ -1200,10 +1205,7 @@ pub const Server = struct {
         const r_ = m.doc.rope();
         var sel = m.doc.selectionsFor(&v.ctx);
         defer sel.deinit(s.gpa);
-        const back = if (key) |k| k.code == .backspace or (k.modifiers.ctrl and k.code == .char and switch (k.code.char.cp) {
-            'h', 'w', 'u' => true,
-            else => false,
-        }) else false;
+        const back = if (key) |k| k.code == .backspace else false;
         const delete = if (key) |k| k.code == .delete else false;
         for (sel.items()) |range| {
             const at = r_.offsetToPoint(range.cursor(r_));
@@ -1231,7 +1233,7 @@ pub const Server = struct {
     /// view showing it to `o`.
     pub fn applyExternalWrite(s: *Server, o: *Outcome, doc_id: DocumentId, new_disk_text: []const u8) void {
         const m = s.documents.get(doc_id) orelse return;
-        if (!s.mergeDisk(m, new_disk_text)) return;
+        if (!(s.mergeDisk(m, new_disk_text) catch false)) return;
         m.disk_generation += 1;
         s.buildDiffsForDocument(o, doc_id);
     }
@@ -1287,7 +1289,9 @@ pub const Server = struct {
         if (m.disk_synced) {
             if (s.readDiskText(path)) |on_disk| {
                 defer gpa.free(on_disk);
-                _ = s.mergeDisk(m, on_disk);
+                // Writing over a file the format cannot read would lose what is in it.
+                _ = s.mergeDisk(m, on_disk) catch
+                    return failWith(o, why, "{s} on disk cannot be read as its format; not saved (fix it, or :e! to reload)", .{path});
             }
         }
         s.cleanUpForSave(m);
@@ -1298,9 +1302,10 @@ pub const Server = struct {
         const arena = arena_state.allocator();
         const encoded: ?plugin_host.Decoded = blk: {
             const formats = s.formats orelse break :blk null;
-            if (m.raw or formats.formatFor(path) == null) break :blk null;
+            if (m.raw) break :blk null;
+            const format = formats.formatFor(path) orelse break :blk null;
             // Writing the buffer's text instead would destroy the file.
-            break :blk formats.encodeFormat(arena, path, text, m.file_text, m.blocks.infos(arena, m.doc.snapshot(), null)) orelse
+            break :blk formats.encodeFormat(arena, path, text, m.file_text, m.blocks.infos(arena, m.doc.snapshot(), format.plugin_id)) orelse
                 return failWith(o, why, "failed to convert {s} to its file format; not saved", .{path});
         };
         const bytes = if (encoded) |e| e.text else editor_settings.encode(arena, text, .{
@@ -2671,7 +2676,7 @@ pub const Server = struct {
         m.doc.revertFor(&v.ctx, if (notebook) |n| n.text else disk);
         if (notebook) |n| {
             const format = s.formats.?.formatFor(path).?;
-            m.blocks.clear(s.gpa);
+            _ = m.blocks.remove(s.gpa, format.plugin_id, null);
             s.setFormatBlocks(m, format.plugin_id, n.blocks);
             m.blocks_dirty = false;
             m.setFileText(s.gpa, disk);
@@ -4489,13 +4494,13 @@ pub const Server = struct {
     pub fn setBlock(s: *Server, o: *Outcome, plugin_id: []const u8, doc_id: DocumentId, id: ?u64, spec: blocks_.Spec) ?u64 {
         const m = s.documents.get(doc_id) orelse return null;
         const block = m.blocks.set(s.gpa, m.doc.snapshot(), plugin_id, id, spec) orelse return null;
-        s.blocksChanged(o, m);
+        s.blocksChanged(o, m, plugin_id);
         return block;
     }
 
     pub fn removeBlocks(s: *Server, o: *Outcome, plugin_id: []const u8, doc_id: DocumentId, id: ?u64) bool {
         const m = s.documents.get(doc_id) orelse return false;
-        if (m.blocks.remove(s.gpa, plugin_id, id)) s.blocksChanged(o, m);
+        if (m.blocks.remove(s.gpa, plugin_id, id)) s.blocksChanged(o, m, plugin_id);
         return true;
     }
 
@@ -4511,10 +4516,10 @@ pub const Server = struct {
         return infos;
     }
 
-    fn blocksChanged(s: *Server, o: *Outcome, m: *ManagedDocument) void {
-        // Only a format keeps blocks in the file.
-        if (s.formats) |f| if (m.path) |p| if (!m.raw and f.formatFor(p) != null) {
-            m.blocks_dirty = true;
+    fn blocksChanged(s: *Server, o: *Outcome, m: *ManagedDocument, plugin_id: []const u8) void {
+        // Only a format keeps blocks in the file, and only its own plugin's.
+        if (s.formats) |f| if (m.path) |p| if (!m.raw) if (f.formatFor(p)) |format| {
+            if (std.mem.eql(u8, format.plugin_id, plugin_id)) m.blocks_dirty = true;
         };
         s.buildDiffsForDocument(o, m.id);
     }

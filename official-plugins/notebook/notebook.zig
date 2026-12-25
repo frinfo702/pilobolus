@@ -224,6 +224,19 @@ fn get(v: Value, name: []const u8) ?Value {
     return if (v == .object) v.object.get(name) else null;
 }
 
+/// Every parse keeps numbers as written: through f64, saving would turn 1.0 into 1.
+pub const keep_numbers: std.json.ParseOptions = .{ .parse_numbers = false };
+
+/// `v` as an integer, as written or parsed.
+pub fn int(v: ?Value) ?i64 {
+    const x = v orelse return null;
+    return switch (x) {
+        .integer => |n| n,
+        .number_string => |n| std.fmt.parseInt(i64, n, 10) catch null,
+        else => null,
+    };
+}
+
 fn str(v: ?Value) []const u8 {
     return if (v) |x| (if (x == .string) x.string else "") else "";
 }
@@ -243,7 +256,7 @@ pub fn decode(a: Allocator, ipynb: []const u8) !Decoded {
     var blocks: std.ArrayList(Block) = .empty;
     // A new file is an empty notebook.
     if (std.mem.trim(u8, ipynb, " \t\r\n").len == 0) return .{ .text = marker ++ "\n", .blocks = &.{} };
-    const root = try std.json.parseFromSliceLeaky(Value, a, ipynb, .{});
+    const root = try std.json.parseFromSliceLeaky(Value, a, ipynb, keep_numbers);
     const cells = get(root, "cells") orelse return error.NotANotebook;
     if (cells != .array) return error.NotANotebook;
     var row: u32 = 0;
@@ -256,7 +269,8 @@ pub fn decode(a: Allocator, ipynb: []const u8) !Decoded {
         const head = row;
         try out.appendSlice(a, marker);
         if (kind != .code) try out.print(a, " [{t}]", .{kind});
-        const title = str(if (get(cell, "metadata")) |m| get(m, "title") else null);
+        // Its first line: another would be a line no row counts.
+        const title = std.mem.sliceTo(str(if (get(cell, "metadata")) |m| get(m, "title") else null), '\n');
         if (title.len > 0) try out.print(a, " {s}", .{title});
         try out.append(a, '\n');
         row += 1;
@@ -304,12 +318,11 @@ pub fn encode(a: Allocator, text: []const u8, previous: []const u8, blocks: []co
             \\{"cells":[],"metadata":{"kernelspec":{"display_name":"Python 3","language":"python","name":"python3"},"language_info":{"name":"python"}},"nbformat":4,"nbformat_minor":5}
         , .{})
     else
-        try std.json.parseFromSliceLeaky(Value, a, previous, .{});
+        try std.json.parseFromSliceLeaky(Value, a, previous, keep_numbers);
     const old_cells = get(root, "cells") orelse return error.NotANotebook;
     if (old_cells != .array) return error.NotANotebook;
     const old = old_cells.array.items;
-    const minor = get(root, "nbformat_minor") orelse .null;
-    const wants_ids = minor == .integer and minor.integer >= 5;
+    const wants_ids = (int(get(root, "nbformat_minor")) orelse 0) >= 5;
 
     const cells = try parse(a, text, .notebook);
     // A cell's blocks: what it was, carried on its marker, and its outputs. A block waiting
@@ -325,7 +338,7 @@ pub fn encode(a: Allocator, text: []const u8, previous: []const u8, blocks: []co
     var carried: std.StringHashMapUnmanaged(void) = .empty;
     for (cells, prior, saved, has_block) |c, *was, *outputs, *has| for (blocks) |b| {
         if (b.line < c.head or b.line >= c.end or b.data.len == 0) continue;
-        const v = try std.json.parseFromSliceLeaky(Value, a, b.data, .{});
+        const v = try std.json.parseFromSliceLeaky(Value, a, b.data, keep_numbers);
         if (get(v, "cell")) |cell| {
             was.* = cell;
             has.* = true;
@@ -383,7 +396,11 @@ pub fn encode(a: Allocator, text: []const u8, previous: []const u8, blocks: []co
 
         // A copy: `was` keeps its own, which a block may still carry.
         var metadata: ObjectMap = if (get(was, "metadata")) |m| (if (m == .object) try m.object.clone(a) else .empty) else .empty;
-        if (c.title.len > 0) {
+        // The marker shows a title's first line; the rest stays while that does.
+        const old_title = str(metadata.get("title"));
+        if (c.title.len > 0 and std.mem.eql(u8, std.mem.sliceTo(old_title, '\n'), c.title)) {
+            // Kept.
+        } else if (c.title.len > 0) {
             try metadata.put(a, "title", .{ .string = c.title });
         } else _ = metadata.orderedRemove("title");
         try cell.put(a, "metadata", .{ .object = metadata });
@@ -449,7 +466,7 @@ fn addText(a: Allocator, rows: *std.ArrayList(Line), text: []const u8, style: St
 
 /// JupyterLab's prompt, for an `execution_count`.
 pub fn badge(a: Allocator, count: Value) ![]const u8 {
-    return if (count == .integer) std.fmt.allocPrint(a, "[{d}]", .{count.integer}) else "[ ]";
+    return if (int(count)) |n| std.fmt.allocPrint(a, "[{d}]", .{n}) else "[ ]";
 }
 
 /// The rows under a cell for its nbformat `outputs`; all of them when `full`. In a script
@@ -524,9 +541,11 @@ const sample =
     \\   "execution_count": 3,
     \\   "id": "b",
     \\   "metadata": {
+    \\    "scale": 1.0,
     \\    "tags": [
     \\     "keep"
-    \\    ]
+    \\    ],
+    \\    "tolerance": 1e-07
     \\   },
     \\   "outputs": [
     \\    {
@@ -706,6 +725,21 @@ test "a title taken off leaves what the block carries whole" {
     try testing.expectEqual(1, std.mem.count(u8, saved.blocks[0].data, "tags"));
     // And the next save reads it.
     _ = try encode(a, "# %%\nx\n", saved.text, saved.blocks);
+}
+
+test "a title of several lines shows its first and is kept whole" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const notebook =
+        \\{"cells":[{"cell_type":"code","execution_count":null,"id":"a","metadata":{"title":"T\nmore"},"outputs":[],"source":["x"]},{"cell_type":"code","execution_count":1,"id":"b","metadata":{},"outputs":[],"source":["y"]}],"metadata":{},"nbformat":4,"nbformat_minor":5}
+    ;
+    const got = try decode(a, notebook);
+    try testing.expectEqualStrings("# %% T\nx\n\n# %%\ny\n", got.text);
+    // The second cell's blocks are on its marker's line.
+    try testing.expectEqual(3, got.blocks[got.blocks.len - 1].line);
+    const saved = try encode(a, got.text, notebook, try saving(a, got.blocks));
+    try testing.expect(std.mem.indexOf(u8, saved.text, "\"title\": \"T\\nmore\"") != null);
 }
 
 test "a cell with an id is matched by it, whatever its block says of the rest" {
