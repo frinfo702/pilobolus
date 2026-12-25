@@ -453,7 +453,7 @@ test "Plugin E2E: picker open -> Enter -> picker_select callback and cleanup" {
     try t.expect(saw_picked_status);
 }
 
-test "Plugin E2E: pb_init trap rolls back language, LSP, and commands" {
+test "Plugin E2E: pb_init trap rolls back language, LSP, formats, and commands" {
     if (!@hasDecl(build_options, "test_plugin_wasm")) return;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -499,6 +499,7 @@ test "Plugin E2E: pb_init trap rolls back language, LSP, and commands" {
     try t.expectError(error.Trap, socket.loadPlugin(m, wasm_bytes, cfg_json));
     try t.expectEqual(@as(usize, 0), socket.plugins.?.lsp_specs.items.len);
     try t.expectEqual(@as(usize, 0), socket.plugins.?.lsp_tools.items.len);
+    try t.expectEqual(@as(usize, 0), socket.plugins.?.formats.items.len);
     try t.expectEqual(@as(?[]const u8, null), socket.server.lang_registry.languageForPath("sample.fake"));
     try t.expectEqual(@as(usize, 0), socket.server.plugin_commands.items.len);
 }

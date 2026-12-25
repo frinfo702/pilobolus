@@ -353,10 +353,10 @@ pub const Manager = struct {
         const prev_lsp = blk: {
             m.lock.lockUncancelable(m.io);
             defer m.lock.unlock(m.io);
-            break :blk .{ m.lsp_specs.items.len, m.lsp_tools.items.len };
+            break :blk .{ m.lsp_specs.items.len, m.lsp_tools.items.len, m.formats.items.len };
         };
         errdefer {
-            // Roll back any LSP specs/tools, languages, commands, or indicators registered
+            // Roll back any LSP specs/tools, formats, languages, commands, or indicators registered
             // before `pb_init` trapped or timed out.
             {
                 m.lock.lockUncancelable(m.io);
@@ -369,6 +369,7 @@ pub const Manager = struct {
                     var removed = m.lsp_tools.pop().?;
                     removed.deinit(m.gpa);
                 }
+                while (m.formats.items.len > prev_lsp[2]) m.formats.pop().?.deinit(m.gpa);
             }
             if (m.callbacks.unregister_plugin) |cb| cb(m.callbacks.ctx, loaded.manifest.id);
         }
