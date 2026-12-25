@@ -1427,6 +1427,11 @@ pub const Server = struct {
             defer ctx.deinit(gpa);
             defer m.doc.closeViewContext(&ctx);
             _ = m.doc.applyPointEditsUnrecordedFor(&ctx, edits) catch |e| std.log.warn("cannot convert the cells of {s}: {t}", .{ m.title, e });
+            // Cells shown need their lines to type in and the blank lines between them.
+            if (cells_now != null) {
+                const fill = cells_.fillEdits(o.arena(), m.doc.rope(), cells_.find(o.arena(), m.doc.rope(), &spec));
+                _ = m.doc.applyPointEditsUnrecordedFor(&ctx, fill) catch |e| std.log.warn("cannot fill the cells of {s}: {t}", .{ m.title, e });
+            }
         }
     }
 

@@ -978,6 +978,22 @@ test "Plugin: the notebook plugin reads and writes .ipynb through its format" {
     defer gpa.free(back);
     try t.expect(std.mem.indexOf(u8, back, "\"it's (\\n\"") != null);
 
+    // A script saved as a notebook gets its cells filled, so Enter adds a line to the cell.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "e.py", .data = "# %%\na\n# %%\nb\n" });
+    const py = try std.fs.path.join(gpa, &.{ root, "e.py" });
+    defer gpa.free(py);
+    var py_view = server.handle(.{ .attach_view = .{ .document = py, .size = .{ .width = 40, .height = 20 } } });
+    defer py_view.deinit();
+    const pv = py_view.attached_view.?;
+    const save_as = try std.fmt.allocPrint(gpa, ":w {s}/e.ipynb<ret>", .{root});
+    defer gpa.free(save_as);
+    try sendKeys(&server, pv, save_as);
+    try sendKeys(&server, pv, "ggA<ret>X<esc>");
+    const py_id = server.views.get(pv).?.document_id;
+    const typed = server.document(py_id).?.text(gpa);
+    defer gpa.free(typed);
+    try t.expectEqualStrings("# %%\na\nX\n\n# %%\nb\n", typed);
+
     // A file the format cannot read stays as it is, and is saved as text.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "bad.ipynb", .data = "not json\n" });
     const bad = try std.fs.path.join(gpa, &.{ root, "bad.ipynb" });
