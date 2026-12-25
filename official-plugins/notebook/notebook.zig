@@ -140,9 +140,11 @@ pub fn insertCell(a: Allocator, text: []const u8, at: u32, cell: []const u8) !In
 
 pub fn removeCell(a: Allocator, text: []const u8, c: Cell) !Edit {
     const rows = try rowsOf(a, text);
-    if (c.end < rows.len) return .{ .start = .{ .line = c.head }, .end = .{ .line = c.end }, .new_text = "" };
     const last: u32 = @intCast(rows.len - 1);
-    return .{ .start = .{ .line = c.head }, .end = .{ .line = last, .col = @intCast(rows[last].len) }, .new_text = "" };
+    if (c.end < last or (c.end == last and rows[last].len > 0)) return .{ .start = .{ .line = c.head }, .end = .{ .line = c.end }, .new_text = "" };
+    // The last cell: the blank line that set it apart goes too, or the cell above keeps it.
+    const head = if (c.head > 0 and rows[c.head - 1].len == 0) c.head - 1 else c.head;
+    return .{ .start = .{ .line = head }, .end = .{ .line = last, .col = @intCast(rows[last].len) }, .new_text = "" };
 }
 
 /// Makes `c` a cell of kind `to`, in a script commenting its lines out or back in.
@@ -598,7 +600,11 @@ test "cells are added, removed and converted in place" {
     try eql("# %%\nx\n", try applied(a, "", &.{(try insertCell(a, "", 0, "# %%\nx\n")).edit}));
 
     try eql("# %% t\nb\n", try applied(a, two, &.{try removeCell(a, two, cells[0])}));
-    try eql("# %%\na\n\n", try applied(a, two, &.{try removeCell(a, two, cells[1])}));
+    for ([_][]const u8{ two, two[0 .. two.len - 1] }) |text| {
+        const left = try applied(a, text, &.{try removeCell(a, text, (try parse(a, text, .script))[1])});
+        try eql("# %%\na\n", left);
+        try eql("a", (try parse(a, left, .notebook))[0].source);
+    }
     try eql("# %%\na\n", try cellText(a, two, cells[0]));
 
     const markdown = try applied(a, two, try convertCell(a, two, cells[1], .markdown, .script));
