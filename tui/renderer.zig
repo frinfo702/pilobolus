@@ -19,6 +19,9 @@ pub const AnsiRenderer = struct {
     buf: Writer.Allocating,
     /// The last frame drawn; `null` until the first one, and after `invalidate`.
     prev: ?ScreenGrid = null,
+    /// Whether the last frame cleared the screen and drew every cell, which takes away
+    /// what was drawn outside the grid (the client's image) too.
+    last_full: bool = false,
 
     pub fn init(gpa: Allocator) AnsiRenderer {
         return .{ .buf = .init(gpa) };
@@ -46,6 +49,7 @@ pub const AnsiRenderer = struct {
 
         const need_full = force_full or if (r.prev) |*p| p.width != next.width or p.height != next.height else true;
         const prev: ?*const ScreenGrid = if (need_full) null else &r.prev.?;
+        r.last_full = need_full;
 
         var term_cursor: ?Pos = null;
         var active_style: ?CellStyle = null;

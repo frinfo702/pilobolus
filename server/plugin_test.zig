@@ -1134,6 +1134,148 @@ test "Plugin: the notebook plugin reads and writes .ipynb through its format" {
     try t.expectEqual(1, again_json.value.object.get("cells").?.array.items.len);
 }
 
+fn typstInstalled() bool {
+    const res = std.process.run(gpa, t.io, .{ .argv = &.{ "typst", "--version" } }) catch return false;
+    gpa.free(res.stdout);
+    gpa.free(res.stderr);
+    return res.term == .exited and res.term.exited == 0;
+}
+
+/// The PNG of the next image message (owned), or null for one taking the image away.
+fn waitImage(c: *Client) !?[]u8 {
+    for (0..400) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value != .image) continue;
+        const img = msg.value.image.image orelse return null;
+        return try gpa.dupe(u8, img.png_base64);
+    }
+    return error.NoImage;
+}
+
+test "Plugin E2E: typst-preview shows the page beside the text and draws it again as the buffer changes" {
+    if (!@hasDecl(build_options, "typst_preview_wasm")) return;
+    if (!typstInstalled()) return error.SkipZigTest;
+    const plugin_host = @import("../plugin/host.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const sock = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/pb.sock", .{&tmp.sub_path});
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.typ", .data = "= Hello\n" });
+
+    var registry: lang.LanguageRegistry = .builtin(gpa);
+    defer registry.deinit();
+    var services: services_.Services = .init(gpa, t.io, root, &registry);
+    defer services.deinit();
+    var srv = server_.Server.init(gpa, t.io);
+    srv.setWorkspaceRoot(root);
+    srv.config.index_enabled = false;
+    srv.config.watch = false;
+    const socket = try ipc.SocketServer.bind(gpa, t.io, sock, srv, &services);
+    defer socket.destroy();
+
+    const wasm = try Io.Dir.cwd().readFileAlloc(t.io, build_options.typst_preview_wasm, gpa, .limited(4 * 1024 * 1024));
+    defer gpa.free(wasm);
+    var m = try plugin_manifest.Manifest.defaultForId(gpa, "typst-preview", "plugin.wasm");
+    defer m.deinit(gpa);
+    const exec_list = try gpa.alloc([]u8, 1);
+    exec_list[0] = try gpa.dupe(u8, "typst");
+    m.permissions.exec = exec_list;
+    try socket.loadPlugin(m, wasm, "{\"width\":40}");
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn run(s: *ipc.SocketServer) void {
+            s.run() catch {};
+        }
+    }.run, .{socket});
+    defer thread.join();
+    defer socket.requestShutdown();
+
+    const c = try Client.connect(sock);
+    defer c.close();
+    const path = try std.fs.path.join(a, &.{ root, "a.typ" });
+    const v = try attachTo(c, .{ .document = path, .size = test_size });
+    var seq: u64 = 0;
+    try c.sendKeys(v, &seq, ":typst-preview");
+    try c.sendEnter(v, &seq);
+    try c.writer.interface.flush();
+    const first = (try waitImage(c)) orelse return error.TestUnexpectedResult;
+    defer gpa.free(first);
+    try t.expect(plugin_host.isBase64Png(first));
+
+    // An unsaved edit is drawn too.
+    try c.sendKeys(v, &seq, "OWorld");
+    seq += 1;
+    try c.send(.{ .input = .{ .view_id = v, .seq = seq, .event = .{ .key = .{ .code = .escape, .modifiers = .{} } } } });
+    try c.writer.interface.flush();
+    const second = (try waitImage(c)) orelse return error.TestUnexpectedResult;
+    defer gpa.free(second);
+    try t.expect(plugin_host.isBase64Png(second));
+    try t.expect(!std.mem.eql(u8, first, second));
+
+    try c.sendKeys(v, &seq, ":typst-preview");
+    try c.sendEnter(v, &seq);
+    try c.writer.interface.flush();
+    // Pages of edits made before it may come first.
+    while (try waitImage(c)) |png| gpa.free(png);
+}
+
+test "Plugin: a watched document reports its opening, its changes and its closing" {
+    if (!@hasDecl(build_options, "typst_preview_wasm")) return;
+    const plugin_host = @import("../plugin/host.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", gpa);
+    defer gpa.free(root);
+    var plugins = plugin_host.Manager.init(gpa, t.io, root, .{});
+    defer plugins.deinit();
+    const wasm = try Io.Dir.cwd().readFileAlloc(t.io, build_options.typst_preview_wasm, gpa, .limited(4 * 1024 * 1024));
+    defer gpa.free(wasm);
+    var manifest = try plugin_manifest.Manifest.defaultForId(gpa, "typst-preview", "plugin.wasm");
+    defer manifest.deinit(gpa);
+    // It watches `.typ` files from `pb_init`.
+    try plugins.loadPlugin(manifest, wasm, "{}");
+
+    var server: server_.Server = .init(gpa, t.io);
+    defer server.deinit();
+    server.formats = &plugins;
+    var o: server_.Outcome = .init(gpa);
+    defer o.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.typ", .data = "= A\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "b.txt", .data = "b\n" });
+    var why: []const u8 = "";
+    const doc = try server.openFile(&o, try std.fs.path.join(a, &.{ root, "a.typ" }), &why);
+    _ = try server.openFile(&o, try std.fs.path.join(a, &.{ root, "b.txt" }), &why);
+
+    const opened = server.takeDocumentEvents(a);
+    try t.expectEqual(1, opened.len);
+    try t.expectEqual(.changed, opened[0].kind);
+    try t.expectEqual(@backingInt(doc), opened[0].document_id);
+    try t.expect(std.mem.endsWith(u8, opened[0].path, "a.typ"));
+    try t.expectEqual(0, server.takeDocumentEvents(a).len);
+
+    const edit = [_]@import("../lsp/manager.zig").TextEdit{.{
+        .start = @import("../rope/rope.zig").Point.init(0, 0),
+        .end = @import("../rope/rope.zig").Point.init(0, 0),
+        .new_text = "x",
+    }};
+    _ = try server.applyTextEdits(&o, doc, &edit);
+    const changed = server.takeDocumentEvents(a);
+    try t.expectEqual(1, changed.len);
+    try t.expectEqual(.changed, changed[0].kind);
+
+    server.removeDocument(doc);
+    const closed = server.takeDocumentEvents(a);
+    try t.expectEqual(1, closed.len);
+    try t.expectEqual(.closed, closed[0].kind);
+    try t.expectEqual(0, server.takeDocumentEvents(a).len);
+}
+
 /// What `choose` needs of the editor, straight to a `Server` (no socket, no lock).
 const NotebookBridge = struct {
     const plugin_host = @import("../plugin/host.zig");

@@ -119,13 +119,26 @@ Rust, Go/TinyGo, AssemblyScript, etc.
   ```json
   {"kind":"picker_select","callback_id":42,"item_id":"a","view_id":1}
   ```
-- **A claimed overlay opened** (`ui.claim_surface`; `surface` is `picker` or `popup`):
+- **A claimed overlay opened** (`ui.claim_surface`; `surface` is `picker`, `popup` or `image`):
   ```json
   {"kind":"surface_open","surface":"picker","title":"files","view_id":1}
   ```
   Answer `{"handled": true}` after starting `pb --float-of <view_id>` in a window; see
-  [Windows](#windows). Any other answer, an error, or no window attached within 3 seconds
-  of the event leaves the drawing to the editor; a window that attaches later still takes over.
+  [Windows](#windows). For an image (`"surface":"image"`, with `"width"`, the share of the
+  terminal it asked for, in percent), start `pb --image-of <view_id>`. Any other answer, an
+  error, or no window attached within 3 seconds of the event leaves the drawing to the editor;
+  a window that attaches later still takes over.
+- **A watched document changed or closed** (`backend.watch_documents`); see
+  [Document events](#document-events):
+  ```json
+  {"kind":"document_changed","document_id":1,"path":"/…/a.typ"}
+  {"kind":"document_closed","document_id":1,"path":"/…/a.typ"}
+  ```
+- **The window of an image this plugin showed was closed** (`ui.show_image`); the image is
+  gone, as after `ui.close_image`:
+  ```json
+  {"kind":"image_closed","view_id":1}
+  ```
 
 ### Host Imports
 
@@ -171,7 +184,9 @@ extern "pb" fn pb_host_take(out_ptr: u32, out_cap: u32) i32;
 - `backend.set_diagnostics`:
   `{"source": "my-linter", "path": "...", "items": [{"line": 0, "col": 0, "end_line": 0, "end_col": 5, "severity": "error", "message": "..."}]}`
 - `backend.exec` *(requires exact command match or `"*"` in `permissions.exec`; 5 s timeout; `cwd` outside the workspace requires `permissions.fs_read = true`)*:
-  `{"command": "zig", "args": ["fmt", "--stdin"], "cwd": "..."}` → `{"ok": true, "exit_code": 0, "stdout": "...", "stderr": "..."}`
+  `{"command": "zig", "args": ["fmt", "--stdin"], "cwd": "...", "stdin": "...", "stdout_encoding": "text"}` → `{"ok": true, "exit_code": 0, "stdout": "...", "stderr": "..."}`
+  `stdin` (optional) is written to the command's standard input, which is then closed; without it the command gets none. `stdout_encoding: "base64"` answers the standard output base64-encoded, for output that is not text such as an image. A standard output over 2 MiB or a standard error over 512 KiB fails the call (`{"ok": false, "error": "exec failed: StreamTooLong"}`).
+- `backend.watch_documents` *(init only)*: `{"extensions": ["typ"], "debounce_ms": 200}`. The plugin hears when an open document of a file with one of these extensions changes or closes; see [Document events](#document-events).
 
 - `backend.register_format` *(init only)*: `{"extensions": ["ipynb"], "language": "python"}`. Files with these extensions are edited as what the plugin makes of them, shown as `cells` when that is given; see [File formats](#file-formats).
 - `backend.spawn` *(requires the command in `permissions.exec`)*: `{"command": "python3", "args": ["-u", "-c", "…"], "cwd": null}` → `{"ok": true, "process_id": 1}`. A long-running child; see [Processes](#processes).
@@ -201,6 +216,12 @@ A format can have its buffers shown as framed cells:
 A line starting with `marker` heads each cell. It stays in the buffer, for plugins and the codec, but views draw the top of a frame in its place, with the cell's label and the title after the marker, and the cursor stays off it. The label is the `badge` of a block on the marker's line, else `label`. Lines are numbered per cell, one blank line before the next marker is left out of the cell, and blocks are drawn under the frame. After an edit every cell keeps a line and that blank line, and a normal-mode command that would change a marker or join it to another line is undone; a visual selection may still take one. `plain` names the cells, by the tag after the marker, that are not in the format's language: they are not highlighted, language servers see them as comments, and `comment` is put before their lines when the buffer is saved to a file without the format (and taken off the other way).
 
 When decoding fails the file opens as its own text and is saved as it is. When encoding fails, the save fails.
+
+### Document events
+
+After `backend.watch_documents`, the plugin gets `document_changed` when a document of a watched file opens or its text changes (typed, undone, applied by a plugin or a language server, merged from disk), unsaved edits included, and `document_closed` when it closes or is saved as another file. Read the text with `editor.get_buffer_text`.
+
+A burst of changes is one event: it is sent once the document has been left alone for `debounce_ms` (200 by default, at most 5000), and changes that land while the plugin handles an event come as one more event after it. A close does not wait for `debounce_ms`.
 
 ### Processes
 
@@ -243,7 +264,9 @@ Plugins handling `pb_handle` events should forward the `view_id` provided in the
 - `ui.show_popup`: `{"view_id": 1, "anchor": {"line": 0, "column_byte": 0}, "lines": ["..."]}`
 - `ui.close_popup`: `{"view_id": 1}`
 - `ui.open_picker`: `{"view_id": 1, "title": "...", "callback_id": 1, "items": [{"id": "a", "label": "Alpha", "detail": "..."}]}`
-- `ui.claim_surface` *(init only)*: `{"surface": "picker"}` or `{"surface": "popup"}`. The plugin gets a `surface_open` event when one opens in any view, built-in pickers and hover included. The last plugin to claim a surface has it.
+- `ui.show_image`: `{"view_id": 1, "png": "<base64>", "width": 50}`. Shows a PNG beside the view's text, in place of the image shown. When a plugin claimed the `image` surface, it is asked to open a window for the image (`pb --image-of`, see [Windows](#windows)), as for a picker; the image is drawn there, filling the window. Otherwise, or when no window attaches within 3 seconds, the view's client draws it taking `width` percent of the terminal's columns (10 to 90) and the view gets the columns that are left; on a terminal too narrow for both, the view keeps all of it and the image is not shown. Clients draw it with the [kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/) (kitty, Ghostty, WezTerm, Rex and others), fitted without stretching; other terminals show the space empty. `png` must be standard base64 of a PNG file, at most what a host call carries (4 MiB). The image stays until `ui.close_image`, until the view's client leaves, or until its window is closed, which sends the plugin `image_closed`.
+- `ui.close_image`: `{"view_id": 1}`. The view gets the whole terminal again, or the image's window closes.
+- `ui.claim_surface` *(init only)*: `{"surface": "picker"}`, `{"surface": "popup"}` or `{"surface": "image"}`. The plugin gets a `surface_open` event when one opens in any view, built-in pickers and hover included, and for `image` when a plugin shows an image where none was. The last plugin to claim a surface has it.
 - `editor.get_client_env` *(names must be listed in `permissions.client_env`)*: `{"view_id": 1}` → `{"ok": true, "env": {"REX_BLOCK": "..."}}`. The environment of the client showing the view, not of the server. Clients send only variables a loaded plugin lists; unset ones are left out.
 - `editor.get_server_info`: `{}` → `{"ok": true, "socket": "/…/pb.sock", "executable": "/…/pb", "workspace_root": "/…", "version": "0.2.11"}`, for starting more clients of this server.
 - `editor.reconnect` *(requires `command` in `permissions.exec`)*: `{"view_id": 1, "command": "docker", "args": ["exec", "-i", "<container>", "pb", "proxy"], "path": "/workspaces/x/a.zig"}`. Moves the view's client to another server: it detaches from this one, runs the command on its own machine, and talks the protocol over the command's stdin and stdout, attaching to `path` there (left out, to the server's first open document, or a scratch buffer when it has none). Refused while the view's buffer has unsaved changes. The `permissions.exec` check binds only an honest server: any server a client attaches to can send it `ServerMessage.reconnect` with any command, so the client clears the screen, shows the whole command, and runs it only once the user types `yes` and Enter (a command too long to fit in the terminal is refused instead, as it could not all be seen); keys typed before the question appears do not count. The command reaches a server of the same version, usually through `pb proxy`, which relays its stdio to the workspace server of its working directory and starts one when none runs. The client keeps the end of its standard error and prints it when it exits with an error, such as when the command ends before reaching a server. [`official-plugins/devcontainer`](../official-plugins/devcontainer/) moves the editor into a dev container this way.
@@ -268,8 +291,12 @@ starting more clients in a terminal multiplexer. Use `executable` and `socket` f
 - `pb --socket <socket> --float-of <view_id>` shows the view's open picker or popup, filling
   the terminal, and takes its input. It exits when the picker or popup closes, and closing its
   window cancels them.
+- `pb --socket <socket> --image-of <view_id>` shows the view's image (`ui.show_image`), filling
+  the terminal and drawn again at its size when it is resized. It takes no keys but `q` and
+  `Esc`, which close it. It exits when the image goes away, and closing its window closes the
+  image.
 
-[`official-plugins/rex`](../official-plugins/rex/) does both with Rex panes.
+[`official-plugins/rex`](../official-plugins/rex/) does all three with Rex panes.
 
 ## Minimal Zig Plugin Example (LSP + Command)
 

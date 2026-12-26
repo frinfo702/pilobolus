@@ -30,4 +30,6 @@
 {"SetClipboard":{"text":"line one\nq\"b\\s é 漢字 🦀"}}
 {"Reconnect":{"command":["docker","exec","-i","c1","pb","proxy"],"document":"/workspaces/x/a file/漢字.rs"}}
 {"Reconnect":{"command":["ssh","host","pb","proxy"]}}
+{"Image":{"view_id":1,"image":{"png_base64":"iVBORw0KGgo=","width_percent":40}}}
+{"Image":{"view_id":2}}
 {"ViewUpdate":{"view_id":1,"document_id":1,"revision":1,"ack_seq":1,"is_full":false,"viewport":{"top_line":0,"sub_line_row_offset":0,"total_lines":1,"size":{"width":10,"height":2}},"mode":"Normal","dirty":false,"title":null,"line_ops":[],"selections":[],"prompt":{"prefix":"select:","input":"a+","cursor_byte":2},"read_only":false}}

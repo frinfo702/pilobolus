@@ -1,0 +1,8 @@
+id = "typst-preview"
+name = "Typst Preview"
+version = "0.1.0"
+abi_version = 1
+entry = "plugin.wasm"
+
+[permissions]
+exec = ["typst"]
