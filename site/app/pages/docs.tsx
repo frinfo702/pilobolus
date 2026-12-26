@@ -29,7 +29,6 @@ export function DocsIndexPage(handle: Handle<{ query?: string }>) {
             <article class="doc-article" data-docs-index="">
               {needle ? (
                 <div class="search-results">
-                  <p class="eyebrow">Search</p>
                   <h1>Results for “{query}”</h1>
                   {matches.length > 0 ? (
                     <ul class="search-result-list">
@@ -96,27 +95,38 @@ export function DocsIndexPage(handle: Handle<{ query?: string }>) {
                   </p>
                   <EditorWindow />
 
-                  <h2>The server and the apps</h2>
-                  <p>Pilobolus comes in two parts.</p>
+                  <h2>Architecture</h2>
+                  <p>
+                    One headless server per workspace owns buffers, the SQLite index, language
+                    servers, command capture, and sandboxed Wasm plugins. Any number of clients
+                    connect over a Unix socket.
+                  </p>
+                  <figure class="prose-figure">
+                    <img
+                      src={siteHref('/docs/images/architecture.svg')}
+                      width="760"
+                      height="320"
+                      alt="Pilobolus architecture: multiple clients connect over a Unix socket to one headless workspace server"
+                    />
+                  </figure>
                   <ul>
                     <li>
-                      The workspace server owns documents, views, the index, language servers and
-                      captures.
+                      <strong><code>pb</code></strong> — terminal editor client with Helix and Vim
+                      dialects, pickers, and splits.
                     </li>
                     <li>
-                      The <code>pb</code> client edits buffers, opens pickers and runs commands
-                      under a pseudo-terminal.
+                      <strong><code>pb query</code></strong> — reads symbols, definitions,
+                      references, and grep results from the server or the last index.
                     </li>
                     <li>
-                      <code>pb query</code> reads symbols, references and grep from the server or
-                      the last index.
+                      <strong><code>pb shell</code> / <code>pb run</code></strong> — runs commands
+                      under a pseudo-terminal and records output into <code>*capture*</code>.
                     </li>
                   </ul>
                   <p>
-                    Read the <a href={routes.doc.href({ slug: 'editing' })}>editing reference</a>{' '}
-                    for keys and options, or the{' '}
-                    <a href={routes.doc.href({ slug: 'plugins' })}>Plugin API</a> to build an
-                    extension.
+                    Continue with <a href={routes.doc.href({ slug: 'cli' })}>CLI &amp; server</a>,{' '}
+                    <a href={routes.doc.href({ slug: 'editing' })}>Editing reference</a>, or the{' '}
+                    <a href={routes.doc.href({ slug: 'plugins' })}>Plugin API</a>.
                   </p>
                 </>
               )}
@@ -140,7 +150,6 @@ export function DocPage(handle: Handle<{ doc: RenderedDoc }>) {
           <div class="container docs-shell">
             <DocsSidebar active={meta.slug} />
             <article class="doc-article">
-              <p class="eyebrow">Reference</p>
               <h1>{meta.title}</h1>
               <p class="doc-blurb">{meta.blurb}</p>
               <div class="prose" innerHTML={unsafeHTML(html)} />

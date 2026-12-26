@@ -21,40 +21,52 @@ export interface TocItem {
 
 export const DOCS: DocMeta[] = [
   {
+    slug: 'cli',
+    title: 'CLI & server',
+    blurb: 'Installing, commands, environment variables, updates and building from source.',
+    file: 'docs/cli.md',
+  },
+  {
+    slug: 'editing',
+    title: 'Editing reference',
+    blurb: 'Key bindings, pickers, search, indentation and editor options.',
+    file: 'docs/editing.md',
+  },
+  {
     slug: 'themes',
-    title: 'Configuration',
-    blurb: 'Themes, palette and style keys in init.lua.',
+    title: 'Themes',
+    blurb: 'Presets, light/dark switching, palettes and style keys in init.lua.',
     file: 'docs/themes/README.md',
+  },
+  {
+    slug: 'project-config',
+    title: 'Project configuration',
+    blurb: 'Workspace-local .pilobolus/init.lua, trust prompts and merging.',
+    file: 'docs/project-config.md',
+  },
+  {
+    slug: 'capture',
+    title: 'Command capture',
+    blurb: 'Recording shell commands into *capture*, limits and protocol events.',
+    file: 'docs/capture.md',
   },
   {
     slug: 'pb-query',
     title: 'pb query API',
-    blurb: 'Commands, JSON Lines output, exit status and stability.',
+    blurb: 'Scriptable symbol, reference and grep queries in text or JSON Lines.',
     file: 'docs/pb-query.md',
   },
   {
     slug: 'plugins',
     title: 'Plugin API',
-    blurb: 'Manifest, Core Wasm ABI and host calls.',
+    blurb: 'Manifest, Core Wasm ABI v1, permissions and host calls.',
     file: 'docs/plugins.md',
   },
   {
     slug: 'api-coverage',
     title: 'API coverage',
-    blurb: 'Neovim and Helix (Steel) extension APIs against the Plugin API.',
+    blurb: 'Neovim and Helix (Steel) extension APIs compared against the Plugin API.',
     file: 'docs/coverage.md',
-  },
-  {
-    slug: 'editing',
-    title: 'Editing reference',
-    blurb: 'Key bindings and editor options for both dialects.',
-    file: 'docs/editing.md',
-  },
-  {
-    slug: 'capture',
-    title: 'Capture reference',
-    blurb: 'Capture records, limits and producer format.',
-    file: 'docs/capture.md',
   },
 ]
 
@@ -98,12 +110,27 @@ export async function renderDoc(slug: string): Promise<RenderedDoc | undefined> 
     return `<h${level} id="${id}">${inner}</h${level}>`
   })
 
-  // Relative markdown links point at the repository files; keep readers on the site.
+  // Rewrite relative doc images (images/foo.png) to the site's served image path.
+  html = html.replace(/src="(?:\.\/)?images\/([^"]+)"/g, (_match, file: string) => {
+    return `src="${siteHref(`/docs/images/${file}`)}"`
+  })
+
+  // Wrap standalone images in figure blocks so they have consistent framing.
+  html = html.replace(/<p>(<img [^>]+>)<\/p>/g, '<figure class="prose-figure">$1</figure>')
+
+  // Relative markdown links point at repository files; keep readers on the site.
   html = html.replace(/href="([^"]+\.md(?:#[^"]*)?)"/g, (_match, href: string) => {
+    if (/^https?:\/\//.test(href)) return `href="${href}"`
     const [path, hash] = href.split('#')
     const mapped = mapMarkdownLink(path)
     return `href="${mapped}${hash ? `#${hash}` : ''}"`
   })
+
+  // Links to official plugin directories (e.g. ../official-plugins/rex/) go to /extensions/:id.
+  html = html.replace(
+    /href="(?:\.\.\/)*official-plugins\/([a-z0-9_-]+)\/?"/g,
+    (_match, id: string) => `href="${siteHref(`/extensions/${id}`)}"`,
+  )
 
   // Checklist items: [x] supported, [~] partial, [ ] missing.
   html = html.replace(
@@ -122,10 +149,16 @@ export async function renderDoc(slug: string): Promise<RenderedDoc | undefined> 
   return { meta, html, toc }
 }
 
-function mapMarkdownLink(path: string): string {
-  const file = path.replace(/^\.?\//, '')
+export function mapMarkdownLink(path: string): string {
+  const file = path.replace(/^(?:\.\.\/)+/, '').replace(/^\.\//, '')
+  if (file === 'official-plugins/README.md') {
+    return siteHref('/extensions')
+  }
   if (file === 'themes/README.md' || file === 'docs/themes/README.md') {
     return siteHref('/docs/themes')
+  }
+  if (file === 'coverage.md' || file === 'docs/coverage.md') {
+    return siteHref('/docs/api-coverage')
   }
   const name = file.endsWith('README.md')
     ? file.split('/').slice(-2, -1)[0]

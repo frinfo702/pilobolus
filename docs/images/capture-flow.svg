@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 170" width="760" height="170" role="img" aria-label="Command capture pipeline from pb shell or pb run through OSC 133 recorder to the *capture* buffer">
+  <defs>
+    <style>
+      .bg { fill: #0f0f0f; }
+      .box { fill: #131313; stroke: #262626; stroke-width: 1; }
+      .box-accent { fill: #141926; stroke: #35476e; stroke-width: 1; }
+      .label { fill: #8b8b88; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 9.5px; letter-spacing: 0.06em; }
+      .mono { fill: #ececea; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11.5px; font-weight: 500; }
+      .accent { fill: #b7c8ff; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11.5px; font-weight: 500; }
+      .muted { fill: #8b8b88; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 11px; }
+      .line { fill: none; stroke: #b7c8ff; stroke-width: 1.25; stroke-opacity: 0.65; }
+    </style>
+  </defs>
+
+  <rect class="bg" width="760" height="170" rx="10" />
+
+  <!-- Step 1 -->
+  <rect x="24" y="34" width="204" height="102" rx="8" class="box" />
+  <text x="40" y="58" class="label">1. TERMINAL PTY</text>
+  <text x="40" y="80" class="mono">pb shell / pb run</text>
+  <text x="40" y="100" class="muted">Passes bytes untouched;</text>
+  <text x="40" y="116" class="muted">reads OSC 133 &amp; OSC 7</text>
+
+  <!-- Arrow 1 -->
+  <path class="line" d="M 228 85 L 268 85" />
+
+  <!-- Step 2 -->
+  <rect x="268" y="34" width="212" height="102" rx="8" class="box" />
+  <text x="284" y="58" class="label">2. RECORDER</text>
+  <text x="284" y="80" class="mono">Clean &amp; frame</text>
+  <text x="284" y="100" class="muted">Strips ANSI escapes, resolves</text>
+  <text x="284" y="116" class="muted">\r progress bars, tracks exit</text>
+
+  <!-- Arrow 2 -->
+  <path class="line" d="M 480 85 L 520 85" />
+
+  <!-- Step 3 -->
+  <rect x="520" y="34" width="216" height="102" rx="8" class="box-accent" />
+  <text x="536" y="58" class="label">3. WORKSPACE BUFFER</text>
+  <text x="536" y="80" class="accent">*capture* (:output)</text>
+  <text x="536" y="100" class="muted">Search, yank, [p / ]p jumps,</text>
+  <text x="536" y="116" class="muted">gf opens path:line:col</text>
+</svg>

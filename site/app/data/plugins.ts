@@ -2,7 +2,8 @@ import { readdir, readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { marked } from 'marked'
 
-import { repoRoot } from './docs.ts'
+import { siteHref } from '../base.ts'
+import { mapMarkdownLink, repoRoot } from './docs.ts'
 
 export interface PluginManifest {
   id: string
@@ -21,7 +22,8 @@ export interface PluginManifest {
 export interface PluginListing {
   manifest: PluginManifest
   summaryHtml: string
-  featuresHtml: string[]
+  bodyHtml: string
+  images: string[]
   sourcePath: string
 }
 
@@ -32,6 +34,7 @@ export function pluginKind(manifest: PluginManifest): string {
 }
 
 const PLUGINS_DIR = 'official-plugins'
+const IMAGE_FILE_RE = /\.(?:png|webp|svg|jpe?g)$/i
 
 export async function listPlugins(): Promise<PluginListing[]> {
   const dir = resolve(repoRoot, PLUGINS_DIR)
@@ -47,10 +50,12 @@ export async function listPlugins(): Promise<PluginListing[]> {
     const pluginPath = resolve(dir, entry)
     let toml: string
     let readme: string
+    let files: string[]
     try {
-      ;[toml, readme] = await Promise.all([
+      ;[toml, readme, files] = await Promise.all([
         readFile(resolve(pluginPath, 'plugin.toml'), 'utf8'),
         readFile(resolve(pluginPath, 'README.md'), 'utf8').catch(() => ''),
+        readdir(pluginPath),
       ])
     } catch {
       continue
@@ -60,11 +65,15 @@ export async function listPlugins(): Promise<PluginListing[]> {
     if (!manifest) continue
 
     const summary = firstParagraph(readme)
-    const features = bulletItems(readme)
+    // Plugin cards are themselves <a> elements; strip nested links so HTML parsing doesn't split the card.
+    const summaryHtml = (await marked.parseInline(summary)).replace(/<\/?a\b[^>]*>/gi, '')
+    const images = files.filter((file) => IMAGE_FILE_RE.test(file)).sort()
+    const bodyHtml = await renderPluginReadme(readme, manifest.id)
     plugins.push({
       manifest,
-      summaryHtml: await marked.parseInline(summary),
-      featuresHtml: await Promise.all(features.map((item) => marked.parseInline(item))),
+      summaryHtml,
+      bodyHtml,
+      images,
       sourcePath: `${PLUGINS_DIR}/${entry}`,
     })
   }
@@ -75,6 +84,45 @@ export async function findPlugin(id: string): Promise<PluginListing | undefined>
   if (!/^[a-z0-9_-]+$/.test(id)) return undefined
   const plugins = await listPlugins()
   return plugins.find((plugin) => plugin.manifest.id === id)
+}
+
+async function renderPluginReadme(readme: string, pluginId: string): Promise<string> {
+  // Drop the top-level heading (rendered in the page header) and the Build & Install
+  // section (the page already provides a one-line `pb plugin install` command).
+  let body = readme
+    .replace(/^# .*\n+/, '')
+    .replace(/\n## Build & Install[\s\S]*$/i, '')
+    .replace(/\n## Install\n+```sh\nzig build-exe[\s\S]*?```\n*/i, '\n')
+    .trim()
+
+  if (!body) return ''
+
+  let html = await marked.parse(body)
+
+  // Rewrite relative image paths (e.g. hover.png, screenshot.png) to served plugin image URLs.
+  html = html.replace(/src="(?:\.\/)?([^":/]+\.(?:png|webp|svg|jpe?g))"/gi, (_match, file: string) => {
+    return `src="${siteHref(`/plugins/${pluginId}/images/${file}`)}"`
+  })
+
+  // Wrap standalone images in figure blocks.
+  html = html.replace(/<p>(<img [^>]+>)<\/p>/g, '<figure class="prose-figure">$1</figure>')
+
+  // Rewrite relative links to sibling plugins (../rex/) and docs (../../docs/plugins.md).
+  html = html.replace(/href="\.\.\/([a-z0-9_-]+)\/?"/g, (_match, id: string) => {
+    return `href="${siteHref(`/extensions/${id}`)}"`
+  })
+  html = html.replace(/href="([^"]+\.md(?:#[^"]*)?)"/g, (_match, href: string) => {
+    if (/^https?:\/\//.test(href)) return `href="${href}"`
+    const [path, hash] = href.split('#')
+    const mapped = mapMarkdownLink(path)
+    return `href="${mapped}${hash ? `#${hash}` : ''}"`
+  })
+
+  // Wrap tables for horizontal scroll on narrow screens.
+  html = html.replace(/<table>/g, '<div class="table-wrap"><table>')
+  html = html.replace(/<\/table>/g, '</table></div>')
+
+  return html
 }
 
 export function parseManifest(toml: string): PluginManifest | undefined {
@@ -143,7 +191,7 @@ function firstParagraph(markdown: string): string {
   let paragraph: string[] = []
   for (const line of lines) {
     const trimmed = line.trim()
-    if (trimmed.startsWith('#')) {
+    if (trimmed.startsWith('#') || trimmed.startsWith('![')) {
       if (paragraph.length > 0) break
       continue
     }
@@ -158,24 +206,4 @@ function firstParagraph(markdown: string): string {
     paragraph.push(trimmed)
   }
   return paragraph.join(' ')
-}
-
-function bulletItems(markdown: string): string[] {
-  const items: string[] = []
-  let current: string[] | null = null
-  for (const line of markdown.split('\n')) {
-    const trimmed = line.trim()
-    const bullet = trimmed.match(/^[-*+]\s+(.*)$/)
-    if (bullet) {
-      if (current) items.push(current.join(' '))
-      current = [bullet[1]]
-    } else if (current && line.startsWith('  ') && trimmed) {
-      current.push(trimmed)
-    } else if (current) {
-      items.push(current.join(' '))
-      current = null
-    }
-  }
-  if (current) items.push(current.join(' '))
-  return items
 }

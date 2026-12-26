@@ -24,20 +24,10 @@ pb plugin install official-plugins/notebook
 
 ## Use
 
-A `.ipynb` file opens as framed cells, with the prompt (`[3]`, `[*]` while running) on top
+A `.ipynb` file opens as framed cells, with the prompt (`[1]`, `[*]` while running) on top
 and the output below:
 
-```text
-   ╭─ [1] ───────────────╮
- 1 │ x = 20              │
- 2 │ x * 2               │
-   ╰─────────────────────╯
-     40
-
-   ╭─ Markdown ──────────╮
- 1 │ # A title           │
-   ╰─────────────────────╯
-```
+![Notebook plugin showing framed code and markdown cells with inline output](preview.svg)
 
 It is one buffer: motions, search and selections go from cell to cell. Saving keeps cell ids,
 metadata and attachments, and writes outputs as Jupyter does.
@@ -48,11 +38,11 @@ notebook writes such a file, and `:w name.ipynb` from one makes a notebook.
 
 ### Kernels
 
-As in JupyterLab, a notebook runs in the kernel its metadata names. When it names none, or
-`python3`, cells run in the nearest `.venv` from the file's folder up to the workspace root,
-else in `python3`. A notebook naming a kernel that is not installed also runs there, and the
-first run says so. While it runs, the statusline of the buffer's views names it
-(`kernel: .venv (3.12)`); to leave it out:
+A notebook runs in the kernel specified in its metadata. When none is set (or `python3` is specified), cells run in the nearest `.venv` between the file's directory and the workspace root, falling back to `python3`.
+
+Use `:nb-kernel` (`<space>k`) to switch between `.venv`, `python3`, and installed Jupyter kernels. Picking a kernel stops the running one and updates `kernelspec` on save.
+
+While a kernel is active, the statusline shows it (e.g. `kernel: .venv (3.12)`). To hide it:
 
 ```lua
 return { plugins = { notebook = { settings = { kernel_indicator = false } } } }
@@ -60,17 +50,9 @@ return { plugins = { notebook = { settings = { kernel_indicator = false } } } }
 
 ### Images
 
-A cell's PNG output (a matplotlib figure, say) is drawn under the cell, in place of its
-`[image/png]` row, as in JupyterLab: when the cell runs, and when the notebook opens with its
-outputs. It is drawn with the [kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/)
-(kitty, Ghostty, WezTerm, Rex and others) at its size in cells of 8 × 16 pixels, at most 80
-columns wide, and scrolls with the text. A terminal without the protocol (Terminal.app, and
-tmux or GNU screen in any terminal) keeps the `[image/png]` row; `:nb-open` (`<space>i`)
-opens the image in the system's viewer, JPEG images too.
+PNG outputs (such as matplotlib figures) render inline beneath the cell using the [kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/) (kitty, Ghostty, WezTerm, Rex), up to 80 columns wide, and scroll with the buffer.
 
-`:nb-kernel` (`<space>k`) lists the `.venv`, `python3` and the installed kernels; the one picked
-starts at the next run, and saving a notebook writes it to its `kernelspec`. Picking one stops
-the running kernel, and a running cell with it.
+Terminals without graphics protocol support (Terminal.app, tmux, GNU screen) show `[image/png]`. Run `:nb-open` (`<space>i`) to open PNG or JPEG outputs in the system viewer.
 
 ### Keys
 

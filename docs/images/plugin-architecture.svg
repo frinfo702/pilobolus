@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 250" width="760" height="250" role="img" aria-label="Pilobolus Wasm plugin architecture: sandboxed WAMR guest communicates through a permission gate with the workspace server">
+  <defs>
+    <style>
+      .bg { fill: #0f0f0f; }
+      .box { fill: #131313; stroke: #262626; stroke-width: 1; }
+      .box-accent { fill: #141926; stroke: #35476e; stroke-width: 1; }
+      .tag { fill: #1c1c1c; stroke: #2e2e2e; stroke-width: 1; }
+      .label { fill: #8b8b88; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 10px; letter-spacing: 0.06em; }
+      .mono { fill: #ececea; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 11.5px; font-weight: 500; }
+      .mono-sm { fill: #c7c7c4; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 10px; }
+      .title { fill: #ececea; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 13px; font-weight: 500; }
+      .muted { fill: #8b8b88; font-family: 'Geist', ui-sans-serif, system-ui, sans-serif; font-size: 11px; }
+      .accent { fill: #b7c8ff; font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 10.5px; font-weight: 500; }
+      .line { fill: none; stroke: #b7c8ff; stroke-width: 1.25; stroke-opacity: 0.65; }
+      .line-muted { fill: none; stroke: #4b4b4b; stroke-width: 1.25; }
+    </style>
+  </defs>
+
+  <rect class="bg" width="760" height="250" rx="10" />
+
+  <!-- Wasm Sandbox -->
+  <rect x="28" y="34" width="212" height="182" rx="10" class="box-accent" />
+  <text x="44" y="58" class="label">WAMR SANDBOX</text>
+  <text x="44" y="80" class="mono">plugin.wasm</text>
+  <text x="44" y="98" class="muted">wasm32-freestanding guest</text>
+
+  <rect x="44" y="116" width="180" height="36" rx="6" class="box" />
+  <text x="56" y="138" class="mono-sm">pb_init(settings)</text>
+
+  <rect x="44" y="162" width="180" height="36" rx="6" class="box" />
+  <text x="56" y="184" class="mono-sm">pb_handle(event)</text>
+
+  <!-- Permission Gate -->
+  <rect x="292" y="34" width="176" height="182" rx="10" class="box" />
+  <text x="308" y="58" class="label">PERMISSION GATE</text>
+  <text x="308" y="80" class="mono">plugin.toml</text>
+  <text x="308" y="98" class="muted">Deny by default</text>
+
+  <rect x="308" y="114" width="44" height="22" rx="4" class="tag" />
+  <text x="330" y="129" text-anchor="middle" class="mono-sm">lsp</text>
+
+  <rect x="360" y="114" width="92" height="22" rx="4" class="tag" />
+  <text x="406" y="129" text-anchor="middle" class="mono-sm">exec: [...]</text>
+
+  <rect x="308" y="144" width="66" height="22" rx="4" class="tag" />
+  <text x="341" y="159" text-anchor="middle" class="mono-sm">fs_read</text>
+
+  <rect x="382" y="144" width="70" height="22" rx="4" class="tag" />
+  <text x="417" y="159" text-anchor="middle" class="mono-sm">client_env</text>
+
+  <text x="308" y="196" class="muted">Checked on every call</text>
+
+  <!-- Host APIs -->
+  <rect x="520" y="34" width="212" height="84" rx="10" class="box" />
+  <text x="536" y="58" class="label">UI &amp; EDITOR API</text>
+  <text x="536" y="78" class="title">Views, overlays &amp; buffers</text>
+  <text x="536" y="98" class="muted">commands, pickers, popups, blocks</text>
+
+  <rect x="520" y="132" width="212" height="84" rx="10" class="box" />
+  <text x="536" y="156" class="label">BACKEND API</text>
+  <text x="536" y="176" class="title">Languages &amp; processes</text>
+  <text x="536" y="196" class="muted">LSP, diagnostics, exec, formats</text>
+
+  <!-- Arrows -->
+  <path class="line" d="M 240 108 L 292 108" />
+  <text x="266" y="100" text-anchor="middle" class="accent">call</text>
+
+  <path class="line-muted" d="M 292 146 L 240 146" />
+  <text x="266" y="162" text-anchor="middle" class="muted">events</text>
+
+  <path class="line" d="M 468 96 L 520 76" />
+  <path class="line" d="M 468 152 L 520 174" />
+</svg>

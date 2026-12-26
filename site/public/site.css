@@ -211,12 +211,7 @@ a {
   transition:
     background-color 150ms var(--ease),
     border-color 150ms var(--ease),
-    color 150ms var(--ease),
-    transform 160ms var(--ease-out);
-}
-
-.btn:active {
-  transform: scale(0.97);
+    color 150ms var(--ease);
 }
 
 .btn-primary {
@@ -288,8 +283,7 @@ a {
   cursor: pointer;
   transition:
     background-color 150ms var(--ease),
-    color 150ms var(--ease),
-    transform 160ms var(--ease-out);
+    color 150ms var(--ease);
 }
 
 .copy-icon {
@@ -317,10 +311,6 @@ a {
 .copy-btn[data-state='failed'] .copy-icon-failed {
   opacity: 1;
   transform: none;
-}
-
-.copy-btn:active {
-  transform: scale(0.96);
 }
 
 .copy-btn[data-state='copied'] {
@@ -750,12 +740,20 @@ a {
 
 .doc-install {
   margin-top: 18px;
+  height: auto;
+  min-height: 46px;
+  padding: 10px 6px 10px 14px;
+}
+
+.doc-install .command-text {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .doc-figure img {
   display: block;
   width: 100%;
-  max-width: 520px;
+  max-width: 420px;
   height: auto;
   margin-inline: auto;
   border: 1px solid var(--line-soft);
@@ -968,6 +966,19 @@ a {
   font: 400 11.5px/1.65 var(--font-mono);
 }
 
+.prose-figure {
+  margin: 20px 0 24px;
+}
+
+.prose-figure img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--night);
+}
+
 .prose blockquote {
   margin: 18px 0;
   padding-left: 16px;
@@ -1112,13 +1123,7 @@ a {
   background: var(--surface);
   color: inherit;
   text-decoration: none;
-  transition:
-    border-color 150ms var(--ease),
-    transform 160ms var(--ease-out);
-}
-
-.plugin-card:active {
-  transform: scale(0.98);
+  transition: border-color 150ms var(--ease);
 }
 
 .plugin-card h3 {
@@ -1260,44 +1265,25 @@ a {
   margin-top: 0;
 }
 
-.ext-summary {
-  margin: 14px 0 0;
-  color: var(--ink-soft);
-  font-size: 15px;
-  line-height: 1.65;
-}
-
-.ext-features {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin: 12px 0 0;
-  padding: 0;
-  list-style: none;
-}
-
-.ext-features li {
-  position: relative;
-  padding-left: 16px;
-  color: var(--ink-soft);
-  font-size: 14px;
-  line-height: 1.6;
-}
-
-.ext-features li::before {
-  content: '';
-  position: absolute;
-  left: 3px;
-  top: 0.68em;
-  width: 4px;
-  height: 4px;
-  border-radius: 50%;
-  background: var(--muted);
+.ext-install-block {
+  padding-bottom: 28px;
+  border-bottom: 1px solid var(--line-soft);
 }
 
 .ext-install {
-  margin-top: 14px;
-  height: 40px;
+  margin-top: 12px;
+  height: 44px;
+}
+
+.ext-install-note {
+  margin: 10px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.ext-prose {
+  margin-top: 28px;
 }
 
 /* ---------- Not found ---------- */
@@ -1474,7 +1460,7 @@ a {
   }
 
   .docs-shell {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 24px;
     padding-top: 36px;
     padding-bottom: 72px;
@@ -1645,13 +1631,5 @@ a {
   *::after {
     animation: none !important;
     transition-property: color, background-color, border-color, text-decoration-color, opacity, box-shadow !important;
-  }
-
-  .btn:active,
-  .copy-btn:active,
-  .plugin-card:active,
-  .search-submit:active,
-  .filter-tab:active {
-    transform: none;
   }
 }

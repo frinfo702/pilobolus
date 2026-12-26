@@ -1,56 +1,32 @@
 # Dev containers
 
-`:devcontainer` reopens the editor in the workspace's dev container: the client stays in your
-terminal, and its server, language servers, the index and plugins run in the container, with
-the container's toolchain.
+`:devcontainer` reopens the editor inside the workspace's dev container. The terminal client stays local while the workspace server, language servers, index, and plugins run inside the container with its toolchain.
 
-1. `devcontainer up --workspace-folder <root>` starts (or reuses) the container. It reads
-   `devcontainer.json`, features, Dockerfiles and compose files.
-2. A Linux `pb` of the server's version is copied to `~/.cache/pilobolus/pb-<version>` in the
-   container, under the home of its `remoteUser`. Releases before 0.2.11 have no `pb proxy`;
-   with an older or development build, set `settings.exe`. The first time, the release for the
-   container's architecture is downloaded and streamed into the container; nothing is written
-   on this machine. `settings.exe` copies a Linux `pb` of your own instead, every time, to
-   `~/.cache/pilobolus/pb-dev`. The copy counts only once `pb --version` runs in the
-   container and, for the release, names the server's version.
-3. The client reconnects through `docker exec -i … pb proxy` (see `editor.reconnect` in
-   [docs/plugins.md](../../docs/plugins.md)) to a server in the container, on the file it was
-   showing when that file is in the workspace.
+## How it works
 
-The commands `devcontainer` (`npm install -g @devcontainers/cli`), `docker` and `sh` must be
-in the `PATH` of the workspace server; `curl` and `tar` too, for the release. Release builds
-link glibc dynamically, so the container needs glibc. It needs a POSIX `sh` and `id`, `awk`,
-`uname`, `cat`, `rm`, `mkdir`, `chmod`, `mv` and `test` too, so distroless images do not work.
-On Alpine (musl), build a static `pb` (`zig build -Dtarget=x86_64-linux-musl`) and set
-`settings.exe` to it.
+1. Runs `devcontainer up --workspace-folder <root>` to start or reuse the container.
+2. Installs a matching Linux `pb` binary to `~/.cache/pilobolus/pb-<version>` inside the container (or copies your own binary via `settings.exe` to `pb-dev`).
+3. Reconnects the client over `docker exec -i … pb proxy` (see `editor.reconnect` in [Plugin API](../../docs/plugins.md)).
+
+## Requirements
+
+- **Host**: `devcontainer` (`npm install -g @devcontainers/cli`), `docker`, and `sh` in `PATH` (`curl` and `tar` for release downloads).
+- **Container**: glibc (prebuilt releases link glibc) and POSIX shell utilities (`sh`, `id`, `awk`, `uname`, `cat`, `rm`, `mkdir`, `chmod`, `mv`, `test`). Distroless images are not supported; on Alpine/musl, build a static binary with `zig build -Dtarget=x86_64-linux-musl` and point `settings.exe` to it.
 
 ## Limits
 
-- The buffer must be saved first: the server in the container opens the file from disk, and
-  unsaved changes would stay behind in the host's server. `:devcontainer` refuses until then.
-- The client asks before it runs the `docker exec` command (type `yes` and Enter to follow), and asks again
-  whenever a server, the container's included, wants it to run a command on this machine.
-- Once the command starts, the client has left the host's server. If the command then ends
-  before a server answers (a stopped container, a broken `pb`), the client exits rather
-  than going back; run `pb` again to return to the host's server.
-
-- `pb run` and `pb shell` from a host shell still run on the host and reach the host's server.
-- Yanks reach the host clipboard through OSC 52, but `"+p`/`"*p` read the container's
-  clipboard, which usually has none.
-- The server in the container reads the container's configuration
-  (`~/.config/pilobolus/init.lua` there), and the plugins installed there; a workspace's
-  `.pilobolus/init.lua` is reviewed only by a client run inside the container.
-
-Detaching (`Ctrl+Q`) leaves the server running in the container, as on the host. To stop it,
-run the cached binary as the same user, from the same folder, with that user's home (`<home>`,
-such as `/home/vscode`):
+- **Save before switching**: `:devcontainer` refuses if the current buffer has unsaved changes.
+- **Explicit confirmation**: the client asks you to type `yes` before running `docker exec`.
+- **Host vs. container**: `pb run` / `pb shell` on the host still talk to the host server. Yanks reach the host clipboard via OSC 52, while `"+p` reads the container's clipboard.
+- **Container config**: the container server reads `~/.config/pilobolus/init.lua` and plugins inside the container.
+- **Stopping the container server**: detaching (`Ctrl+Q`) leaves the server running. Stop it with:
 
 ```sh
 docker exec -u <remoteUser> -w <remoteWorkspaceFolder> -e HOME=<home> <container> \
   <home>/.cache/pilobolus/pb-<version> server stop
 ```
 
-(`pb-dev` in place of `pb-<version>` when `settings.exe` is set.)
+(Use `pb-dev` instead of `pb-<version>` when `settings.exe` is set.)
 
 ## Configuration
 

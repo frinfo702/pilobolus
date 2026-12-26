@@ -1,16 +1,9 @@
 # API coverage
 
-<!--
-Neovim and Helix (Steel) extension APIs against the Plugin API (plugins.md).
-
-Each item: a mark, the API names in backticks, then an optional note after " — ".
-Text before the first backtick names a group that stands for many APIs.
-APIs tied to one editor or its language runtime (Vimscript, RPC, Lua utilities,
-Steel runtime, Helix built-in commands) are left out.
--->
+Comparison of Neovim and Helix (Steel) extension APIs against the [Plugin API](plugins.md). APIs specific to one editor's language runtime (Vimscript, RPC, Lua utilities, Steel runtime, Helix built-in commands) are excluded.
 
 - [x] Supported
-- [~] Partial: part of it, by combining host calls, or only as a static `init.lua` setting
+- [~] Partial — subset supported, requires combining host calls, or static `init.lua` setting
 - [ ] Missing
 
 ## Neovim
@@ -47,7 +40,7 @@ Version: v0.13.0
 - [x] `nvim_win_get_buf` — editor.get_active_view({view_id}) → document_id
 - [~] `nvim_win_set_buf` — editor.open_file, by path only
 - [x] `nvim_win_get_cursor` — editor.get_active_view → line, column_byte
-- [~] `nvim_win_set_cursor` — editor.open_file with line/col
+- [x] `nvim_win_set_cursor` — editor.set_cursor
 - [~] `nvim_open_win` — ui.show_popup; splits and floats as other clients (`pb --beside`, `pb --float-of`)
 - [~] `nvim_win_close`, `nvim_win_hide` — ui.close_popup; popups only
 - [ ] `nvim_win_set_config`, `nvim_win_get_config`
@@ -64,7 +57,7 @@ Version: v0.13.0
 
 ### Keymaps and input
 
-- [~] `vim.keymap.set`, `nvim_set_keymap` — keymap in init.lua; static, command lines only
+- [~] `vim.keymap.set`, `nvim_set_keymap` — ui.register_keymap in pb_init and keymap in init.lua; static
 - [ ] `nvim_buf_set_keymap`
 - [ ] `vim.keymap.del`, `nvim_del_keymap`, `nvim_buf_del_keymap`
 - [ ] `nvim_get_keymap`, `nvim_buf_get_keymap`
@@ -74,7 +67,7 @@ Version: v0.13.0
 
 ### Autocommands
 
-- [ ] `nvim_create_autocmd` — plugins receive only command, picker_select and surface_open
+- [~] `nvim_create_autocmd` — backend.watch_documents (document_changed, document_closed) plus command, picker_select, surface_open and image_closed events
 - [ ] `nvim_del_autocmd`, `nvim_clear_autocmds`, `nvim_get_autocmds`
 - [ ] `nvim_exec_autocmds`
 - [ ] `nvim_create_augroup`, `nvim_del_augroup_by_id`, `nvim_del_augroup_by_name`
@@ -89,7 +82,7 @@ Version: v0.13.0
 - [ ] `vim.ui.input`
 - [ ] `vim.ui.open`
 - [ ] `vim.ui.progress_status`
-- [ ] `vim.ui.img.set`, `vim.ui.img.get`, `vim.ui.img.del`
+- [~] `vim.ui.img.set`, `vim.ui.img.get`, `vim.ui.img.del` — ui.show_image / ui.close_image and inline images in editor.set_block
 
 ### Highlights and decorations
 
@@ -113,9 +106,9 @@ Version: v0.13.0
 
 ### Processes and network
 
-- [~] `vim.system` — backend.exec; synchronous, allow-listed commands
-- [~] `SystemObj:wait` — backend.exec returns when the command exits
-- [ ] `SystemObj:kill`, `SystemObj:write`, `SystemObj:close`, `SystemObj:is_closing`
+- [x] `vim.system` — backend.exec (sync) and backend.spawn (async); allow-listed commands
+- [~] `SystemObj:wait` — backend.exec returns when the command exits; backend.spawn emits process_exit
+- [~] `SystemObj:kill`, `SystemObj:write`, `SystemObj:close`, `SystemObj:is_closing` — backend.process_kill and backend.process_write
 - [ ] `vim.net.request`
 - [ ] `nvim_set_current_dir`
 
@@ -254,7 +247,7 @@ Version: steel-event-system @ 6be323a
 
 ### Hooks
 
-- [ ] `register-hook!`, `register-hook` — plugins receive only command, picker_select and surface_open
+- [~] `register-hook!`, `register-hook` — backend.watch_documents (document_changed, document_closed) plus command, picker_select, surface_open and image_closed events
 - [ ] `on-mode-switch`, `mode-switch-old`, `mode-switch-new`
 - [ ] `post-insert-char`
 - [ ] `post-command`

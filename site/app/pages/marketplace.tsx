@@ -21,7 +21,7 @@ export function MarketplacePage(handle: Handle<{ plugins: PluginListing[]; query
         plugins: inCategory,
         hidden: query !== '' && !inCategory.some(matches),
       }
-    })
+    }).filter((section) => section.plugins.length > 0)
 
     return (
       <Document

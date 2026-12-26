@@ -23,14 +23,15 @@ describe('site routes', () => {
     assert.match(html, /class="copy-btn"/)
   })
 
-  it('GET /docs lists every guide', async () => {
+  it('GET /docs lists every guide and embeds the architecture diagram', async () => {
     let response = await get(routes.docs.href())
 
     assert.equal(response.status, 200)
     let html = await response.text()
-    for (const slug of ['editing', 'capture', 'pb-query', 'plugins', 'themes']) {
+    for (const slug of ['cli', 'editing', 'themes', 'project-config', 'capture', 'pb-query', 'plugins', 'api-coverage']) {
       assert.match(html, new RegExp(`href="/docs/${slug}"`))
     }
+    assert.match(html, /src="\/docs\/images\/architecture\.svg"/)
     assert.match(html, /curl -fsSL https:\/\/raw\.githubusercontent\.com\/frinfo702\/pilobolus\/main\/install\.sh \| sh/)
     assert.match(html, /class="copy-btn"/)
   })
@@ -44,7 +45,7 @@ describe('site routes', () => {
     assert.match(html, /href="\/docs\/plugins"/)
   })
 
-  it('GET /docs/editing renders the markdown guide', async () => {
+  it('GET /docs/editing renders the markdown guide with its screenshot', async () => {
     let response = await get(routes.doc.href({ slug: 'editing' }))
 
     assert.equal(response.status, 200)
@@ -52,7 +53,32 @@ describe('site routes', () => {
     assert.match(html, /Search and replace/)
     assert.match(html, /<h2 id="files-and-buffers">/)
     assert.match(html, /href="\/docs\/themes"/)
+    assert.match(html, /src="\/docs\/images\/hover\.png"/)
     assert.match(html, /class="table-wrap"/)
+  })
+
+  it('GET /docs/project-config and /docs/cli render as site pages', async () => {
+    let projectConfig = await get(routes.doc.href({ slug: 'project-config' }))
+    assert.equal(projectConfig.status, 200)
+    assert.match(await projectConfig.text(), /trusted-configs\.json/)
+
+    let cli = await get(routes.doc.href({ slug: 'cli' }))
+    assert.equal(cli.status, 200)
+    let cliHtml = await cli.text()
+    assert.match(cliHtml, /pb update/)
+    assert.match(cliHtml, /href="\/extensions\/devcontainer"/)
+  })
+
+  it('GET /docs/images/:file serves doc screenshots and diagrams', async () => {
+    let png = await get('/docs/images/hover.png')
+    assert.equal(png.status, 200)
+    assert.equal(png.headers.get('content-type'), 'image/png')
+
+    let svg = await get('/docs/images/architecture.svg')
+    assert.equal(svg.status, 200)
+    assert.match(svg.headers.get('content-type') ?? '', /^image\/svg\+xml/)
+
+    assert.equal((await get('/docs/images/nope.png')).status, 404)
   })
 
   it('GET /docs/api-coverage renders the checklist marks', async () => {
@@ -87,24 +113,24 @@ describe('site routes', () => {
     assert.match(html, /href="\/extensions\/zig"/)
     assert.match(html, /basedpyright Language Server/)
     assert.match(html, /href="\/extensions\/basedpyright"/)
+    assert.match(html, /href="\/extensions\/rex"[^>]*><h3>Rex panes<\/h3><div class="plugin-summary">Opens the editor&#39;s windows as Rex panes:<\/div><\/a>/)
     assert.doesNotMatch(html, /plugin-kind/)
     assert.doesNotMatch(html, /Official ·/)
     assert.doesNotMatch(html, /pb plugin install/)
   })
 
-  it('GET /extensions/:id renders the extension detail page', async () => {
+  it('GET /extensions/:id renders accurate metadata without fake version', async () => {
     let response = await get(routes.extension.href({ id: 'zig' }))
 
     assert.equal(response.status, 200)
     let html = await response.text()
     assert.match(html, /← Extensions/)
-    assert.doesNotMatch(html, /ext-hero/)
     assert.match(html, /<h1>Zig Language Support<\/h1>/)
-    assert.match(html, /Version: 0.1.0/)
+    assert.doesNotMatch(html, /Version: 0\.1\.0/)
     assert.match(html, /class="ext-tag">Language</)
     assert.match(html, /class="ext-tag">lsp</)
-    assert.match(html, /class="ext-tag">exec</)
-    assert.match(html, /ABI version: 1/)
+    assert.match(html, /class="ext-tag">exec: zig, zls</)
+    assert.match(html, /ABI: v1/)
     assert.match(html, /pb plugin install http:\/\/localhost\/plugins\/zig\/plugin\.wasm/)
     assert.match(
       html,
@@ -112,10 +138,21 @@ describe('site routes', () => {
     )
   })
 
-  it('GET /extensions/:id shows every permission the plugin asks for', async () => {
-    let html = await (await get(routes.extension.href({ id: 'rex' }))).text()
-    assert.match(html, /class="ext-tag">exec</)
-    assert.match(html, /class="ext-tag">client_env</)
+  it('GET /extensions/:id renders full README content, screenshots and permissions', async () => {
+    let rexHtml = await (await get(routes.extension.href({ id: 'rex' }))).text()
+    assert.match(rexHtml, /class="ext-tag">exec: rex</)
+    assert.match(rexHtml, /class="ext-tag">client_env: REX_BLOCK, REX_SERVER</)
+    assert.match(rexHtml, /src="\/plugins\/rex\/images\/hover\.png"/)
+    assert.match(rexHtml, /href="\/extensions\/typst-preview"/)
+
+    let nbHtml = await (await get(routes.extension.href({ id: 'notebook' }))).text()
+    assert.match(nbHtml, /src="\/plugins\/notebook\/images\/preview\.svg"/)
+    assert.match(nbHtml, /Kernels/)
+    assert.match(nbHtml, /class="table-wrap"/)
+
+    let imgRes = await get('/plugins/rex/images/hover.png')
+    assert.equal(imgRes.status, 200)
+    assert.equal(imgRes.headers.get('content-type'), 'image/png')
   })
 
   it('GET /extensions/unknown returns a 404 page', async () => {
@@ -129,7 +166,7 @@ describe('site routes', () => {
     let html = await (await get('/extensions')).text()
     assert.match(html, /<section id="programming-languages"[^>]*>[\s\S]*?basedpyright Language Server/)
     assert.match(html, /<section id="linters"[^>]*><h2[^>]*>Linters<\/h2><div class="plugin-grid"><a href="\/extensions\/ruff"/)
-    assert.match(html, /<section id="themes"[^>]*><h2[^>]*>Themes<\/h2><p class="market-section-empty">/)
+    assert.doesNotMatch(html, /id="themes"/)
     assert.match(html, /href="#programming-languages"/)
 
     // A search on the URL still renders every card, hiding the misses, so site.js can clear it.

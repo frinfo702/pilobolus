@@ -1,52 +1,39 @@
 # Command capture
 
-Commands you run in a shell can be kept in the editor: each one becomes a record of its
-command line, its output (as the terminal finally showed it) and its exit code, in a read-only
-`*capture*` buffer.
+Commands run through `pb shell` or `pb run` are recorded into the workspace server's read-only `*capture*` buffer—complete with command line, cleaned terminal output, working directory, and exit code.
 
-## Recording
+![Command capture pipeline from pb shell or pb run to the *capture* buffer](images/capture-flow.svg)
+
+## Recording commands
 
 ```sh
-pb shell                 # your $SHELL, recording every command
-pb run -- zig build test   # one command
+pb shell                   # launch $SHELL and record every command
+pb run -- zig build test   # run and record a single command
 ```
 
-`pb shell` runs your shell under a pseudo-terminal and passes every byte through untouched:
-colors, progress bars, full-screen programs and the terminal's size all work as before. A
-recorder watches the same bytes for the OSC 133 marks shells use to say where a prompt, a
-command and its output start and end (`A`, `B`, `C`, `D;<exit>`).
+Both run under a pseudo-terminal, so colors, progress bars, and interactive programs behave normally. They connect to the workspace server automatically (starting one if needed).
 
-- **zsh and bash** get the marks from `pb shell` itself. A small script in a private runtime
-  directory (mode 0700, next to the server's socket, removed on exit) installs them, then hands
-  over to your own startup files. Nothing is written in the workspace.
-- **Other shells** are recorded when they emit OSC 133 themselves (fish 4, nushell, or a
-  terminal's shell integration).
+### How shell integration works
 
-`pb run -- <cmd>` needs no marks: the command is the record. It also runs under a
-pseudo-terminal, so the program still sees a terminal (colors, progress output). Input piped
-into `pb run` is not echoed, and its end reaches the program as end of file.
+`pb shell` watches the byte stream for **OSC 133** prompt/command markers (`A`, `B`, `C`, `D;<exit>`):
 
-Both connect to the workspace's server, starting one if needed. Without a server, or with
-`capture.enabled = false`, the command still runs; it just isn't recorded.
+- **zsh and bash**: `pb shell` injects lightweight hooks via a temporary directory (`0700`, removed on exit) and then loads your normal shell startup files. Nothing is written to your workspace.
+- **Other shells**: recorded automatically if the shell emits OSC 133 (such as fish 4, nushell, or terminal shell integration).
 
-## What a record holds
+`pb run -- <cmd>` needs no shell marks—the single command is recorded directly. Stdin piped into `pb run` is forwarded without echo and closed cleanly at EOF.
 
-- **Command line**: from the `C` mark (`cmdline=` / `cmdline_url=`), or else as typed after the
-  prompt.
-- **Output**, cleaned the way the terminal resolved it:
-  - escape sequences are removed;
-  - `\r` overwrites and cursor moves leave only each line's final state, so a progress bar
-    ends as its last frame;
-  - lines wrap at the terminal's width as they did on screen.
-- **Exit code**: from `D;<n>`. It is shown only when it isn't 0.
-- **Working directory**: from OSC 7. Paths in the output are resolved against it.
+## What each record contains
 
-A full-screen program (anything on the alternate screen, such as `vim` or `less`) is not
-recorded; its record says `[full-screen program: output not recorded]`.
+- **Command line** — taken from the OSC 133 `C` mark or the typed prompt line.
+- **Cleaned output** — ANSI escape sequences are stripped, `\r` overwrites resolve to their final frame (so progress bars become a single clean line), and lines wrap at the terminal width.
+- **Exit code** — shown as `[exit <n>]` whenever non-zero.
+- **Working directory** — tracked via OSC 7 so relative paths in output can be opened from the editor.
 
-## In the editor
+Full-screen programs using the alternate screen (like `vim` or `less`) are not recorded; their entry shows `[full-screen program: output not recorded]`.
 
-`:output` (or `:capture`) opens `*capture*`:
+## Viewing captured output
+
+Run `:output` (or `:capture`) in the editor to open `*capture*`:
 
 ```text
 $ zig build test
@@ -54,41 +41,38 @@ running 2 tests
 test result: FAILED. 1 passed; 1 failed
 [exit 101]
 $ ls
-Cargo.toml  src
+build.zig  main.zig  server
 ```
 
-It is an ordinary buffer except that edits are refused:
+`*capture*` is a read-only buffer with full search, selection, and yank support, plus:
 
-- selection, search and yank work as anywhere else;
-- `[p` / `]p` move to the previous / next command;
-- `gf` opens a `path:line:col` under the cursor, relative to the command's directory.
+| Key | Action |
+| --- | --- |
+| `[p` / `]p` | Jump to previous / next command |
+| `gf` | Open `path:line:col` under the cursor (resolved against the command's directory) |
 
-## Limits
+## Configuration and limits
 
-`capture.max_records` (default 1000) and `capture.max_bytes` (default 64 MiB) bound the
-buffer. Past either one, the oldest records go first. Nothing is written to disk.
+Captured records live only in memory—nothing is written to disk. When either limit is reached, the oldest records are evicted first.
 
 ```lua
 return {
-  capture = { enabled = true, max_records = 1000, max_bytes = 64 * 1024 * 1024 },
+  capture = {
+    enabled = true,
+    max_records = 1000,
+    max_bytes = 64 * 1024 * 1024, -- 64 MiB
+  },
 }
 ```
 
-## For other producers
+## Custom producers (protocol)
 
-A terminal emulator or another tool can send records itself, with no `pb shell` in between.
-It sends `ClientMessage::Capture` frames on the server's socket (see `editor_protocol`), one
-event per frame, tagged by `kind`:
+Terminal emulators or external tools can push capture records directly over the workspace Unix socket using `capture` client frames, one event per frame:
 
-| Event | Fields | |
+| `kind` | Fields | Description |
 | --- | --- | --- |
-| `start` | `id`, `command`, `cwd` (optional) | A command began. Ids must not repeat across producers: `pb shell` uses `pid << 32 \| n`. |
-| `output` | `id`, `text` | Cleaned output text, appended as it comes. |
-| `end` | `id`, `exit_code` (optional) | The command finished. |
+| `start` | `id`, `command`, `cwd?` | A command started. Use unique IDs across producers (`pb shell` uses `pid << 32 \| n`). |
+| `output` | `id`, `text` | Cleaned output chunk to append. |
+| `end` | `id`, `exit_code?` | The command finished. |
 
-`editor_capture::Recorder` turns raw terminal bytes into these events, for a producer that has
-the byte stream. A producer that already knows where each command starts and ends (a terminal
-with its own screen model) can send the events directly.
-
-Clients that subscribe to the `capture` topic receive each finished record whole
-(`Event::Capture`: command, output, exit code, cwd, start and end times).
+Clients subscribed to the `capture` event topic receive each completed record whole (command, output, exit code, working directory, start/end timestamps).

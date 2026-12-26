@@ -12,6 +12,16 @@ import { MarketplacePage } from '../pages/marketplace.tsx'
 import { NotFoundPage } from '../pages/not-found.tsx'
 import { routes } from '../routes.ts'
 
+const SAFE_IMAGE_RE = /^[a-zA-Z0-9._-]+\.(?:png|webp|svg|jpe?g)$/i
+
+function imageContentType(file: string): string {
+  const lower = file.toLowerCase()
+  if (lower.endsWith('.png')) return 'image/png'
+  if (lower.endsWith('.webp')) return 'image/webp'
+  if (lower.endsWith('.svg')) return 'image/svg+xml; charset=utf-8'
+  return 'image/jpeg'
+}
+
 export default createController(routes, {
   actions: {
     async assets(context) {
@@ -28,6 +38,23 @@ export default createController(routes, {
       let doc = await renderDoc(context.params.slug)
       if (!doc) return context.render(<NotFoundPage />, { status: 404 })
       return context.render(<DocPage doc={doc} />)
+    },
+    async docImage(context) {
+      let file = context.params.file
+      if (!SAFE_IMAGE_RE.test(file)) return new Response('Not Found', { status: 404 })
+
+      let path = resolve(repoRoot, 'docs', 'images', file)
+      try {
+        let bytes = await readFile(path)
+        return new Response(new Uint8Array(bytes), {
+          headers: {
+            'Content-Type': imageContentType(file),
+            'Cache-Control': 'public, max-age=300',
+          },
+        })
+      } catch {
+        return new Response('Not Found', { status: 404 })
+      }
     },
     async marketplace(context) {
       let url = new URL(context.request.url)
@@ -76,6 +103,26 @@ export default createController(routes, {
           `Plugin binary not built yet: ${plugin.sourcePath}/${plugin.manifest.entry}\n`,
           { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8' } },
         )
+      }
+    },
+    async pluginImage(context) {
+      let plugin = await findPlugin(context.params.id)
+      let file = context.params.file
+      if (!plugin || !SAFE_IMAGE_RE.test(file)) {
+        return new Response('Not Found', { status: 404 })
+      }
+
+      let path = resolve(repoRoot, plugin.sourcePath, file)
+      try {
+        let bytes = await readFile(path)
+        return new Response(new Uint8Array(bytes), {
+          headers: {
+            'Content-Type': imageContentType(file),
+            'Cache-Control': 'public, max-age=300',
+          },
+        })
+      } catch {
+        return new Response('Not Found', { status: 404 })
       }
     },
   },

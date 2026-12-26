@@ -1,92 +1,82 @@
 # `pb query`
 
-`pb query` lets tools outside the editor (scripts, agents, other editors) ask about the code in
-the current workspace. It asks the workspace's running server over its socket, so answers
-include unsaved buffers and live language-server results. It **never starts a server**. With
-none running, it opens the index the last server left in `$XDG_CACHE_HOME/pilobolus/`,
-read-only, and answers from that.
+`pb query` lets scripts, tools, and agents query code in the current workspace from outside the editor.
 
-```
+- When a workspace server is running, `pb query` queries it over its Unix socket—including unsaved buffers and live LSP results.
+- When no server is running, it **never starts one**. Instead, it opens the last SQLite index in `$XDG_CACHE_HOME/pilobolus/` read-only.
+
+```sh
 pb query [--json] [--socket <path>] <command> [args]
 ```
 
-The workspace is the nearest ancestor of the working directory that holds `.git` or `.jj`,
-the same rule the editor uses. The socket defaults to that workspace's socket.
+The workspace root is the nearest ancestor containing `.git` or `.jj`.
 
 ## Commands
 
-| Command | Answers with |
+| Command | Description |
 | --- | --- |
-| `symbol <name> [--exact\|--prefix\|--fuzzy] [--kind <k>]… [--limit <n>]` | Definitions whose name matches. Fuzzy by default, limit 50. |
-| `def <name \| path:line[:col]> [--kind <k>]…` | Definitions of a name, or of the symbol at a position. |
-| `refs <name \| path:line[:col]> [--limit <n>]` | References. |
-| `typedef <path:line[:col]>` | Type definition (needs a language server). |
-| `impl <name \| path:line[:col]>` | Implementations. |
-| `outline <path>` | The symbols of one file, in order. |
-| `grep <pattern> [-e\|--regex] [-i] [--limit <n>]` | Matching lines. Literal by default. Narrowed by the trigram index, then verified. |
-| `deps <path> [--importers]` | What the file imports, or with `--importers`, what imports it. |
-| `status` | Index progress, file count, DB size, language servers, capture. |
-| `messages [--after <seq>] [--level <l>] [--limit <n>]` | The server's message history, oldest first. Server only. |
+| `symbol <name> [--exact\|--prefix\|--fuzzy] [--kind <k>]… [--limit <n>]` | Find definitions matching `<name>` (fuzzy by default, limit 50). |
+| `def <name \| path:line[:col]> [--kind <k>]…` | Jump to definitions of a name or the symbol at a position. |
+| `refs <name \| path:line[:col]> [--limit <n>]` | Find references. |
+| `typedef <path:line[:col]>` | Find type definition (requires a running language server). |
+| `impl <name \| path:line[:col]>` | Find implementations. |
+| `outline <path>` | List symbols in a single file, in source order. |
+| `grep <pattern> [-e\|--regex] [-i] [--limit <n>]` | Search lines (literal by default; accelerated by the trigram index). |
+| `deps <path> [--importers]` | Show what a file imports, or with `--importers`, what imports it. |
+| `status` | Show index progress, file count, DB size, language servers, and capture state. |
+| `messages [--after <seq>] [--level <l>] [--limit <n>]` | Read server message history, oldest first (requires a running server). |
 
-A target in the form `path:line[:col]` is a position only when `path` names an existing file.
-Otherwise the whole argument is a symbol name, so `def Vec::new` works. Kinds are `function`,
-`method`, `class` (also structs, enums and types), `interface` (also traits), `module`, `macro`,
-`constant`, `variant` and `other`.
+### Targets and symbol kinds
 
-Each position argument is 1-based, with columns counted in UTF-8 bytes.
+- A `path:line[:col]` argument is treated as a file position only if `path` exists on disk; otherwise it is treated as a symbol name (so `def Vec::new` works).
+- Positions are **1-based**, with columns counted in **UTF-8 bytes**.
+- Valid `--kind` values: `function`, `method`, `class` (includes structs, enums, types), `interface` (includes traits), `module`, `macro`, `constant`, `variant`, `other`.
 
-## Exit status
+## Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| 0 | At least one result (for `status`, always 0). |
-| 1 | No results. Nothing is printed. |
-| 2 | Error: bad arguments, or no server and no index. The message goes to stderr. |
+| `0` | At least one result found (always `0` for `status`). |
+| `1` | No results (nothing printed). |
+| `2` | Error (invalid arguments, or neither server nor index is available). Error written to stderr. |
 
 ## Text output (default)
 
-One result per line:
+Each match prints one line:
 
-```
+```text
 path:line:col: text
 ```
 
-- `line` and `col` are 1-based. `col` counts UTF-8 bytes, which is what compilers, `grep -b`
-  and most editors' `file:line:col` jumps use.
-- `path` is relative to the working directory when the file is under it, and absolute
-  otherwise.
-- `text` is the whole line the result is on, without its line ending.
-- `deps` prints `path:line:1: module -> target, …`. The `->` part is left out when the module
-  resolves to nothing in the workspace.
+- `path` is relative to the current directory when under it, or absolute otherwise.
+- `line` and `col` are 1-based (`col` in UTF-8 bytes).
+- `deps` prints `path:line:1: module -> target, …` (`->` omitted for external modules).
 - `messages` prints `seq level source: text`.
-- `status` prints a few `key: value` lines meant for people. Use `--json` in scripts.
+- `status` prints human-readable `key: value` lines (prefer `--json` in scripts).
 
 ## JSON Lines output (`--json`)
 
-One JSON object per line. Fields always appear in the order listed. Optional fields are left
-out when empty, never written as `null`. Positions follow the text format's rules: 1-based,
-UTF-8 byte columns, paths relative to the working directory when under it.
+With `--json`, each result is one JSON object per line. Optional fields are omitted when absent (never `null`, except in `status`).
 
-### Results (`symbol`, `def`, `refs`, `typedef`, `impl`, `outline`, `grep`)
+### Code results (`symbol`, `def`, `refs`, `typedef`, `impl`, `outline`, `grep`)
 
 ```json
 {"path":"py/shapes.py","line":1,"col":7,"end_line":1,"end_col":13,"text":"class Square:","name":"Square","kind":"class","source":"tags","stale":false,"generation":12}
 ```
 
-| Field | Type | Meaning |
+| Field | Type | Description |
 | --- | --- | --- |
-| `path` | string | File of the result. |
-| `line`, `col` | integer | Start, 1-based. |
-| `end_line`, `end_col` | integer | End (exclusive), 1-based. |
-| `text` | string | The line at `line`. |
-| `name` | string, optional | Symbol name (symbol and definition results). |
-| `kind` | string, optional | Symbol kind, from the list above. |
-| `source` | string | `lsp` (a language server, asked just now), `edge` (a language server's earlier answer, stored in the index), `tags` (Tree-sitter tags), `trigram` (text search). |
-| `stale` | bool | For `edge` results: a file involved changed since the language server gave the answer. |
-| `generation` | integer | Index generation the result was read at. It increases with every index commit. 0 means no index was involved. |
+| `path` | string | File path. |
+| `line`, `col` | integer | 1-based start position (UTF-8 byte column). |
+| `end_line`, `end_col` | integer | 1-based exclusive end position. |
+| `text` | string | Full line text at `line`. |
+| `name` | string? | Symbol name (for symbol/definition queries). |
+| `kind` | string? | Symbol kind. |
+| `source` | string | `lsp` (live LSP), `edge` (cached LSP edge), `tags` (Tree-sitter), or `trigram` (text search). |
+| `stale` | boolean | For `edge` results: whether an involved file changed since the edge was recorded. |
+| `generation` | integer | Index generation at read time (`0` if no index was used). |
 
-When results from several sources agree on a location, only the most trusted one is kept, in
-the order `lsp` > `edge` (fresh) > `edge` (stale) > `tags` > `trigram`.
+When multiple sources report the same location, Pilobolus keeps the highest-trust source: `lsp` > `edge` (fresh) > `edge` (stale) > `tags` > `trigram`.
 
 ### `deps`
 
@@ -94,22 +84,16 @@ the order `lsp` > `edge` (fresh) > `edge` (stale) > `tags` > `trigram`.
 {"path":"src/lib.rs","line":1,"module":"geo","targets":["src/geo.rs"],"generation":12}
 ```
 
-`module` is the import as written. `targets` lists the workspace files it resolves to, and is
-empty for an external module.
+`targets` lists workspace files the import resolves to (`[]` for external modules).
 
 ### `status`
-
-A single object (a `StatusReport` from `editor_protocol`):
 
 ```json
 {"root":"/w","index":{"state":"idle","done":4,"total":4,"files":4,"definitions":6,"edges":0,"generation":3,"disk_bytes":135168,"last_error":null},"lsp":[],"capture":null}
 ```
 
-`index` is `null` when indexing is off. `state` is one of `starting`, `scanning`, `indexing`,
-`idle` and `failed`. Each `lsp` entry has `language`, `command`, `state` (`starting`, `running`,
-`restarting`, `failed`, `stopped`), `restarts`, `pending_requests` and `last_error`. Fields
-that can be missing appear as `null` here, because the status object is passed through from
-the protocol unchanged.
+- `index.state`: `starting`, `scanning`, `indexing`, `idle`, or `failed` (`index` is `null` if indexing is disabled).
+- `lsp[]`: entries with `language`, `command`, `state` (`starting`, `running`, `restarting`, `failed`, `stopped`), `restarts`, `pending_requests`, and `last_error`.
 
 ### `messages`
 
@@ -117,11 +101,8 @@ the protocol unchanged.
 {"seq":7,"level":"warning","source":"lsp:rust","text":"rust-analyzer failed to load workspace","timestamp_ms":1765180800000}
 ```
 
-`level` is `error`, `warning`, `info` or `log`. `source` is `editor`, `lsp:<language>`, or
-`client:<name>` for messages a client or tool posted. `timestamp_ms` is Unix time in
-milliseconds. Pass the last `seq` you saw to `--after` to follow new messages.
+`level` is `error`, `warning`, `info`, or `log`. Pass the last seen `seq` to `--after` to tail new messages.
 
 ## Stability
 
-These formats are pinned by `crates/pilobolus/tests/phase4_query.rs`. New fields may be added
-at the end of an object. Existing fields keep their names, types and meaning.
+Existing JSON field names, types, and meanings are kept stable. New fields may be appended to the end of objects.

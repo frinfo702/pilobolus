@@ -6,7 +6,7 @@ process.env.STATIC_EXPORT = '1'
 process.env.BASE_PATH ??= '/pilobolus'
 process.env.SITE_ORIGIN ??= 'https://frinfo702.github.io'
 
-const [{ router }, { DOCS }, { listPlugins }, { basePath, siteHref }, { assets, scriptEntry }] =
+const [{ router }, { DOCS, repoRoot }, { listPlugins }, { basePath, siteHref }, { assets, scriptEntry }] =
   await Promise.all([
     import('./app/router.ts'),
     import('./app/data/docs.ts'),
@@ -87,7 +87,26 @@ for (const plugin of plugins) {
   } else {
     console.warn(`Skipping plugin binary: GET ${path} returned ${response.status}`)
   }
+  for (const image of plugin.images) {
+    const imgResponse = await fetchPath(siteHref(`/plugins/${id}/images/${image}`))
+    if (!imgResponse.ok) {
+      throw new Error(`GET plugin image ${id}/${image} returned ${imgResponse.status}`)
+    }
+    await writeDist(`plugins/${id}/images/${image}`, new Uint8Array(await imgResponse.arrayBuffer()))
+  }
 }
+
+try {
+  const docImagesDir = resolve(repoRoot, 'docs', 'images')
+  for (const file of await readdir(docImagesDir)) {
+    if (!/\.(?:png|webp|svg|jpe?g)$/i.test(file)) continue
+    const imgResponse = await fetchPath(siteHref(`/docs/images/${file}`))
+    if (!imgResponse.ok) {
+      throw new Error(`GET doc image ${file} returned ${imgResponse.status}`)
+    }
+    await writeDist(`docs/images/${file}`, new Uint8Array(await imgResponse.arrayBuffer()))
+  }
+} catch {}
 
 const pendingAssets = new Set<string>()
 const assetUrlPattern = new RegExp(`${escapeRegExp(assetPrefix)}[^\\s"'<>\\\\]+`, 'g')

@@ -54,19 +54,20 @@ export function SiteFooter() {
         </div>
         <nav class="footer-col" aria-label="Documentation">
           <p class="footer-label">Docs</p>
+          <a href={routes.doc.href({ slug: 'cli' })}>CLI &amp; server</a>
           <a href={routes.doc.href({ slug: 'editing' })}>Editing</a>
+          <a href={routes.doc.href({ slug: 'themes' })}>Themes</a>
+          <a href={routes.doc.href({ slug: 'project-config' })}>Project config</a>
           <a href={routes.doc.href({ slug: 'capture' })}>Command capture</a>
           <a href={routes.doc.href({ slug: 'pb-query' })}>pb query</a>
-          <a href={routes.doc.href({ slug: 'plugins' })}>Wasm plugins</a>
+          <a href={routes.doc.href({ slug: 'plugins' })}>Plugin API</a>
           <a href={routes.doc.href({ slug: 'api-coverage' })}>API coverage</a>
-          <a href={routes.doc.href({ slug: 'themes' })}>Themes</a>
         </nav>
         <nav class="footer-col" aria-label="Project">
           <p class="footer-label">Project</p>
           <a href={routes.marketplace.href()}>Extensions</a>
           <a href={RELEASES_URL}>Releases</a>
           <a href={REPO_URL}>GitHub</a>
-          <a href={`${REPO_URL}/blob/main/docs/plugins.md`}>Plugin ABI</a>
         </nav>
       </div>
       <div class="container footer-base">

@@ -1,260 +1,184 @@
 # Editing
 
-The editing features both dialects share, with their keys in each. Ex commands work in both
-dialects; `keymap` in `init.lua` can bind any of them to keys.
+Pilobolus supports both **Helix** and **Vim** editing dialects. Ex commands (`:`) work in both dialects, with tab completion above the prompt (`Tab` / `Shift-Tab`), typo suggestions for unknown commands, and custom bindings via `keymap` in `init.lua`.
 
-While you type a command name after `:`, a list above the prompt shows the commands it
-could be. `Tab` puts the next one in the prompt and `Shift-Tab` the previous one.
+## Space menu
 
-## The space menu
+Press `space` in normal or visual mode to open the workspace menu:
 
-In normal and visual mode, `space` waits for one more key, the same in both dialects:
-
-| Key | What |
+| Key | Action |
 | --- | --- |
-| `space f` | Pick a file of the workspace |
-| `space b` | Pick an open buffer |
+| `space f` | Find file in workspace |
+| `space b` | Switch open buffer |
 | `space s` / `space S` | Document / workspace symbols |
-| `space /` | Search the workspace |
-| `space k` | Hover documentation |
-| `space y` | Yank to the system clipboard (`"+y`; in Vim's normal mode it waits for a motion) |
-| `space p` / `space P` | Paste the system clipboard after / before the cursor (`"+p` / `"+P`) |
+| `space /` | Search workspace text |
+| `space k` | Show LSP hover documentation |
+| `space y` | Yank to system clipboard (`"+y`) |
+| `space p` / `space P` | Paste system clipboard after / before cursor (`"+p` / `"+P`) |
 
-`space k` shows the language server's hover text under the cursor's line, or over it when
-there is no room below. Its markdown is drawn without the markup, and its code blocks are
-highlighted in their language (in the document's when the block names none):
+Hover documentation (`space k`) renders formatted markdown with syntax-highlighted code blocks:
 
-![Hover text in a box under the cursor's line, its signature highlighted](images/hover.png)
+![Hover popup showing a highlighted Zig signature and doc comment](images/hover.png)
 
-`keymap` entries that start with `<space>` add to the menu, and override the entries
-above for the same key; a key they leave unbound still reaches the menu:
+### Customizing the space menu
+
+Any `keymap` entry starting with `<space>` adds to or overrides the menu:
 
 ```lua
-keymap = { vim = { normal = { ['<space>w'] = 'write', ['<space>q'] = 'quit' } } }
+keymap = {
+  vim = {
+    normal = {
+      ['<space>w'] = 'write',
+      ['<space>q'] = 'quit',
+    },
+  },
+}
 ```
 
-While `space` (or any keymap prefix) waits, a box in the bottom-right corner lists the
-keys that can follow and what they do. `ui = { key_hints = false }` in `init.lua` turns it
-off; it does not depend on the dialect.
+While waiting for the next key in a prefix sequence, a hint box lists available follow-up keys. Disable it with `ui = { key_hints = false }`.
 
 ## Completion
 
-In insert mode, typing an identifier (or `.` or `:`) asks the file's language server for
-completions. The menu opens below the cursor with the selected entry's documentation beside
-it: `Up` and `Down` choose an entry, `Enter` or `Tab` inserts it over the word being typed,
-and `Escape` closes the menu without leaving insert mode.
+In insert mode, typing an identifier, `.`, or `:` requests completions from the active language server.
+
+- `Up` / `Down` — select a candidate
+- `Enter` / `Tab` — insert the selected candidate
+- `Escape` — close the menu without leaving insert mode
 
 ## Files and buffers
 
-| What | Helix | Vim / any |
-| --- | --- | --- |
-| Pick a file of the workspace | `space f` | `space f`, `:files` |
-| Pick an open buffer | `space b` | `space b`, `:b`, `:ls` |
-| Switch to a buffer by number, by name, or by a part of its name only it has | | `:b <n>`, `:b <name>` |
-| Next / previous buffer | | `:bn`, `:bp` |
-| Close the buffer (`!` drops unsaved changes) | | `:bd`, `:bd!` |
-| Open a file | | `:e <path>` |
-| Revert the buffer to its file, undoably | | `:e!` |
-| Save every buffer / quit / both | | `:wa`, `:qa[!]`, `:wqa` (`:xa`) |
+Buffers live in the workspace server and keep their unsaved state when you switch away or detach.
 
-A file picker query or `:e` path ending in `:line` or `:line:col` (1-based, as compilers
-and grep print them) opens the file there: `server.py:34` matches files by `server.py` and
-opens the picked one at line 34, open already or not. `editor = { path_line = false }` in
-`init.lua` turns this off, so the whole query is matched as typed.
+| Action | Keys / Commands |
+| --- | --- |
+| Pick a workspace file | `space f`, `:files` |
+| Pick an open buffer | `space b`, `:b`, `:ls` |
+| Jump to buffer by number or unique substring | `:b <n>`, `:b <name>` |
+| Next / previous buffer | `:bn`, `:bp` |
+| Close buffer (`!` discards unsaved changes) | `:bd`, `:bd!` |
+| Open file / revert from disk (undoable) | `:e <path>`, `:e!` |
+| Save all / quit all / save and quit | `:wa`, `:qa[!]`, `:wqa` (`:xa`) |
 
-A file without write permission opens with `[RO]` on the status line and a note saying so;
-it can still be edited (the first change warns), and `:w` refuses with the reason, so
-`:w <path>` saves it under another path, which the buffer then follows. `:e!` checks the
-permission again. A failed open or save says why: permission denied, a directory, not UTF-8
-text, no space left, a read-only file system. `:e` on a file that does not exist yet says
-`[new file]`.
-
-Buffers stay open when a view leaves them, saved or not, and each view comes back to a
-buffer where it left it. `:q` still refuses to leave the last view on unsaved changes, and
-`:qa` refuses while any buffer with a file has them.
-
-The file picker lists what the index holds, or, with `index.enabled = false`, walks the
-workspace with the same ignore rules (`.gitignore`, `.ignore`, hidden files). A file that is
-already open switches to its buffer.
-
-On a terminal 70 columns or wider, pickers show what the selected item points at, next to
-the list: the start of a file, or the lines around a search result or symbol. A buffer that
-is open shows as edited; other files are read from disk, up to their first 256 KiB.
-The lines are syntax-highlighted when the file's language is one the editor knows.
-`ui = { picker_preview = false }` in `init.lua` turns the preview off.
-
-Pickers list up to 20 items at once (fewer on a short terminal); `ui = { picker_rows = 30 }`
-in `init.lua` changes that. The box keeps its size while the query narrows the list, even
-when nothing matches.
-
-On terminals at least 40 columns wide and 12 rows tall, open buffers appear as tabs across
-the top, with the current file's path on the breadcrumb row beneath it; switching buffers
-highlights their tab. `ui = { tab_bar = false, breadcrumb = false }` in `init.lua` hides
-them.
-
-## Syntax highlighting
-
-Buffers and picker previews are highlighted with Tree-sitter for Rust, Lua, TOML, JSON,
-Python, Zig, JavaScript, TypeScript, TSX, Go, C, C++, C#, Java, Bash, HTML, CSS, YAML, Ruby,
-Kotlin, Swift, PHP, Nix, Scala, Dart, R, Haskell, Elixir, Markdown, Typst, Dockerfile, OCaml,
-Clojure, CMake, Svelte and Protocol Buffers. `syntax.highlight = false`
-turns the highlighting off, and `theme.syntax_colors = false` leaves the text uncolored.
-The style of each kind of span is set under `theme` (see
-[docs/themes/README.md](themes/README.md)).
-
-`:theme` switches themes while editing: `:theme light`, `:theme dark` and
-`:theme system` choose how the configured themes are selected when `theme.light` or
-`theme.dark` is configured, `:theme zed|quiet|bare` switches the preset, and `:theme`
-alone opens a picker listing the available modes and presets. Mode and preset choices
-are independent: choosing one keeps the other.
+- **`path:line[:col]` opening**: appending `:line` or `:line:col` (1-based) to a file picker query or `:e` path opens directly at that position (e.g. `server.py:34`). Disable with `editor = { path_line = false }`.
+- **Read-only files**: files without write permission open with `[RO]` on the statusline and warn on the first edit. `:w` refuses with the reason; use `:w <path>` to save elsewhere, or `:e!` to re-check permissions.
+- **File picker**: reads from the workspace index (or walks the workspace respecting `.gitignore` and `.ignore` when `index.enabled = false`).
+- **Picker preview**: shown beside the list on terminals at least 70 columns wide, with syntax highlighting for known languages. Configure with `ui.picker_preview` (`true`) and `ui.picker_rows` (`20`).
+- **Tab bar & breadcrumb**: shown on terminals at least 40×12. Hide with `ui = { tab_bar = false, breadcrumb = false }`.
 
 ## Moving by lines and rows
 
-| What | Helix | Vim / any |
-| --- | --- | --- |
-| Go to line 34 (first non-blank), or the last line | | `:34`, `:$` |
-| Down / up a row of a wrapped line | | `gj`, `gk`, `:row-down [n]`, `:row-up [n]` |
+| Action | Keys / Commands |
+| --- | --- |
+| Jump to absolute line or last line | `:<n>` (e.g. `:34`), `:$` |
+| Move down / up one wrapped display row | `gj`, `gk`, `:row-down [n]`, `:row-up [n]` |
 
-`:34` always means the 34th line of the file, also with `ui.relative_line_numbers`, and
-goes in the jump list (`Ctrl-o` comes back). `gj` and `gk` move by the rows a long line is
-wrapped into on screen, keeping the column; with `soft_wrap` off they move by lines.
-`:row-down` and `:row-up` do the same for `keymap`, extending the selection in visual mode.
-To have `j` and `k` move by rows, while a count (`5j`) and operators (`dj`) still go by
-lines:
+`:<n>` always jumps to the absolute line's first non-blank character (even with `ui.relative_line_numbers = true`) and records a jump (`Ctrl-o` returns).
+
+`gj` and `gk` move by wrapped display rows while preserving column; without `soft_wrap`, they move by lines. To bind `j`/`k` to display rows while keeping counts (`5j`) and operators (`dj`) linewise:
 
 ```lua
-keymap = { vim = {
-  normal = { j = 'row-down', k = 'row-up' },
-  select = { j = 'row-down', k = 'row-up' },
-} }
+keymap = {
+  vim = {
+    normal = { j = 'row-down', k = 'row-up' },
+    select = { j = 'row-down', k = 'row-up' },
+  },
+}
 ```
 
-`ui = { relative_line_numbers = true }` numbers the other lines by their distance from the
-cursor's line, which keeps its own number; it is off by default.
+## Syntax highlighting
+
+Tree-sitter highlighting is built in for 36 languages, including Zig, Rust, Go, C, C++, C#, Java, Python, JavaScript, TypeScript, TSX, Lua, Bash, HTML, CSS, Svelte, JSON, YAML, TOML, Markdown, Typst, Dockerfile, Nix, Ruby, Kotlin, Swift, PHP, Scala, Dart, R, Haskell, Elixir, OCaml, Clojure, CMake, and Protocol Buffers.
+
+- Turn off Tree-sitter parsing with `syntax = { highlight = false }`.
+- Keep parsing but disable colors with `theme = { syntax_colors = false }`.
+- Switch themes at runtime with `:theme` (or `:theme light|dark|system` / `:theme zed|quiet|bare`). See [Themes](themes/README.md).
 
 ## Search and replace
 
-Patterns are regular expressions (the `regex/` engine, Rust `regex` syntax) with smart
-case: they ignore case unless they contain an upper-case letter. `^` and `$` match at line
-boundaries.
+Search uses regular expressions with smart case (case-insensitive unless the pattern contains an uppercase letter). `^` and `$` match line boundaries. Status messages report `pattern not found`, wrap-around (`search hit BOTTOM, continuing at TOP`), undo/redo limits, and empty registers.
 
-| What | Helix | Vim |
+| Action | Helix | Vim |
 | --- | --- | --- |
 | Search forward / backward | `/`, `?` | `/`, `?` |
-| Next / previous match (in the last search's direction) | `n`, `N` | `n`, `N` |
-| Search the selection / the word under the cursor | `*` | `*`, `#` |
-| Select the matches inside the selections | `s` | |
-| Split the selections at the matches | `S` | |
-| Replace | | `:[range]s/pattern/replacement/[flags]` |
+| Next / previous match | `n`, `N` | `n`, `N` |
+| Search selection or word under cursor | `*` | `*`, `#` |
+| Select matches inside selections | `s` | — |
+| Split selections at matches | `S` | — |
+| Substitute | — | `:[range]s/pattern/replacement/[flags]` |
 
-A search that matches nothing says `pattern not found`, one that goes round the end of the
-buffer says `search hit BOTTOM, continuing at TOP` (or the reverse), and `n` before any
-search says `no previous search pattern`. Likewise undo and redo with nothing left say
-`already at oldest change` / `already at newest change`, a paste from an empty register says
-`nothing in register x`, and a mistyped `:` command suggests the one it is likely a typo of
-(`unknown command: wrte (did you mean :write?)`).
+### Substitute syntax
 
-`:s` replaces on the cursor's line, or on `range`: `%` (every line), `.`, `$`, a line
-number, `'<` and `'>` (the first and last line of the visual selection `:` was last
-opened on), or `a,b` of any two. In Vim's visual
-mode `:` starts the line with `'<,'>`. Any punctuation can delimit the parts (`s#a/b#c#`).
-In the replacement, `&` and `\0` stand for the whole match; `\n`, `\t`, `\\` and `\&` are
-literal. Flags: `g` replaces every match on a line instead of the first, `i` and `I` force
-ignoring or respecting case. One `:s` is one undo step. Capture groups (`\1`) are not
-supported yet.
+- **Ranges**: current line (default), `%` (whole file), `.`, `$`, line numbers, `'<,'>` (last visual selection), or `a,b`.
+- **Delimiters**: any punctuation character works (`:s#a/b#c#`).
+- **Replacement tokens**: `&` and `\0` insert the full match; `\n`, `\t`, `\\`, and `\&` insert literals. Capture groups (`\1`) are not supported yet.
+- **Flags**: `g` (all matches on each line), `i` (ignore case), `I` (case-sensitive).
 
-## Indentation
+Each `:s` command is recorded as a single undo step.
 
-With `editor.auto_indent` (on by default), Enter, `o` and `O` keep the line's indentation,
-one level more after an opening bracket (`{`, `[`, `(`); Enter between a pair of brackets
-puts the closing one on its own line. A closing bracket typed on a blank line takes one
-level back. A level is `tab_width` spaces, or a tab with `insert_spaces = false`.
+## Indentation and auto-pairs
 
-With `editor.auto_pairs` (on by default), typing `(`, `[` or `{` in insert mode also types
-its closing bracket when the next character is a space, the end of the line or a closing
-bracket. A quote (`"`, `'`, `` ` ``) is paired the same way unless it follows a letter or
-digit, so `don't` stays as typed. Typing a closing bracket or quote that is already next
-steps over it, and Backspace between an empty pair deletes both.
+- **`editor.auto_indent`** *(default `true`)* — preserves indentation on `Enter`, `o`, and `O`, indents after `{`, `[`, `(`, expands between empty bracket pairs, and dedents a closing bracket on a blank line.
+- **`editor.auto_pairs`** *(default `true`)* — auto-closes `(`, `[`, `{`, `"`, `'`, and `` ` `` (skipping quotes after letters/digits like `don't`), steps over existing closing delimiters, and deletes empty pairs on Backspace.
 
-## Settings by language and `.editorconfig`
+## Per-language settings and `.editorconfig`
 
-The `editor` settings apply to every file. `languages.<language>` overrides them for one
-language, named as the editor knows it (`go`, `python`, `typescript`, `yaml`, …):
+Settings apply in three layers, from lowest to highest priority:
+
+1. Global `editor` settings in `init.lua`
+2. Per-language `languages.<lang>` overrides (merged with trusted [project config](project-config.md))
+3. `.editorconfig` files from the file's directory up to `root = true` (unless `editor.editorconfig = false`)
 
 ```lua
-editor = {
-  tab_width = 4,
-  insert_final_newline = true,     -- a save ends the file with a newline (default on)
-  trim_trailing_whitespace = false, -- a save drops spaces and tabs at line ends
-  format_on_save = false,          -- a save runs `:format` first
-  soft_wrap = true,                -- off: long lines stay one row and the view scrolls sideways
-  rulers = { 80 },                 -- columns to draw a ruler at
-},
-languages = {
-  go = { tab_width = 8, insert_spaces = false },
-  yaml = { tab_width = 2, rulers = {} },
-},
+return {
+  editor = {
+    tab_width = 4,
+    insert_spaces = true,
+    insert_final_newline = true,
+    trim_trailing_whitespace = false,
+    format_on_save = false,
+    soft_wrap = true,
+    rulers = { 80 },
+  },
+  languages = {
+    go = { tab_width = 8, insert_spaces = false },
+    yaml = { tab_width = 2, rulers = {} },
+  },
+}
 ```
 
-`languages.<language>` takes `tab_width`, `insert_spaces`, `auto_indent`, `auto_pairs`,
-`insert_final_newline`, `trim_trailing_whitespace`, `format_on_save`, `soft_wrap` and
-`rulers`. A trusted project config (`.pilobolus/init.lua`) merges its `languages` over
-the user's, key by key.
+Supported `.editorconfig` properties: `indent_style`, `indent_size`, `tab_width`, `end_of_line` (`lf`/`crlf`), `charset` (`utf-8`/`utf-8-bom`), `trim_trailing_whitespace`, and `insert_final_newline`.
 
-A file's `.editorconfig` settings lay over both, unless `editor.editorconfig = false`. The
-editor reads `indent_style`, `indent_size`, `tab_width`, `end_of_line` (`lf` or `crlf`),
-`charset` (`utf-8` or `utf-8-bom`), `trim_trailing_whitespace` and `insert_final_newline`;
-it looks for `.editorconfig` files from the file's directory up to one with `root = true`.
-They are read when the file is opened.
+Line endings (`\n` vs `\r\n`) and UTF-8 BOM are preserved from the file unless `.editorconfig` overrides them. `format_on_save` runs LSP formatting before writing (`:wa` saves without formatting).
 
-A file is saved with the line ending its first line had (`\r\n` or `\n`), and with the UTF-8
-byte order mark it had, unless `.editorconfig` says otherwise. A file that mixes endings is
-saved with its first line's for every line.
-
-`format_on_save` waits for the language server's answer before writing, and saves even when
-the server cannot format the file. `:wa` saves without formatting.
-
-## Display
+## Display and mouse
 
 ```lua
-editor = {
-  scrolloff = 5,  -- rows kept between the cursor and the top or bottom edge
-  mouse = true,   -- clicks move the cursor, drags select, the wheel scrolls
-},
-ui = {
-  wrap_indicator = "↪ ",  -- drawn before a wrapped line's continuation; "" for none
-  whitespace = { tab = "→", space = "·", trailing = "•", eol = "¬" },  -- all unset by default
-},
+return {
+  editor = {
+    scrolloff = 5,
+    mouse = true,
+  },
+  ui = {
+    relative_line_numbers = false,
+    wrap_indicator = "↪ ",
+    whitespace = { tab = "→", space = "·", trailing = "•", eol = "¬" },
+  },
+}
 ```
 
-`ui.wrap_indicator` takes up to 8 columns, and the continuation rows start after it. Each
-`ui.whitespace` mark is one column: `tab` is drawn in a tab's first column, `space` for each
-space, `trailing` for spaces and tabs after a line's last other character (in place of
-`tab` and `space`), and `eol` after a line's last character. Their colors are the theme's
-`wrap_indicator`, `whitespace` and `ruler` styles (see [docs/themes](themes/README.md)).
-
-With `editor.mouse`, a click puts the cursor under the pointer, a drag extends the
-selection to it, and the wheel scrolls three lines at a time, taking the cursor along when
-it would leave the view. Over a picker the wheel moves its selection. Hold Shift (in most
-terminals) to select text for the terminal's own copy instead.
+- **`ui.wrap_indicator`** — drawn before wrapped continuation lines (up to 8 columns; `""` to disable).
+- **`ui.whitespace`** — all unset by default. Colors come from `theme.wrap_indicator`, `theme.whitespace`, and `theme.ruler` (see [Themes](themes/README.md)).
+- **`editor.mouse`** — click places the cursor, drag selects, wheel scrolls 3 lines (or moves picker selection). Hold `Shift` for native terminal selection.
 
 ## System clipboard
 
-The `+` and `*` registers are the system clipboard: `"+y` and `"+p` in either dialect, and
-`space y`, `space p` and `space P` in both.
+The `+` and `*` registers map to the system clipboard (`"+y` / `"+p`, or `space y` / `space p` / `space P`).
 
-A yank into them goes to the client that typed it, which writes an OSC 52 sequence to its
-terminal; this works over SSH in terminals that support OSC 52 (in tmux, with
-`set -g set-clipboard on`). When the server's machine has a clipboard command (`pbcopy` on
-macOS, `wl-copy` under Wayland, `xclip` or `xsel` under X), the server runs it too, and a
-paste from `+` or `*` reads the clipboard with it. Without one, those registers keep what
-was last copied in the editor.
+- **Yanking** sends an OSC 52 sequence from the client (works over SSH and in tmux with `set -g set-clipboard on`) and also invokes the local clipboard tool when available (`pbcopy`, `wl-copy`, `xclip`, `xsel`).
+- **Pasting** reads from the server's clipboard tool when available, or falls back to the last in-editor yank.
 
 ```lua
 editor = {
-  auto_indent = true,
-  -- "auto": OSC 52 and the clipboard command; "osc52": OSC 52 only;
-  -- "none": `+` and `*` are ordinary registers.
-  clipboard = "auto",
+  clipboard = "auto", -- "auto" | "osc52" | "none"
 }
 ```
