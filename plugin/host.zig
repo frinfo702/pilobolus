@@ -19,6 +19,7 @@ const plugin_keys = @import("../server/plugin_keys.zig");
 const rope_mod = @import("../rope/rope.zig");
 const oom = @import("../sum_tree/sum_tree.zig").oom;
 const Surface = @import("../server/server.zig").Surface;
+const SurfacePlacement = @import("../server/server.zig").SurfacePlacement;
 
 const log = std.log.scoped(.plugin);
 
@@ -567,8 +568,8 @@ pub const Manager = struct {
     }
 
     /// Asks the plugin to show an overlay in a window of its own; whether it said it will
-    /// (`{"handled": true}`).
-    pub fn dispatchSurfaceOpen(m: *Manager, plugin_id: []const u8, surface: Surface, title: []const u8, view_id: u64) bool {
+    /// (`{"handled": true}`). A popup comes with where the view would draw it, when on screen.
+    pub fn dispatchSurfaceOpen(m: *Manager, plugin_id: []const u8, surface: Surface, title: []const u8, view_id: u64, placement: ?SurfacePlacement) bool {
         var arena_state: std.heap.ArenaAllocator = .init(m.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
@@ -577,7 +578,8 @@ pub const Manager = struct {
             .surface = @tagName(surface),
             .title = title,
             .view_id = view_id,
-        }, .{}) catch oom();
+            .placement = placement,
+        }, .{ .emit_null_optional_fields = false }) catch oom();
         const res = m.callPluginResult(plugin_id, payload) orelse return false;
         defer m.gpa.free(res);
         const parsed = std.json.parseFromSliceLeaky(Value, a, res, .{}) catch return false;

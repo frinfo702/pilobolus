@@ -8,7 +8,9 @@ Opens the editor's windows as [Rex](https://www.superlogical.com/rex/docs) panes
   closes it. `:term <command>` runs a command instead and keeps its output on screen.
 - `:pane-left`, `:pane-down`, `:pane-up` and `:pane-right` move between panes.
 - Pickers (files, buffers, grep, symbols, references, plugin pickers) and popups (hover) open in
-  floating panes. In a popup, `j`/`k`, `d`/`u` and the wheel scroll; `q`, `Esc` or `Enter` closes.
+  floating panes. A popup opens where the editor would draw it: under the cursor's line, or over
+  it when there is no room below. In a popup, `j`/`k`, `d`/`u` and the wheel scroll; `q`, `Esc`
+  or `Enter` closes.
 
 The completion menu, the key hints and the `:` line stay in the editor: they follow the cursor
 while you type. Outside Rex, when a Rex call fails, or when another Rex window is active by the
@@ -28,7 +30,7 @@ return {
         float_pickers = true,
         float_popups = true,
         picker_bounds = { 0.1, 0.1, 0.8, 0.75 },
-        popup_bounds = { 0.5, 0.6, 0.48, 0.36 },
+        popup_bounds = { 0.5, 0.6, 0.48, 0.36 }, -- when the cursor is off screen
         term_position = "float", -- or "below", "above", "left", "right"
         term_bounds = { 0.1, 0.1, 0.8, 0.75 }, -- when floating
         term_size = 0.35, -- otherwise: the terminal's share of the pane it splits

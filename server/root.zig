@@ -34,6 +34,7 @@ test {
     _ = @import("substitute.zig");
     _ = @import("cmdline.zig");
     _ = @import("nav.zig");
+    _ = @import("hover.zig");
     _ = @import("clipboard.zig");
     _ = @import("snap_test.zig");
     _ = @import("services_test.zig");

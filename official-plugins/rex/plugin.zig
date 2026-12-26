@@ -86,6 +86,17 @@ const Event = struct {
     args: []const u8 = "",
     surface: []const u8 = "",
     title: []const u8 = "",
+    /// Where the editor would draw a popup, when its anchor is on screen.
+    placement: ?Placement = null,
+};
+
+/// In cells of the editor's pane: the anchor, the pane's size and the popup's text.
+const Placement = struct {
+    anchor: struct { row: u16, col: u16 },
+    view_size: Size,
+    content: Size,
+
+    const Size = struct { width: u16, height: u16 };
 };
 
 export fn pb_handle(ptr: u32, len: u32) u64 {
@@ -176,12 +187,64 @@ fn openFloat(ev: Event) !void {
     // An answer can come after the user went to another window: focusing the float would pull
     // them back, so the editor draws it.
     if (!window.active) return error.Inactive;
+    const is_picker = std.mem.eql(u8, ev.surface, "picker");
+    const bounds = if (is_picker)
+        settings.picker_bounds
+    else if (ev.placement) |p| atAnchor(p, window.rect) else settings.popup_bounds;
     try rex(env, "session.new_layer", .{
         .window_id = window.id,
-        .bounds = if (std.mem.eql(u8, ev.surface, "picker")) settings.picker_bounds else settings.popup_bounds,
+        .bounds = bounds,
         .focus = true,
         .layout = try pane(ev.title, "--float-of", ev.view_id, null),
     });
+}
+
+/// Rows and columns a Rex pane's frame takes from its terminal (measured on Rex 2026.12: a
+/// floating layer of `h` rows of the window shows `h - 4` of them, and of `w` columns `w - 3`).
+/// Tiled panes are taken to have the same frame.
+const frame_rows = 4;
+const frame_cols = 3;
+/// Of them, the rows above the terminal.
+const frame_top = 2;
+
+/// Bounds for a popup where the editor would draw it: under the anchor's line, or over it
+/// when it does not fit below, its text starting at the anchor's column.
+fn atAnchor(p: Placement, pane_rect: Bounds) Bounds {
+    if (pane_rect[2] <= 0 or pane_rect[3] <= 0) return settings.popup_bounds;
+    // The window in cells, from the pane's share of it.
+    const win_w = (@as(f64, @floatFromInt(p.view_size.width)) + frame_cols) / pane_rect[2];
+    const win_h = (@as(f64, @floatFromInt(p.view_size.height)) + frame_rows) / pane_rect[3];
+    const pane_x = pane_rect[0] * win_w;
+    const pane_y = pane_rect[1] * win_h;
+    const row: f64 = @floatFromInt(p.anchor.row);
+    const col: f64 = @floatFromInt(p.anchor.col);
+    const w = @min(@as(f64, @floatFromInt(p.content.width)) + frame_cols, win_w);
+    var h = @as(f64, @floatFromInt(@max(p.content.height, 1))) + frame_rows;
+    // The float's frame is as wide as the pane's, so their terminals line up: the anchor's
+    // next row is the float's first, and the float's margin column sits left of the anchor.
+    const below_top = pane_y + row + 1;
+    const below_room = win_h - below_top;
+    // Above, the float's frame ends on the row over the anchor's.
+    const anchor_y = pane_y + frame_top + row;
+    const above_room = anchor_y;
+    var y: f64 = undefined;
+    if (h <= below_room) {
+        y = below_top;
+    } else if (h <= above_room) {
+        y = anchor_y - h;
+    } else if (below_room >= above_room) {
+        h = below_room;
+        y = below_top;
+    } else {
+        h = above_room;
+        y = 0;
+    }
+    if (h < frame_rows + 1) return settings.popup_bounds;
+    const x = std.math.clamp(pane_x + col - 1, 0, win_w - w);
+    // Rex refuses bounds past the window's edge, rounding included.
+    const fx = x / win_w;
+    const fy = y / win_h;
+    return .{ fx, fy, @min(w / win_w, 1 - fx), @min(h / win_h, 1 - fy) };
 }
 
 /// A Rex layout of one terminal running `pb <flag> <view> [file]` on this server.
@@ -225,23 +288,50 @@ fn clientEnv(view_id: u64) !Env {
     return .{ .block = str(env, "REX_BLOCK") orelse return error.NotInRex, .server = str(env, "REX_SERVER") };
 }
 
-/// The Rex window holding the client's pane.
-fn findWindow(env: Env) !struct { id: []const u8, active: bool } {
-    const View = struct {
-        active_window_id: []const u8 = "",
-        windows: []const struct {
-            window_id: []const u8,
-            layers: []const struct { blocks: []const struct { block_id: []const u8 } },
-        },
-    };
+/// The Rex window holding the client's pane, and where the pane sits in it.
+fn findWindow(env: Env) !struct { id: []const u8, active: bool, rect: Bounds } {
     const out = try rexOutput(env, "session.view", struct {}{}); // `.{}` would be `[]`
-    const v = std.json.parseFromSliceLeaky(View, fba.allocator(), out, .{ .ignore_unknown_fields = true }) catch return error.Rex;
-    for (v.windows) |w| for (w.layers) |l| for (l.blocks) |b| {
-        if (std.mem.eql(u8, b.block_id, env.block))
-            return .{ .id = w.window_id, .active = std.mem.eql(u8, w.window_id, v.active_window_id) };
+    const v = std.json.parseFromSliceLeaky(Value, fba.allocator(), out, .{}) catch return error.Rex;
+    const active = str(v, "active_window_id") orelse "";
+    for (items(v, "windows")) |w| for (items(w, "layers")) |l| for (items(l, "blocks")) |b| {
+        if (!std.mem.eql(u8, str(b, "block_id") orelse "", env.block)) continue;
+        const id = str(w, "window_id") orelse continue;
+        const rect = if (field(l, "layout")) |root| rectOf(root, env.block) else null;
+        return .{ .id = id, .active = std.mem.eql(u8, id, active), .rect = rect orelse .{ 0, 0, 0, 0 } };
     };
     rex_error = "rex: cannot find the window of this pane";
     return error.Rex;
+}
+
+/// The rect of `block` in a layout tree, as fractions of the window.
+fn rectOf(node: Value, block: []const u8) ?Bounds {
+    if (str(node, "block_id")) |id| {
+        if (!std.mem.eql(u8, id, block)) return null;
+        const r = items(node, "rect");
+        if (r.len != 4) return null;
+        var out: Bounds = undefined;
+        for (r, &out) |x, *o| o.* = switch (x) {
+            .float => |f| f,
+            .integer => |n| @floatFromInt(n),
+            else => return null,
+        };
+        return out;
+    }
+    const split = field(node, "split") orelse return null;
+    if (field(split, "before")) |b| if (rectOf(b, block)) |r| return r;
+    if (field(split, "after")) |a| if (rectOf(a, block)) |r| return r;
+    return null;
+}
+
+fn field(v: Value, name: []const u8) ?Value {
+    if (v != .object) return null;
+    const f = v.object.get(name) orelse return null;
+    return if (f == .null) null else f;
+}
+
+fn items(v: Value, name: []const u8) []const Value {
+    const f = field(v, name) orelse return &.{};
+    return if (f == .array) f.array.items else &.{};
 }
 
 /// Why the last `rex` call failed, for the status line.

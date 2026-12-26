@@ -45,6 +45,7 @@ const line_ops = @import("line_ops.zig");
 const rope_types = @import("../rope/types.zig");
 const rope_mod = @import("../rope/rope.zig");
 const nav = @import("nav.zig");
+const hover_ = @import("hover.zig");
 const clipboard = @import("clipboard.zig");
 const substitute = @import("substitute.zig");
 const core_search = @import("../core/search.zig");
@@ -327,6 +328,15 @@ const Completion = struct {
 /// The overlays of a view a plugin can claim and show in a window of its own.
 pub const Surface = enum { picker, popup };
 
+/// Where the view's client would draw a popup, for a plugin placing its window there: the
+/// anchor's cell on the view's screen, the screen's size, and the cells the popup's text
+/// takes when it is not cut (one column of margin each side, as a float draws it).
+pub const SurfacePlacement = struct {
+    anchor: struct { row: u16, col: u16 },
+    view_size: view_.ViewportSize,
+    content: view_.ViewportSize,
+};
+
 /// Where a view's open overlay is drawn.
 const SurfaceState = enum {
     /// By the view's own client.
@@ -495,6 +505,7 @@ pub const PluginJob = struct {
             title: []const u8,
             view_id: ViewId,
             token: u64,
+            placement: ?SurfacePlacement = null,
         },
     };
 
@@ -1772,8 +1783,42 @@ pub const Server = struct {
             .title = a.dupe(u8, if (v.nav.picker) |p| p.title else "hover") catch oom(),
             .view_id = v.id,
             .token = v.surface_token,
+            .placement = if (surface == .popup) s.popupPlacement(o.arena(), v) else null,
         } };
         o.jobs.append(o.arena(), .{ .plugin = job }) catch oom();
+    }
+
+    /// Where the view's popup would be drawn in it (`renderPopup`); null when its anchor is
+    /// off screen.
+    pub fn popupPlacement(s: *Server, arena: Allocator, v: *const ViewSession) ?SurfacePlacement {
+        const pop = v.nav.popup orelse return null;
+        const m = s.documents.get(v.document_id) orelse return null;
+        const opts = s.viewOptions(m);
+        const cells = s.cellsOf(arena, m);
+        // As the next update will scroll.
+        var scroll = v.scroll;
+        const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, opts, &scroll, m.blocks.layout(arena, m.doc.snapshot()), cells);
+        const w = @max(v.size.width, 1);
+        const h = @max(v.size.height, 1);
+        const area = layout.textAreaFor(snap.total_lines, w, opts.layout.line_numbers, cells.len > 0);
+        const wrap: layout.Wrap = .of(area.width, @max(opts.layout.tab_width, 1), opts.wrap_indent, opts.soft_wrap);
+        const ed_rows = layout.editorRowsForLayout(w, h, opts.layout);
+        const left_col = if (opts.soft_wrap) 0 else scroll.left_col;
+        const cell = layout.anchorCell(snap.visible_lines, scroll.top_line, scroll.sub_line_row_offset, left_col, wrap, pop.anchor.line, pop.anchor.column_byte, ed_rows, area.width) orelse return null;
+        // The text as a float wraps it: lines wider than `max_text` take more rows.
+        const max_text: u32 = 80;
+        var widest: u32 = 0;
+        var rows: u32 = 0;
+        for (pop.lines) |l| {
+            const lw: u32 = @intCast(width_.strWidth(l, width_.tab_width));
+            widest = @max(widest, @min(lw, max_text));
+            rows += @max((lw + max_text - 1) / max_text, 1);
+        }
+        return .{
+            .anchor = .{ .row = layout.headerRowsFor(w, h, opts.layout) + cell.row, .col = area.left + cell.col },
+            .view_size = v.size,
+            .content = .{ .width = @intCast(widest + 2), .height = @intCast(@min(rows, 12)) },
+        };
     }
 
     /// Whether the overlay opened as `token` still waits for its window.
@@ -1808,6 +1853,7 @@ pub const Server = struct {
             .popup = if (v.nav.popup) |pop| .{
                 .anchor = pop.anchor,
                 .lines = clone.clone([]const []const u8, arena, pop.lines) catch oom(),
+                .spans = clone.clone([]const []const view_.SemanticSpan, arena, pop.spans) catch oom(),
             } else null,
             .read_only = true,
         };
@@ -2893,10 +2939,13 @@ pub const Server = struct {
                 .hover => |at| switch (answer) {
                     .hover => |h| switch (h) {
                         .lines => |lines| {
-                            // The answer lives in the job's arena; the view keeps its copy.
-                            const owned = gpa.alloc([]const u8, lines.len) catch oom();
-                            for (owned, lines) |*o2, l| o2.* = gpa.dupe(u8, l) catch oom();
-                            s.setPopup(v, .{ .anchor = at, .lines = owned });
+                            // The answer lives in the job's arena; the view keeps its rendering.
+                            const lang = if (s.documents.get(v.document_id)) |m| m.doc.language() else null;
+                            const r = hover_.render(gpa, lines, lang, s.config.syntax);
+                            if (r.lines.len == 0) {
+                                hover_.free(gpa, r);
+                                s.setStatus(v, "nothing to show under the cursor", .{});
+                            } else s.setPopup(v, .{ .anchor = at, .lines = r.lines, .spans = r.spans });
                             changed = true;
                         },
                         .err => |e| {
@@ -4286,6 +4335,7 @@ pub const Server = struct {
             .popup = if (v.surface_state != .in_view) null else if (v.nav.popup) |pop| .{
                 .anchor = pop.anchor,
                 .lines = clone.clone([]const []const u8, arena, pop.lines) catch oom(),
+                .spans = clone.clone([]const []const view_.SemanticSpan, arena, pop.spans) catch oom(),
             } else null,
             .completion = if (v.completion) |*c| completionView(arena, c) else null,
             .key_hints = if (s.config.key_hints) s.keyHints(arena, v) else null,

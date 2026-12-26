@@ -1360,3 +1360,19 @@ test "a popup replaced in a float starts from its top" {
     try t.expect(s.showPopupForView(&o2, v, null, &.{"short"}));
     try t.expectEqual(0, s.floats.get(float).?.scroll);
 }
+
+test "a popup's placement is its anchor's cell on the view's screen and its text's size" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "a\nb\nccc hello");
+    var o: Outcome = .init(t.allocator);
+    defer o.deinit();
+    try t.expect(s.showPopupForView(&o, v, .{ .line = 2, .column_byte = 4 }, &.{ "ab", "hello" }));
+    const p = s.popupPlacement(o.arena(), s.views.get(v).?).?;
+    // Two columns of line numbers ("3 ") come first.
+    try t.expectEqual(2, p.anchor.row);
+    try t.expectEqual(6, p.anchor.col);
+    try t.expectEqual(40, p.view_size.width);
+    try t.expectEqual(7, p.content.width);
+    try t.expectEqual(2, p.content.height);
+}

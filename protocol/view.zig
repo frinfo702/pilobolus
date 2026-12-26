@@ -329,6 +329,10 @@ pub const PickerPreview = struct {
 pub const PopupView = struct {
     anchor: TextPoint,
     lines: []const []const u8,
+    /// Syntax spans per line, parallel to `lines`; empty when nothing is highlighted.
+    spans: []const []const SemanticSpan = &.{},
+
+    pub const serde: wire.Options = .{ .skip_if_empty = &.{"spans"} };
 };
 
 /// One key the waiting key sequence can continue with, and what it does.

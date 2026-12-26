@@ -930,7 +930,7 @@ pub const SocketServer = struct {
         defer j.destroy(s.gpa);
         const so = j.kind.surface_open;
         const pm = s.plugins orelse return s.declineSurface(so.view_id, so.token);
-        if (!pm.dispatchSurfaceOpen(so.plugin_id, so.surface, so.title, @backingInt(so.view_id)))
+        if (!pm.dispatchSurfaceOpen(so.plugin_id, so.surface, so.title, @backingInt(so.view_id), so.placement))
             s.declineSurface(so.view_id, so.token);
     }
 

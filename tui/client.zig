@@ -533,42 +533,29 @@ pub const ClientViewState = struct {
         grid.fillRect(0, 0, w, h, theme.popup);
         if (w < 4) return;
         var row: u16 = 0;
-        for (popup.lines[@min(s.viewport.top_line, popup.lines.len)..]) |line| {
+        const first = @min(s.viewport.top_line, popup.lines.len);
+        for (popup.lines[first..], first..) |line, ix| {
+            const spans = popupSpans(popup, ix);
             // Lines that fit keep their indentation; longer ones wrap at words.
             if (width.strWidth(line, width.tab_width) <= w - 2) {
                 if (row >= h) return;
-                _ = try writeClippedText(grid, row, 1, w - 2, line, theme.popup);
+                _ = try writeHighlightedLine(grid, row, 1, w - 2, line, spans, theme.popup, theme, s.syntax_colors);
                 row += 1;
                 continue;
             }
             var it: WrapIter = .{ .text = line, .max_w = w - 2 };
             while (it.next()) |part| : (row += 1) {
                 if (row >= h) return;
-                _ = try writeClippedText(grid, row, 1, w - 2, part, theme.popup);
+                const part_spans = try shiftSpans(scratch, spans, @intCast(part.ptr - line.ptr));
+                _ = try writeHighlightedLine(grid, row, 1, w - 2, part, part_spans, theme.popup, theme, s.syntax_colors);
             }
         }
     }
 
     /// The anchor's visual row (relative to the editor top) and column, when its line is
     /// on screen.
-    fn anchorPosition(s: *const ClientViewState, anchor: TextPoint, ed_rows: u16, text_w: u16) ?struct { row: u16, col: u16 } {
-        if (anchor.line < s.viewport.top_line) return null;
-        const target: u32 = anchor.line - s.viewport.top_line;
-        if (target >= s.visible_lines.items.len) return null;
-        const wrap = s.wrapFor(text_w);
-        var row: u32 = 0;
-        var i: u32 = 0;
-        while (i < target) : (i += 1) {
-            const n = layout.visualRowCountWith(s.visible_lines.items[i].text, wrap) +| @as(u32, @intCast(s.visible_lines.items[i].below.len));
-            const skip: u32 = if (i == 0) s.viewport.sub_line_row_offset else 0;
-            row +|= n -| skip;
-        }
-        const line = s.visible_lines.items[target];
-        const pos = layout.byteColToVisualPosWith(line.text, anchor.column_byte, wrap);
-        const skip: u32 = if (target == 0) s.viewport.sub_line_row_offset else 0;
-        if (pos.row < skip or row + (pos.row - skip) >= ed_rows) return null;
-        const col: u16 = @intCast(@min(pos.col -| s.leftCol(), text_w -| 1));
-        return .{ .row = @intCast(row + (pos.row - skip)), .col = col };
+    fn anchorPosition(s: *const ClientViewState, anchor: TextPoint, ed_rows: u16, text_w: u16) ?layout.AnchorCell {
+        return layout.anchorCell(s.visible_lines.items, s.viewport.top_line, s.viewport.sub_line_row_offset, s.leftCol(), s.wrapFor(text_w), anchor.line, anchor.column_byte, ed_rows, text_w);
     }
 
     /// Where the document's text goes on a row `w` wide.
@@ -681,7 +668,8 @@ pub const ClientViewState = struct {
         const st = theme.popup;
         try drawBox(grid, top_row + top, left, box_w, rows + 2, st, over(st, theme.popup_border));
         for (popup.lines[0..rows], 0..) |line, i| {
-            _ = try writeTruncatedText(grid, top_row + top + 1 + @as(u16, @intCast(i)), left + 2, box_w -| 4, line, st);
+            const row = top_row + top + 1 + @as(u16, @intCast(i));
+            _ = try writeTruncatedHighlighted(grid, row, left + 2, box_w -| 4, line, popupSpans(popup, i), st, theme, s.syntax_colors);
         }
     }
 
@@ -1481,6 +1469,29 @@ fn writeHighlightedLine(grid: *ScreenGrid, row: u16, start_col: u16, max_w: u16,
         dx += d.width;
     }
     return dx;
+}
+
+/// The spans of a popup's line `i`, if it has any.
+fn popupSpans(popup: view.PopupView, i: usize) []const view.SemanticSpan {
+    return if (popup.spans.len == popup.lines.len) popup.spans[i] else &.{};
+}
+
+/// `spans` for the part of a line that starts `offset` bytes into it.
+fn shiftSpans(scratch: Allocator, spans: []const view.SemanticSpan, offset: u32) Allocator.Error![]const view.SemanticSpan {
+    if (spans.len == 0) return spans;
+    const out = try scratch.alloc(view.SemanticSpan, spans.len);
+    for (out, spans) |*o, sp| o.* = .{ .start_byte = sp.start_byte -| offset, .end_byte = sp.end_byte -| offset, .kind = sp.kind };
+    return out;
+}
+
+/// `writeHighlightedLine`, ending in `…` when `line` does not fit in `max_w`.
+fn writeTruncatedHighlighted(grid: *ScreenGrid, row: u16, start_col: u16, max_w: u16, line: []const u8, spans: []const view.SemanticSpan, base: CellStyle, theme: *const Theme, syntax_colors: bool) Allocator.Error!u16 {
+    if (spans.len == 0) return writeTruncatedText(grid, row, start_col, max_w, line, base);
+    if (max_w == 0) return 0;
+    if (width.strWidth(line, width.tab_width) <= max_w) return writeHighlightedLine(grid, row, start_col, max_w, line, spans, base, theme, syntax_colors);
+    const dx = try writeHighlightedLine(grid, row, start_col, max_w - 1, line, spans, base, theme, syntax_colors);
+    try grid.putGrapheme(row, start_col + dx, "…", 1, base);
+    return dx + 1;
 }
 
 /// `writeClippedText`, ending in `…` when `text` does not fit in `max_w`.

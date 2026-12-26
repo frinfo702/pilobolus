@@ -963,7 +963,8 @@ const Call = struct {
                 d.path,
                 d.span.line + 1,
             }) catch oom()) catch oom();
-            lines.append(c.a, std.fmt.allocPrint(c.a, "    {s}", .{chars.trimWhitespace(d.text)}) catch oom()) catch oom();
+            // Markdown, as a language server's: the popup highlights the fenced code.
+            lines.appendSlice(c.a, &.{ "```", chars.trimWhitespace(d.text), "```" }) catch oom();
         }
         return lines.items;
     }

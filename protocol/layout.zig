@@ -372,6 +372,32 @@ fn saturateRow(row: u32) u16 {
     return @intCast(@min(row, std.math.maxInt(u16)));
 }
 
+/// Where an anchor is drawn: its visual row from the text area's top and its column from
+/// the text's left edge.
+pub const AnchorCell = struct { row: u16, col: u16 };
+
+/// Where the place `line`:`column_byte` is drawn in a view showing `lines` (each with its
+/// `text` and the block rows `below` it) from `top_line`, `sub_line_row_offset` wrapped rows
+/// down and `left_col` columns across, in `ed_rows` rows of `text_w` columns. Null when it
+/// is not on screen. The client places its popups with it and the server its floats.
+pub fn anchorCell(lines: anytype, top_line: u32, sub_line_row_offset: u32, left_col: u32, wrap: Wrap, line: u32, column_byte: u32, ed_rows: u16, text_w: u16) ?AnchorCell {
+    if (line < top_line) return null;
+    const target: u32 = line - top_line;
+    if (target >= lines.len) return null;
+    var row: u32 = 0;
+    var i: u32 = 0;
+    while (i < target) : (i += 1) {
+        const n = visualRowCountWith(lines[i].text, wrap) +| @as(u32, @intCast(lines[i].below.len));
+        const skip: u32 = if (i == 0) sub_line_row_offset else 0;
+        row +|= n -| skip;
+    }
+    const pos = byteColToVisualPosWith(lines[target].text, column_byte, wrap);
+    const skip: u32 = if (target == 0) sub_line_row_offset else 0;
+    if (pos.row < skip or row + (pos.row - skip) >= ed_rows) return null;
+    const col: u16 = @intCast(@min(pos.col -| left_col, text_w -| 1));
+    return .{ .row = @intCast(row + (pos.row - skip)), .col = col };
+}
+
 const testing = std.testing;
 const testdata = @import("../testdata.zig");
 
