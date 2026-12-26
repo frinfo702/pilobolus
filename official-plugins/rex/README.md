@@ -12,6 +12,8 @@ Opens the editor's windows as [Rex](https://www.superlogical.com/rex/docs) panes
   it when there is no room below. In a popup, `j`/`k`, `d`/`u` and the wheel scroll; `q`, `Esc`
   or `Enter` closes.
 
+![Hover text in a floating Rex pane, just above the cursor's line](hover.png)
+
 The completion menu, the key hints and the `:` line stay in the editor: they follow the cursor
 while you type. Outside Rex, when a Rex call fails, or when another Rex window is active by the
 time they open, pickers and popups are drawn in the editor as without the plugin.
