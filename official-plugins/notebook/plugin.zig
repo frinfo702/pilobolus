@@ -15,7 +15,7 @@ var call_arena: std.heap.ArenaAllocator = .init(gpa);
 
 const Kernel = struct { document_id: u64, process_id: u64 };
 /// A cell waiting for output.
-const Run = struct { request: u64, document_id: u64, process_id: u64, block: u64, form: nb.Form, view_id: u64 };
+const Run = struct { request: u64, document_id: u64, process_id: u64, block: u64, form: nb.Form };
 
 /// The kernel chosen for a buffer (`nb-kernel`), and in a notebook the block that carries it
 /// until a save.
@@ -24,19 +24,12 @@ const Choice = struct { document_id: u64, kernel: []const u8 = "", block: ?u64 =
 var kernels: std.ArrayList(Kernel) = .empty;
 var choices: std.ArrayList(Choice) = .empty;
 var runs: std.ArrayList(Run) = .empty;
-/// The image shown beside a view (`ui.show_image`), and the output block it came from.
-const Shown = struct { view_id: u64, document_id: u64, block: u64 };
-var shown: std.ArrayList(Shown) = .empty;
 var next_request: u64 = 1;
 
 /// `plugins.notebook.settings`.
 const Settings = struct {
     /// The running kernel in the statusline of its buffer's views.
     kernel_indicator: bool = true,
-    /// A cell's image shown beside the text when the cell runs.
-    images: bool = true,
-    /// The share of the terminal the image takes, in percent.
-    image_width: u32 = 50,
 };
 var settings: Settings = .{};
 /// The cell cut or copied last; a cut one keeps what it was (`nb.isIdentity`).
@@ -107,8 +100,7 @@ const commands = [_]struct { []const u8, []const u8 }{
     .{ "nb-to-raw", "make it a raw cell" },
     .{ "nb-clear", "clear every output" },
     .{ "nb-output", "show the cell's whole output in a buffer" },
-    .{ "nb-image", "show or hide the cell's image beside the text" },
-    .{ "nb-open", "open the cell's image in the system's viewer" },
+    .{ "nb-open", "open the cell's image" },
     .{ "nb-interrupt", "interrupt the kernel" },
     .{ "nb-restart", "restart the kernel" },
     .{ "nb-kernel", "select the kernel" },
@@ -136,8 +128,7 @@ const normal_keys = run_keys ++ [_]Binding{
     .{ .keys = "<space>a", .command = "nb-add", .label = "add cell below" },
     .{ .keys = "<space>m", .command = "nb-add-markdown", .label = "add markdown below" },
     .{ .keys = "<space>o", .command = "nb-output", .label = "show whole output" },
-    .{ .keys = "<space>i", .command = "nb-image", .label = "show/hide image" },
-    .{ .keys = "<space>I", .command = "nb-open", .label = "open image in viewer" },
+    .{ .keys = "<space>i", .command = "nb-open", .label = "open image" },
     .{ .keys = "<space>c", .command = "nb-clear", .label = "clear outputs" },
     .{ .keys = "<space>x", .command = "nb-interrupt", .label = "interrupt kernel" },
     .{ .keys = "<space>0", .command = "nb-restart", .label = "restart kernel" },
@@ -167,7 +158,6 @@ const cell_keys = run_keys ++ [_]Binding{
     .{ .keys = "z", .send = "u", .label = "undo" },
     .{ .keys = "u", .send = "u", .label = "undo" },
     .{ .keys = "o", .command = "nb-output" },
-    .{ .keys = "I", .command = "nb-image" },
     .{ .keys = "s", .command = "write" },
     .{ .keys = "ii", .command = "nb-interrupt" },
     .{ .keys = "00", .command = "nb-restart" },
@@ -229,9 +219,6 @@ export fn pb_handle(ptr: u32, len: u32) u64 {
         output(number(event, "process_id"), text(event, "data")) catch {};
     } else if (std.mem.eql(u8, kind, "process_exit")) {
         exited(number(event, "process_id"));
-    } else if (std.mem.eql(u8, kind, "image_closed")) {
-        // Its window was closed: the image is gone already.
-        forgetImage(number(event, "view_id"));
     }
     return 0;
 }
@@ -279,9 +266,6 @@ fn here(view_id: u64) !?Here {
 fn command(name: []const u8, view_id: u64) !void {
     const h = try here(view_id) orelse return;
     const current = nb.cellAt(h.cells, h.line);
-    // An image whose output went, by an edit before or by this command, goes too.
-    prune(h.document_id);
-    defer prune(h.document_id);
 
     if (std.mem.startsWith(u8, name, "nb-run") and !std.mem.eql(u8, name, "nb-run-all")) {
         const i = current orelse return status(view_id, "not in a cell");
@@ -367,9 +351,6 @@ fn command(name: []const u8, view_id: u64) !void {
     } else if (std.mem.eql(u8, name, "nb-clear")) {
         for (outputBlocks(h, 0, std.math.maxInt(u32), false)) |b| _ = host("editor.remove_blocks", .{ .document_id = h.document_id, .id = number(b, "id") });
         forget(h.document_id);
-    } else if (std.mem.eql(u8, name, "nb-image")) {
-        const i = current orelse return status(view_id, "not in a cell");
-        try toggleImage(h, h.cells[i]);
     } else if (std.mem.eql(u8, name, "nb-output") or std.mem.eql(u8, name, "nb-open")) {
         const i = current orelse return status(view_id, "not in a cell");
         try show(h, h.cells[i], std.mem.eql(u8, name, "nb-open"));
@@ -532,8 +513,7 @@ fn outputBlocks(h: Here, from: u32, to: u32, data: bool) []const Value {
 fn run(h: Here, c: nb.Cell, batch: u64) void {
     if (c.kind != .code or std.mem.trim(u8, c.source, " \t\r\n").len == 0) return;
     const k = kernelFor(h) orelse return status(h.view_id, "cannot start python3 (is the plugin allowed to run it?)");
-    const old = outputBlocks(h, c.head, c.end, false);
-    for (old) |b| _ = host("editor.remove_blocks", .{ .document_id = h.document_id, .id = number(b, "id") });
+    for (outputBlocks(h, c.head, c.end, false)) |b| _ = host("editor.remove_blocks", .{ .document_id = h.document_id, .id = number(b, "id") });
     const set = host("editor.set_block", .{
         .document_id = h.document_id,
         .line = c.head,
@@ -543,13 +523,7 @@ fn run(h: Here, c: nb.Cell, batch: u64) void {
     }) orelse return;
     const request = next_request;
     next_request += 1;
-    // The image this view shows from the cell's old output is now the new output's, to
-    // replace or close when it is done; other views get no new one, so theirs closes
-    // (`prune`).
-    for (shown.items) |*s| for (old) |b| if (s.view_id == h.view_id and s.block == number(b, "id")) {
-        s.block = number(set, "id");
-    };
-    runs.append(gpa, .{ .request = request, .document_id = h.document_id, .process_id = k.process_id, .block = number(set, "id"), .form = h.form, .view_id = h.view_id }) catch return;
+    runs.append(gpa, .{ .request = request, .document_id = h.document_id, .process_id = k.process_id, .block = number(set, "id"), .form = h.form }) catch return;
     send(k.process_id, .{ .op = "execute", .id = request, .code = c.source, .batch = batch, .view_id = h.view_id });
 }
 
@@ -581,92 +555,6 @@ fn output(process_id: u64, line: []const u8) !void {
         .lines = rows,
         .data = try std.json.Stringify.valueAlloc(a, .{ .execution_count = count, .outputs = outputs }, .{}),
     });
-    if (!done) return;
-    // The earlier output's image, now this block's (`run`), goes unless this one replaced it.
-    const replaced = settings.images and try showImage(r.view_id, r.document_id, r.block, outputs.array.items);
-    if (!replaced) if (shownIn(r.view_id)) |s| if (s.block == r.block) closeImage(r.view_id);
-}
-
-fn shownIn(view_id: u64) ?Shown {
-    for (shown.items) |s| if (s.view_id == view_id) return s;
-    return null;
-}
-
-/// Shows the cell's image, or takes it away when it is the one shown.
-fn toggleImage(h: Here, c: nb.Cell) !void {
-    const a = call_arena.allocator();
-    for (outputBlocks(h, c.head, c.end, true)) |b| {
-        const data = std.json.parseFromSliceLeaky(Value, a, text(b, "data"), nb.keep_numbers) catch continue;
-        const outputs = field(data, "outputs") orelse continue;
-        if (try nb.image(a, outputs.array.items) == null) continue;
-        if (shownIn(h.view_id)) |s| if (s.block == number(b, "id")) return closeImage(h.view_id);
-        _ = try showImage(h.view_id, h.document_id, number(b, "id"), outputs.array.items);
-        return;
-    }
-    status(h.view_id, "the cell has no image");
-}
-
-/// Shows the first image of `outputs` beside the view, with the kitty graphics protocol.
-/// A terminal without it says so in its statusline. False when nothing was shown.
-fn showImage(view_id: u64, document_id: u64, block: u64, outputs: []const Value) !bool {
-    const a = call_arena.allocator();
-    const found = try nb.image(a, outputs) orelse return false;
-    if (!std.mem.eql(u8, found.kind, "png")) {
-        status(view_id, "only PNG images show in the terminal; :nb-open opens this one in the system's viewer");
-        return false;
-    }
-    const png = try nb.compactBase64(a, found.base64);
-    const width = std.math.clamp(settings.image_width, 10, 90);
-    if (host("ui.show_image", .{ .view_id = view_id, .png = png, .width = width }) == null) {
-        status(view_id, "the image cannot be shown (:nb-open opens it in the system's viewer)");
-        return false;
-    }
-    for (shown.items) |*s| if (s.view_id == view_id) {
-        s.* = .{ .view_id = view_id, .document_id = document_id, .block = block };
-        return true;
-    };
-    try shown.append(gpa, .{ .view_id = view_id, .document_id = document_id, .block = block });
-    return true;
-}
-
-/// Closes the images of the buffer's output blocks that are gone.
-fn prune(document_id: u64) void {
-    const any = for (shown.items) |s| {
-        if (s.document_id == document_id) break true;
-    } else false;
-    if (!any) return;
-    const got = host("editor.get_blocks", .{ .document_id = document_id, .data = false }) orelse return;
-    const blocks = field(got, "blocks") orelse return;
-    var i = shown.items.len;
-    while (i > 0) {
-        i -= 1;
-        const s = shown.items[i];
-        if (s.document_id != document_id) continue;
-        for (blocks.array.items) |b| {
-            if (number(b, "id") == s.block) break;
-        } else closeImage(s.view_id);
-    }
-}
-
-/// Closes the images of output block `block`.
-fn closeImagesOf(block: u64) void {
-    var i = shown.items.len;
-    while (i > 0) {
-        i -= 1;
-        if (shown.items[i].block == block) closeImage(shown.items[i].view_id);
-    }
-}
-
-fn closeImage(view_id: u64) void {
-    _ = host("ui.close_image", .{ .view_id = view_id });
-    forgetImage(view_id);
-}
-
-fn forgetImage(view_id: u64) void {
-    for (shown.items, 0..) |s, i| if (s.view_id == view_id) {
-        _ = shown.swapRemove(i);
-        return;
-    };
 }
 
 fn show(h: Here, c: nb.Cell, open: bool) !void {
@@ -717,8 +605,6 @@ fn drop(process_id: u64) void {
             .badge = "[ ]",
             .lines = [_]nb.Line{.{ .text = if (r.form == .script) "└ kernel stopped" else "kernel stopped", .style = .@"error" }},
         });
-        // Its output is gone, and the earlier image shown in its place with it.
-        closeImagesOf(r.block);
         _ = runs.swapRemove(i);
     }
 }

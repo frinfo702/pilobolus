@@ -60,18 +60,13 @@ return { plugins = { notebook = { settings = { kernel_indicator = false } } } }
 
 ### Images
 
-When a cell's output has a PNG image (a matplotlib figure, say), running the cell shows it
-beside the text, drawn with the [kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/)
-(kitty, Ghostty, WezTerm, Rex and others). With the [`rex`](../rex/) plugin it opens in a pane
-of its own. Running the cell again replaces it; `:nb-image` (`<space>i`, `I` when selecting
-cells) shows the cell's image or hides the one shown. A terminal without the kitty graphics
-protocol (tmux, Terminal.app and others) shows no image and says so in the statusline;
-`:nb-open` (`<space>I`) opens the image in the system's viewer instead, JPEG images too.
-
-```lua
--- Images only on :nb-image, taking 40% of the terminal (50 by default, 10 to 90).
-return { plugins = { notebook = { settings = { images = false, image_width = 40 } } } }
-```
+A cell's PNG output (a matplotlib figure, say) is drawn under the cell, in place of its
+`[image/png]` row, as in JupyterLab: when the cell runs, and when the notebook opens with its
+outputs. It is drawn with the [kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/)
+(kitty, Ghostty, WezTerm, Rex and others) at its size in cells of 8 × 16 pixels, at most 80
+columns wide, and scrolls with the text. A terminal without the protocol (Terminal.app, and
+tmux or GNU screen in any terminal) keeps the `[image/png]` row; `:nb-open` (`<space>i`)
+opens the image in the system's viewer, JPEG images too.
 
 `:nb-kernel` (`<space>k`) lists the `.venv`, `python3` and the installed kernels; the one picked
 starts at the next run, and saving a notebook writes it to its `kernelspec`. Picking one stops
@@ -98,7 +93,6 @@ in the statusline, the cell highlighted); Enter goes back into the cell.
 | `y` / `m` / `r` | Make it a code / markdown / raw cell |
 | `M` | Merge with the cell below |
 | `o` / `s` | Show the whole output / save |
-| `I` | Show or hide the cell's image |
 | `ii` / `00` | Interrupt / restart the kernel |
 
 In normal mode and when selecting cells, `<space>` lists the notebook's commands above the
@@ -118,7 +112,6 @@ keys; when selecting cells, these come first.
 | `:nb-merge` | Merge the cell with the one below |
 | `:nb-to-code` / `:nb-to-markdown` / `:nb-to-raw` | Change the cell's kind |
 | `:nb-output` | The cell's whole output, in a buffer (under the cell, 30 lines) |
-| `:nb-image` | Show the cell's PNG output beside the text, or hide the image shown |
 | `:nb-open` | Open the cell's PNG or JPEG output in the system's viewer |
 | `:nb-interrupt` / `:nb-restart` | Stop the running cell, or the kernel |
 | `:nb-kernel` | Pick the kernel |
@@ -126,8 +119,8 @@ keys; when selecting cells, these come first.
 
 ## Limits
 
-- HTML is not drawn. An image is drawn beside the text, one per view (the cell's first), not
-  under its cell, where a placeholder stands for it.
+- HTML is not drawn, nor an image other than a PNG, nor a PNG over 1 MB in base64; their row
+  names them.
 - `input()` is not supported.
 - A pasted cell comes without its output.
 - Each buffer has its own kernel, which lives until `:nb-restart`, `:nb-kernel` or the server

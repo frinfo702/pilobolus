@@ -1312,26 +1312,9 @@ const NotebookBridge = struct {
     fn getBlocks(ctx: ?*anyopaque, arena: std.mem.Allocator, plugin_id: []const u8, doc_id: u64) ?[]const blocks_.Info {
         return of(ctx).getBlocks(arena, plugin_id, @fromBackingInt(doc_id));
     }
-
-    fn applyEdits(ctx: ?*anyopaque, doc_id: u64, edits: []const @import("../lsp/manager.zig").TextEdit) plugin_host.ApplyEditsResult {
-        var o: server_.Outcome = .init(gpa);
-        defer o.deinit();
-        const applied = of(ctx).applyTextEdits(&o, @fromBackingInt(doc_id), edits) catch |e| return .{ .err = @errorName(e) };
-        return .{ .ok = applied };
-    }
-
-    /// Whether the plugin's last `ui.show_image` or `ui.close_image` left an image shown,
-    /// and how many it made.
-    var image_shown = false;
-    var image_calls: usize = 0;
-    fn showImage(_: ?*anyopaque, _: []const u8, _: ?u64, png: ?[]const u8, _: u8) bool {
-        image_shown = png != null;
-        image_calls += 1;
-        return true;
-    }
 };
 
-test "Plugin: a notebook cell's image shows and hides with :nb-image, and goes with its output" {
+test "Plugin: a notebook's PNG output is drawn under its cell, and named where images are not drawn" {
     if (!@hasDecl(build_options, "notebook_wasm")) return;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -1347,8 +1330,6 @@ test "Plugin: a notebook cell's image shows and hides with :nb-image, and goes w
         .set_block = NotebookBridge.setBlock,
         .remove_blocks = NotebookBridge.removeBlocks,
         .get_blocks = NotebookBridge.getBlocks,
-        .show_image = NotebookBridge.showImage,
-        .apply_edits = NotebookBridge.applyEdits,
     });
     defer plugins.deinit();
     const wasm = try Io.Dir.cwd().readFileAlloc(t.io, build_options.notebook_wasm, gpa, .limited(4 * 1024 * 1024));
@@ -1357,63 +1338,66 @@ test "Plugin: a notebook cell's image shows and hides with :nb-image, and goes w
     defer manifest.deinit(gpa);
     try plugins.loadPlugin(manifest, wasm, "{}");
     server.formats = &plugins;
-    NotebookBridge.image_shown = false;
-    NotebookBridge.image_calls = 0;
 
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "i.ipynb", .data =
-        \\{"cells":[
-        \\{"cell_type":"code","execution_count":null,"id":"a","metadata":{},"outputs":[],"source":["1"]},
-        \\{"cell_type":"code","execution_count":null,"id":"b","metadata":{},"outputs":[],"source":["2"]}
-        \\],"metadata":{},"nbformat":4,"nbformat_minor":5}
-    });
-    const path = try std.fs.path.join(gpa, &.{ root, "i.ipynb" });
-    defer gpa.free(path);
-    var attached = server.handle(.{ .attach_view = .{ .document = path, .size = .{ .width = 40, .height = 20 } } });
-    defer attached.deinit();
-    const v = attached.attached_view.?;
-    const doc = server.views.get(v).?.document_id;
-
-    // The output a run leaves: a PNG, as the kernel sends it.
-    const head = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x02\x00\x00\x00\x01";
+    // A 600 x 400 figure, as Jupyter saves it: 75 columns and 25 rows under the cell.
+    const head = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x02\x58\x00\x00\x01\x90";
     var b64: [32]u8 = undefined;
     const png = std.base64.standard.Encoder.encode(&b64, head);
-    const data = try std.fmt.allocPrint(gpa,
-        \\{{"execution_count":1,"outputs":[{{"output_type":"display_data","data":{{"image/png":"{s}"}},"metadata":{{}}}}]}}
+    const notebook = try std.fmt.allocPrint(gpa,
+        \\{{"cells":[
+        \\{{"cell_type":"code","execution_count":1,"id":"a","metadata":{{}},"outputs":[{{"output_type":"display_data","data":{{"image/png":"{s}","text/plain":"<Figure>"}},"metadata":{{}}}}],"source":["plot()"]}}
+        \\],"metadata":{{}},"nbformat":4,"nbformat_minor":5}}
     , .{png});
-    defer gpa.free(data);
-    const Out = struct {
-        fn put(s: *server_.Server, d: view_.DocumentId, json: []const u8) void {
-            var o: server_.Outcome = .init(gpa);
-            defer o.deinit();
-            _ = s.setBlock(&o, "notebook", d, null, .{ .line = 0, .until = "# %%", .badge = "[1]", .data = json });
-        }
-    };
-    const command = struct {
-        fn f(p: *NotebookBridge.plugin_host.Manager, view_id: view_.ViewId, d: view_.DocumentId, name: []const u8) void {
-            p.dispatchCommand("notebook", name, "", @backingInt(view_id), @backingInt(d));
+    defer gpa.free(notebook);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "i.ipynb", .data = notebook });
+    const path = try std.fs.path.join(gpa, &.{ root, "i.ipynb" });
+    defer gpa.free(path);
+    var attached = server.handle(.{ .attach_view = .{ .document = path, .size = .{ .width = 100, .height = 40 } } });
+    defer attached.deinit();
+    const v = attached.attached_view.?;
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const rowsUnder = struct {
+        fn f(s: *server_.Server, arena: std.mem.Allocator, view_id: view_.ViewId) []const view_.BlockLine {
+            const diff = s.fullViewDiff(arena, view_id).?;
+            var out: std.ArrayList(view_.BlockLine) = .empty;
+            for (diff.line_ops[0].splice.insert) |line| out.appendSlice(arena, line.below) catch unreachable;
+            return out.items;
         }
     }.f;
 
-    Out.put(&server, doc, data);
-    command(&plugins, v, doc, "nb-image");
-    try t.expect(NotebookBridge.image_shown);
-    command(&plugins, v, doc, "nb-image");
-    try t.expect(!NotebookBridge.image_shown);
-    try t.expectEqual(2, NotebookBridge.image_calls);
+    const drawn = rowsUnder(&server, a, v);
+    var image_rows: usize = 0;
+    var id: u64 = 0;
+    for (drawn) |row| if (row.image) |img| {
+        if (img.row == 0) id = img.id;
+        try t.expectEqual(75, img.cols);
+        try t.expectEqual(25, img.rows);
+        image_rows += 1;
+    };
+    try t.expectEqual(25, image_rows);
+    // The view is sent the picture once, with its first update.
+    var sent: usize = 0;
+    for (attached.broadcasts.items) |b| if (b.msg == .block_image) {
+        try t.expectEqual(id, b.msg.block_image.id);
+        try t.expectEqualStrings(png, b.msg.block_image.png_base64.?);
+        sent += 1;
+    };
+    try t.expectEqual(1, sent);
+    var again = server.handle(.{ .request_full_sync = .{ .view_id = v } });
+    defer again.deinit();
 
-    // Clearing the outputs takes the image away with them.
-    command(&plugins, v, doc, "nb-image");
-    try t.expect(NotebookBridge.image_shown);
-    command(&plugins, v, doc, "nb-clear");
-    try t.expect(!NotebookBridge.image_shown);
-
-    // So does cutting the cell.
-    Out.put(&server, doc, data);
-    command(&plugins, v, doc, "nb-image");
-    try t.expect(NotebookBridge.image_shown);
-    command(&plugins, v, doc, "nb-cut");
-    try t.expect(!NotebookBridge.image_shown);
-    try t.expectEqual(6, NotebookBridge.image_calls);
+    // A terminal that draws no images gets the row that names it.
+    var plain = server.handle(.{ .graphics = .{ .view_id = v, .supported = false } });
+    defer plain.deinit();
+    const named = rowsUnder(&server, a, v);
+    for (named) |row| try t.expectEqual(null, row.image);
+    const has_name = for (named) |row| {
+        if (std.mem.eql(u8, row.text, "[image/png]  :nb-open opens it")) break true;
+    } else false;
+    try t.expect(has_name);
 }
 
 test "Plugin: a kernel picked again, before and after a save, keeps one kernelspec block and the cell's" {

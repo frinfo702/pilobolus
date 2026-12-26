@@ -1418,21 +1418,7 @@ pub const Manager = struct {
     }
 };
 
-/// Whether `s` is padded standard base64 of a file starting with PNG's signature and
-/// header. Clients pass it on to their terminal as it is, so nothing else may be in it.
-pub fn isBase64Png(s: []const u8) bool {
-    // The signature, then IHDR's length, type, width and height: 24 bytes, 32 characters.
-    if (s.len < 32 or s.len % 4 != 0) return false;
-    for (s, 0..) |c, i| switch (c) {
-        'A'...'Z', 'a'...'z', '0'...'9', '+', '/' => {},
-        // Only at the end, at most two.
-        '=' => if (i < s.len - 2 or (i == s.len - 2 and s[s.len - 1] != '=')) return false,
-        else => return false,
-    };
-    var head: [24]u8 = undefined;
-    std.base64.standard.Decoder.decode(&head, s[0..32]) catch return false;
-    return std.mem.eql(u8, head[0..8], "\x89PNG\r\n\x1a\n") and std.mem.eql(u8, head[12..16], "IHDR");
-}
+pub const isBase64Png = blocks.isBase64Png;
 
 fn errJson(arena: Allocator, msg: []const u8) []const u8 {
     return std.json.Stringify.valueAlloc(arena, .{ .ok = false, .@"error" = msg }, .{}) catch "{\"ok\":false}";

@@ -8,7 +8,7 @@ const input = @import("input.zig");
 const query = @import("query.zig");
 const LayoutOptions = @import("layout.zig").LayoutOptions;
 
-pub const protocol_version: u32 = 8;
+pub const protocol_version: u32 = 9;
 
 pub const ViewId = enum(u64) { _ };
 pub const DocumentId = enum(u64) { _ };
@@ -263,6 +263,22 @@ pub const CellLine = struct {
 pub const BlockLine = struct {
     text: []const u8,
     style: BlockStyle = .normal,
+    /// Row `row` of an image drawn over the block's rows (`ServerMessage.block_image`); the
+    /// row has no text then.
+    image: ?BlockImage = null,
+
+    pub const serde: wire.Options = .{ .skip_if_empty = &.{"image"} };
+};
+
+/// An image a block shows in `rows` rows of `cols` columns from the text's left edge,
+/// fitted to them without stretching. Rows of a terminal that draws no images
+/// (`ClientMessage.graphics`) get the block's text for it instead.
+pub const BlockImage = struct {
+    /// Names the image in `ServerMessage.block_image`, unique on the server.
+    id: u64,
+    row: u16,
+    rows: u16,
+    cols: u16,
 };
 
 pub const VisibleLine = struct {
@@ -490,6 +506,9 @@ pub const ClientMessage = union(enum) {
     },
     /// What `ClientConfigSpec.client_env` asked for, as far as it is set.
     client_env: struct { view_id: ViewId, vars: []const EnvVar },
+    /// Whether the client's terminal draws images (kitty graphics protocol). Until it says,
+    /// the server takes it that it does.
+    graphics: struct { view_id: ViewId, supported: bool },
     input: struct { view_id: ViewId, seq: u64, event: input.InputEvent },
     resize: struct { view_id: ViewId, size: ViewportSize },
     request_full_sync: struct { view_id: ViewId },
@@ -532,6 +551,15 @@ pub const ServerMessage = union(enum) {
         image: ?ImageView = null,
 
         pub const serde: wire.Options = .{ .skip_if_empty = &.{"image"} };
+    },
+    /// The PNG of a block's image (`BlockImage.id`), sent to a view once, before or after the
+    /// first update that shows it. Null: it is gone, and the client may forget it.
+    block_image: struct {
+        view_id: ViewId,
+        id: u64,
+        png_base64: ?[]const u8 = null,
+
+        pub const serde: wire.Options = .{ .skip_if_empty = &.{"png_base64"} };
     },
     lsp_response: struct {
         id: u64,

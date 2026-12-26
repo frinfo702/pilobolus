@@ -240,7 +240,10 @@ pub fn main(init: std.process.Init) !u8 {
     client_session.client.env = init.environ_map;
     if (builtin.mode == .debug) client_session.client.notice = pb.tui.client.debug_build_notice;
 
-    const raw = terminal.RawTerminal.enter() catch |err| {
+    // tmux and screen draw no images; the query would only set their title.
+    const multiplexed = terminal.multiplexed(init.environ_map);
+    if (multiplexed) client_session.client.graphics = false;
+    const raw = terminal.RawTerminal.enter(!multiplexed) catch |err| {
         std.log.err("stdin is not a terminal: {t}", .{err});
         return 1;
     };

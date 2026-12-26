@@ -10,7 +10,15 @@ const ViewportSize = @import("../protocol/root.zig").view.ViewportSize;
 /// only checks (`a=q`), then the primary device attributes (`CSI c`), which every terminal
 /// answers. One that draws images answers the first before the second.
 pub const graphics_query = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
-const enter_sequences = "\x1b[?1049h\x1b[?2004h\x1b[>1u" ++ graphics_query;
+const enter_sequences = "\x1b[?1049h\x1b[?2004h\x1b[>1u";
+
+/// Whether the editor runs inside tmux or GNU screen. Both take an APC sequence (the
+/// graphics query) for a title and draw no images, so the query is not sent there.
+pub fn multiplexed(env: *const std.process.Environ.Map) bool {
+    if (env.get("TMUX") != null or env.get("STY") != null) return true;
+    const term = env.get("TERM") orelse "";
+    return std.mem.startsWith(u8, term, "screen") or std.mem.startsWith(u8, term, "tmux");
+}
 const leave_sequences = "\x1b[?1006l\x1b[?1002l\x1b[<u\x1b[?2004l\x1b[?2031l\x1b[?25h\x1b[0m\x1b[?1049l";
 
 const stdin_fd: posix.fd_t = 0;
@@ -45,12 +53,14 @@ pub fn makeRaw(t: posix.termios) posix.termios {
 pub const RawTerminal = struct {
     original: posix.termios,
 
-    /// Fails when stdin is not a terminal.
-    pub fn enter() !RawTerminal {
+    /// Fails when stdin is not a terminal. With `query_graphics`, asks whether the terminal
+    /// draws images (`graphics_query`).
+    pub fn enter(query_graphics: bool) !RawTerminal {
         const original = try posix.tcgetattr(stdin_fd);
         try posix.tcsetattr(stdin_fd, .FLUSH, makeRaw(original));
         errdefer posix.tcsetattr(stdin_fd, .DRAIN, original) catch {};
         try writeAll(enter_sequences);
+        if (query_graphics) try writeAll(graphics_query);
         return .{ .original = original };
     }
 
@@ -117,4 +127,18 @@ test "raw mode clears line discipline and keeps the rest" {
     try std.testing.expect(raw.cflag.CREAD);
     try std.testing.expectEqual(.CS8, raw.cflag.CSIZE);
     try std.testing.expectEqual(1, raw.cc[@backingInt(posix.V.MIN)]);
+}
+
+test "tmux and screen are told apart by their variables and TERM" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("TERM", "xterm-kitty");
+    try std.testing.expect(!multiplexed(&env));
+    try env.put("TERM", "tmux-256color");
+    try std.testing.expect(multiplexed(&env));
+    try env.put("TERM", "screen.xterm-256color");
+    try std.testing.expect(multiplexed(&env));
+    try env.put("TERM", "xterm-256color");
+    try env.put("TMUX", "/tmp/tmux-501/default,1,0");
+    try std.testing.expect(multiplexed(&env));
 }

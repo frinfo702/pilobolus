@@ -473,6 +473,21 @@ pub const ClientViewState = struct {
                 if (sub_row < skip_rows) continue;
                 if (screen_row >= ed_end) break;
                 const under = if (filled) base else theme.text;
+                if (block.image) |img| {
+                    // Left blank: the client draws the image over it after the frame.
+                    if (filled) grid.fillRect(screen_row, 0, w, 1, under);
+                    try grid.images.append(grid.gpa, .{
+                        .row = screen_row,
+                        .col = gutter_w,
+                        .cols = @min(img.cols, text_w),
+                        .id = img.id,
+                        .image_row = img.row,
+                        .rows = img.rows,
+                        .style = under,
+                    });
+                    screen_row += 1;
+                    continue;
+                }
                 if (block.style == .frame) {
                     if (filled) grid.fillRect(screen_row, 0, w, 1, under);
                     if (framed) try drawEdge(grid, screen_row, number_w, w, "╰", "╯", edge);
@@ -502,7 +517,11 @@ pub const ClientViewState = struct {
             const x = ruler - 1 - left;
             if (x >= text_w) continue;
             var r = top_row;
-            while (r < ed_end) : (r += 1) grid.restyle(r, gutter_w + @as(u16, @intCast(x)), OverStyle{ .top = theme.ruler });
+            rows: while (r < ed_end) : (r += 1) {
+                // An image covers its rows.
+                for (grid.images.items) |img| if (img.row == r) continue :rows;
+                grid.restyle(r, gutter_w + @as(u16, @intCast(x)), OverStyle{ .top = theme.ruler });
+            }
         }
 
         grid.cursor_shape = if (s.mode == .insert) .bar else .block;
@@ -1592,6 +1611,29 @@ pub const TuiClient = struct {
     /// The size of a cell in pixels (width, height), when the terminal says: the image is
     /// fitted to it so that it is not stretched.
     cell_px: ?[2]u16 = null,
+    /// The blocks' images the server sent (`ServerMessage.block_image`), by id.
+    block_images: std.AutoArrayHashMapUnmanaged(u64, BlockImage) = .empty,
+    /// Where they are placed in the terminal now.
+    placed: std.ArrayList(Placement) = .empty,
+
+    pub const BlockImage = struct {
+        /// Owned.
+        png_base64: []u8,
+        px: [2]u32,
+        /// Sent to the terminal (kitty graphics `a=t`), to be placed by id.
+        transmitted: bool = false,
+    };
+
+    /// Rows `first` to `first + rows` of a block's image, fitted to `fit` cells, drawn from
+    /// screen row `row`.
+    const Placement = struct {
+        id: u64,
+        row: u16,
+        col: u16,
+        first: u16,
+        rows: u16,
+        fit: [2]u16,
+    };
 
     pub const Image = struct {
         /// Owned; checked by the server to be a PNG in base64 and nothing else.
@@ -1620,6 +1662,9 @@ pub const TuiClient = struct {
         if (c.fatal_message) |m| c.gpa.free(m);
         if (c.reconnect_to) |*r| r.deinit(c.gpa);
         if (c.image) |img| c.gpa.free(img.png_base64);
+        for (c.block_images.values()) |img| c.gpa.free(img.png_base64);
+        c.block_images.deinit(c.gpa);
+        c.placed.deinit(c.gpa);
         for (c.env_vars.items) |v| c.gpa.free(v.name);
         c.env_vars.deinit(c.gpa);
         c.* = undefined;
@@ -1665,12 +1710,14 @@ pub const TuiClient = struct {
             .graphics_supported => {
                 // Late, after the device attributes said no: the image comes back.
                 if (c.graphics == false) c.graphics_dirty = c.image != null;
+                if (c.graphics != true) try c.sendGraphics(true);
                 c.graphics = true;
             },
             // Answered after the graphics query: no answer to that came first.
             .device_attributes => if (c.graphics == null) {
                 c.graphics = false;
                 c.graphics_dirty = c.image != null;
+                try c.sendGraphics(false);
             },
         };
         return .@"continue";
@@ -1847,12 +1894,19 @@ pub const TuiClient = struct {
     /// the answer.
     const image_delete = "\x1b_Ga=d,d=I,i=7062,q=2\x1b\\";
 
-    /// Takes the image off the terminal, for leaving it as it was found.
+    /// Takes the images off the terminal, for leaving it as it was found.
     pub fn dropImage(c: *TuiClient, out: *Writer) void {
-        const img = c.image orelse return;
-        c.gpa.free(img.png_base64);
-        c.image = null;
-        out.writeAll(image_delete) catch {};
+        for (c.block_images.values(), c.block_images.keys()) |img, id| {
+            if (img.transmitted) out.print("\x1b_Ga=d,d=I,i={d},q=2\x1b\\", .{kittyId(id)}) catch {};
+            c.gpa.free(img.png_base64);
+        }
+        c.block_images.clearRetainingCapacity();
+        c.placed.clearRetainingCapacity();
+        if (c.image) |img| {
+            c.gpa.free(img.png_base64);
+            c.image = null;
+            out.writeAll(image_delete) catch {};
+        }
         out.flush() catch {};
     }
 
@@ -1953,7 +2007,127 @@ pub const TuiClient = struct {
         // Clearing the screen took the image away.
         if (c.renderer.last_full) c.image_dirty = c.image != null;
         if (c.image_dirty) try c.drawImage(out);
+        try c.placeBlockImages(out, c.renderer.last_full);
         return .rendered;
+    }
+
+    fn sendGraphics(c: *TuiClient, supported: bool) !void {
+        const view_id = c.viewId() orelse return;
+        try c.send(.{ .graphics = .{ .view_id = view_id, .supported = supported } });
+    }
+
+    /// The id of block image `id` in the terminal, clear of the side image's.
+    fn kittyId(id: u64) u32 {
+        return @intCast(10_000 + id % 2_000_000_000);
+    }
+
+    /// Keeps block image `id` (`ServerMessage.block_image`), or forgets it and takes it off
+    /// the terminal when `png` is null. A frame that showed it before it came gets it now.
+    fn setBlockImage(c: *TuiClient, id: u64, png: ?[]const u8, out: *Writer) !void {
+        if (png) |data| {
+            const px = pngSize(data) orelse return;
+            const copy = try c.gpa.dupe(u8, data);
+            const got = c.block_images.getOrPut(c.gpa, id) catch |e| {
+                c.gpa.free(copy);
+                return e;
+            };
+            if (got.found_existing) c.gpa.free(got.value_ptr.png_base64);
+            got.value_ptr.* = .{ .png_base64 = copy, .px = px };
+            if (c.view_state != null) try c.placeBlockImages(out, false);
+            return;
+        }
+        const kv = c.block_images.fetchSwapRemove(id) orelse return;
+        c.gpa.free(kv.value.png_base64);
+        if (!kv.value.transmitted) return;
+        // Its placements go with it.
+        var i: usize = 0;
+        while (i < c.placed.items.len) {
+            if (c.placed.items[i].id == id) _ = c.placed.orderedRemove(i) else i += 1;
+        }
+        try out.print("\x1b_Ga=d,d=I,i={d},q=2\x1b\\", .{kittyId(id)});
+        try out.flush();
+    }
+
+    /// Where the last frame wants the blocks' images: over its image rows that nothing
+    /// was drawn on, fitted to their columns and rows without stretching.
+    fn blockPlacements(c: *const TuiClient, grid: *const ScreenGrid, into: *std.ArrayList(Placement)) !void {
+        if (c.graphics == false) return;
+        const cell = c.cell_px orelse .{ 8, 16 };
+        for (grid.images.items) |r| {
+            const img = c.block_images.get(r.id) orelse continue;
+            const fit = fitImage(img.px, r.cols, r.rows, cell);
+            if (r.image_row >= fit.rows or !grid.imageRowClear(r, fit.cols)) continue;
+            if (into.items.len > 0) {
+                const last = &into.items[into.items.len - 1];
+                if (last.id == r.id and last.row + last.rows == r.row and last.first + last.rows == r.image_row) {
+                    last.rows += 1;
+                    continue;
+                }
+            }
+            try into.append(c.gpa, .{ .id = r.id, .row = r.row, .col = r.col, .first = r.image_row, .rows = 1, .fit = .{ fit.cols, fit.rows } });
+        }
+    }
+
+    /// Places the blocks' images where the last frame wants them, sending the terminal an
+    /// image the first time. Nothing is written when they stay where they are, unless
+    /// `force` (the screen was cleared).
+    fn placeBlockImages(c: *TuiClient, out: *Writer, force: bool) !void {
+        const grid = if (c.grid) |*g| g else return;
+        var want: std.ArrayList(Placement) = .empty;
+        defer want.deinit(c.gpa);
+        try c.blockPlacements(grid, &want);
+        if (want.items.len == 0 and c.placed.items.len == 0) return;
+        const same = want.items.len == c.placed.items.len and for (want.items, c.placed.items) |a, b| {
+            if (!std.meta.eql(a, b)) break false;
+        } else true;
+        if (same and !force) return;
+
+        try out.writeAll("\x1b[?2026h\x1b7");
+        // Placements are replaced whole: those of every image placed before go first.
+        for (c.placed.items, 0..) |p, i| {
+            const seen = for (c.placed.items[0..i]) |q| {
+                if (q.id == p.id) break true;
+            } else false;
+            if (!seen) try out.print("\x1b_Ga=d,d=i,i={d},q=2\x1b\\", .{kittyId(p.id)});
+        }
+        for (want.items, 0..) |p, i| {
+            const img = c.block_images.getPtr(p.id).?;
+            if (!img.transmitted) {
+                try transmit(out, kittyId(p.id), img.png_base64);
+                img.transmitted = true;
+            }
+            var n: u32 = 1;
+            for (want.items[0..i]) |q| n += @intFromBool(q.id == p.id);
+            // The rows' share of the picture, in its pixels.
+            const h: u64 = img.px[1];
+            const y: u64 = h * p.first / p.fit[1];
+            const end: u64 = h * (p.first + p.rows) / p.fit[1];
+            try out.print("\x1b[{d};{d}H\x1b_Ga=p,i={d},p={d},x=0,y={d},w={d},h={d},c={d},r={d},C=1,q=2\x1b\\", .{
+                p.row + 1, p.col + 1, kittyId(p.id), n, y, img.px[0], @max(end - y, 1), p.fit[0], p.rows,
+            });
+        }
+        try out.writeAll("\x1b8\x1b[?2026l");
+        try out.flush();
+        c.placed.clearRetainingCapacity();
+        try c.placed.appendSlice(c.gpa, want.items);
+    }
+
+    /// Sends the terminal a PNG to keep as image `id`, in chunks, without showing it.
+    fn transmit(out: *Writer, id: u32, png_base64: []const u8) !void {
+        var rest = png_base64;
+        var first = true;
+        while (true) {
+            const n = @min(rest.len, 4096);
+            const more: u8 = @intFromBool(rest.len > n);
+            if (first) {
+                try out.print("\x1b_Ga=t,f=100,i={d},q=2,m={d};", .{ id, more });
+            } else try out.print("\x1b_Gm={d};", .{more});
+            try out.writeAll(rest[0..n]);
+            try out.writeAll("\x1b\\");
+            rest = rest[n..];
+            first = false;
+            if (more == 0) break;
+        }
     }
 
     fn newState(c: *const TuiClient, view_id: view.ViewId, document_id: view.DocumentId, size: view.ViewportSize) ClientViewState {
@@ -2015,6 +2189,7 @@ pub const TuiClient = struct {
                 if (c.view_state) |*s| s.deinit();
                 c.view_state = c.newState(m.view_id, m.document_id, size);
                 if (c.env_vars.items.len > 0) try c.send(.{ .client_env = .{ .view_id = m.view_id, .vars = c.env_vars.items } });
+                if (c.graphics) |g| try c.send(.{ .graphics = .{ .view_id = m.view_id, .supported = g } });
                 c.pending_full_sync = false;
                 return .@"continue";
             },
@@ -2081,6 +2256,11 @@ pub const TuiClient = struct {
             .image => |m| {
                 if (c.viewId() == null or c.viewId().? != m.view_id) return .@"continue";
                 try c.setImage(m.image, out);
+                return .@"continue";
+            },
+            .block_image => |m| {
+                if (c.viewId() == null or c.viewId().? != m.view_id) return .@"continue";
+                try c.setBlockImage(m.id, m.png_base64, out);
                 return .@"continue";
             },
             // The terminal client asks no queries and subscribes to nothing.
@@ -3110,4 +3290,102 @@ test "a float's picker reaches every edge of the terminal" {
     try testing.expectEqualStrings("\u{256e}", grid.cell(0, 29).?.text().?);
     try testing.expectEqualStrings("\u{2570}", grid.cell(9, 0).?.text().?);
     try testing.expectEqualStrings("\u{256f}", grid.cell(9, 29).?.text().?);
+}
+
+test "a block's image is placed over its rows, cut where they scroll off, and taken away" {
+    var to_server: Writer.Allocating = .init(testing.allocator);
+    defer to_server.deinit();
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var c: TuiClient = .init(testing.allocator, &to_server.writer);
+    defer c.deinit();
+    c.initial_size = .{ .width = 40, .height = 12 };
+    c.cell_px = .{ 8, 16 };
+    c.layout.tab_bar = false;
+    c.layout.breadcrumb = false;
+    const v: view.ViewId = @fromBackingInt(@intCast(1));
+    const doc: view.DocumentId = @fromBackingInt(@intCast(1));
+    _ = try c.onServer(.{ .view_attached = .{ .view_id = v, .document_id = doc } }, false, &out.writer);
+
+    var rows: [4]view.BlockLine = undefined;
+    for (&rows, 0..) |*r, i| r.* = .{ .text = "", .image = .{ .id = 5, .row = @intCast(i), .rows = 4, .cols = 10 } };
+    const lines = [_]view.VisibleLine{
+        .{ .text = "plot()", .spans = &.{}, .below = &rows },
+        .{ .text = "b", .spans = &.{} },
+    };
+    const ops = [_]view.LinePatchOp{.{ .splice = .{ .index = 0, .delete_count = 0, .insert = &lines } }};
+    const frame = struct {
+        fn f(revision: u64, skip: u16, line_ops: []const view.LinePatchOp) view.ServerMessage {
+            return .{ .view_update = .{
+                .view_id = @fromBackingInt(@intCast(1)),
+                .document_id = @fromBackingInt(@intCast(1)),
+                .revision = revision,
+                .ack_seq = 0,
+                .is_full = true,
+                .viewport = .{ .top_line = 0, .sub_line_row_offset = skip, .total_lines = 2, .size = .{ .width = 40, .height = 12 } },
+                .mode = .normal,
+                .dirty = false,
+                .title = "a.py",
+                .line_ops = line_ops,
+                .selections = &.{},
+            } };
+        }
+    }.f;
+
+    // The frame comes before the picture: nothing to place yet.
+    _ = try c.onServer(frame(1, 0, &ops), false, &out.writer);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\x1b_G") == null);
+
+    // 80 x 64 pixels fill the 10 columns and 4 rows in cells of 8 x 16.
+    const head = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x50\x00\x00\x00\x40";
+    var b64: [32]u8 = undefined;
+    const png = std.base64.standard.Encoder.encode(&b64, head);
+    out.clearRetainingCapacity();
+    _ = try c.onServer(.{ .block_image = .{ .view_id = v, .id = 5, .png_base64 = png } }, false, &out.writer);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\x1b_Ga=t,f=100,i=10005,q=2,m=0;") != null);
+    // Under the line, from the text's left edge.
+    const top = layout.headerRowsFor(40, 12, c.layout);
+    const at = try std.fmt.allocPrint(testing.allocator, "\x1b[{d};", .{top + 2});
+    defer testing.allocator.free(at);
+    try testing.expect(std.mem.indexOf(u8, out.written(), at) != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "a=p,i=10005,p=1,x=0,y=0,w=80,h=64,c=10,r=4,") != null);
+
+    // The same frame again writes no image.
+    out.clearRetainingCapacity();
+    _ = try c.render(false, &out.writer);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\x1b_G") == null);
+
+    // Scrolled past the line and the image's first row: the rest of it, from its second.
+    out.clearRetainingCapacity();
+    _ = try c.onServer(frame(2, 2, &ops), false, &out.writer);
+    const del = std.mem.indexOf(u8, out.written(), "a=d,d=i,i=10005").?;
+    const place = std.mem.indexOf(u8, out.written(), "a=p,i=10005,p=1,x=0,y=16,w=80,h=48,c=10,r=3,").?;
+    try testing.expect(del < place);
+    // Sent once.
+    try testing.expect(std.mem.indexOf(u8, out.written(), "a=t") == null);
+
+    // Gone from the server: the terminal forgets it, and no frame places it again.
+    out.clearRetainingCapacity();
+    _ = try c.onServer(.{ .block_image = .{ .view_id = v, .id = 5 } }, false, &out.writer);
+    try testing.expectEqualStrings("\x1b_Ga=d,d=I,i=10005,q=2\x1b\\", out.written());
+    out.clearRetainingCapacity();
+    _ = try c.render(false, &out.writer);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\x1b_G") == null);
+}
+
+test "the client tells the server whether its terminal draws images" {
+    var to_server: Writer.Allocating = .init(testing.allocator);
+    defer to_server.deinit();
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var c: TuiClient = .init(testing.allocator, &to_server.writer);
+    defer c.deinit();
+    // Inside tmux it is known before the view attaches.
+    c.graphics = false;
+    _ = try c.onServer(.{ .view_attached = .{ .view_id = @fromBackingInt(@intCast(1)), .document_id = @fromBackingInt(@intCast(1)) } }, false, &out.writer);
+    try testing.expect(std.mem.indexOf(u8, to_server.written(), "\"supported\":false") != null);
+    // A late answer that it does.
+    to_server.clearRetainingCapacity();
+    _ = try c.handleDecoded(&.{.graphics_supported});
+    try testing.expect(std.mem.indexOf(u8, to_server.written(), "\"supported\":true") != null);
 }

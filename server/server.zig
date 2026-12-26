@@ -407,6 +407,11 @@ const ViewSession = struct {
     image: ?ViewImage = null,
     /// The client's environment variables plugins asked for (owned).
     env: []const view_.EnvVar = &.{},
+    /// Whether the client's terminal draws images (`ClientMessage.graphics`): blocks' images
+    /// take their rows only then.
+    graphics: bool = true,
+    /// The blocks' images the client was sent (`ServerMessage.block_image`), by id.
+    sent_images: std.AutoHashMapUnmanaged(u64, void) = .empty,
 };
 
 pub const Broadcast = struct { view_id: ViewId, msg: ServerMessage };
@@ -806,6 +811,7 @@ pub const Server = struct {
         v.mru.deinit(gpa);
         clone.free([]const view_.EnvVar, gpa, v.env);
         if (v.image) |img| img.deinit(gpa);
+        v.sent_images.deinit(gpa);
         gpa.destroy(v);
     }
 
@@ -1635,6 +1641,10 @@ pub const Server = struct {
                 clone.free([]const view_.EnvVar, s.gpa, v.env);
                 v.env = clone.clone([]const view_.EnvVar, s.gpa, e.vars) catch oom();
             },
+            .graphics => |g| if (s.views.get(g.view_id)) |v| if (v.graphics != g.supported) {
+                v.graphics = g.supported;
+                s.replyViewDiff(&o, g.view_id);
+            },
             .input => |i| s.handleInput(&o, i.view_id, i.seq, i.event),
             .resize => |r| {
                 if (s.floats.getPtr(r.view_id)) |f| {
@@ -1664,6 +1674,8 @@ pub const Server = struct {
                 const v = s.views.get(r.view_id) orelse return failed(&o, r.view_id);
                 if (v.sent) |sent| freeSent(s.gpa, sent);
                 v.sent = null;
+                // A client starting afresh has no images either.
+                v.sent_images.clearRetainingCapacity();
                 s.replyViewDiff(&o, r.view_id);
             },
             .save => |r| {
@@ -4102,6 +4114,29 @@ pub const Server = struct {
         return true;
     }
 
+    /// Sends the view the images of `lines` it has not had, and tells it to forget those no
+    /// block of its buffer has any more (replaced, removed, or another buffer's).
+    fn sendBlockImages(s: *Server, o: *Outcome, v: *ViewSession, m: *const ManagedDocument, lines: []const VisibleLine) void {
+        var gone: std.ArrayList(u64) = .empty;
+        var it = v.sent_images.keyIterator();
+        while (it.next()) |id| if (m.blocks.image(id.*) == null) gone.append(o.arena(), id.*) catch oom();
+        for (gone.items) |id| {
+            _ = v.sent_images.remove(id);
+            o.broadcast(v.id, .{ .block_image = .{ .view_id = v.id, .id = id } });
+        }
+        for (lines) |line| for (line.below) |row| {
+            const ref = row.image orelse continue;
+            const got = v.sent_images.getOrPut(s.gpa, ref.id) catch oom();
+            if (got.found_existing) continue;
+            const img = m.blocks.image(ref.id) orelse {
+                _ = v.sent_images.remove(ref.id);
+                continue;
+            };
+            const png = o.arena().dupe(u8, img.png) catch oom();
+            o.broadcast(v.id, .{ .block_image = .{ .view_id = v.id, .id = ref.id, .png_base64 = png } });
+        };
+    }
+
     fn replyViewDiff(s: *Server, o: *Outcome, view_id: ViewId) void {
         const diff = s.buildViewDiff(o, view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
         o.reply(.{ .view_update = diff });
@@ -4143,7 +4178,7 @@ pub const Server = struct {
         const v = s.views.get(view_id) orelse return null;
         const m = s.documents.get(v.document_id) orelse return null;
         var scroll = v.scroll;
-        const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, s.viewOptions(m), &scroll, m.blocks.layout(arena, m.doc.snapshot()), s.cellsOf(arena, m));
+        const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, s.viewOptions(m), &scroll, m.blocks.layout(arena, m.doc.snapshot(), v.graphics), s.cellsOf(arena, m));
         applyDiagnostics(arena, m, scroll.top_line, snap);
         const ops = arena.alloc(view_.LinePatchOp, 1) catch oom();
         ops[0] = .{ .splice = .{ .index = 0, .delete_count = 0, .insert = snap.visible_lines } };
@@ -4160,8 +4195,9 @@ pub const Server = struct {
         s.syncSurface(o, v);
         const cells = s.cellsOf(arena, m);
         s.settleCursor(v, m, cells);
-        const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, s.viewOptions(m), &v.scroll, m.blocks.layout(arena, m.doc.snapshot()), cells);
+        const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, s.viewOptions(m), &v.scroll, m.blocks.layout(arena, m.doc.snapshot(), v.graphics), cells);
         applyDiagnostics(arena, m, v.scroll.top_line, snap);
+        s.sendBlockImages(o, v, m, snap.visible_lines);
         const float = s.floatOf(v.id);
         if (v.nav.picker) |*p| if (float) |f| {
             // The picker fills its window: all but the edges, the query line and its rule.
