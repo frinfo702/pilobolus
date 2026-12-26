@@ -55,6 +55,7 @@ const SyntaxOptions = syntax.SyntaxOptions;
 const ParseJob = syntax.ParseJob;
 const ParsedTree = syntax.ParsedTree;
 const SemanticSpan = @import("../protocol/view.zig").SemanticSpan;
+const layout = @import("../protocol/layout.zig");
 
 /// Stored contents and shape of a register.
 pub const RegisterValue = struct {
@@ -226,6 +227,9 @@ pub const Document = struct {
     /// A line starting with this ends a paragraph and is never part of one: the cell
     /// markers of a buffer shown as cells. The server sets it.
     paragraph_stop: []const u8 = "",
+    /// How the view running a command wraps lines, for `move_visual_line`; null moves by
+    /// lines. The server sets it.
+    visual_wrap: ?layout.Wrap = null,
 
     // Human modal transaction tracking.
     human_undo_selections: std.AutoHashMapUnmanaged(TransactionId, UndoCheckpoints) = .empty,
@@ -534,8 +538,13 @@ pub const Document = struct {
         d.reconcileSelectionsFor(&d.default_view);
     }
 
-    fn applySelectionTransformFor(d: *Document, ctx: *ViewContext, registers: *const RegisterBank, transform: SelectionTransform) void {
+    fn applySelectionTransformFor(d: *Document, ctx: *ViewContext, registers: *const RegisterBank, requested: SelectionTransform) void {
         const gpa = d.gpa;
+        // Without a view's wrapping, rows are lines.
+        const transform: SelectionTransform = switch (requested) {
+            .move_visual_line => |m| if (d.visual_wrap == null) .{ .move_line = .{ .dir = m.dir, .count = m.count, .behavior = m.behavior } } else requested,
+            else => requested,
+        };
         const is_expand = transform == .expand_syntax;
         const is_shrink = transform == .shrink_syntax;
         if (!is_expand and !is_shrink) ctx.clearExpansionStack(gpa);
@@ -587,6 +596,10 @@ pub const Document = struct {
                     moved.goal_column = goal_col;
                     r.* = moved;
                 }
+                next.normalize();
+            },
+            .move_visual_line => |m| {
+                for (rs) |*r| r.* = movedVisualRow(gpa, r_, r.*, m, d.visual_wrap.?, insert_mode);
                 next.normalize();
             },
             .move_word_start => |m| d.applyWordMotion(&next, switch (m.dir) {
@@ -2133,6 +2146,77 @@ fn ropeText(gpa: Allocator, r_: *const Rope, start: usize, end: usize) []u8 {
     var out: std.ArrayList(u8) = .empty;
     appendRange(gpa, &out, r_, start, end);
     return out.toOwnedSlice(gpa) catch oom();
+}
+
+/// The rows of line `row` as `wrap` lays it out, with the line's text they point into.
+const WrappedLine = struct {
+    text: []u8,
+    wrapped: layout.Wrapped,
+    /// Rows a cursor can be on: outside insert mode, not the empty row a line that fills
+    /// its last row exactly gets for its end.
+    rows: usize,
+
+    fn init(gpa: Allocator, r_: *const Rope, row: u32, wrap: layout.Wrap, insert_mode: bool) WrappedLine {
+        const range = g.lineContentRange(r_, row);
+        const text = ropeText(gpa, r_, range.start, range.end);
+        const wrapped = layout.wrapLineWith(gpa, text, wrap) catch oom();
+        const all = wrapped.rows;
+        const rows = if (!insert_mode and all.len > 1 and all[all.len - 1].cells.len == 0) all.len - 1 else all.len;
+        return .{ .text = text, .wrapped = wrapped, .rows = rows };
+    }
+
+    fn deinit(w: WrappedLine, gpa: Allocator) void {
+        w.wrapped.deinit(gpa);
+        gpa.free(w.text);
+    }
+
+    /// The byte of the line under column `goal` of row `vrow`, or the row's last character
+    /// (its end in insert mode, on the line's last row) when the row is shorter.
+    fn byteAt(w: *const WrappedLine, vrow: usize, goal: u32, insert_mode: bool) u32 {
+        const row = w.wrapped.rows[vrow];
+        for (row.cells) |c| if (goal < @as(u32, c.col) + c.width) return c.byte_start;
+        if (row.has_eol_slot and (insert_mode or row.cells.len == 0)) return row.byte_end;
+        if (row.cells.len > 0) return row.cells[row.cells.len - 1].byte_start;
+        return row.byte_start;
+    }
+};
+
+/// `r` moved `m.count` rows of the view up or down, keeping the column it is on within its
+/// row (`goal_column`) as `move_line` keeps its column within the line.
+fn movedVisualRow(gpa: Allocator, r_: *const Rope, r: SelectionRange, m: anytype, wrap: layout.Wrap, insert_mode: bool) SelectionRange {
+    const max_row = r_.maxPoint().row;
+    const p = r_.offsetToPoint(r.cursor(r_));
+    var row = p.row;
+    var line = WrappedLine.init(gpa, r_, row, wrap, insert_mode);
+    defer line.deinit(gpa);
+    const pos = layout.byteColToVisualPosWith(line.text, p.column, wrap);
+    var vrow: usize = @min(pos.row, line.rows - 1);
+    const goal = r.goal_column orelse pos.col;
+    var left = m.count;
+    while (left > 0) : (left -= 1) {
+        switch (m.dir) {
+            .forward => if (vrow + 1 < line.rows) {
+                vrow += 1;
+            } else if (row < max_row) {
+                row += 1;
+                line.deinit(gpa);
+                line = WrappedLine.init(gpa, r_, row, wrap, insert_mode);
+                vrow = 0;
+            } else break,
+            .backward => if (vrow > 0) {
+                vrow -= 1;
+            } else if (row > 0) {
+                row -= 1;
+                line.deinit(gpa);
+                line = WrappedLine.init(gpa, r_, row, wrap, insert_mode);
+                vrow = line.rows - 1;
+            } else break,
+        }
+    }
+    const target = g.lineContentRange(r_, row).start + line.byteAt(vrow, goal, insert_mode);
+    var moved = r.putCursor(r_, target, m.behavior == .extend);
+    moved.goal_column = goal;
+    return moved;
 }
 
 fn anyNonEmpty(ranges: []const SelectionRange) bool {

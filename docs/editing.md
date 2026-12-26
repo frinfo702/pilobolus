@@ -51,6 +51,17 @@ and `Escape` closes the menu without leaving insert mode.
 | Revert the buffer to its file, undoably | | `:e!` |
 | Save every buffer / quit / both | | `:wa`, `:qa[!]`, `:wqa` (`:xa`) |
 
+A file picker query or `:e` path ending in `:line` or `:line:col` (1-based, as compilers
+and grep print them) opens the file there: `server.py:34` matches files by `server.py` and
+opens the picked one at line 34, open already or not. `editor = { path_line = false }` in
+`init.lua` turns this off, so the whole query is matched as typed.
+
+A file without write permission opens with `[RO]` on the status line and a note saying so;
+it can still be edited (the first change warns), and `:w` refuses with the reason, so
+`:w <path>` saves a copy elsewhere. A failed open or save says why: permission denied, a
+directory, not UTF-8 text, no space left, a read-only file system. `:e` on a file that does
+not exist yet says `[new file]`.
+
 Buffers stay open when a view leaves them, saved or not, and each view comes back to a
 buffer where it left it. `:q` still refuses to leave the last view on unsaved changes, and
 `:qa` refuses while any buffer with a file has them.
@@ -90,6 +101,30 @@ The style of each kind of span is set under `theme` (see
 alone opens a picker listing the available modes and presets. Mode and preset choices
 are independent: choosing one keeps the other.
 
+## Moving by lines and rows
+
+| What | Helix | Vim / any |
+| --- | --- | --- |
+| Go to line 34 (first non-blank), or the last line | | `:34`, `:$` |
+| Down / up a row of a wrapped line | | `gj`, `gk`, `:row-down [n]`, `:row-up [n]` |
+
+`:34` always means the 34th line of the file, also with `ui.relative_line_numbers`, and
+goes in the jump list (`Ctrl-o` comes back). `gj` and `gk` move by the rows a long line is
+wrapped into on screen, keeping the column; with `soft_wrap` off they move by lines.
+`:row-down` and `:row-up` do the same for `keymap`, extending the selection in visual mode.
+To have `j` and `k` move by rows, while a count (`5j`) and operators (`dj`) still go by
+lines:
+
+```lua
+keymap = { vim = {
+  normal = { j = 'row-down', k = 'row-up' },
+  select = { j = 'row-down', k = 'row-up' },
+} }
+```
+
+`ui = { relative_line_numbers = true }` numbers the other lines by their distance from the
+cursor's line, which keeps its own number; it is off by default.
+
 ## Search and replace
 
 Patterns are regular expressions (the `regex/` engine, Rust `regex` syntax) with smart
@@ -104,6 +139,13 @@ boundaries.
 | Select the matches inside the selections | `s` | |
 | Split the selections at the matches | `S` | |
 | Replace | | `:[range]s/pattern/replacement/[flags]` |
+
+A search that matches nothing says `pattern not found`, one that goes round the end of the
+buffer says `search hit BOTTOM, continuing at TOP` (or the reverse), and `n` before any
+search says `no previous search pattern`. Likewise undo and redo with nothing left say
+`already at oldest change` / `already at newest change`, a paste from an empty register says
+`nothing in register x`, and a mistyped `:` command suggests the one it is likely a typo of
+(`unknown command: wrte (did you mean :write?)`).
 
 `:s` replaces on the cursor's line, or on `range`: `%` (every line), `.`, `$`, a line
 number, `'<` and `'>` (the first and last line of the visual selection `:` was last

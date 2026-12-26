@@ -479,6 +479,7 @@ fn runServer(gpa: Allocator, io: Io, socket: []const u8, root: []const u8, confi
         .editorconfig = c.editorconfig,
         .scrolloff = c.scrolloff,
         .mouse = c.mouse,
+        .path_line = c.path_line,
         .wrap_indicator = c.wrap_indicator,
         .whitespace = c.whitespace,
         .clipboard = c.clipboard,

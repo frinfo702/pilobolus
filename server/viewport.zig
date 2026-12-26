@@ -66,8 +66,7 @@ pub fn compute(
     const ed_rows = layout.editorRowsForLayout(size.width, size.height, opts.layout);
     const text_w = layout.textAreaFor(total_lines, size.width, opts.layout.line_numbers, cells.len > 0).width;
     const blocks = if (cells.len > 0) cells_.frame(arena, cells, under) else under;
-    const tab_size: u32 = @max(opts.layout.tab_width, 1);
-    const wrap: layout.Wrap = .of(text_w, tab_size, opts.wrap_indent, opts.soft_wrap);
+    const wrap = wrapOf(doc, size, opts, cells.len > 0);
 
     var sel = doc.selectionsFor(ctx);
     defer sel.deinit(doc.gpa);
@@ -124,6 +123,13 @@ pub fn compute(
             line.spans = arena.dupe(view.SemanticSpan, spans[ix]) catch oom();
     }
     return .{ .total_lines = total_lines, .visible_lines = lines, .selections = selections };
+}
+
+/// How `compute` wraps `doc`'s lines at `size`: what `gj` and `gk` move by.
+pub fn wrapOf(doc: *const Document, size: view.ViewportSize, opts: Options, framed: bool) layout.Wrap {
+    const total_lines = doc.rope().maxPoint().row + 1;
+    const text_w = layout.textAreaFor(total_lines, size.width, opts.layout.line_numbers, framed).width;
+    return .of(text_w, @max(opts.layout.tab_width, 1), opts.wrap_indent, opts.soft_wrap);
 }
 
 fn textPoint(p: @import("../rope/rope.zig").Point) view.TextPoint {

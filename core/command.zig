@@ -91,6 +91,9 @@ pub const SyntaxProvider = struct {
 pub const SelectionTransform = union(enum) {
     move_grapheme: struct { dir: Direction, count: u32, behavior: MoveBehavior },
     move_line: struct { dir: Direction, count: u32, behavior: MoveBehavior },
+    /// Vim `gj`/`gk`: by rows as the view wraps lines (`Document.visual_wrap`), or by lines
+    /// when nothing set how they wrap.
+    move_visual_line: struct { dir: Direction, count: u32, behavior: MoveBehavior },
     move_word_start: struct { dir: Direction, kind: WordKind, count: u32, behavior: MoveBehavior },
     move_word_end: struct { dir: Direction, kind: WordKind, count: u32, behavior: MoveBehavior },
     goto_line_start: struct { behavior: MoveBehavior },

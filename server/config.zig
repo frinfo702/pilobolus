@@ -292,6 +292,8 @@ pub const Config = struct {
     scrolloff: u16 = 5,
     /// The terminal reports clicks and the wheel to the editor.
     mouse: bool = true,
+    /// `path:line[:col]` in the file picker and `:e` opens the file at that line.
+    path_line: bool = true,
     /// Files' `.editorconfig` settings lay over these and `languages`.
     editorconfig: bool = true,
     /// `languages.<language>`: overrides of the editor settings, by language. Owned keys.
@@ -1149,7 +1151,7 @@ fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
 
     if (try p.table(root, "editor")) {
         defer vm.pop(1);
-        try p.checkKeys(-1, &(language_keys ++ .{ "clipboard", "scrolloff", "mouse", "editorconfig" }));
+        try p.checkKeys(-1, &(language_keys ++ .{ "clipboard", "scrolloff", "mouse", "editorconfig", "path_line" }));
         var o: settings.Override = .{};
         try readOverride(&p, -1, &o, "editor");
         var s = c.editorSettings();
@@ -1165,6 +1167,7 @@ fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
         c.rulers = s.rulers;
         try p.int(-1, "scrolloff", 0, 1000, &c.scrolloff);
         try p.boolean(-1, "mouse", &c.mouse);
+        try p.boolean(-1, "path_line", &c.path_line);
         try p.boolean(-1, "editorconfig", &c.editorconfig);
         if (try p.string(-1, "clipboard")) |mode| {
             defer p.gpa().free(mode);

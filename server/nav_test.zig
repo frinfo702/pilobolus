@@ -325,6 +325,60 @@ test "the file picker lists the workspace and returns to an open file where it w
     try t.expectEqual(@as(u32, 2), cursorOf(ws, v).line);
 }
 
+test "a file picker query ending in :line opens the file at that line" {
+    const ws = try Ws.create();
+    defer ws.destroy();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const v = try attach(ws, "src/lib.rs");
+
+    var o = try sendKeys(ws, v, "<space>f");
+    defer o.deinit();
+    var done = try answer(ws, o.jobs.items[0]);
+    done.deinit();
+    // The suffix, and the `:` typed on the way to it, leave the matching alone.
+    var colon = try sendKeys(ws, v, "geo.rs:");
+    colon.deinit();
+    try t.expectEqual(@as(usize, 1), (try pickerLabels(ws, v, arena_state.allocator())).len);
+    var typed = try sendKeys(ws, v, "4:5");
+    typed.deinit();
+    const labels = try pickerLabels(ws, v, arena_state.allocator());
+    try t.expectEqual(@as(usize, 1), labels.len);
+    try t.expectEqualStrings("src/geo.rs", labels[0]);
+    var pick = try sendKeys(ws, v, "<ret>");
+    pick.deinit();
+    const geo = ws.server.diskWatchTarget(ws.path("src/geo.rs")).?.document_id;
+    try t.expectEqual(geo, ws.server.viewDocument(v).?);
+    try t.expectEqual(@as(u32, 3), cursorOf(ws, v).line);
+    try t.expectEqual(@as(u32, 4), cursorOf(ws, v).column_byte);
+
+    // An open file goes to the line too, not where the view left it.
+    var again = try sendKeys(ws, v, ":files<ret>");
+    defer again.deinit();
+    var done2 = try answer(ws, again.jobs.items[0]);
+    done2.deinit();
+    var lib = try sendKeys(ws, v, "lib.rs:5<ret>");
+    lib.deinit();
+    try t.expectEqual(ws.server.diskWatchTarget(ws.path("src/lib.rs")).?.document_id, ws.server.viewDocument(v).?);
+    try t.expectEqual(@as(u32, 4), cursorOf(ws, v).line);
+}
+
+test "with editor.path_line off, :line is part of the file picker's query" {
+    const ws = try Ws.create();
+    defer ws.destroy();
+    ws.server.config.path_line = false;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const v = try attach(ws, "src/lib.rs");
+    var o = try sendKeys(ws, v, "<space>f");
+    defer o.deinit();
+    var done = try answer(ws, o.jobs.items[0]);
+    done.deinit();
+    var typed = try sendKeys(ws, v, "geo.rs:4");
+    typed.deinit();
+    try t.expectEqual(@as(usize, 0), (try pickerLabels(ws, v, arena_state.allocator())).len);
+}
+
 test "the file picker opens loading and accepts the query before the files arrive" {
     const ws = try Ws.create();
     defer ws.destroy();

@@ -1360,3 +1360,166 @@ test "a popup replaced in a float starts from its top" {
     try t.expect(s.showPopupForView(&o2, v, null, &.{"short"}));
     try t.expectEqual(0, s.floats.get(float).?.scroll);
 }
+
+test ":34 goes to the first non-blank of an absolute line, with relative numbers too" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.relative_line_numbers = true;
+    const v = try attachScratch(&s, "a\nb\n  c\nd");
+    try command(&s, v, "3", .{});
+    try t.expectEqual(@as(usize, 6), primaryRange(&s, v)[0]);
+    try command(&s, v, "$", .{});
+    try t.expectEqual(@as(usize, 8), primaryRange(&s, v)[0]);
+    // Past the end is the last line; 0 the first.
+    try command(&s, v, "99", .{});
+    try t.expectEqual(@as(usize, 8), primaryRange(&s, v)[0]);
+    try command(&s, v, "0", .{});
+    try t.expectEqual(@as(usize, 0), primaryRange(&s, v)[0]);
+    // The jump list has where it came from.
+    try sendKeys(&s, v, "<C-o>");
+    try t.expectEqual(@as(usize, 8), primaryRange(&s, v)[0]);
+}
+
+test ":row-down and :row-up move by the rows the view wraps a line into" {
+    const config = @import("config.zig");
+    var why: []const u8 = "";
+    var cfg = try config.eval(t.allocator, "return { keymap = { vim = { normal = { j = 'row-down', k = 'row-up' }, select = { j = 'row-down' } } } }", &why);
+    defer cfg.deinit();
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.keymap = cfg.keymap;
+    cfg.keymap = .{};
+    var text: [102]u8 = undefined;
+    @memset(text[0..100], 'a');
+    text[100..102].* = "\nb".*;
+    const v = try attachScratch(&s, &text);
+    try command(&s, v, "dialect vim", .{});
+    // The view is 40 columns wide, less the gutter: `j` stays on the long line.
+    try sendKeys(&s, v, "j");
+    const row_width = primaryRange(&s, v)[0];
+    try t.expect(row_width > 30 and row_width < 40);
+    try command(&s, v, "row-down 2", .{});
+    try t.expectEqual(@as(usize, 101), primaryRange(&s, v)[0]);
+    try sendKeys(&s, v, "k");
+    try t.expect(primaryRange(&s, v)[0] < 100);
+    // A count goes to the dialect: `1j` moves by lines.
+    try sendKeys(&s, v, "gg1j");
+    try t.expectEqual(@as(usize, 101), primaryRange(&s, v)[0]);
+    // Visual mode extends, by the binding as by `gj`.
+    try sendKeys(&s, v, "ggvgj");
+    try t.expectEqual([2]usize{ 0, row_width + 1 }, primaryRange(&s, v));
+    try sendKeys(&s, v, "<esc>ggvj");
+    try t.expectEqual([2]usize{ 0, row_width + 1 }, primaryRange(&s, v));
+}
+
+test ":e path:line opens the file at that line" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const a = try d.path("a.txt");
+    defer t.allocator.free(a);
+    try writeFile(a, "one\ntwo\nthree\n");
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "");
+    try command(&s, v, "e {s}:3:2", .{a});
+    try expectText(&s, v, "one\ntwo\nthree\n");
+    try t.expectEqual(@as(usize, 9), primaryRange(&s, v)[0]);
+}
+
+/// The message of the error reply in `o`.
+fn errorOf(o: *const Outcome) ![]const u8 {
+    for (o.direct_replies.items) |r| if (r == .@"error") return r.@"error".message;
+    return error.NoErrorReply;
+}
+
+fn expectError(o: *const Outcome, want: []const u8) !void {
+    const got = try errorOf(o);
+    if (std.mem.indexOf(u8, got, want) == null) {
+        std.debug.print("error reply: {s}\n", .{got});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "saving a file without write permission says why, and the view marks it" {
+    if (std.c.getuid() == 0) return error.SkipZigTest;
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const a = try d.path("ro.txt");
+    defer t.allocator.free(a);
+    try writeFile(a, "one\n");
+    const file = try std.Io.Dir.cwd().openFile(t.io, a, .{});
+    try file.setPermissions(t.io, .fromMode(0o444));
+    file.close(t.io);
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attach(&s, a);
+    try statusIs(&s, v, "ro.txt [readonly]: no write permission");
+    try t.expect(viewOf(&s, v).read_only);
+    // The first change warns; typing on is allowed.
+    try sendKeys(&s, v, "ix");
+    try statusIs(&s, v, "warning: changing ro.txt, which has no write permission");
+    try sendKeys(&s, v, "<esc>");
+    var o = try runCommand(&s, v, "w");
+    defer o.deinit();
+    try expectError(&o, "ro.txt is read-only (no write permission); :w <path> saves a copy elsewhere");
+    try expectFile(a, "one\n");
+}
+
+test "a file that is not text, or a directory, says so when opened" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const bin = try d.path("x.bin");
+    defer t.allocator.free(bin);
+    try writeFile(bin, "\xff\xfe\x00");
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "");
+    {
+        var o = try runCommand(&s, v, try std.fmt.allocPrint(arena.allocator(), "e {s}", .{bin}));
+        defer o.deinit();
+        try expectError(&o, "not UTF-8 text (a binary file?)");
+    }
+    {
+        var o = try runCommand(&s, v, try std.fmt.allocPrint(arena.allocator(), "e {s}", .{d.root}));
+        defer o.deinit();
+        try expectError(&o, "is a directory");
+    }
+    const fresh = try d.path("new.txt");
+    defer t.allocator.free(fresh);
+    try command(&s, v, "e {s}", .{fresh});
+    try statusIs(&s, v, "new.txt [new file]");
+}
+
+test "undo, paste and search say when they have nothing to do" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "foo bar\nfoo");
+    try command(&s, v, "dialect vim", .{});
+    try sendKeys(&s, v, "u");
+    try statusIs(&s, v, "already at oldest change");
+    try sendKeys(&s, v, "<C-r>");
+    try statusIs(&s, v, "already at newest change");
+    try sendKeys(&s, v, "\"ap");
+    try statusIs(&s, v, "nothing in register a");
+    try sendKeys(&s, v, "n");
+    try statusIs(&s, v, "no previous search pattern");
+    try sendKeys(&s, v, "/zzz<ret>");
+    try statusIs(&s, v, "pattern not found: zzz");
+    try sendKeys(&s, v, "/foo<ret>");
+    try t.expectEqual(@as(usize, 8), primaryRange(&s, v)[0]);
+    try sendKeys(&s, v, "n");
+    try statusIs(&s, v, "search hit BOTTOM, continuing at TOP");
+    try sendKeys(&s, v, "N");
+    try statusIs(&s, v, "search hit TOP, continuing at BOTTOM");
+}
+
+test "an unknown command suggests the one it is likely a typo of" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "");
+    var o = try runCommand(&s, v, "wrte");
+    defer o.deinit();
+    try expectError(&o, "unknown command: wrte (did you mean :write?)");
+}

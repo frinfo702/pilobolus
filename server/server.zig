@@ -77,6 +77,8 @@ pub const Config = struct {
     scrolloff: u16 = 0,
     /// Clicks and the wheel move the cursor and scroll (`editor.mouse`).
     mouse: bool = false,
+    /// `path:line[:col]` in the file picker and `:e` opens the file there (`editor.path_line`).
+    path_line: bool = true,
     /// Drawn at the start of continuation rows (`ui.wrap_indicator`).
     wrap_indicator: editor_settings.Glyph = .{},
     /// What whitespace is drawn as (`ui.whitespace`).
@@ -187,6 +189,9 @@ const ManagedDocument = struct {
     disk_synced: bool,
     /// Rejects edits.
     read_only: bool = false,
+    /// Its file had no write permission when it was opened: edits are allowed, but a save
+    /// would fail, so the views say so (Vim's `[readonly]`).
+    write_protected: bool = false,
     /// What the language servers reported, anchored in `doc`'s text.
     diagnostics: std.ArrayList(lsp_sync.StoredDiagnostic) = .empty,
     /// What it is edited and saved with (`Server.applySettings`).
@@ -582,6 +587,24 @@ pub const Outcome = struct {
 /// Why an operation failed, for the error reply (in the outcome's arena).
 const Failure = error{Failed};
 
+/// Why a write failed, in words: the error's name says little to someone saving a file.
+fn writeErrorText(e: anyerror) []const u8 {
+    const words = [_]struct { []const u8, []const u8 }{
+        .{ "AccessDenied", "permission denied" },
+        .{ "PermissionDenied", "permission denied" },
+        .{ "NoSpaceLeft", "no space left on the device" },
+        .{ "DiskQuota", "over the disk quota" },
+        .{ "ReadOnlyFileSystem", "the file system is read-only" },
+        .{ "IsDir", "it is a directory" },
+        .{ "NotDir", "a part of the path is not a directory" },
+        .{ "FileBusy", "the file is busy" },
+        .{ "NameTooLong", "the name is too long" },
+    };
+    const name = @errorName(e);
+    for (words) |w| if (std.mem.eql(u8, w[0], name)) return w[1];
+    return name;
+}
+
 fn failWith(o: *Outcome, why: *[]const u8, comptime fmt: []const u8, args: anytype) Failure {
     why.* = std.fmt.allocPrint(o.arena(), fmt, args) catch oom();
     return error.Failed;
@@ -800,6 +823,12 @@ pub const Server = struct {
         m.doc.setAutoPairs(st.auto_pairs);
     }
 
+    /// Has `m` move by `v`'s rows for `gj` and `gk`: views of one document can be of
+    /// different widths, so it is set before each such command.
+    fn setVisualWrap(s: *const Server, arena: Allocator, v: *const ViewSession, m: *ManagedDocument) void {
+        m.doc.visual_wrap = viewport.wrapOf(&m.doc, v.size, s.viewOptions(m), s.cellsOf(arena, m).len > 0);
+    }
+
     /// What a view of `m` lays its lines out with.
     fn viewOptions(s: *const Server, m: *const ManagedDocument) viewport.Options {
         var l = s.config.layoutOptions();
@@ -957,16 +986,28 @@ pub const Server = struct {
         }
         const raw = Io.Dir.cwd().readFileAlloc(s.io, canonical, gpa, .unlimited) catch |e| switch (e) {
             error.FileNotFound => gpa.dupe(u8, "") catch oom(),
+            error.IsDir => {
+                defer gpa.free(canonical);
+                return failWith(o, why, "{s} is a directory (:files picks a file)", .{canonical});
+            },
+            error.AccessDenied, error.PermissionDenied => {
+                defer gpa.free(canonical);
+                return failWith(o, why, "cannot read {s}: permission denied", .{canonical});
+            },
             else => {
                 defer gpa.free(canonical);
-                return failWith(o, why, "failed to read {s}", .{canonical});
+                return failWith(o, why, "failed to read {s}: {t}", .{ canonical, e });
             },
         };
         defer gpa.free(raw);
         if (!std.unicode.utf8ValidateSlice(raw)) {
             defer gpa.free(canonical);
-            return failWith(o, why, "failed to read {s}", .{canonical});
+            return failWith(o, why, "cannot open {s}: not UTF-8 text (a binary file?)", .{canonical});
         }
+        const write_protected = if (Io.Dir.cwd().statFile(s.io, canonical, .{})) |st|
+            st.kind == .file and st.permissions.readOnly() and std.c.getuid() != 0
+        else |_|
+            false;
         const decoded = editor_settings.decode(gpa, raw);
         defer gpa.free(decoded.text);
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -975,6 +1016,7 @@ pub const Server = struct {
         const notebook = if (format != null) s.formats.?.decodeFormat(arena_state.allocator(), canonical, decoded.text) else null;
         const m = s.newDocument(if (notebook) |n| n.text else decoded.text, canonical, titleOf(gpa, canonical));
         m.encoding = decoded.encoding;
+        m.write_protected = write_protected;
         m.doc.setLanguage(if (notebook != null) s.syntaxFor(canonical) else LanguageId.fromPath(canonical));
         if (notebook) |n| {
             m.setFileText(gpa, decoded.text);
@@ -1292,8 +1334,8 @@ pub const Server = struct {
         if (std.fs.path.dirname(path)) |parent| {
             const is_dir = if (Io.Dir.cwd().statFile(s.io, parent, .{})) |st| st.kind == .directory else |_| false;
             if (parent.len > 0 and !is_dir) {
-                Io.Dir.cwd().createDirPath(s.io, parent) catch
-                    return failWith(o, why, "failed to create parent directory {s}", .{parent});
+                Io.Dir.cwd().createDirPath(s.io, parent) catch |e|
+                    return failWith(o, why, "failed to create parent directory {s}: {s}", .{ parent, writeErrorText(e) });
                 created_dir = parent;
             }
         }
@@ -1325,8 +1367,14 @@ pub const Server = struct {
             .end_of_line = m.settings.end_of_line orelse m.encoding.end_of_line,
             .bom = m.settings.bom orelse m.encoding.bom,
         });
-        writeFileAtomic(s, path, bytes) catch
-            return failWith(o, why, "failed to write {s}", .{path});
+        writeFileAtomic(s, path, bytes) catch |e| {
+            if (e == error.ReadOnlyFile) {
+                m.write_protected = true;
+                return failWith(o, why, "{s} is read-only (no write permission); :w <path> saves a copy elsewhere", .{m.title});
+            }
+            return failWith(o, why, "failed to write {s}: {s}", .{ path, writeErrorText(e) });
+        };
+        m.write_protected = false;
         m.doc.resetDiskSnapshotToBuffer();
         m.blocks_dirty = false;
         if (encoded) |e| {
@@ -1401,7 +1449,7 @@ pub const Server = struct {
             }
             // A writable directory would let the rename replace a read-only file; the
             // direct write this save replaces would have failed instead.
-            if (st.permissions.readOnly() and std.c.getuid() != 0) return error.AccessDenied;
+            if (st.permissions.readOnly() and std.c.getuid() != 0) return error.ReadOnlyFile;
         }
         const permissions: Io.File.Permissions = if (existing) |st| st.permissions else .default_file;
         const dir = std.fs.path.dirname(path) orelse ".";
@@ -1646,6 +1694,7 @@ pub const Server = struct {
             v.scroll = other.scroll;
         };
         s.views.put(gpa, id, v) catch oom();
+        s.noteWriteProtected(v, m);
         const diff = s.buildViewDiff(o, id) orelse return o.fail(id, "unknown view {f}", .{vfmt(id)});
         o.reply(.{ .view_attached = .{ .view_id = id, .document_id = doc_id } });
         o.reply(.{ .view_update = diff });
@@ -2059,7 +2108,13 @@ pub const Server = struct {
                     },
                 };
                 const run = cmds.items[0..kept];
+                for (run) |c| if (c == .select and c.select == .move_visual_line) {
+                    s.setVisualWrap(o.arena(), v, m);
+                    break;
+                };
                 s.fillClipboardRegisters(v, run);
+                const cursor_before = s.primaryCursor(v, m);
+                defer s.reportKeyOutcome(v, m, run, cursor_before, &before_version, before_dirty);
                 const clip_seq = s.registers.clipboard_seq;
                 // Not after an undo, which would then have the refill to undo next.
                 const edits = for (run) |c| {
@@ -2635,6 +2690,7 @@ pub const Server = struct {
         const token = s.nextToken(o, v, .files);
         if (v.nav.picker) |*old| old.deinit();
         v.nav.picker = nav.Picker.init(s.gpa, "files", null, &.{});
+        v.nav.picker.?.line_suffix = s.config.path_line;
         v.nav.picker.?.loading = true;
         v.nav.picker.?.token = token;
         const job = s.viewJob(token, v.id, .files);
@@ -2665,7 +2721,7 @@ pub const Server = struct {
                 .detail = std.fmt.allocPrint(arena, "{d}{s}{s}{s}", .{
                     @backingInt(id),
                     if (m.isDirty()) " [+]" else "",
-                    if (m.read_only) " [RO]" else "",
+                    if (m.read_only or m.write_protected) " [RO]" else "",
                     if (id == v.document_id) " (current)" else "",
                 }) catch oom(),
                 .loc = .{ .path = "", .line = 0, .col = 0 },
@@ -2811,6 +2867,51 @@ pub const Server = struct {
         s.jumpInView(o, v, doc, .{ .row = loc.line, .column = loc.col }, true);
     }
 
+    /// Tells `v`, now showing `m`, that `m`'s file cannot be saved as it is.
+    fn noteWriteProtected(s: *Server, v: *ViewSession, m: *const ManagedDocument) void {
+        if (m.write_protected and !m.read_only) s.setStatus(v, "{s} [readonly]: no write permission", .{m.title});
+    }
+
+    fn primaryCursor(s: *const Server, v: *const ViewSession, m: *const ManagedDocument) usize {
+        var sel = m.doc.selectionsFor(&v.ctx);
+        defer sel.deinit(s.gpa);
+        return sel.primary().cursor(m.doc.rope());
+    }
+
+    /// What a key's commands did that the view would not show: the first change to a file
+    /// that cannot be saved, an undo or redo with nothing left, a search that found nothing
+    /// or wrapped around the end. As Vim says them.
+    fn reportKeyOutcome(s: *Server, v: *ViewSession, m: *ManagedDocument, run: []const Command, cursor_before: usize, version_before: anytype, dirty_before: bool) void {
+        const changed = !m.doc.snapshot().version.eql(version_before);
+        if (!dirty_before and m.isDirty() and m.write_protected)
+            return s.setStatus(v, "warning: changing {s}, which has no write permission", .{m.title});
+        for (run) |c| switch (c) {
+            .history => |h| switch (h) {
+                .undo => if (!changed) return s.setStatus(v, "already at oldest change", .{}),
+                .redo => if (!changed) return s.setStatus(v, "already at newest change", .{}),
+                else => {},
+            },
+            .edit => |e| if (e == .paste and !changed and s.registers.values(e.paste.register) == null) {
+                return s.setStatus(v, "nothing in register {u}", .{e.paste.register});
+            },
+            .select => |sel| if (sel == .search_next) {
+                return s.reportSearch(v, m, cursor_before, s.registers.search_backward != (sel.search_next.dir == .backward));
+            },
+            else => {},
+        };
+    }
+
+    /// After a search from `cursor_before`: that nothing matches, or that it went round the
+    /// end of the buffer to find the match.
+    fn reportSearch(s: *Server, v: *ViewSession, m: *ManagedDocument, cursor_before: usize, backward: bool) void {
+        const pattern = s.registers.searchPattern() orelse return s.setStatus(v, "no previous search pattern", .{});
+        if (core_search.next(s.gpa, m.doc.rope(), 0, pattern, .forward, 1) == null)
+            return s.setStatus(v, "pattern not found: {s}", .{pattern});
+        const after = s.primaryCursor(v, m);
+        if (!backward and after <= cursor_before) return s.setStatus(v, "search hit BOTTOM, continuing at TOP", .{});
+        if (backward and after >= cursor_before) return s.setStatus(v, "search hit TOP, continuing at BOTTOM", .{});
+    }
+
     /// Moves the view to `point` in `doc` (switching documents if needed), recording the
     /// place it leaves in the jump list when `record` is set.
     fn jumpInView(s: *Server, o: *Outcome, v: *ViewSession, doc: DocumentId, point: rope_types.Point, record: bool) void {
@@ -2834,6 +2935,7 @@ pub const Server = struct {
             v.scroll = .{};
             if (v.sent) |sent| freeSent(s.gpa, sent);
             v.sent = null;
+            s.noteWriteProtected(v, new_m);
         }
         const m = s.documents.get(v.document_id).?;
         const rope = m.doc.rope();
@@ -3125,6 +3227,9 @@ pub const Server = struct {
                             .callback_id = cb.callback_id,
                             .item_id = gpa.dupe(u8, e.item_id orelse e.label) catch oom(),
                         } };
+                    } else if (p.querySuffix()) |sfx| {
+                        // `path:line[:col]`: the file there, open already or not.
+                        action = .{ .accept = .{ .path = gpa.dupe(u8, e.loc.path) catch oom(), .line = sfx.line -| 1, .col = if (sfx.col) |c| c -| 1 else 0 } };
                     } else {
                         action = if (e.doc) |id|
                             .{ .switch_doc = id }
@@ -3663,8 +3768,10 @@ pub const Server = struct {
             s.registers.setSearchPattern(s.gpa, query);
             s.registers.search_backward = backward;
             if (s.documents.get(v.document_id)) |m| {
+                const before = s.primaryCursor(v, m);
                 m.doc.executeFor(&v.ctx, &s.registers, .{ .select = .{ .search_next = .{ .dir = .forward, .count = 1, .behavior = .move } } });
                 if (v.dialect_kind == .vim) m.doc.executeFor(&v.ctx, &s.registers, .{ .select = .place_point_at_start });
+                s.reportSearch(v, m, before, backward);
             }
         };
         s.replyViewDiff(o, view_id);
@@ -3738,6 +3845,10 @@ pub const Server = struct {
         } else null;
         var why: []const u8 = "";
 
+        // `:34` and `:$`: an absolute line, whatever the gutter numbers.
+        if (std.mem.eql(u8, trimmed, "$")) return s.gotoLineCommand(o, view_id, null);
+        if (std.ascii.isDigit(trimmed[0])) if (parseU32(trimmed)) |line| return s.gotoLineCommand(o, view_id, line);
+
         switch (substitute.parse(o.arena(), trimmed)) {
             .not_substitute => {},
             .ok => |sub| return s.runSubstitute(o, view_id, sub),
@@ -3775,9 +3886,20 @@ pub const Server = struct {
                         if (bang) return s.revertBuffer(o, view_id);
                         return o.fail(view_id, "usage: :e <path>, or :e! to revert", .{});
                     };
-                    const new_doc_id = s.openFile(o, path, &why) catch return o.fail(view_id, "{s}", .{why});
+                    const at = if (s.config.path_line) nav.splitLineSuffix(path) else null;
+                    const file = if (at) |a| a.path else path;
+                    const was_open = blk: {
+                        const canonical = s.canonicalizeOrNormalize(file);
+                        defer s.gpa.free(canonical);
+                        break :blk s.path_index.contains(canonical);
+                    };
+                    const new_file = !was_open and if (Io.Dir.cwd().access(s.io, file, .{})) |_| false else |e| e == error.FileNotFound;
+                    const new_doc_id = s.openFile(o, file, &why) catch return o.fail(view_id, "{s}", .{why});
                     const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
-                    if (new_doc_id != v.document_id) s.switchToDocument(o, v, new_doc_id);
+                    if (at) |a| {
+                        s.jumpInView(o, v, new_doc_id, .{ .row = a.line -| 1, .column = if (a.col) |c| c -| 1 else 0 }, true);
+                    } else if (new_doc_id != v.document_id) s.switchToDocument(o, v, new_doc_id);
+                    if (new_file) if (s.documents.get(new_doc_id)) |nm| s.setStatus(v, "{s} [new file]", .{nm.title});
                     return s.replyViewDiff(o, view_id);
                 },
                 .buffer, .buffers => {
@@ -3842,6 +3964,10 @@ pub const Server = struct {
                 .reload => return o.fail(view_id, "no config path configured", .{}),
                 .output => return s.showCapture(o, view_id),
                 .ext => return s.handleExternalHistory(o, view_id, arg),
+                .row_down, .row_up => {
+                    const count = if (arg) |a| parseU32(a) orelse return o.fail(view_id, "usage: :{s} [count]", .{cmd}) else 1;
+                    return s.moveRows(o, view_id, if (builtin.kind == .row_down) .forward else .backward, @max(count, 1));
+                },
             }
         }
         if (s.findPluginCommand(cmd)) |pc| {
@@ -3859,7 +3985,40 @@ pub const Server = struct {
             o.jobs.append(o.arena(), .{ .plugin = job }) catch oom();
             return s.replyViewDiff(o, view_id);
         }
+        if (cmdline.suggest(cmd, s.extraCommands(o.arena()))) |name|
+            return o.fail(view_id, "unknown command: {s} (did you mean :{s}?)", .{ cmd, name });
         o.fail(view_id, "unknown command: {s}", .{cmd});
+    }
+
+    /// `:34`: the first non-blank of line 34 (the last line past the end; `null` for `:$`),
+    /// recorded in the jump list as `G` is.
+    fn gotoLineCommand(s: *Server, o: *Outcome, view_id: ViewId, line_1_based: ?u32) void {
+        const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+        const m = s.documents.get(v.document_id) orelse return o.fail(view_id, "unknown document {f}", .{dfmt(v.document_id)});
+        const rope = m.doc.rope();
+        const max_row = rope.maxPoint().row;
+        const row = if (line_1_based) |l| @min(l -| 1, max_row) else max_row;
+        const text = services.lineOfRope(s.gpa, rope, row);
+        defer s.gpa.free(text);
+        const indent: u32 = @intCast(text.len - std.mem.trimStart(u8, text, " \t").len);
+        s.jumpInView(o, v, m.id, .{ .row = row, .column = indent }, true);
+        s.replyViewDiff(o, view_id);
+    }
+
+    /// `:row-down` / `:row-up`: `gj` / `gk` for `keymap`, extending the selection in select
+    /// (visual) mode.
+    fn moveRows(s: *Server, o: *Outcome, view_id: ViewId, dir: command.Direction, count: u32) void {
+        const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+        const m = s.documents.get(v.document_id) orelse return o.fail(view_id, "unknown document {f}", .{dfmt(v.document_id)});
+        const extend = v.dialect.mode() == .select;
+        s.setVisualWrap(o.arena(), v, m);
+        m.doc.executeFor(&v.ctx, &s.registers, .{ .select = .{ .move_visual_line = .{ .dir = dir, .count = count, .behavior = if (extend) .extend else .move } } });
+        const linewise = switch (v.dialect) {
+            .vim => |d| d.visual_line,
+            .helix => false,
+        };
+        if (extend and linewise) m.doc.executeFor(&v.ctx, &s.registers, .{ .select = .ensure_linewise_selection });
+        s.replyViewDiff(o, view_id);
     }
 
     fn detachForQuit(s: *Server, o: *Outcome, view_id: ViewId) void {
@@ -4295,7 +4454,8 @@ pub const Server = struct {
             else
                 null,
             .indicators = s.allIndicators(arena),
-            .read_only = m.read_only,
+            // `[RO]` on the status line, also for a file that cannot be saved.
+            .read_only = m.read_only or m.write_protected,
             .diagnostics = diagnosticCounts(m),
             .mode_label = if (pluginMode(v)) |mode| arena.dupe(u8, mode.label) catch oom() else null,
             .section = if (pluginMode(v)) |mode| if (mode.section) |prefix| blk: {
