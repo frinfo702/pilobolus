@@ -240,7 +240,10 @@ pub fn main(init: std.process.Init) !u8 {
     client_session.client.env = init.environ_map;
     if (builtin.mode == .debug) client_session.client.notice = pb.tui.client.debug_build_notice;
 
-    const raw = terminal.RawTerminal.enter() catch |err| {
+    // tmux and screen draw no images; the query would only set their title.
+    const multiplexed = terminal.multiplexed(init.environ_map);
+    if (multiplexed) client_session.client.graphics = false;
+    const raw = terminal.RawTerminal.enter(!multiplexed) catch |err| {
         std.log.err("stdin is not a terminal: {t}", .{err});
         return 1;
     };
@@ -909,6 +912,8 @@ const Session = struct {
             s.stdout.interface.flush() catch {};
         }
         const env = s.client.env;
+        // The terminal answered the graphics query once, when it was entered.
+        const graphics = s.client.graphics;
         s.client.deinit();
         s.closeStream();
         s.inbox.clearRetainingCapacity();
@@ -918,6 +923,7 @@ const Session = struct {
         s.to_server = stream.writer(s.io, &s.to_server_buf);
         s.client = .init(s.gpa, &s.to_server.interface);
         s.client.env = env;
+        s.client.graphics = graphics;
         s.client.cell_px = terminal.cellPixels();
         // The command can end before the server answers (a stopped container, say).
         s.client.startSession("pb", r.document, size) catch |err| switch (err) {
