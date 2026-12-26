@@ -22,6 +22,7 @@ const scan = @import("../index/scan.zig");
 const names = @import("../index/names.zig");
 const sup = @import("../lsp/supervisor.zig");
 const lsp_manager = @import("../lsp/manager.zig");
+const LanguageId = @import("../core/syntax/syntax.zig").LanguageId;
 
 const Rope = rope_mod.Rope;
 const Q = protocol.query;
@@ -963,7 +964,10 @@ const Call = struct {
                 d.path,
                 d.span.line + 1,
             }) catch oom()) catch oom();
-            lines.append(c.a, std.fmt.allocPrint(c.a, "    {s}", .{chars.trimWhitespace(d.text)}) catch oom()) catch oom();
+            // Markdown, as a language server's: the popup highlights the fenced code in the
+            // language of the definition's file, or the document's when it has none.
+            const fence = if (LanguageId.fromPath(d.path)) |l| std.fmt.allocPrint(c.a, "```{s}", .{l.name()}) catch oom() else "```";
+            lines.appendSlice(c.a, &.{ fence, chars.trimWhitespace(d.text), "```" }) catch oom();
         }
         return lines.items;
     }

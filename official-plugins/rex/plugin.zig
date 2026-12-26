@@ -4,10 +4,11 @@
 
 const std = @import("std");
 const Value = std.json.Value;
+const placement = @import("placement.zig");
 
 extern "pb" fn pb_host_call(op_ptr: u32, op_len: u32, req_ptr: u32, req_len: u32, out_ptr: u32, out_cap: u32) i32;
 
-const Bounds = [4]f64;
+const Bounds = placement.Bounds;
 
 /// `plugins.rex.settings`; bounds are fractions of the Rex window: x, y, width, height.
 const Settings = struct {
@@ -89,9 +90,13 @@ const Event = struct {
     args: []const u8 = "",
     surface: []const u8 = "",
     title: []const u8 = "",
+    /// Where the editor would draw a popup, when its anchor is on screen.
+    placement: ?Placement = null,
     /// Of an image: the share of the terminal it asked for, in percent.
     width: u32 = 50,
 };
+
+const Placement = placement.Placement;
 
 export fn pb_handle(ptr: u32, len: u32) u64 {
     const json = @as([*]const u8, @ptrFromInt(ptr))[0..len];
@@ -182,9 +187,13 @@ fn openFloat(ev: Event) !void {
     // An answer can come after the user went to another window: focusing the float would pull
     // them back, so the editor draws it.
     if (!window.active) return error.Inactive;
+    const is_picker = std.mem.eql(u8, ev.surface, "picker");
+    const bounds = if (is_picker)
+        settings.picker_bounds
+    else if (ev.placement) |p| placement.atAnchor(p, window.rect, settings.popup_bounds) else settings.popup_bounds;
     try rex(env, "session.new_layer", .{
         .window_id = window.id,
-        .bounds = if (std.mem.eql(u8, ev.surface, "picker")) settings.picker_bounds else settings.popup_bounds,
+        .bounds = bounds,
         .focus = true,
         .layout = try pane(ev.title, "--float-of", ev.view_id, null),
     });
@@ -247,23 +256,50 @@ fn clientEnv(view_id: u64) !Env {
     return .{ .block = str(env, "REX_BLOCK") orelse return error.NotInRex, .server = str(env, "REX_SERVER") };
 }
 
-/// The Rex window holding the client's pane.
-fn findWindow(env: Env) !struct { id: []const u8, active: bool } {
-    const View = struct {
-        active_window_id: []const u8 = "",
-        windows: []const struct {
-            window_id: []const u8,
-            layers: []const struct { blocks: []const struct { block_id: []const u8 } },
-        },
-    };
+/// The Rex window holding the client's pane, and where the pane sits in it.
+fn findWindow(env: Env) !struct { id: []const u8, active: bool, rect: Bounds } {
     const out = try rexOutput(env, "session.view", struct {}{}); // `.{}` would be `[]`
-    const v = std.json.parseFromSliceLeaky(View, fba.allocator(), out, .{ .ignore_unknown_fields = true }) catch return error.Rex;
-    for (v.windows) |w| for (w.layers) |l| for (l.blocks) |b| {
-        if (std.mem.eql(u8, b.block_id, env.block))
-            return .{ .id = w.window_id, .active = std.mem.eql(u8, w.window_id, v.active_window_id) };
+    const v = std.json.parseFromSliceLeaky(Value, fba.allocator(), out, .{}) catch return error.Rex;
+    const active = str(v, "active_window_id") orelse "";
+    for (items(v, "windows")) |w| for (items(w, "layers")) |l| for (items(l, "blocks")) |b| {
+        if (!std.mem.eql(u8, str(b, "block_id") orelse "", env.block)) continue;
+        const id = str(w, "window_id") orelse continue;
+        const rect = if (field(l, "layout")) |root| rectOf(root, env.block) else null;
+        return .{ .id = id, .active = std.mem.eql(u8, id, active), .rect = rect orelse .{ 0, 0, 0, 0 } };
     };
     rex_error = "rex: cannot find the window of this pane";
     return error.Rex;
+}
+
+/// The rect of `block` in a layout tree, as fractions of the window.
+fn rectOf(node: Value, block: []const u8) ?Bounds {
+    if (str(node, "block_id")) |id| {
+        if (!std.mem.eql(u8, id, block)) return null;
+        const r = items(node, "rect");
+        if (r.len != 4) return null;
+        var out: Bounds = undefined;
+        for (r, &out) |x, *o| o.* = switch (x) {
+            .float => |f| f,
+            .integer => |n| @floatFromInt(n),
+            else => return null,
+        };
+        return out;
+    }
+    const split = field(node, "split") orelse return null;
+    if (field(split, "before")) |b| if (rectOf(b, block)) |r| return r;
+    if (field(split, "after")) |a| if (rectOf(a, block)) |r| return r;
+    return null;
+}
+
+fn field(v: Value, name: []const u8) ?Value {
+    if (v != .object) return null;
+    const f = v.object.get(name) orelse return null;
+    return if (f == .null) null else f;
+}
+
+fn items(v: Value, name: []const u8) []const Value {
+    const f = field(v, name) orelse return &.{};
+    return if (f == .array) f.array.items else &.{};
 }
 
 /// Why the last `rex` call failed, for the status line.

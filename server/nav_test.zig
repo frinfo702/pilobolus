@@ -219,6 +219,10 @@ test "hover shows the definitions the index knows" {
     const diff = viewOf(&done);
     try t.expect(diff.popup != null);
     try t.expect(diff.popup.?.lines.len >= 2);
+    // The definition's code is fenced in its file's language and highlighted.
+    var highlighted = false;
+    for (diff.popup.?.spans) |s| highlighted = highlighted or s.len > 0;
+    try t.expect(highlighted);
 }
 
 test "the document symbols picker lists the file's symbols" {

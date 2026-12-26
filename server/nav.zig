@@ -496,6 +496,8 @@ pub const NavState = struct {
     pub fn freePopup(gpa: Allocator, pop: view.PopupView) void {
         for (pop.lines) |l| gpa.free(l);
         gpa.free(pop.lines);
+        for (pop.spans) |s| gpa.free(s);
+        gpa.free(pop.spans);
     }
 };
 
