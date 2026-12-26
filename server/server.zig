@@ -1932,7 +1932,7 @@ pub const Server = struct {
         const cells = s.cellsOf(arena, m);
         // As the next update will scroll.
         var scroll = v.scroll;
-        const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, opts, &scroll, m.blocks.layout(arena, m.doc.snapshot()), cells);
+        const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, opts, &scroll, m.blocks.layout(arena, m.doc.snapshot(), v.graphics), cells);
         const w = @max(v.size.width, 1);
         const h = @max(v.size.height, 1);
         const area = layout.textAreaFor(snap.total_lines, w, opts.layout.line_numbers, cells.len > 0);
