@@ -19,6 +19,7 @@ pub const plugin = @import("plugin/root.zig");
 test {
     _ = @import("official-plugins/notebook/notebook.zig");
     _ = @import("official-plugins/devcontainer/container.zig");
+    _ = @import("official-plugins/rex/placement.zig");
 }
 pub const server = @import("server/root.zig");
 pub const app = @import("app/root.zig");

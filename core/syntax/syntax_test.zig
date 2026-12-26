@@ -116,6 +116,8 @@ test "language names are standard LSP identifiers" {
     try t.expectEqualStrings("shellscript", LanguageId.bash.name());
     try t.expectEqualStrings("typescriptreact", LanguageId.tsx.name());
     try t.expectEqualStrings("typescript", LanguageId.typescript.name());
+    // Hover fences code with `name()` and the popup reads it back with `fromName()`.
+    for (LanguageId.all) |l| try t.expectEqual(l, LanguageId.fromName(l.name()));
 }
 
 test "edits made while a parse job runs are replayed onto its result" {

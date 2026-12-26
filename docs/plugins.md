@@ -123,6 +123,22 @@ Rust, Go/TinyGo, AssemblyScript, etc.
   ```json
   {"kind":"surface_open","surface":"picker","title":"files","view_id":1}
   ```
+  A popup whose anchor is on the view's screen also carries `placement`, where the editor
+  would draw it, in cells of the view's terminal:
+  ```json
+  {"kind":"surface_open","surface":"popup","title":"hover","view_id":1,
+   "placement":{"anchor":{"row":4,"col":12},"view_size":{"width":120,"height":40},"content":{"width":42,"height":3}}}
+  ```
+  - `anchor.row` / `anchor.col`: the anchor's cell, from the terminal's top-left (header
+    rows and the gutter included).
+  - `view_size`: the view's terminal, `width` × `height`.
+  - `content`: the cells `pb --float-of` needs to show the popup's text: one column of
+    margin on each side, lines wider than `min(80, view_size.width - 2)` columns
+    word-wrapped, and at most 12 rows. It is never wider than `view_size.width`;
+    under 3 columns there is no room for text and the float is left empty.
+
+  `placement` is omitted for a picker, and for a popup whose anchor is off screen.
+
   Answer `{"handled": true}` after starting `pb --float-of <view_id>` in a window; see
   [Windows](#windows). Any other answer, an error, or no window attached within 3 seconds
   of the event leaves the drawing to the editor; a window that attaches later still takes over.

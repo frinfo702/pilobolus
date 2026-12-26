@@ -5,7 +5,8 @@
 //!   the fence's language, or in the document's when the fence names none.
 //! - Outside blocks, `**`, inline code's backticks, backslash escapes, heading marks and a
 //!   link's target are dropped, and a rule (`---`) becomes a blank line.
-//! - Runs of blank lines become one, and none are left at either end.
+//! - Runs of blank prose lines become one. A code block's lines stay as they are, blank ones
+//!   included, except that no blank line is left at either end of the popup.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -58,7 +59,8 @@ pub fn render(gpa: Allocator, lines: []const []const u8, fallback: ?syntax.Langu
         }
         i += 1;
     }
-    // Blank lines at the end, and the blank code lines a block may start with.
+    // No blank line at either end: a last blank prose line, or a code block's blank lines
+    // at the start or end of the popup.
     while (out_lines.items.len > 0 and out_lines.getLast().len == 0) {
         gpa.free(out_lines.pop().?);
         gpa.free(out_spans.pop().?);
@@ -102,13 +104,18 @@ fn closes(line: []const u8, marker: []const u8) bool {
     return true;
 }
 
-/// Spans for each of `code`'s lines, or null when `lang` is unknown or highlighting is off.
+/// The largest code block highlighted. `render` runs under the server's lock, and parsing a
+/// document's worth of code there would hold up every client's input.
+const max_highlight_bytes = 8 * 1024;
+
+/// Spans for each of `code`'s lines, or null when `lang` is unknown, highlighting is off or
+/// the block is too large.
 fn highlight(gpa: Allocator, code: []const []const u8, lang: ?syntax.LanguageId, options: syntax.SyntaxOptions) ?[][]view.SemanticSpan {
     const language = lang orelse return null;
     if (code.len == 0 or !options.enabled or !options.highlight) return null;
     const text = std.mem.join(gpa, "\n", code) catch oom();
     defer gpa.free(text);
-    if (text.len == 0 or text.len > syntax.max_syntax_bytes) return null;
+    if (text.len == 0 or text.len > max_highlight_bytes) return null;
     var rope: Rope = .fromSlice(gpa, text);
     defer rope.deinit(gpa);
     var syn: syntax.DocumentSyntax = .init(options);
@@ -232,6 +239,35 @@ test "fences go, and the code in them is highlighted" {
     try testing.expect(r.spans[0].len > 0);
     try testing.expectEqual(view.SpanKind.keyword, r.spans[0][0].kind);
     try testing.expectEqual(@as(usize, 0), r.spans[2].len);
+}
+
+test "a code block keeps its blank lines, but none at the popup's ends" {
+    const gpa = testing.allocator;
+    const r = render(gpa, &.{ "```zig", "", "const a = 1;", "", "", "const b = 2;", "", "```" }, null, .{});
+    defer free(gpa, r);
+    try expectLines(&.{ "const a = 1;", "", "", "const b = 2;" }, r.lines);
+    // The spans stay with their lines once the ends are dropped.
+    try testing.expectEqual(@as(usize, 4), r.spans.len);
+    try testing.expectEqual(view.SpanKind.keyword, r.spans[0][0].kind);
+    try testing.expectEqual(@as(usize, 0), r.spans[1].len);
+    try testing.expectEqual(view.SpanKind.keyword, r.spans[3][0].kind);
+
+    // Between prose, a block's blank ends stay.
+    const mid = render(gpa, &.{ "a", "```", "", "x", "", "```", "b" }, null, .{});
+    defer free(gpa, mid);
+    try expectLines(&.{ "a", "", "x", "", "b" }, mid.lines);
+}
+
+test "a large code block is shown without highlighting" {
+    const gpa = testing.allocator;
+    const stmt = "const a = 1;";
+    const line = try gpa.alloc(u8, stmt.len * 1024);
+    defer gpa.free(line);
+    for (0..1024) |k| @memcpy(line[k * stmt.len ..][0..stmt.len], stmt);
+    const r = render(gpa, &.{ "```zig", line, "```" }, null, .{});
+    defer free(gpa, r);
+    try expectLines(&.{line}, r.lines);
+    try testing.expectEqual(@as(usize, 0), r.spans.len);
 }
 
 test "a fence without a language takes the document's" {

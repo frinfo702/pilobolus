@@ -4,10 +4,11 @@
 
 const std = @import("std");
 const Value = std.json.Value;
+const placement = @import("placement.zig");
 
 extern "pb" fn pb_host_call(op_ptr: u32, op_len: u32, req_ptr: u32, req_len: u32, out_ptr: u32, out_cap: u32) i32;
 
-const Bounds = [4]f64;
+const Bounds = placement.Bounds;
 
 /// `plugins.rex.settings`; bounds are fractions of the Rex window: x, y, width, height.
 const Settings = struct {
@@ -90,14 +91,7 @@ const Event = struct {
     placement: ?Placement = null,
 };
 
-/// In cells of the editor's pane: the anchor, the pane's size and the popup's text.
-const Placement = struct {
-    anchor: struct { row: u16, col: u16 },
-    view_size: Size,
-    content: Size,
-
-    const Size = struct { width: u16, height: u16 };
-};
+const Placement = placement.Placement;
 
 export fn pb_handle(ptr: u32, len: u32) u64 {
     const json = @as([*]const u8, @ptrFromInt(ptr))[0..len];
@@ -190,61 +184,13 @@ fn openFloat(ev: Event) !void {
     const is_picker = std.mem.eql(u8, ev.surface, "picker");
     const bounds = if (is_picker)
         settings.picker_bounds
-    else if (ev.placement) |p| atAnchor(p, window.rect) else settings.popup_bounds;
+    else if (ev.placement) |p| placement.atAnchor(p, window.rect, settings.popup_bounds) else settings.popup_bounds;
     try rex(env, "session.new_layer", .{
         .window_id = window.id,
         .bounds = bounds,
         .focus = true,
         .layout = try pane(ev.title, "--float-of", ev.view_id, null),
     });
-}
-
-/// Rows and columns a Rex pane's frame takes from its terminal (measured on Rex 2026.12: a
-/// floating layer of `h` rows of the window shows `h - 4` of them, and of `w` columns `w - 3`).
-/// Tiled panes are taken to have the same frame.
-const frame_rows = 4;
-const frame_cols = 3;
-/// Of them, the rows above the terminal.
-const frame_top = 2;
-
-/// Bounds for a popup where the editor would draw it: under the anchor's line, or over it
-/// when it does not fit below, its text starting at the anchor's column.
-fn atAnchor(p: Placement, pane_rect: Bounds) Bounds {
-    if (pane_rect[2] <= 0 or pane_rect[3] <= 0) return settings.popup_bounds;
-    // The window in cells, from the pane's share of it.
-    const win_w = (@as(f64, @floatFromInt(p.view_size.width)) + frame_cols) / pane_rect[2];
-    const win_h = (@as(f64, @floatFromInt(p.view_size.height)) + frame_rows) / pane_rect[3];
-    const pane_x = pane_rect[0] * win_w;
-    const pane_y = pane_rect[1] * win_h;
-    const row: f64 = @floatFromInt(p.anchor.row);
-    const col: f64 = @floatFromInt(p.anchor.col);
-    const w = @min(@as(f64, @floatFromInt(p.content.width)) + frame_cols, win_w);
-    var h = @as(f64, @floatFromInt(@max(p.content.height, 1))) + frame_rows;
-    // The float's frame is as wide as the pane's, so their terminals line up: the anchor's
-    // next row is the float's first, and the float's margin column sits left of the anchor.
-    const below_top = pane_y + row + 1;
-    const below_room = win_h - below_top;
-    // Above, the float's frame ends on the row over the anchor's.
-    const anchor_y = pane_y + frame_top + row;
-    const above_room = anchor_y;
-    var y: f64 = undefined;
-    if (h <= below_room) {
-        y = below_top;
-    } else if (h <= above_room) {
-        y = anchor_y - h;
-    } else if (below_room >= above_room) {
-        h = below_room;
-        y = below_top;
-    } else {
-        h = above_room;
-        y = 0;
-    }
-    if (h < frame_rows + 1) return settings.popup_bounds;
-    const x = std.math.clamp(pane_x + col - 1, 0, win_w - w);
-    // Rex refuses bounds past the window's edge, rounding included.
-    const fx = x / win_w;
-    const fy = y / win_h;
-    return .{ fx, fy, @min(w / win_w, 1 - fx), @min(h / win_h, 1 - fy) };
 }
 
 /// A Rex layout of one terminal running `pb <flag> <view> [file]` on this server.

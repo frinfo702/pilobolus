@@ -398,8 +398,125 @@ pub fn anchorCell(lines: anytype, top_line: u32, sub_line_row_offset: u32, left_
     return .{ .row = @intCast(row + (pos.row - skip)), .col = col };
 }
 
+/// The most columns of text a popup shows across, and the most of its lines a popup box
+/// shows. The client's popup box and the server's float placement share them.
+pub const popup_text_width: u16 = 80;
+pub const popup_rows: u16 = 12;
+
+/// Greedy word wrapping into rows of at most `max_w` cells. Blanks between rows are
+/// dropped; a word wider than a row is split by clusters.
+pub const WordWrap = struct {
+    text: []const u8,
+    max_w: u16,
+    pos: usize = 0,
+
+    pub fn next(it: *WordWrap) ?[]const u8 {
+        while (it.pos < it.text.len and (it.text[it.pos] == ' ' or it.text[it.pos] == '\t')) it.pos += 1;
+        if (it.pos >= it.text.len) return null;
+        const start = it.pos;
+        var i = start;
+        var w: u16 = 0;
+        var first = true;
+        var prev_end = start;
+        while (i < it.text.len) {
+            const word_start = i;
+            var word_w: u16 = 0;
+            while (i < it.text.len and it.text[i] != ' ' and it.text[i] != '\t') {
+                const g = grapheme.decode(it.text[i..]);
+                word_w +|= @intCast(width.strWidth(it.text[i .. i + g.len], width.tab_width));
+                i += g.len;
+            }
+            if (first) {
+                if (word_w > it.max_w) {
+                    var k = word_start;
+                    var kw: u16 = 0;
+                    while (k < i) {
+                        const g = grapheme.decode(it.text[k..]);
+                        const gw: u16 = @intCast(width.strWidth(it.text[k .. k + g.len], width.tab_width));
+                        if (kw > 0 and kw +| gw > it.max_w) break;
+                        kw +|= gw;
+                        k += g.len;
+                    }
+                    it.pos = k;
+                    return it.text[word_start..k];
+                }
+                w = word_w;
+                first = false;
+            } else if (w + 1 + word_w <= it.max_w) {
+                w += 1 + word_w;
+            } else {
+                it.pos = word_start;
+                return std.mem.trimEnd(u8, it.text[start..prev_end], " \t");
+            }
+            const word_end = i;
+            var j = i;
+            while (j < it.text.len and (it.text[j] == ' ' or it.text[j] == '\t')) j += 1;
+            if (j >= it.text.len) {
+                it.pos = it.text.len;
+                return std.mem.trimEnd(u8, it.text[start..word_end], " \t");
+            }
+            prev_end = word_end;
+            i = j;
+        }
+        it.pos = it.text.len;
+        return std.mem.trimEnd(u8, it.text[start..i], " \t");
+    }
+};
+
+/// Whether a popup line is drawn as it is in a float with `text_w` columns for text, keeping
+/// its indentation; a longer one is word-wrapped.
+pub fn floatLineFits(line: []const u8, text_w: u16) bool {
+    return width.strWidth(line, width.tab_width) <= text_w;
+}
+
+/// Rows a popup line takes in a float with `text_w` columns for text.
+pub fn floatLineRows(line: []const u8, text_w: u16) u32 {
+    if (floatLineFits(line, text_w)) return 1;
+    var n: u32 = 0;
+    var it: WordWrap = .{ .text = line, .max_w = text_w };
+    while (it.next() != null) n += 1;
+    return n;
+}
+
+/// The cells a popup's `lines` take as a float on a terminal at most `max_w` columns wide:
+/// its text, at most `popup_text_width` across, with one column of margin each side, and the
+/// rows it wraps onto at that width, at most `popup_rows`. Never wider than `max_w`; below
+/// three columns there is no room for text and the float is drawn empty.
+pub fn popupFloatSize(lines: []const []const u8, max_w: u16) struct { width: u16, height: u16 } {
+    const text_w = @max(@min(popup_text_width, max_w -| 2), 1);
+    var widest: u16 = 0;
+    var rows: u32 = 0;
+    for (lines) |l| {
+        widest = @max(widest, @as(u16, @intCast(@min(width.strWidth(l, width.tab_width), text_w))));
+        rows +|= floatLineRows(l, text_w);
+    }
+    return .{ .width = @min(widest + 2, @max(max_w, 1)), .height = @intCast(@min(rows, popup_rows)) };
+}
+
 const testing = std.testing;
 const testdata = @import("../testdata.zig");
+
+test "a popup float's size counts the rows its long lines wrap onto at the width it gets" {
+    const w8 = "word word word word word word word word ";
+    const long = w8 ++ w8 ++ w8 ++ w8; // 160 columns, the last a blank
+    // An 80-column window: a 77-column terminal, 75 for text, three rows for 160 columns.
+    try testing.expectEqual(@as(u16, 77), popupFloatSize(&.{long}, 77).width);
+    try testing.expectEqual(@as(u16, 3), popupFloatSize(&.{long}, 77).height);
+    // Wide enough: 80 columns of text, two rows.
+    try testing.expectEqual(@as(u16, 82), popupFloatSize(&.{long}, 200).width);
+    try testing.expectEqual(@as(u16, 2), popupFloatSize(&.{long}, 200).height);
+    // Narrow ones: "word word" takes 9 columns, so 8 hold one word a row and 9 hold two.
+    try testing.expectEqual(@as(u16, 10), popupFloatSize(&.{"word word word"}, 10).width);
+    try testing.expectEqual(@as(u16, 3), popupFloatSize(&.{"word word word"}, 10).height);
+    try testing.expectEqual(@as(u16, 2), popupFloatSize(&.{"word word word"}, 11).height);
+    // Long text still stops at the row limit.
+    try testing.expectEqual(@as(u16, 12), popupFloatSize(&.{ long, "" }, 10).height);
+    // Too narrow for text: no wider than the terminal.
+    try testing.expectEqual(@as(u16, 2), popupFloatSize(&.{"ab"}, 2).width);
+    try testing.expectEqual(@as(u16, 1), popupFloatSize(&.{"ab"}, 1).width);
+    // A wrapped line loses its indentation: "x y z" fits one row of 5.
+    try testing.expectEqual(@as(u16, 3), popupFloatSize(&.{ "ab", "  x y z", "" }, 7).height);
+}
 
 fn int(comptime T: type, v: std.json.Value) T {
     return @intCast(v.integer);

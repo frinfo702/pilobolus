@@ -330,7 +330,8 @@ pub const Surface = enum { picker, popup };
 
 /// Where the view's client would draw a popup, for a plugin placing its window there: the
 /// anchor's cell on the view's screen, the screen's size, and the cells the popup's text
-/// takes when it is not cut (one column of margin each side, as a float draws it).
+/// takes as a float no wider than that screen (one column of margin each side, its long
+/// lines word-wrapped; see `layout.popupFloatSize`).
 pub const SurfacePlacement = struct {
     anchor: struct { row: u16, col: u16 },
     view_size: view_.ViewportSize,
@@ -1805,19 +1806,13 @@ pub const Server = struct {
         const ed_rows = layout.editorRowsForLayout(w, h, opts.layout);
         const left_col = if (opts.soft_wrap) 0 else scroll.left_col;
         const cell = layout.anchorCell(snap.visible_lines, scroll.top_line, scroll.sub_line_row_offset, left_col, wrap, pop.anchor.line, pop.anchor.column_byte, ed_rows, area.width) orelse return null;
-        // The text as a float wraps it: lines wider than `max_text` take more rows.
-        const max_text: u32 = 80;
-        var widest: u32 = 0;
-        var rows: u32 = 0;
-        for (pop.lines) |l| {
-            const lw: u32 = @intCast(width_.strWidth(l, width_.tab_width));
-            widest = @max(widest, @min(lw, max_text));
-            rows += @max((lw + max_text - 1) / max_text, 1);
-        }
+        // No wider than the view's screen: the window holding it is at least as wide, so a
+        // float of this size is never narrowed further, and its text wraps as counted here.
+        const size = layout.popupFloatSize(pop.lines, w);
         return .{
             .anchor = .{ .row = layout.headerRowsFor(w, h, opts.layout) + cell.row, .col = area.left + cell.col },
             .view_size = v.size,
-            .content = .{ .width = @intCast(widest + 2), .height = @intCast(@min(rows, 12)) },
+            .content = .{ .width = size.width, .height = size.height },
         };
     }
 
