@@ -551,44 +551,34 @@ pub const ClientViewState = struct {
         }
         const popup = s.overlay.popup orelse return;
         grid.fillRect(0, 0, w, h, theme.popup);
-        if (w < 4) return;
+        // A margin column each side and at least one for text; a narrower float
+        // (`layout.popupFloatSize` on a terminal under three columns) stays empty.
+        if (w < 3) return;
         var row: u16 = 0;
-        for (popup.lines[@min(s.viewport.top_line, popup.lines.len)..]) |line| {
-            // Lines that fit keep their indentation; longer ones wrap at words.
-            if (width.strWidth(line, width.tab_width) <= w - 2) {
+        const first = @min(s.viewport.top_line, popup.lines.len);
+        for (popup.lines[first..], first..) |line, ix| {
+            const spans = popupSpans(popup, ix);
+            // Lines that fit keep their indentation; longer ones wrap at words. The server
+            // counts the rows the same way (`layout.popupFloatSize`).
+            if (layout.floatLineFits(line, w - 2)) {
                 if (row >= h) return;
-                _ = try writeClippedText(grid, row, 1, w - 2, line, theme.popup);
+                _ = try writeHighlightedLine(grid, row, 1, w - 2, line, spans, theme.popup, theme, s.syntax_colors);
                 row += 1;
                 continue;
             }
             var it: WrapIter = .{ .text = line, .max_w = w - 2 };
             while (it.next()) |part| : (row += 1) {
                 if (row >= h) return;
-                _ = try writeClippedText(grid, row, 1, w - 2, part, theme.popup);
+                const part_spans = try shiftSpans(scratch, spans, @intCast(part.ptr - line.ptr));
+                _ = try writeHighlightedLine(grid, row, 1, w - 2, part, part_spans, theme.popup, theme, s.syntax_colors);
             }
         }
     }
 
     /// The anchor's visual row (relative to the editor top) and column, when its line is
     /// on screen.
-    fn anchorPosition(s: *const ClientViewState, anchor: TextPoint, ed_rows: u16, text_w: u16) ?struct { row: u16, col: u16 } {
-        if (anchor.line < s.viewport.top_line) return null;
-        const target: u32 = anchor.line - s.viewport.top_line;
-        if (target >= s.visible_lines.items.len) return null;
-        const wrap = s.wrapFor(text_w);
-        var row: u32 = 0;
-        var i: u32 = 0;
-        while (i < target) : (i += 1) {
-            const n = layout.visualRowCountWith(s.visible_lines.items[i].text, wrap) +| @as(u32, @intCast(s.visible_lines.items[i].below.len));
-            const skip: u32 = if (i == 0) s.viewport.sub_line_row_offset else 0;
-            row +|= n -| skip;
-        }
-        const line = s.visible_lines.items[target];
-        const pos = layout.byteColToVisualPosWith(line.text, anchor.column_byte, wrap);
-        const skip: u32 = if (target == 0) s.viewport.sub_line_row_offset else 0;
-        if (pos.row < skip or row + (pos.row - skip) >= ed_rows) return null;
-        const col: u16 = @intCast(@min(pos.col -| s.leftCol(), text_w -| 1));
-        return .{ .row = @intCast(row + (pos.row - skip)), .col = col };
+    fn anchorPosition(s: *const ClientViewState, anchor: TextPoint, ed_rows: u16, text_w: u16) ?layout.AnchorCell {
+        return layout.anchorCell(s.visible_lines.items, s.viewport.top_line, s.viewport.sub_line_row_offset, s.leftCol(), s.wrapFor(text_w), anchor.line, anchor.column_byte, ed_rows, text_w);
     }
 
     /// Where the document's text goes on a row `w` wide.
@@ -673,10 +663,10 @@ pub const ClientViewState = struct {
     fn renderPopup(s: *const ClientViewState, grid: *ScreenGrid, popup: view.PopupView, top_row: u16, ed_rows: u16, gutter_w: u16, text_w: u16, theme: *const Theme) Allocator.Error!void {
         const w = grid.width;
         if (popup.lines.len == 0 or w < 6 or ed_rows < 4) return;
-        var rows: u16 = @min(@as(u16, @truncate(popup.lines.len)), ed_rows -| 3, 12);
+        var rows: u16 = @min(@as(u16, @truncate(popup.lines.len)), ed_rows -| 3, layout.popup_rows);
         var widest: u16 = 0;
         for (popup.lines) |l| widest = @max(widest, @as(u16, @truncate(width.strWidth(l, width.tab_width))));
-        const box_w = @min(widest +| 4, @max(w -| gutter_w, 6), 84);
+        const box_w = @min(widest +| 4, @max(w -| gutter_w, 6), layout.popup_text_width + 4);
         const anchor = s.anchorPosition(popup.anchor, ed_rows, text_w) orelse return;
         const anchor_row = anchor.row;
         const anchor_col = anchor.col;
@@ -701,7 +691,8 @@ pub const ClientViewState = struct {
         const st = theme.popup;
         try drawBox(grid, top_row + top, left, box_w, rows + 2, st, over(st, theme.popup_border));
         for (popup.lines[0..rows], 0..) |line, i| {
-            _ = try writeTruncatedText(grid, top_row + top + 1 + @as(u16, @intCast(i)), left + 2, box_w -| 4, line, st);
+            const row = top_row + top + 1 + @as(u16, @intCast(i));
+            _ = try writeTruncatedHighlighted(grid, row, left + 2, box_w -| 4, line, popupSpans(popup, i), st, theme, s.syntax_colors);
         }
     }
 
@@ -1064,64 +1055,8 @@ fn drawEdge(grid: *ScreenGrid, row: u16, from: u16, w: u16, left: []const u8, ri
     try grid.putGrapheme(row, w - 1, right, 1, st);
 }
 
-/// Greedy word wrapping for the documentation pane.
-const WrapIter = struct {
-    text: []const u8,
-    max_w: u16,
-    pos: usize = 0,
-
-    fn next(it: *WrapIter) ?[]const u8 {
-        while (it.pos < it.text.len and (it.text[it.pos] == ' ' or it.text[it.pos] == '\t')) it.pos += 1;
-        if (it.pos >= it.text.len) return null;
-        const start = it.pos;
-        var i = start;
-        var w: u16 = 0;
-        var first = true;
-        var prev_end = start;
-        while (i < it.text.len) {
-            const word_start = i;
-            var word_w: u16 = 0;
-            while (i < it.text.len and it.text[i] != ' ' and it.text[i] != '\t') {
-                const g = grapheme.decode(it.text[i..]);
-                word_w +|= @intCast(width.strWidth(it.text[i .. i + g.len], width.tab_width));
-                i += g.len;
-            }
-            if (first) {
-                if (word_w > it.max_w) {
-                    var k = word_start;
-                    var kw: u16 = 0;
-                    while (k < i) {
-                        const g = grapheme.decode(it.text[k..]);
-                        const gw: u16 = @intCast(width.strWidth(it.text[k .. k + g.len], width.tab_width));
-                        if (kw > 0 and kw +| gw > it.max_w) break;
-                        kw +|= gw;
-                        k += g.len;
-                    }
-                    it.pos = k;
-                    return it.text[word_start..k];
-                }
-                w = word_w;
-                first = false;
-            } else if (w + 1 + word_w <= it.max_w) {
-                w += 1 + word_w;
-            } else {
-                it.pos = word_start;
-                return std.mem.trimEnd(u8, it.text[start..prev_end], " \t");
-            }
-            const word_end = i;
-            var j = i;
-            while (j < it.text.len and (it.text[j] == ' ' or it.text[j] == '\t')) j += 1;
-            if (j >= it.text.len) {
-                it.pos = it.text.len;
-                return std.mem.trimEnd(u8, it.text[start..word_end], " \t");
-            }
-            prev_end = word_end;
-            i = j;
-        }
-        it.pos = it.text.len;
-        return std.mem.trimEnd(u8, it.text[start..i], " \t");
-    }
-};
+/// Greedy word wrapping for the documentation pane and floats.
+const WrapIter = layout.WordWrap;
 
 /// The tab strip at the top: the active tab sits on the editor's background, the others on
 /// the bar, each with a close mark and a dirty mark when needed. The active tab is kept in
@@ -1501,6 +1436,29 @@ fn writeHighlightedLine(grid: *ScreenGrid, row: u16, start_col: u16, max_w: u16,
         dx += d.width;
     }
     return dx;
+}
+
+/// The spans of a popup's line `i`, if it has any.
+fn popupSpans(popup: view.PopupView, i: usize) []const view.SemanticSpan {
+    return if (popup.spans.len == popup.lines.len) popup.spans[i] else &.{};
+}
+
+/// `spans` for the part of a line that starts `offset` bytes into it.
+fn shiftSpans(scratch: Allocator, spans: []const view.SemanticSpan, offset: u32) Allocator.Error![]const view.SemanticSpan {
+    if (spans.len == 0) return spans;
+    const out = try scratch.alloc(view.SemanticSpan, spans.len);
+    for (out, spans) |*o, sp| o.* = .{ .start_byte = sp.start_byte -| offset, .end_byte = sp.end_byte -| offset, .kind = sp.kind };
+    return out;
+}
+
+/// `writeHighlightedLine`, ending in `…` when `line` does not fit in `max_w`.
+fn writeTruncatedHighlighted(grid: *ScreenGrid, row: u16, start_col: u16, max_w: u16, line: []const u8, spans: []const view.SemanticSpan, base: CellStyle, theme: *const Theme, syntax_colors: bool) Allocator.Error!u16 {
+    if (spans.len == 0) return writeTruncatedText(grid, row, start_col, max_w, line, base);
+    if (max_w == 0) return 0;
+    if (width.strWidth(line, width.tab_width) <= max_w) return writeHighlightedLine(grid, row, start_col, max_w, line, spans, base, theme, syntax_colors);
+    const dx = try writeHighlightedLine(grid, row, start_col, max_w - 1, line, spans, base, theme, syntax_colors);
+    try grid.putGrapheme(row, start_col + dx, "…", 1, base);
+    return dx + 1;
 }
 
 /// `writeClippedText`, ending in `…` when `text` does not fit in `max_w`.
@@ -3067,7 +3025,7 @@ test "a reconnect is kept for the caller, which leaves the server" {
     try testing.expectEqual(Action.@"continue", try c.onServer(.{ .reconnect = .{ .command = &.{} } }, false, &out.writer));
 }
 
-fn floatState(size: view.ViewportSize, scroll: u32, popup: ?[]const []const u8, picker: ?view.PickerView) !ClientViewState {
+fn floatState(size: view.ViewportSize, scroll: u32, popup: ?[]const []const u8, picker: ?view.PickerView, spans: []const []const view.SemanticSpan) !ClientViewState {
     var s: ClientViewState = .initEmpty(testing.allocator, @fromBackingInt(@intCast(1)), @fromBackingInt(@intCast(1)), size);
     errdefer s.deinit();
     s.float = true;
@@ -3083,7 +3041,7 @@ fn floatState(size: view.ViewportSize, scroll: u32, popup: ?[]const []const u8, 
         .title = "",
         .line_ops = &.{},
         .selections = &.{},
-        .popup = if (popup) |lines| .{ .anchor = .{ .line = 0, .column_byte = 0 }, .lines = lines } else null,
+        .popup = if (popup) |lines| .{ .anchor = .{ .line = 0, .column_byte = 0 }, .lines = lines, .spans = spans } else null,
         .picker = picker,
     });
     return s;
@@ -3092,7 +3050,7 @@ fn floatState(size: view.ViewportSize, scroll: u32, popup: ?[]const []const u8, 
 test "a float fills the terminal with its popup, wrapped and scrolled" {
     const theme: Theme = .{};
     const lines: []const []const u8 = &.{ "first", "  code", "one two three", "last" };
-    var s = try floatState(.{ .width = 10, .height = 4 }, 0, lines, null);
+    var s = try floatState(.{ .width = 10, .height = 4 }, 0, lines, null, &.{});
     defer s.deinit();
     var grid = try s.renderGrid(&theme);
     defer grid.deinit();
@@ -3101,7 +3059,7 @@ test "a float fills the terminal with its popup, wrapped and scrolled" {
     try expectRow(&grid, 2, " one two  ");
     try expectRow(&grid, 3, " three    ");
 
-    var down = try floatState(.{ .width = 10, .height = 4 }, 2, lines, null);
+    var down = try floatState(.{ .width = 10, .height = 4 }, 2, lines, null, &.{});
     defer down.deinit();
     var dgrid = try down.renderGrid(&theme);
     defer dgrid.deinit();
@@ -3109,6 +3067,49 @@ test "a float fills the terminal with its popup, wrapped and scrolled" {
     try expectRow(&dgrid, 1, " three    ");
     try expectRow(&dgrid, 2, " last     ");
     try expectRow(&dgrid, 3, "          ");
+}
+
+test "a float as narrow as a popup of one-column lines still shows them" {
+    const theme: Theme = .{};
+    const lines: []const []const u8 = &.{ "x", "y" };
+    const size = layout.popupFloatSize(lines, 80);
+    var s = try floatState(.{ .width = size.width, .height = size.height }, 0, lines, null, &.{});
+    defer s.deinit();
+    var grid = try s.renderGrid(&theme);
+    defer grid.deinit();
+    try expectRow(&grid, 0, " x ");
+    try expectRow(&grid, 1, " y ");
+}
+
+test "a float's wrapped popup line keeps each part's syntax colors" {
+    const theme: Theme = .{};
+    const line_spans: []const view.SemanticSpan = &.{
+        .{ .start_byte = 0, .end_byte = 2, .kind = .keyword },
+        .{ .start_byte = 3, .end_byte = 8, .kind = .function },
+        .{ .start_byte = 9, .end_byte = 19, .kind = .type },
+    };
+    var s = try floatState(.{ .width = 12, .height = 3 }, 0, &.{"fn alpha beta_gamma"}, null, &.{line_spans});
+    defer s.deinit();
+    var grid = try s.renderGrid(&theme);
+    defer grid.deinit();
+    try expectRow(&grid, 0, " fn alpha   ");
+    try expectRow(&grid, 1, " beta_gamma ");
+    try testing.expectEqual(theme.keyword.fg, grid.cell(0, 1).?.style.fg);
+    try testing.expectEqual(theme.function.fg, grid.cell(0, 4).?.style.fg);
+    // The second part starts 9 bytes in: its span is moved back to its first column.
+    try testing.expectEqual(theme.type_name.fg, grid.cell(1, 1).?.style.fg);
+    try testing.expectEqual(theme.type_name.fg, grid.cell(1, 10).?.style.fg);
+}
+
+test "a highlighted line too long for its room ends in an ellipsis and keeps its colors" {
+    const theme: Theme = .{};
+    const spans: []const view.SemanticSpan = &.{.{ .start_byte = 0, .end_byte = 2, .kind = .keyword }};
+    var grid = try ScreenGrid.init(testing.allocator, 8, 1);
+    defer grid.deinit();
+    try testing.expectEqual(6, try writeTruncatedHighlighted(&grid, 0, 0, 6, "fn alpha", spans, .{}, &theme, true));
+    try expectRow(&grid, 0, "fn al…  ");
+    try testing.expectEqual(theme.keyword.fg, grid.cell(0, 0).?.style.fg);
+    try testing.expectEqual(theme.keyword.fg, grid.cell(0, 1).?.style.fg);
 }
 
 test "a system theme follows the terminal's dark and light color scheme" {
@@ -3282,7 +3283,7 @@ test "a float's picker reaches every edge of the terminal" {
         .selected = 0,
         .total = 0,
         .loading = false,
-    });
+    }, &.{});
     defer s.deinit();
     var grid = try s.renderGrid(&theme);
     defer grid.deinit();

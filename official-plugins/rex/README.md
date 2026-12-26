@@ -8,10 +8,14 @@ Opens the editor's windows as [Rex](https://www.superlogical.com/rex/docs) panes
   closes it. `:term <command>` runs a command instead and keeps its output on screen.
 - `:pane-left`, `:pane-down`, `:pane-up` and `:pane-right` move between panes.
 - Pickers (files, buffers, grep, symbols, references, plugin pickers) and popups (hover) open in
-  floating panes. In a popup, `j`/`k`, `d`/`u` and the wheel scroll; `q`, `Esc` or `Enter` closes.
+  floating panes. A popup opens where the editor would draw it: under the cursor's line, or over
+  it when there is no room below. In a popup, `j`/`k`, `d`/`u` and the wheel scroll; `q`, `Esc`
+  or `Enter` closes.
 - Images plugins show beside the text (such as [`typst-preview`](../typst-preview/)) open in a
   pane on the right, taking the share they ask for; the editor keeps the focus. Resize or move
   the pane as any other; closing it (or `q` in it) closes the image.
+
+![Hover text in a floating Rex pane, just above the cursor's line](hover.png)
 
 The completion menu, the key hints and the `:` line stay in the editor: they follow the cursor
 while you type. Outside Rex or when a Rex call fails, pickers, popups and images are drawn in
@@ -33,7 +37,7 @@ return {
         float_popups = true,
         split_images = true,
         picker_bounds = { 0.1, 0.1, 0.8, 0.75 },
-        popup_bounds = { 0.5, 0.6, 0.48, 0.36 },
+        popup_bounds = { 0.5, 0.6, 0.48, 0.36 }, -- when the cursor is off screen
         term_position = "float", -- or "below", "above", "left", "right"
         term_bounds = { 0.1, 0.1, 0.8, 0.75 }, -- when floating
         term_size = 0.35, -- otherwise: the terminal's share of the pane it splits

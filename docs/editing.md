@@ -20,6 +20,12 @@ In normal and visual mode, `space` waits for one more key, the same in both dial
 | `space y` | Yank to the system clipboard (`"+y`; in Vim's normal mode it waits for a motion) |
 | `space p` / `space P` | Paste the system clipboard after / before the cursor (`"+p` / `"+P`) |
 
+`space k` shows the language server's hover text under the cursor's line, or over it when
+there is no room below. Its markdown is drawn without the markup, and its code blocks are
+highlighted in their language (in the document's when the block names none):
+
+![Hover text in a box under the cursor's line, its signature highlighted](images/hover.png)
+
 `keymap` entries that start with `<space>` add to the menu, and override the entries
 above for the same key; a key they leave unbound still reaches the menu:
 
