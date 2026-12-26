@@ -39,6 +39,7 @@ Official Wasm plugins. LSP tool plugins are per tool rather than per language, s
 | [`terraform-ls`](terraform-ls/) | `terraform-ls` | `terraform-ls serve` | `terraform` |
 | [`texlab`](texlab/) | `texlab` | `texlab` | `latex` |
 | [`tinymist`](tinymist/) | `tinymist` | `tinymist` | `typst` |
+| [`typst-preview`](typst-preview/) | — | `typst` | Shows a page of the Typst file beside its text, redrawn as you type |
 | [`ty`](ty/) | `ty` | `ty server` | `python` |
 | [`typescript-language-server`](typescript-language-server/) | `typescript-language-server` | `typescript-language-server --stdio` | `javascript`, `typescript`, `typescriptreact` |
 | [`vscode-css-language-server`](vscode-css-language-server/) | `vscode-css-language-server` | `vscode-css-language-server --stdio` | `css` |

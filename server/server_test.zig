@@ -723,6 +723,38 @@ test "the statusline indicators reach every view when they change" {
     try t.expectEqual(@as(usize, 0), viewOf(&s, v1).indicators.len);
 }
 
+test "a plugin indicator for a document shows only in views of it" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attach(&s, null);
+    const here = s.views.get(v).?.document_id;
+    const elsewhere = s.openScratchDocument("");
+
+    var o: Outcome = .init(t.allocator);
+    defer o.deinit();
+    // The same id in two documents is two indicators.
+    s.setPluginIndicator(&o, "p", "kernel", "elsewhere", .normal, elsewhere);
+    try t.expectEqual(@as(usize, 0), s.fullViewDiff(o.arena(), v).?.indicators.len);
+    s.setPluginIndicator(&o, "p", "kernel", "here", .normal, here);
+    const shown = s.fullViewDiff(o.arena(), v).?.indicators;
+    try t.expectEqual(@as(usize, 1), shown.len);
+    try t.expectEqualStrings("here", shown[0].text);
+    try t.expectEqual(@as(usize, 2), s.plugin_indicators.items.len);
+
+    s.setPluginIndicator(&o, "p", "kernel", null, .normal, here);
+    try t.expectEqual(@as(usize, 0), s.fullViewDiff(o.arena(), v).?.indicators.len);
+    try t.expectEqual(@as(usize, 1), s.plugin_indicators.items.len);
+
+    // Closing a document takes its indicator, and leaves another document's.
+    s.setPluginIndicator(&o, "p", "kernel", "here", .normal, here);
+    s.removeDocument(elsewhere);
+    try t.expectEqual(@as(usize, 1), s.plugin_indicators.items.len);
+    try t.expectEqual(here, s.plugin_indicators.items[0].document_id.?);
+    // And one set for it after that is not kept.
+    s.setPluginIndicator(&o, "p", "kernel", "late", .normal, elsewhere);
+    try t.expectEqual(@as(usize, 1), s.plugin_indicators.items.len);
+}
+
 fn viewOf(s: *Server, view_id: protocol.view.ViewId) protocol.view.ViewDiff {
     var o: Outcome = .init(t.allocator);
     defer o.deinit();
@@ -1339,6 +1371,107 @@ test "scrolling an empty popup in a float leaves it at the top" {
     const float = o.attached_view.?;
     try sendKeys(&s, float, "j");
     try t.expectEqual(0, s.floats.get(float).?.scroll);
+}
+
+/// The image `o` sends to `to`: null when it sends none, `.{}` when it takes it away.
+fn imageSentTo(o: *const Outcome, to: protocol.view.ViewId) ??protocol.view.ImageView {
+    for (o.broadcasts.items) |b| if (b.view_id == to and b.msg == .image) return b.msg.image.image;
+    return null;
+}
+
+const test_png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAAB";
+
+test "an image nobody claimed is drawn beside the view, and goes when closed" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "hello");
+    var o: Outcome = .init(t.allocator);
+    defer o.deinit();
+    try t.expect(s.showImageForView(&o, "p", v, test_png, 40));
+    try t.expectEqual(@as(u8, 40), imageSentTo(&o, v).?.?.width_percent);
+    try t.expectEqual(0, o.jobs.items.len);
+    var o2: Outcome = .init(t.allocator);
+    defer o2.deinit();
+    try t.expect(s.showImageForView(&o2, "p", v, null, 0));
+    try t.expectEqual(@as(?protocol.view.ImageView, null), imageSentTo(&o2, v).?);
+    try t.expectEqual(null, s.views.get(v).?.image);
+}
+
+test "a claimed image waits for its window, which takes it from the view and closes it" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.claimSurface("rex", .image);
+    const v = try attachScratch(&s, "hello");
+    var o: Outcome = .init(t.allocator);
+    defer o.deinit();
+    try t.expect(s.showImageForView(&o, "typst", v, test_png, 40));
+    // The plugin is asked for a window; the view draws nothing meanwhile.
+    try t.expectEqual(null, imageSentTo(&o, v));
+    const ask = o.jobs.items[0].plugin.kind.surface_open;
+    try t.expectEqual(server_.Surface.image, ask.surface);
+    try t.expectEqual(@as(u8, 40), ask.width_percent);
+    try t.expect(s.surfaceWaiting(v, ask.token));
+
+    // None came in time: the view draws it, until a window attaches after all.
+    var o2: Outcome = .init(t.allocator);
+    defer o2.deinit();
+    s.declineSurface(&o2, v, ask.token);
+    try t.expect(imageSentTo(&o2, v).? != null);
+    var o3 = s.handle(.{ .attach_view = .{ .document = null, .size = .{ .width = 30, .height = 8 }, .image_of = v } });
+    defer o3.deinit();
+    const window = o3.attached_view.?;
+    try t.expectEqual(@as(?protocol.view.ImageView, null), imageSentTo(&o3, v).?);
+    try t.expectEqual(@as(u8, 100), imageSentTo(&o3, window).?.?.width_percent);
+
+    // A new image goes to the window alone; so does one after a resize.
+    var o4: Outcome = .init(t.allocator);
+    defer o4.deinit();
+    try t.expect(s.showImageForView(&o4, "typst", v, test_png, 40));
+    try t.expectEqual(null, imageSentTo(&o4, v));
+    try t.expect(imageSentTo(&o4, window).? != null);
+    var o5 = s.handle(.{ .resize = .{ .view_id = window, .size = .{ .width = 50, .height = 20 } } });
+    defer o5.deinit();
+    try t.expect(imageSentTo(&o5, window).? != null);
+
+    // Closing the window closes the image, and the plugin that showed it hears of it.
+    var o6 = s.handle(.{ .detach_view = .{ .view_id = window } });
+    defer o6.deinit();
+    try t.expectEqual(null, s.views.get(v).?.image);
+    try t.expectEqualStrings("typst", o6.jobs.items[0].plugin.kind.image_closed.plugin_id);
+}
+
+test "an image's window goes with the image, and with the view" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.claimSurface("rex", .image);
+    const v = try attachScratch(&s, "hello");
+    // No image: the window is sent away at once.
+    var none = s.handle(.{ .attach_view = .{ .document = null, .size = .{ .width = 30, .height = 8 }, .image_of = v } });
+    defer none.deinit();
+    try t.expect(none.direct_replies.items[1] == .view_detached);
+
+    var o: Outcome = .init(t.allocator);
+    defer o.deinit();
+    try t.expect(s.showImageForView(&o, "typst", v, test_png, 50));
+    var o2 = s.handle(.{ .attach_view = .{ .document = null, .size = .{ .width = 30, .height = 8 }, .image_of = v } });
+    defer o2.deinit();
+    const window = o2.attached_view.?;
+    var o3: Outcome = .init(t.allocator);
+    defer o3.deinit();
+    try t.expect(s.showImageForView(&o3, "typst", v, null, 0));
+    try t.expect(o3.broadcasts.items[0].view_id == window and o3.broadcasts.items[0].msg == .view_detached);
+    try t.expectEqual(0, s.image_windows.count());
+
+    var o4: Outcome = .init(t.allocator);
+    defer o4.deinit();
+    try t.expect(s.showImageForView(&o4, "typst", v, test_png, 50));
+    var o5 = s.handle(.{ .attach_view = .{ .document = null, .size = .{ .width = 30, .height = 8 }, .image_of = v } });
+    defer o5.deinit();
+    const window2 = o5.attached_view.?;
+    var o6 = s.handle(.{ .detach_view = .{ .view_id = v } });
+    defer o6.deinit();
+    try t.expect(o6.broadcasts.items[0].view_id == window2 and o6.broadcasts.items[0].msg == .view_detached);
+    try t.expectEqual(0, s.image_windows.count());
 }
 
 test "a popup replaced in a float starts from its top" {

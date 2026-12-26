@@ -14,6 +14,8 @@ const Bounds = placement.Bounds;
 const Settings = struct {
     float_pickers: bool = true,
     float_popups: bool = true,
+    /// Images plugins show beside the text (`ui.show_image`) open in a pane on the right.
+    split_images: bool = true,
     picker_bounds: Bounds = .{ 0.1, 0.1, 0.8, 0.75 },
     popup_bounds: Bounds = .{ 0.5, 0.6, 0.48, 0.36 },
     /// Where `:term` opens: floating at `term_bounds`, or a split `term_size` of the pane.
@@ -77,6 +79,7 @@ export fn pb_init(ptr: u32, len: u32) u64 {
     for (commands) |c| _ = hostCall("ui.register_command", .{ .name = @tagName(c.name), .detail = c.detail }) catch {};
     if (settings.float_pickers) _ = hostCall("ui.claim_surface", .{ .surface = "picker" }) catch {};
     if (settings.float_popups) _ = hostCall("ui.claim_surface", .{ .surface = "popup" }) catch {};
+    if (settings.split_images) _ = hostCall("ui.claim_surface", .{ .surface = "image" }) catch {};
     return 0;
 }
 
@@ -89,6 +92,8 @@ const Event = struct {
     title: []const u8 = "",
     /// Where the editor would draw a popup, when its anchor is on screen.
     placement: ?Placement = null,
+    /// Of an image: the share of the terminal it asked for, in percent.
+    width: u32 = 50,
 };
 
 const Placement = placement.Placement;
@@ -176,6 +181,7 @@ fn openTerm(ev: Event) !void {
 }
 
 fn openFloat(ev: Event) !void {
+    if (std.mem.eql(u8, ev.surface, "image")) return openImage(ev);
     const env = try clientEnv(ev.view_id);
     const window = try findWindow(env);
     // An answer can come after the user went to another window: focusing the float would pull
@@ -190,6 +196,22 @@ fn openFloat(ev: Event) !void {
         .bounds = bounds,
         .focus = true,
         .layout = try pane(ev.title, "--float-of", ev.view_id, null),
+    });
+}
+
+/// The image beside the view, in a pane on its right taking the share it asked for. The
+/// editor keeps the focus; the pane closes with the image, and closing it closes the image.
+fn openImage(ev: Event) !void {
+    const env = try clientEnv(ev.view_id);
+    const share = @as(f64, @floatFromInt(std.math.clamp(ev.width, 10, 90))) / 100;
+    try rex(env, "session.new_split", .{
+        .anchor_id = env.block,
+        .direction = "horizontal",
+        .side = "after",
+        // Rex takes the share of the left part.
+        .ratio = 1 - share,
+        .focus = false,
+        .layout = try pane(ev.title, "--image-of", ev.view_id, null),
     });
 }
 
