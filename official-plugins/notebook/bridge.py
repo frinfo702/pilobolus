@@ -293,12 +293,15 @@ def list_kernels(root=""):
     item(sys.executable, "python3", sys.executable, python)
     try:
         from jupyter_client.kernelspec import KernelSpecManager
-        for name, found in sorted(KernelSpecManager().get_all_specs().items()):
-            if name != "python3":
-                spec = found["spec"]
-                item(name, spec["display_name"], name, {"name": name, "display_name": spec["display_name"], "language": spec["language"]})
+        specs = KernelSpecManager().get_all_specs()
     except Exception:  # without jupyter_client, only the interpreters
-        pass
+        specs = {}
+    for name, found in sorted(specs.items()):
+        if name != "python3":
+            # One kernel.json missing a field does not hide the kernels after it.
+            spec = found.get("spec", {})
+            label = spec.get("display_name") or name
+            item(name, label, name, {"name": name, "display_name": label, "language": spec.get("language", "")})
     print(json.dumps(items))
 
 
@@ -342,10 +345,14 @@ def serve(kernel, pending):
                     failed_batch = batch
             except Exception as error:  # reported under the cell
                 failed_batch = batch
-                # Without ipykernel, jupyter_client has no `python3` spec to start.
-                missing = isinstance(error, ImportError) or (
-                    type(error).__name__ == "NoSuchKernel" and kernel.name == "python3")
-                hint = f" ({sys.executable} -m pip install ipykernel)" if missing else ""
+                # Without ipykernel, jupyter_client has no `python3` spec to start; another
+                # kernel needs only jupyter_client, which is missing if the import failed.
+                hint = ""
+                if kernel.name == "python3" and (
+                        isinstance(error, ImportError) or type(error).__name__ == "NoSuchKernel"):
+                    hint = f" ({sys.executable} -m pip install ipykernel)"
+                elif isinstance(error, ImportError):
+                    hint = f" ({sys.executable} -m pip install jupyter_client)"
                 send(id=request["id"], count=None, done=True, outputs=[{
                     "output_type": "error", "ename": type(error).__name__,
                     "evalue": f"{error}{hint}", "traceback": []}])
