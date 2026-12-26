@@ -4479,6 +4479,8 @@ pub const Server = struct {
             return;
         }
         for (s.views.values()) |v| {
+            // One document's indicator shows only in its views.
+            if (document_id) |doc| if (v.document_id != doc) continue;
             if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
         }
     }

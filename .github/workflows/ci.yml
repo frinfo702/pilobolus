@@ -20,6 +20,8 @@ jobs:
         run: nix develop --command zig fmt --check build.zig build.zig.zon $(git ls-files '*.zig')
       - name: test
         run: nix develop --command zig build test --summary all
+      - name: notebook bridge
+        run: nix develop --command python3 official-plugins/notebook/bridge.py --check
       - name: build official plugins
         run: |
           nix develop --command bash -c '

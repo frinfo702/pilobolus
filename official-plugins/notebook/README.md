@@ -50,7 +50,8 @@ notebook writes such a file, and `:w name.ipynb` from one makes a notebook.
 
 As in JupyterLab, a notebook runs in the kernel its metadata names. When it names none, or
 `python3`, cells run in the nearest `.venv` from the file's folder up to the workspace root,
-else in `python3`. While it runs, the statusline of the buffer's views names it
+else in `python3`. A notebook naming a kernel that is not installed also runs there, and the
+first run says so. While it runs, the statusline of the buffer's views names it
 (`kernel: .venv (3.12)`); to leave it out:
 
 ```lua

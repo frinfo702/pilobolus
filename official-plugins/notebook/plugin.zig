@@ -530,7 +530,9 @@ fn run(h: Here, c: nb.Cell, batch: u64) void {
 fn output(process_id: u64, line: []const u8) !void {
     const a = call_arena.allocator();
     const message = try std.json.parseFromSliceLeaky(Value, a, line, nb.keep_numbers);
-    if (field(message, "kernel") != null) if (kernelOfProcess(process_id)) |k| indicate(k.document_id, text(message, "kernel"));
+    // `"kernel": null`: it stopped (died, or failed to start).
+    if (field(message, "kernel")) |name| if (kernelOfProcess(process_id)) |k|
+        indicate(k.document_id, if (name == .string) name.string else null);
     if (field(message, "status") != null) return status(number(message, "view_id"), text(message, "status"));
     const request = number(message, "id");
     const i = for (runs.items, 0..) |r, i| {

@@ -40,8 +40,10 @@ def send(**message):
 
 
 class Kernel:
-    def __init__(self, name="python3"):
+    def __init__(self, name="python3", missing=None):
         self.name, self.manager, self.client = name, None, None
+        # The kernel the notebook names when it is not installed, until the status says so.
+        self.missing = missing
 
     def start(self):
         if self.manager:
@@ -144,8 +146,17 @@ def execute(kernel, request, pending):
     """Whether the cell failed; None when the bridge is to quit."""
     outputs, count, clear, failed = [], None, False, False
     if not kernel.manager:
-        kernel.start()
+        try:
+            kernel.start()
+        except BaseException:
+            # The statusline would name a kernel that is not running.
+            send(kernel=None)
+            raise
         label = sys.executable if kernel.name == "python3" else kernel.name
+        # The notebook's kernel is not installed: said once, as the cells run in Python instead.
+        if kernel.missing:
+            label += f" ({kernel.missing} is not installed)"
+            kernel.missing = None
         send(view_id=request.get("view_id"), status=f"kernel: {label}", kernel=short(kernel.name))
     msg_id = kernel.client.execute(request["code"], allow_stdin=False)
     dirty, sent = False, 0.0
@@ -163,6 +174,7 @@ def execute(kernel, request, pending):
             if not kernel.manager.is_alive():
                 # The next run starts a new one.
                 kernel.stop()
+                send(kernel=None)
                 raise RuntimeError("the kernel died")
         if message and message["parent_header"].get("msg_id") == msg_id:
             kind, content = message["msg_type"], message["content"]
@@ -239,22 +251,27 @@ def find_venv(start, root):
 
 
 def resolve(choice, root, path):
-    """("python", interpreter) or ("spec", kernel spec name): the one chosen, else the
-    notebook's kernelspec, else the nearest `.venv`, else this interpreter."""
+    """("python", interpreter, missing) or ("spec", kernel spec name, None): the one chosen,
+    else the notebook's kernelspec, else the nearest `.venv`, else this interpreter. `missing`
+    is the kernel the notebook names when it is not installed."""
     if choice:
-        return ("python" if os.path.isabs(choice) else "spec"), choice
+        return ("python" if os.path.isabs(choice) else "spec"), choice, None
+    missing = None
     if path.lower().endswith(".ipynb"):
         try:
             with open(path, encoding="utf-8") as f:
                 name = json.load(f)["metadata"]["kernelspec"]["name"]
-            # `python3` names whatever Python is at hand.
-            if name != "python3":
+        except Exception:  # no metadata: as if unnamed
+            name = "python3"
+        # `python3` names whatever Python is at hand.
+        if isinstance(name, str) and name != "python3":
+            try:
                 from jupyter_client.kernelspec import KernelSpecManager
                 KernelSpecManager().get_kernel_spec(name)
-                return "spec", name
-        except Exception:  # no such spec, no jupyter_client, no metadata: as if unnamed
-            pass
-    return "python", find_venv(os.getcwd(), root) or sys.executable
+                return "spec", name, None
+            except Exception:  # no such spec, no jupyter_client
+                missing = name
+    return "python", find_venv(os.getcwd(), root) or sys.executable, missing
 
 
 def list_kernels(root=""):
@@ -281,7 +298,7 @@ def list_kernels(root=""):
 
 
 def main(choice="", root="", path=""):
-    kind, name = resolve(choice, root, path)
+    kind, name, missing = resolve(choice, root, path)
     # Set on the run again: there sys.executable can still differ from `name` (a .venv linked
     # elsewhere, a wrapper script), and comparing them again would run it again forever.
     again = os.environ.pop(REEXEC, None)
@@ -293,7 +310,7 @@ def main(choice="", root="", path=""):
             pass
     # The editor ends the bridge this way: leave through `finally`, which stops the kernel.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit())
-    kernel, pending = Kernel("python3" if kind == "python" else name), Pending()
+    kernel, pending = Kernel("python3" if kind == "python" else name, missing), Pending()
     threading.Thread(target=pending.read, daemon=True).start()
     serve(kernel, pending)
 
@@ -401,7 +418,28 @@ def check():
         pending.work.put({"op": "execute", "id": 6, "code": "1"})
         pending.work.put(None)
         serve(Missing(name), pending)
-        assert ("pip install ipykernel" in sent[0]["outputs"][0]["evalue"]) == hinted, sent
+        # The statusline is cleared, as no kernel runs.
+        assert sent[0] == {"kernel": None}, sent
+        assert ("pip install ipykernel" in sent[1]["outputs"][0]["evalue"]) == hinted, sent
+
+    # A kernel that dies mid-cell clears the statusline too.
+    class Dead:
+        name, missing = "python3", None
+        def __init__(self):
+            self.manager = self.client = self
+        def execute(self, code, allow_stdin):
+            return code
+        def get_iopub_msg(self, timeout):
+            raise queue.Empty
+        def is_alive(self):
+            return False
+        def stop(self):
+            self.manager = None
+    sent[:], pending = [], Pending()
+    pending.work.put({"op": "execute", "id": 7, "code": "1"})
+    pending.work.put(None)
+    serve(Dead(), pending)
+    assert sent[0] == {"kernel": None} and sent[1]["outputs"][0]["evalue"] == "the kernel died", sent
 
     # The nearest .venv up to the root, which a notebook's `python3` kernelspec leaves alone.
     with tempfile.TemporaryDirectory() as tmp:
@@ -419,9 +457,9 @@ def check():
         cwd = os.getcwd()
         os.chdir(sub)
         try:
-            assert resolve("", tmp, notebook) == ("python", venv)
-            assert resolve("/usr/bin/python3", tmp, notebook) == ("python", "/usr/bin/python3")
-            assert resolve("ir", tmp, notebook) == ("spec", "ir")
+            assert resolve("", tmp, notebook) == ("python", venv, None)
+            assert resolve("/usr/bin/python3", tmp, notebook) == ("python", "/usr/bin/python3", None)
+            assert resolve("ir", tmp, notebook) == ("spec", "ir", None)
             assert short("ir") == "ir" and short("python3").endswith("%d.%d" % sys.version_info[:2])
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -432,15 +470,22 @@ def check():
             # A notebook naming an installed kernel reopens in it, not in the .venv.
             with open(notebook, "w") as f:
                 json.dump({"metadata": {"kernelspec": {"name": "ir"}}}, f)
+            def get_kernel_spec(self, name):
+                if name != "ir":
+                    raise KeyError(name)
             fake = type(sys)("jupyter_client.kernelspec")
-            fake.KernelSpecManager = type("KernelSpecManager", (), {"get_kernel_spec": lambda self, name: name})
+            fake.KernelSpecManager = type("KernelSpecManager", (), {"get_kernel_spec": get_kernel_spec})
             saved = {m: sys.modules.get(m) for m in ("jupyter_client", "jupyter_client.kernelspec")}
             sys.modules.update({"jupyter_client": type(sys)("jupyter_client"), "jupyter_client.kernelspec": fake})
             try:
-                assert resolve("", tmp, notebook) == ("spec", "ir")
+                assert resolve("", tmp, notebook) == ("spec", "ir", None)
                 upper = os.path.join(sub, "B.IPYNB")
                 os.rename(notebook, upper)
-                assert resolve("", tmp, upper) == ("spec", "ir")
+                assert resolve("", tmp, upper) == ("spec", "ir", None)
+                # One not installed runs in Python, and is named so the status can say it.
+                with open(upper, "w") as f:
+                    json.dump({"metadata": {"kernelspec": {"name": "julia"}}}, f)
+                assert resolve("", tmp, upper) == ("python", venv, "julia")
             finally:
                 for m, module in saved.items():
                     if module is None:
