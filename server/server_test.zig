@@ -723,6 +723,38 @@ test "the statusline indicators reach every view when they change" {
     try t.expectEqual(@as(usize, 0), viewOf(&s, v1).indicators.len);
 }
 
+test "a plugin indicator for a document shows only in views of it" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attach(&s, null);
+    const here = s.views.get(v).?.document_id;
+    const elsewhere = s.openScratchDocument("");
+
+    var o: Outcome = .init(t.allocator);
+    defer o.deinit();
+    // The same id in two documents is two indicators.
+    s.setPluginIndicator(&o, "p", "kernel", "elsewhere", .normal, elsewhere);
+    try t.expectEqual(@as(usize, 0), s.fullViewDiff(o.arena(), v).?.indicators.len);
+    s.setPluginIndicator(&o, "p", "kernel", "here", .normal, here);
+    const shown = s.fullViewDiff(o.arena(), v).?.indicators;
+    try t.expectEqual(@as(usize, 1), shown.len);
+    try t.expectEqualStrings("here", shown[0].text);
+    try t.expectEqual(@as(usize, 2), s.plugin_indicators.items.len);
+
+    s.setPluginIndicator(&o, "p", "kernel", null, .normal, here);
+    try t.expectEqual(@as(usize, 0), s.fullViewDiff(o.arena(), v).?.indicators.len);
+    try t.expectEqual(@as(usize, 1), s.plugin_indicators.items.len);
+
+    // Closing a document takes its indicator, and leaves another document's.
+    s.setPluginIndicator(&o, "p", "kernel", "here", .normal, here);
+    s.removeDocument(elsewhere);
+    try t.expectEqual(@as(usize, 1), s.plugin_indicators.items.len);
+    try t.expectEqual(here, s.plugin_indicators.items[0].document_id.?);
+    // And one set for it after that is not kept.
+    s.setPluginIndicator(&o, "p", "kernel", "late", .normal, elsewhere);
+    try t.expectEqual(@as(usize, 1), s.plugin_indicators.items.len);
+}
+
 fn viewOf(s: *Server, view_id: protocol.view.ViewId) protocol.view.ViewDiff {
     var o: Outcome = .init(t.allocator);
     defer o.deinit();

@@ -17,9 +17,21 @@ const Kernel = struct { document_id: u64, process_id: u64 };
 /// A cell waiting for output.
 const Run = struct { request: u64, document_id: u64, process_id: u64, block: u64, form: nb.Form };
 
+/// The kernel chosen for a buffer (`nb-kernel`), and in a notebook the block that carries it
+/// until a save.
+const Choice = struct { document_id: u64, kernel: []const u8 = "", block: ?u64 = null };
+
 var kernels: std.ArrayList(Kernel) = .empty;
+var choices: std.ArrayList(Choice) = .empty;
 var runs: std.ArrayList(Run) = .empty;
 var next_request: u64 = 1;
+
+/// `plugins.notebook.settings`.
+const Settings = struct {
+    /// The running kernel in the statusline of its buffer's views.
+    kernel_indicator: bool = true,
+};
+var settings: Settings = .{};
 /// The cell cut or copied last; a cut one keeps what it was (`nb.isIdentity`).
 var clipboard: ?struct { text: []const u8, kind: nb.Kind, form: nb.Form, identity: []const u8 = "" } = null;
 
@@ -91,6 +103,7 @@ const commands = [_]struct { []const u8, []const u8 }{
     .{ "nb-open", "open the cell's image" },
     .{ "nb-interrupt", "interrupt the kernel" },
     .{ "nb-restart", "restart the kernel" },
+    .{ "nb-kernel", "select the kernel" },
 };
 
 const Binding = struct {
@@ -119,6 +132,7 @@ const normal_keys = run_keys ++ [_]Binding{
     .{ .keys = "<space>c", .command = "nb-clear", .label = "clear outputs" },
     .{ .keys = "<space>x", .command = "nb-interrupt", .label = "interrupt kernel" },
     .{ .keys = "<space>0", .command = "nb-restart", .label = "restart kernel" },
+    .{ .keys = "<space>k", .command = "nb-kernel", .label = "select kernel" },
 };
 
 /// JupyterLab's command mode, with Vim's `gg` and `G`.
@@ -149,8 +163,13 @@ const cell_keys = run_keys ++ [_]Binding{
     .{ .keys = "00", .command = "nb-restart" },
 };
 
-export fn pb_init(_: u32, _: u32) u64 {
+export fn pb_init(ptr: u32, len: u32) u64 {
     defer _ = call_arena.reset(.retain_capacity);
+    if (len > 0) {
+        const json = @as([*]const u8, @ptrFromInt(ptr))[0..len];
+        // Settings that do not parse are left at their defaults.
+        settings = std.json.parseFromSliceLeaky(Settings, call_arena.allocator(), json, .{ .ignore_unknown_fields = true }) catch .{};
+    }
     _ = host("backend.register_format", .{ .extensions = [_][]const u8{"ipynb"}, .language = "python", .cells = .{
         .marker = nb.marker,
         .label = "[ ]",
@@ -194,6 +213,8 @@ export fn pb_handle(ptr: u32, len: u32) u64 {
     }
     if (std.mem.eql(u8, kind, "command")) {
         command(text(event, "name"), number(event, "view_id")) catch status(number(event, "view_id"), "notebook: out of memory");
+    } else if (std.mem.eql(u8, kind, "picker_select")) {
+        choose(number(event, "view_id"), text(event, "item_id")) catch status(number(event, "view_id"), "notebook: out of memory");
     } else if (std.mem.eql(u8, kind, "process_output")) {
         output(number(event, "process_id"), text(event, "data")) catch {};
     } else if (std.mem.eql(u8, kind, "process_exit")) {
@@ -341,9 +362,75 @@ fn command(name: []const u8, view_id: u64) !void {
         _ = host("backend.process_kill", .{ .process_id = k.process_id });
         drop(k.process_id);
         status(view_id, "kernel stopped; the next run starts a new one");
+    } else if (std.mem.eql(u8, name, "nb-kernel")) {
+        const args = [_][]const u8{ "-c", launcher, bridge, "--list", workspaceRoot() };
+        // Where the kernel would start, for its .venv.
+        const dir = std.fs.path.dirname(h.path) orelse "";
+        const in_dir = if (dir.len > 0) host("backend.exec", .{ .command = "python3", .args = args, .cwd = dir }) else null;
+        const listed = in_dir orelse host("backend.exec", .{ .command = "python3", .args = args }) orelse
+            return status(view_id, "cannot run python3 (is the plugin allowed to run it?)");
+        const items = std.json.parseFromSliceLeaky(Value, call_arena.allocator(), text(listed, "stdout"), .{}) catch
+            return status(view_id, "cannot list the kernels");
+        _ = host("ui.open_picker", .{ .view_id = view_id, .title = "kernel", .callback_id = @as(u64, 1), .items = items });
     }
 }
 
+/// A kernel picked in `nb-kernel`'s picker: `{"kernel": …, "kernelspec": {…}}`.
+fn choose(view_id: u64, item: []const u8) !void {
+    const a = call_arena.allocator();
+    const h = try here(view_id) orelse return;
+    const picked = std.json.parseFromSliceLeaky(Value, a, item, .{}) catch return;
+    const spec = field(picked, "kernelspec") orelse return;
+    const c = choiceOf(h.document_id) orelse blk: {
+        try choices.append(gpa, .{ .document_id = h.document_id });
+        break :blk &choices.items[choices.items.len - 1];
+    };
+    // ponytail: on the first cell's marker, so cutting that cell before a save loses it;
+    // a block on no line would keep it.
+    if (h.form == .notebook) {
+        // The earlier choice goes, wherever its cell moved, unless a save gave its block a
+        // new cell's id in its place.
+        if (c.block) |id| if (lineOf(h, id)) |line| {
+            const got = host("editor.get_blocks", .{ .document_id = h.document_id, .from = line, .to = line + 1 }) orelse
+                return status(view_id, "cannot pick again: the cell the kernel was picked on has too large outputs and attachments");
+            for (field(got, "blocks").?.array.items) |b| if (number(b, "id") == id and nb.isKernelspec(text(b, "data"))) {
+                _ = host("editor.remove_blocks", .{ .document_id = h.document_id, .id = id });
+            };
+        };
+        const data = try std.json.Stringify.valueAlloc(a, .{ .kernelspec = spec }, .{});
+        const set = host("editor.set_block", .{ .document_id = h.document_id, .line = @as(u32, 0), .until = nb.marker, .data = data });
+        c.block = if (set) |got| number(got, "id") else null;
+    }
+    const kernel = try gpa.dupe(u8, text(picked, "kernel"));
+    gpa.free(c.kernel);
+    c.kernel = kernel;
+    if (kernelOf(h.document_id)) |k| {
+        _ = host("backend.process_kill", .{ .process_id = k.process_id });
+        drop(k.process_id);
+    }
+    status(view_id, try std.fmt.allocPrint(a, "kernel: {s}; the next run starts it", .{text(spec, "display_name")}));
+}
+
+/// The row of block `id`, read without any block's data.
+fn lineOf(h: Here, id: u64) ?u32 {
+    const all = host("editor.get_blocks", .{ .document_id = h.document_id, .data = false }) orelse return null;
+    for (field(all, "blocks").?.array.items) |b| if (number(b, "id") == id) return @intCast(number(b, "line"));
+    return null;
+}
+
+fn choiceOf(document_id: u64) ?*Choice {
+    for (choices.items) |*c| if (c.document_id == document_id) return c;
+    return null;
+}
+
+fn workspaceRoot() []const u8 {
+    const info = host("editor.get_server_info", .{}) orelse return "";
+    return text(info, "workspace_root");
+}
+
+/// Runs `bridge` with its arguments after it, which it needs to run itself again.
+const launcher = "import sys; exec(sys.argv[1])";
+const bridge = @embedFile("bridge.py");
 const running: nb.Line = .{ .text = "└ [*] running…", .style = .muted };
 const new_code = nb.marker ++ "\n\n";
 
@@ -370,6 +457,18 @@ fn insert(h: Here, at: u32, cell: []const u8) !?u32 {
     return got.head;
 }
 
+fn kernelOfProcess(process_id: u64) ?Kernel {
+    for (kernels.items) |k| if (k.process_id == process_id) return k;
+    return null;
+}
+
+/// Names the buffer's running kernel in its views' statusline; null clears it.
+fn indicate(document_id: u64, name: ?[]const u8) void {
+    if (!settings.kernel_indicator) return;
+    const label = if (name) |n| std.fmt.allocPrint(call_arena.allocator(), "kernel: {s}", .{n}) catch return else null;
+    _ = host("ui.set_indicator", .{ .id = "kernel", .text = label, .document_id = document_id });
+}
+
 fn kernelOf(document_id: u64) ?Kernel {
     for (kernels.items) |k| if (k.document_id == document_id) return k;
     return null;
@@ -379,7 +478,8 @@ fn kernelOf(document_id: u64) ?Kernel {
 // nothing about closed buffers yet.
 fn kernelFor(h: Here) ?Kernel {
     if (kernelOf(h.document_id)) |k| return k;
-    const args = [_][]const u8{ "-u", "-c", @embedFile("bridge.py") };
+    const chosen = if (choiceOf(h.document_id)) |c| c.kernel else "";
+    const args = [_][]const u8{ "-u", "-c", launcher, bridge, chosen, workspaceRoot(), h.path };
     // In the notebook's folder, as Jupyter starts it; the workspace root where the plugin
     // may not go there.
     const dir = std.fs.path.dirname(h.path) orelse "";
@@ -424,12 +524,15 @@ fn run(h: Here, c: nb.Cell, batch: u64) void {
     const request = next_request;
     next_request += 1;
     runs.append(gpa, .{ .request = request, .document_id = h.document_id, .process_id = k.process_id, .block = number(set, "id"), .form = h.form }) catch return;
-    send(k.process_id, .{ .op = "execute", .id = request, .code = c.source, .batch = batch });
+    send(k.process_id, .{ .op = "execute", .id = request, .code = c.source, .batch = batch, .view_id = h.view_id });
 }
 
 fn output(process_id: u64, line: []const u8) !void {
     const a = call_arena.allocator();
     const message = try std.json.parseFromSliceLeaky(Value, a, line, nb.keep_numbers);
+    // `"kernel": null`: it stopped (died, or failed to start).
+    if (field(message, "kernel")) |name| if (kernelOfProcess(process_id)) |k|
+        indicate(k.document_id, if (name == .string) name.string else null);
     if (field(message, "status") != null) return status(number(message, "view_id"), text(message, "status"));
     const request = number(message, "id");
     const i = for (runs.items, 0..) |r, i| {
@@ -485,6 +588,7 @@ fn forget(document_id: u64) void {
 
 fn drop(process_id: u64) void {
     for (kernels.items, 0..) |k, i| if (k.process_id == process_id) {
+        indicate(k.document_id, null);
         _ = kernels.swapRemove(i);
         break;
     };

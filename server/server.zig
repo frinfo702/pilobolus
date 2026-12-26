@@ -462,6 +462,8 @@ pub const PluginIndicator = struct {
     id: []u8,
     text: []u8,
     level: view_.IndicatorLevel,
+    /// Shown only in views of this document; in every view when null.
+    document_id: ?DocumentId = null,
 
     fn deinit(i: *PluginIndicator, gpa: Allocator) void {
         gpa.free(i.plugin_id);
@@ -1021,6 +1023,14 @@ pub const Server = struct {
     /// Drops `doc_id` and stops tracking its file.
     pub fn removeDocument(s: *Server, doc_id: DocumentId) void {
         const m = (s.documents.fetchOrderedRemove(doc_id) orelse return).value;
+        var i = s.plugin_indicators.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (s.plugin_indicators.items[i].document_id == doc_id) {
+                var removed = s.plugin_indicators.orderedRemove(i);
+                removed.deinit(s.gpa);
+            }
+        }
         if (m.path) |p| {
             _ = s.path_index.remove(p);
             s.unwatchDirOf(p);
@@ -4294,7 +4304,7 @@ pub const Server = struct {
                 (if (m.path) |p| s.displayPath(arena, p) else m.title)
             else
                 null,
-            .indicators = s.allIndicators(arena),
+            .indicators = s.allIndicators(arena, v.document_id),
             .read_only = m.read_only,
             .diagnostics = diagnosticCounts(m),
             .mode_label = if (pluginMode(v)) |mode| arena.dupe(u8, mode.label) catch oom() else null,
@@ -4330,14 +4340,16 @@ pub const Server = struct {
         return null;
     }
 
-    fn allIndicators(s: *const Server, arena: Allocator) []const view_.StatusIndicator {
+    /// The indicators a view of `doc_id` shows.
+    fn allIndicators(s: *const Server, arena: Allocator, doc_id: DocumentId) []const view_.StatusIndicator {
         if (s.plugin_indicators.items.len == 0) return s.indicators;
-        const out = arena.alloc(view_.StatusIndicator, s.indicators.len + s.plugin_indicators.items.len) catch oom();
-        @memcpy(out[0..s.indicators.len], s.indicators);
-        for (out[s.indicators.len..], s.plugin_indicators.items) |*dst, src| {
-            dst.* = .{ .text = arena.dupe(u8, src.text) catch oom(), .level = src.level };
+        var out: std.ArrayList(view_.StatusIndicator) = .empty;
+        out.appendSlice(arena, s.indicators) catch oom();
+        for (s.plugin_indicators.items) |src| {
+            if (src.document_id) |d| if (d != doc_id) continue;
+            out.append(arena, .{ .text = arena.dupe(u8, src.text) catch oom(), .level = src.level }) catch oom();
         }
-        return out;
+        return out.items;
     }
 
     pub fn registerLanguage(
@@ -4430,11 +4442,16 @@ pub const Server = struct {
         id: []const u8,
         text: ?[]const u8,
         level: view_.IndicatorLevel,
+        document_id: ?DocumentId,
     ) void {
         const gpa = s.gpa;
+        // A closed document's (a kernel's first output after it): removeDocument has run, and
+        // its id is never used again, so the entry would stay unseen until the server ends.
+        if (document_id) |doc| if (!s.documents.contains(doc)) return;
         var found: ?usize = null;
+        // One per document: a plugin uses the same `id` for each.
         for (s.plugin_indicators.items, 0..) |ind, i| {
-            if (std.mem.eql(u8, ind.plugin_id, plugin_id) and std.mem.eql(u8, ind.id, id)) {
+            if (std.mem.eql(u8, ind.plugin_id, plugin_id) and std.mem.eql(u8, ind.id, id) and ind.document_id == document_id) {
                 found = i;
                 break;
             }
@@ -4452,6 +4469,7 @@ pub const Server = struct {
                     .id = gpa.dupe(u8, id) catch oom(),
                     .text = gpa.dupe(u8, t) catch oom(),
                     .level = level,
+                    .document_id = document_id,
                 }) catch oom();
             }
         } else if (found) |idx| {
@@ -4461,6 +4479,8 @@ pub const Server = struct {
             return;
         }
         for (s.views.values()) |v| {
+            // One document's indicator shows only in its views.
+            if (document_id) |doc| if (v.document_id != doc) continue;
             if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
         }
     }
