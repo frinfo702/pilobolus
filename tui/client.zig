@@ -128,7 +128,7 @@ pub const Display = struct {
 
 /// Turns on the terminal's mouse reports: clicks and drags of any button, in SGR form.
 const mouse_on = "\x1b[?1002h\x1b[?1006h";
-const mouse_off = "\x1b[?1006l\x1b[?1002l";
+pub const mouse_off = "\x1b[?1006l\x1b[?1002l";
 
 /// Shown in the statusline of a debug build until the first input event.
 pub const debug_build_notice = "! You're running a debug build. Performance will be degraded.";
@@ -1799,11 +1799,6 @@ pub const TuiClient = struct {
                 const document = if (m.document) |d| try c.gpa.dupe(u8, d) else null;
                 if (c.reconnect_to) |*old| old.deinit(c.gpa);
                 c.reconnect_to = .{ .command = command, .document = document };
-                // The next server sets the mouse again if its config wants it.
-                if (c.display.mouse) {
-                    try out.writeAll(mouse_off);
-                    try out.flush();
-                }
                 return .reconnect;
             },
             // The terminal client asks no queries and subscribes to nothing.

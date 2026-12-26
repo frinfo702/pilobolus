@@ -25,6 +25,12 @@ const Settings = struct {
 };
 var settings: Settings = .{};
 
+/// The first release with `pb proxy`; older ones cannot take the client.
+const first_proxy_release: std.SemanticVersion = .{ .major = 0, .minor = 2, .patch = 11 };
+
+/// Why the host refused the last call, for the status line.
+var host_error: []const u8 = "";
+
 /// The `:devcontainer` under way; its strings are in `gpa`.
 const Job = struct {
     view_id: u64,
@@ -55,7 +61,10 @@ export fn pb_dealloc(ptr: u32, len: u32) void {
 }
 
 export fn pb_init(ptr: u32, len: u32) u64 {
-    defer _ = call_arena.reset(.retain_capacity);
+    defer {
+        host_error = ""; // in the arena
+        _ = call_arena.reset(.retain_capacity);
+    }
     if (len > 0) {
         const json = @as([*]const u8, @ptrFromInt(ptr))[0..len];
         if (std.json.parseFromSliceLeaky(Settings, gpa, json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always })) |s| {
@@ -69,7 +78,10 @@ export fn pb_init(ptr: u32, len: u32) u64 {
 }
 
 export fn pb_handle(ptr: u32, len: u32) u64 {
-    defer _ = call_arena.reset(.retain_capacity);
+    defer {
+        host_error = ""; // in the arena
+        _ = call_arena.reset(.retain_capacity);
+    }
     const json = @as([*]const u8, @ptrFromInt(ptr))[0..len];
     const event = std.json.parseFromSliceLeaky(Value, call_arena.allocator(), json, .{}) catch return 0;
     const kind = text(event, "kind");
@@ -106,9 +118,11 @@ fn why(err: anyerror) []const u8 {
         error.UpFailed => "devcontainer: `devcontainer up` failed",
         error.NoHome => "devcontainer: cannot find the home directory of the container's user",
         error.NoRelease => "devcontainer: no pb release is built for this container's architecture; build one and set settings.exe",
+        error.OldRelease => "devcontainer: this pb's release has no `pb proxy`; build a Linux pb and set settings.exe",
+        error.NoView => "devcontainer: no active view",
         error.CopyFailed => "devcontainer: cannot put pb in the container",
         error.Docker => "devcontainer: a `docker exec` into the container failed",
-        error.Reconnect => "devcontainer: the client cannot be moved to the container; save the buffer first",
+        error.Reconnect => std.fmt.allocPrint(call_arena.allocator(), "devcontainer: the client cannot be moved to the container: {s}", .{host_error}) catch "devcontainer: the client cannot be moved to the container",
         error.Unsaved => "devcontainer: save the buffer first; its changes would stay behind on this machine",
         else => "devcontainer: out of memory",
     };
@@ -118,9 +132,14 @@ fn start(view_id: u64) !void {
     if (job != null) return error.Busy;
     const info = host("editor.get_server_info", .{}) orelse return error.Reconnect;
     const root = text(info, "workspace_root");
-    const view = host("editor.get_active_view", .{ .view_id = view_id });
-    if (view) |v| if (field(v, "dirty")) |d| if (d == .bool and d.bool) return error.Unsaved;
-    const path = if (view) |v| text(v, "path") else "";
+    const view = host("editor.get_active_view", .{ .view_id = view_id }) orelse return error.NoView;
+    if (field(view, "dirty")) |d| if (d == .bool and d.bool) return error.Unsaved;
+    const version = text(info, "version");
+    if (settings.exe.len == 0) {
+        const v = std.SemanticVersion.parse(version) catch return error.OldRelease;
+        if (v.order(first_proxy_release) == .lt) return error.OldRelease;
+    }
+    const path = text(view, "path");
     const spawned = host("backend.spawn", .{
         .command = "devcontainer",
         .args = &[_][]const u8{ "up", "--workspace-folder", root },
@@ -129,7 +148,7 @@ fn start(view_id: u64) !void {
         .view_id = view_id,
         .path = try gpa.dupe(u8, path),
         .root = try gpa.dupe(u8, root),
-        .version = try gpa.dupe(u8, text(info, "version")),
+        .version = try gpa.dupe(u8, version),
         .stage = .up,
         .process_id = number(spawned, "process_id"),
     };
@@ -152,11 +171,12 @@ fn advance(j: *Job) !void {
                 .home = try gpa.dupe(u8, c.home),
             };
             j.exe = try gpa.dupe(u8, exe);
-            if (!local and try isExecutable(a, c, exe)) return reconnect(j);
+            if (!local and try runs(a, c, exe, j.version)) return reconnect(j);
             try install(a, j);
         },
         .install => {
-            if (!try isExecutable(a, j.container.?, j.exe)) return error.CopyFailed;
+            // The copy's exit status does not reach us: the binary answering is the check.
+            if (!try runs(a, j.container.?, j.exe, if (settings.exe.len > 0) null else j.version)) return error.CopyFailed;
             try reconnect(j);
         },
     }
@@ -190,11 +210,16 @@ fn findHome(a: std.mem.Allocator, c: Container) ![]const u8 {
     return home;
 }
 
-fn isExecutable(a: std.mem.Allocator, c: Container, exe: []const u8) !bool {
-    return try dockerExec(a, c, &.{ "sh", "-c", "test -x \"$1\"", "sh", exe }) != null;
+/// Whether `exe` in the container runs and is a pb, of `version` when given. A truncated
+/// or failed copy does not run.
+fn runs(a: std.mem.Allocator, c: Container, exe: []const u8, version: ?[]const u8) !bool {
+    const out = (try dockerExec(a, c, &.{ exe, "--version" })) orelse return false;
+    const v = version orelse return std.mem.startsWith(u8, out, "pb ");
+    return std.mem.eql(u8, out, try std.fmt.allocPrint(a, "pb {s}", .{v}));
 }
 
-/// Writes its stdin to `$1` in the container, refusing nothing.
+/// Writes its stdin to `$1` in the container. The temporary file and `test -s` keep an
+/// empty or failed `cat` from replacing what is there: keep them.
 const receive_script =
     \\set -e; p="$1"; mkdir -p "${p%/*}"; cat > "$p.tmp"; test -s "$p.tmp"; chmod 755 "$p.tmp"; mv "$p.tmp" "$p"
 ;
@@ -203,6 +228,11 @@ const receive_script =
 /// `j.exe` in the container. Nothing is written on this machine: the download streams in.
 fn install(a: std.mem.Allocator, j: *Job) !void {
     const c = j.container.?;
+    // Or a failure here would show `devcontainer up`'s last line as its reason.
+    gpa.free(j.last);
+    j.last = "";
+    // Or an old binary left there would pass for the copy when it fails.
+    _ = (try dockerExec(a, c, &.{ "rm", "-f", j.exe })) orelse return error.CopyFailed;
     // `$1` is the source; the rest is `docker exec`'s.
     const source = if (settings.exe.len > 0) settings.exe else try releaseUrl(a, c, j.version);
     const feed = if (settings.exe.len > 0) "< \"$1\"" else "";
@@ -214,8 +244,6 @@ fn install(a: std.mem.Allocator, j: *Job) !void {
         .command = "sh",
         .args = &[_][]const u8{ "-c", script, "sh", source, c.user, c.folder, c.home, c.id, j.exe },
     }) orelse return error.CopyFailed;
-    gpa.free(j.last);
-    j.last = "";
     j.stage = .install;
     j.process_id = number(spawned, "process_id");
     status(j.view_id, "devcontainer: copying pb into the container…");
@@ -256,6 +284,7 @@ fn finish() void {
 
 /// Calls the host; null when it refused.
 fn host(op: []const u8, request: anytype) ?Value {
+    host_error = ""; // only the last call's
     const a = call_arena.allocator();
     const json = std.json.Stringify.valueAlloc(a, request, .{}) catch return null;
     var out = a.alloc(u8, 16 * 1024) catch return null;
@@ -267,7 +296,9 @@ fn host(op: []const u8, request: anytype) ?Value {
     if (n <= 0) return null;
     const answer = std.json.parseFromSliceLeaky(Value, a, out[0..@intCast(n)], .{}) catch return null;
     const ok = field(answer, "ok") orelse return null;
-    return if (ok == .bool and ok.bool) answer else null;
+    if (ok == .bool and ok.bool) return answer;
+    host_error = text(answer, "error");
+    return null;
 }
 
 fn status(view_id: u64, message: []const u8) void {

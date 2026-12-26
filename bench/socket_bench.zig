@@ -87,7 +87,7 @@ fn recvRendered(gpa: Allocator, io: Io, client: *BenchClient, out: *std.Io.Write
         defer msg.deinit();
         switch (try client.client.onServer(msg.value, false, out)) {
             .rendered => return,
-            .quit => return error.Closed,
+            .quit, .reconnect => return error.Closed,
             .@"continue" => {},
         }
     }

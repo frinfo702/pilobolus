@@ -55,8 +55,8 @@ test {
 
 /// A stream to a server reached through a command: one end of a socket pair, the other
 /// end the stdin and stdout of `argv` (such as `docker exec -i <container> pb proxy`),
-/// which relays the protocol. Its standard error goes to ours. Closing the stream ends the
-/// command's input; wait for `child` then.
+/// which relays the protocol. Its standard error is `child.stderr`, a pipe: read it, or the
+/// command can block on it. Closing the stream ends the command's input; wait for `child` then.
 pub fn throughCommand(io: Io, argv: []const []const u8) !struct { stream: Io.net.Stream, child: std.process.Child } {
     var fds: [2]std.posix.fd_t = undefined;
     if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
@@ -70,7 +70,7 @@ pub fn throughCommand(io: Io, argv: []const []const u8) !struct { stream: Io.net
         .argv = argv,
         .stdin = .{ .file = end },
         .stdout = .{ .file = end },
-        .stderr = .inherit,
+        .stderr = .pipe,
     });
     return .{ .stream = .{ .socket = .{ .handle = fds[0], .address = .{ .ip4 = .loopback(0) } } }, .child = child };
 }
