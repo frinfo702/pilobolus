@@ -39,7 +39,20 @@ const PlacedSegment = struct { x: u16, seg: StatusSegment };
 const over = Theme.over;
 
 /// What the caller should do after the client handled input or a server message.
-pub const Action = enum { @"continue", rendered, quit };
+pub const Action = enum { @"continue", rendered, quit, reconnect };
+
+/// Where the server sent the client (`ServerMessage.reconnect`), owned.
+pub const Reconnect = struct {
+    command: []const []const u8,
+    document: ?[]const u8,
+
+    pub fn deinit(r: *Reconnect, gpa: Allocator) void {
+        for (r.command) |a| gpa.free(a);
+        gpa.free(r.command);
+        if (r.document) |d| gpa.free(d);
+        r.* = undefined;
+    }
+};
 
 pub const DiffError = error{ RevisionDesync, SpliceOutOfBounds } || Allocator.Error;
 
@@ -117,7 +130,7 @@ pub const Display = struct {
 
 /// Turns on the terminal's mouse reports: clicks and drags of any button, in SGR form.
 const mouse_on = "\x1b[?1002h\x1b[?1006h";
-const mouse_off = "\x1b[?1006l\x1b[?1002l";
+pub const mouse_off = "\x1b[?1006l\x1b[?1002l";
 
 /// Shown in the statusline of a debug build until the first input event.
 pub const debug_build_notice = "! You're running a debug build. Performance will be degraded.";
@@ -1560,6 +1573,8 @@ pub const TuiClient = struct {
     exited: bool = false,
     /// The message of a server error that ended the session, for the caller to show.
     fatal_message: ?[]const u8 = null,
+    /// Set when `onServer` answers `.reconnect`; the caller takes it.
+    reconnect_to: ?Reconnect = null,
 
     pub fn init(gpa: Allocator, to_server: *Writer) TuiClient {
         return .{
@@ -1578,6 +1593,7 @@ pub const TuiClient = struct {
         c.renderer.deinit();
         if (c.grid) |*g| g.deinit();
         if (c.fatal_message) |m| c.gpa.free(m);
+        if (c.reconnect_to) |*r| r.deinit(c.gpa);
         for (c.env_vars.items) |v| c.gpa.free(v.name);
         c.env_vars.deinit(c.gpa);
         c.* = undefined;
@@ -1858,6 +1874,23 @@ pub const TuiClient = struct {
                 try writeOsc52(out, m.text);
                 try out.flush();
                 return .@"continue";
+            },
+            .reconnect => |m| {
+                if (m.command.len == 0) return .@"continue";
+                const command = try c.gpa.alloc([]const u8, m.command.len);
+                var done: usize = 0;
+                errdefer {
+                    for (command[0..done]) |a| c.gpa.free(a);
+                    c.gpa.free(command);
+                }
+                for (command, m.command) |*dst, a| {
+                    dst.* = try c.gpa.dupe(u8, a);
+                    done += 1;
+                }
+                const document = if (m.document) |d| try c.gpa.dupe(u8, d) else null;
+                if (c.reconnect_to) |*old| old.deinit(c.gpa);
+                c.reconnect_to = .{ .command = command, .document = document };
+                return .reconnect;
             },
             // The terminal client asks no queries and subscribes to nothing.
             // requests; all it shows arrives in view diffs.
@@ -2422,6 +2455,22 @@ test "only the variables the server asks for are sent, once attached" {
         .vars = &.{.{ .name = "REX_BLOCK", .value = "block:1" }},
     } });
     try testing.expectEqualStrings(want.written(), to_server.written());
+}
+
+test "a reconnect is kept for the caller, which leaves the server" {
+    var to_server: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer to_server.deinit();
+    var c: TuiClient = .init(testing.allocator, &to_server.writer);
+    defer c.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const msg: ServerMessage = .{ .reconnect = .{ .command = &.{ "docker", "exec", "-i", "c1", "pb", "proxy" }, .document = "/w/a.zig" } };
+    try testing.expectEqual(Action.reconnect, try c.onServer(msg, false, &out.writer));
+    const r = c.reconnect_to.?;
+    try testing.expectEqualStrings("proxy", r.command[5]);
+    try testing.expectEqualStrings("/w/a.zig", r.document.?);
+    // An empty command is not followed.
+    try testing.expectEqual(Action.@"continue", try c.onServer(.{ .reconnect = .{ .command = &.{} } }, false, &out.writer));
 }
 
 fn floatState(size: view.ViewportSize, scroll: u32, popup: ?[]const []const u8, picker: ?view.PickerView) !ClientViewState {

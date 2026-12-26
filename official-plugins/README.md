@@ -11,6 +11,7 @@ Official Wasm plugins. LSP tool plugins are per tool rather than per language, s
 | [`clojure-lsp`](clojure-lsp/) | `clojure-lsp` | `clojure-lsp` | `clojure` |
 | [`csharp-ls`](csharp-ls/) | `csharp-ls` | `csharp-ls` | `csharp` |
 | [`dart`](dart/) | `dart` | `dart language-server --protocol=lsp` | `dart` |
+| [`devcontainer`](devcontainer/) | — | `devcontainer`, `docker` | Reopens the editor with its server in the workspace's dev container |
 | [`docker-langserver`](docker-langserver/) | `docker-langserver` | `docker-langserver --stdio` | `dockerfile` |
 | [`elixir-ls`](elixir-ls/) | `elixir-ls` | `elixir-ls` | `elixir` |
 | [`gopls`](gopls/) | `gopls` | `gopls` | `go` |

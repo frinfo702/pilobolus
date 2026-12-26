@@ -100,6 +100,7 @@ const PluginBridge = struct {
             .claim_surface = claimSurface,
             .client_env = clientEnv,
             .server_info = serverInfo,
+            .reconnect = reconnect,
             .set_block = setBlock,
             .remove_blocks = removeBlocks,
             .get_blocks = getBlocks,
@@ -215,7 +216,22 @@ const PluginBridge = struct {
             .socket = std.fs.path.resolve(arena, &.{ Io.Dir.cwd().realPathFileAlloc(s.io, ".", arena) catch "/", s.socket_path }) catch oom(),
             .executable = std.process.executablePathAlloc(s.io, arena) catch null,
             .workspace_root = s.server.workspace_root,
+            .version = @import("build_options").version,
         };
+    }
+
+    fn reconnect(ctx: ?*anyopaque, view_id: ?u64, argv: []const []const u8, path: ?[]const u8) ?[]const u8 {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        var o: Outcome = .init(s.gpa);
+        defer o.deinit();
+        s.server.reconnectView(&o, if (view_id) |v| @fromBackingInt(v) else null, argv, path) catch |err| return switch (err) {
+            error.NoView => "no active view",
+            error.Unsaved => "the buffer has unsaved changes",
+        };
+        s.deliver(&o);
+        return null;
     }
 
     fn registerCommand(ctx: ?*anyopaque, plugin_id: []const u8, name: []const u8, detail: []const u8) bool {
@@ -335,6 +351,7 @@ const PluginBridge = struct {
             .language = info.language,
             .line = info.line,
             .column_byte = info.column_byte,
+            .dirty = info.dirty,
         };
     }
 

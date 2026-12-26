@@ -18,6 +18,7 @@ pub const lua = @import("lua/root.zig");
 pub const plugin = @import("plugin/root.zig");
 test {
     _ = @import("official-plugins/notebook/notebook.zig");
+    _ = @import("official-plugins/devcontainer/container.zig");
 }
 pub const server = @import("server/root.zig");
 pub const app = @import("app/root.zig");

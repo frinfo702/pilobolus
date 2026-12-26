@@ -26,11 +26,15 @@ const usage =
     \\    pb run [--socket <path>] [--config <path>] -- <cmd> [args]
     \\    pb shell [--socket <path>] [--config <path>]
     \\    pb plugin <list|install|remove> [args]
+    \\    pb proxy   (the server on stdin and stdout, for plugins that reconnect the client)
     \\    pb update [--check] [<tag>]   (see pb update --help)
     \\    pb --version
     \\
     \\Attaches to the workspace's server, starting `pb --server` when none is running.
     \\--server-exe names the server to start (default: this binary, or $PB_SERVER_EXE).
+    \\
+    \\`proxy` relays the workspace's server over stdin and stdout, for a client that reaches
+    \\it through a command such as `docker exec -i <container> pb proxy` (editor.reconnect).
     \\
     \\`run` runs one command under a pseudo-terminal and records it in the editor's
     \\*capture* buffer (see :output); `shell` runs your shell the same way.
@@ -152,6 +156,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "shell")) return captureMain(init, argv[2..], .shell);
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "plugin")) return pb.app.plugin_cli.main(gpa, io, init.environ_map, argv[2..]);
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "update")) return updateMain(init, argv[2..]);
+    if (argv.len > 1 and std.mem.eql(u8, argv[1], "proxy")) return proxyMain(init);
     if (argv.len == 2 and (std.mem.eql(u8, argv[1], "--version") or std.mem.eql(u8, argv[1], "-V"))) {
         var out = Io.File.stdout().writerStreaming(io, &.{});
         try out.interface.print("pb {s}\n", .{pb.app.update.current_version});
@@ -199,18 +204,20 @@ pub fn main(init: std.process.Init) !u8 {
     // A window opened from a running editor has nothing to ask about.
     if (args.beside == null and args.float_of == null) try reviewProjectConfig(gpa, io, config, init.environ_map, root, socket);
 
+    const file = if (args.file) |f| try std.fs.path.resolve(gpa, &.{ cwd, f }) else null;
+    defer if (file) |f| gpa.free(f);
+
     // Connect before raw mode, so startup errors print normally.
     const stream = connectOrSpawn(gpa, io, socket, config, server_exe) catch |err| {
         std.log.err("cannot reach a server at {s}: {t}", .{ socket, err });
         return 1;
     };
-    defer stream.close(io);
-
-    const file = if (args.file) |f| try std.fs.path.resolve(gpa, &.{ cwd, f }) else null;
-    defer if (file) |f| gpa.free(f);
 
     var client_session: Session = undefined;
-    try client_session.init(gpa, io, stream);
+    client_session.init(gpa, io, stream) catch |err| {
+        stream.close(io);
+        return err;
+    };
     defer client_session.deinit();
     client_session.client.beside = args.beside;
     client_session.client.float_of = args.float_of;
@@ -224,6 +231,13 @@ pub fn main(init: std.process.Init) !u8 {
     const result = client_session.run(file);
     raw.leave();
     result catch |err| {
+        if (err == error.ReconnectFailed) {
+            client_session.drainStderr();
+            std.log.err("the reconnect command ended before reaching a server", .{});
+        }
+        // Read while the editor was up: it would have drawn over the screen.
+        const tail = client_session.err_tail[0..client_session.err_len];
+        if (tail.len > 0) std.log.err("the reconnect command wrote:\n{s}", .{std.mem.trimEnd(u8, tail, "\n")});
         if (client_session.client.fatal_message) |m| {
             std.log.err("server error: {s}", .{m});
             // After `pb update`, the server started before it is the old version.
@@ -231,6 +245,28 @@ pub fn main(init: std.process.Init) !u8 {
                 std.log.err("the running server is another version of pb; restart it with `pb server stop`, then run pb again", .{});
         }
         return err;
+    };
+    return 0;
+}
+
+/// `pb proxy`: relays stdio to the workspace's server, starting one when none runs.
+fn proxyMain(init: std.process.Init) !u8 {
+    const gpa = init.gpa;
+    const io = init.io;
+    const cwd = try Io.Dir.cwd().realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(cwd);
+    const root = try paths.detectWorkspaceRoot(gpa, io, cwd);
+    defer gpa.free(root);
+    const socket = if (envValue(init.environ_map, "PB_SOCKET")) |s|
+        try gpa.dupe(u8, s)
+    else
+        try paths.defaultSocketPath(gpa, io, root, init.environ_map.get("XDG_RUNTIME_DIR"));
+    defer gpa.free(socket);
+    const self_exe = try std.process.executablePathAlloc(io, gpa);
+    defer gpa.free(self_exe);
+    pb.app.proxy.proxy(gpa, io, socket, envValue(init.environ_map, "PB_CONFIG"), self_exe) catch |err| {
+        std.log.err("pb proxy: {t}", .{err});
+        return 1;
     };
     return 0;
 }
@@ -656,11 +692,122 @@ const shell_usage =
     \\
 ;
 
-/// The client, its connection and the terminal, driven by one `poll` loop.
+/// Writes `command` as a shell would read it back: arguments that need it in single
+/// quotes, and arguments with control or invisible format characters (which would draw over
+/// the question, or show other text than the bytes that run) in `$'...'` with each such
+/// character escaped, so what the user approves is what runs.
+fn writeCommand(w: *Io.Writer, command: []const []const u8) Io.Writer.Error!void {
+    for (command, 0..) |a, i| {
+        if (i > 0) try w.writeByte(' ');
+        if (hidesText(a)) {
+            try w.writeAll("$'");
+            var rest = a;
+            while (rest.len > 0) {
+                const n = std.unicode.utf8ByteSequenceLength(rest[0]) catch 0;
+                const cp = if (n > 0 and n <= rest.len) std.unicode.utf8Decode(rest[0..n]) catch null else null;
+                const c = cp orelse {
+                    try w.print("\\x{x:0>2}", .{rest[0]});
+                    rest = rest[1..];
+                    continue;
+                };
+                switch (c) {
+                    '\n' => try w.writeAll("\\n"),
+                    '\t' => try w.writeAll("\\t"),
+                    '\r' => try w.writeAll("\\r"),
+                    '\\' => try w.writeAll("\\\\"),
+                    '\'' => try w.writeAll("\\'"),
+                    0...8, 0xb...0xc, 0xe...0x1f, 0x7f => try w.print("\\x{x:0>2}", .{c}),
+                    else => if (!isFormat(c))
+                        try w.writeAll(rest[0..n])
+                    else if (c > 0xffff)
+                        try w.print("\\U{X:0>8}", .{c})
+                    else
+                        try w.print("\\u{X:0>4}", .{c}),
+                }
+                rest = rest[n..];
+            }
+            try w.writeByte('\'');
+            continue;
+        }
+        const quote = a.len == 0 or std.mem.indexOfAny(u8, a, " \t'\"\\$`;&|<>()*?[]{}~#!") != null;
+        if (quote) try w.writeByte('\'');
+        for (a) |b| if (b == '\'') try w.writeAll("'\\''") else try w.writeByte(b);
+        if (quote) try w.writeByte('\'');
+    }
+}
+
+/// Whether `a` has bytes a terminal would not show as themselves: control characters,
+/// invalid UTF-8, or format characters that reorder or hide text.
+fn hidesText(a: []const u8) bool {
+    var it = (std.unicode.Utf8View.init(a) catch return true).iterator();
+    while (it.nextCodepoint()) |c| if (c < 0x20 or c == 0x7f or isFormat(c)) return true;
+    return false;
+}
+
+/// Bidi controls, zero-width characters and the like (most of Unicode's Cf category, and C1 controls).
+fn isFormat(c: u21) bool {
+    return switch (c) {
+        0x80...0x9f, 0xad, 0x61c, 0x180e, 0x200b...0x200f, 0x202a...0x202e, 0x2060...0x206f, 0xfeff, 0xfff9...0xfffb, 0xe0000...0xe007f => true,
+        else => false,
+    };
+}
+
+test writeCommand {
+    var out: Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeCommand(&out.writer, &.{ "docker", "exec", "-e", "HOME=/h", "c1", "sh", "-c", "it's", "", "/ワーク/a.zig" });
+    try std.testing.expectEqualStrings("docker exec -e HOME=/h c1 sh -c 'it'\\''s' '' /ワーク/a.zig", out.written());
+    out.clearRetainingCapacity();
+    try writeCommand(&out.writer, &.{ "sh", "-c", "echo safe\necho pwned", "it's \x1b[2J\t\\", "a\u{202e}b\u{200b}\u{e0001}", "\xff" });
+    try std.testing.expectEqualStrings("sh -c $'echo safe\\necho pwned' $'it\\'s \\x1b[2J\\t\\\\' $'a\\u202Eb\\u200B\\U000E0001' $'\\xff'", out.written());
+}
+
+const ask_header = "! The server asks to run this command here, to reconnect through it:";
+const ask_footer = "Type yes and Enter to run it; anything else and Enter stays here.";
+
+/// Whether the reconnect question, with a command `command_len` bytes long as `writeCommand`
+/// writes it, fits on a `size` screen. Counts bytes as columns: never fewer than a
+/// terminal shows, so it never says yes to a question that does not fit.
+fn askFits(size: protocol.view.ViewportSize, command_len: usize, answer_len: usize) bool {
+    if (size.width == 0) return false;
+    const w: usize = size.width;
+    const rows = struct {
+        fn of(len: usize, width: usize) usize {
+            return @max(1, std.math.divCeil(usize, len, width) catch unreachable);
+        }
+    }.of;
+    // The header, a blank line, the command, a blank line, the footer and the answer.
+    const total = rows(ask_header.len, w) + 1 + rows(command_len, w) + 1 + rows(ask_footer.len, w) + rows(2 + answer_len, w);
+    return total <= size.height;
+}
+
+test askFits {
+    // 6 rows when nothing wraps.
+    try std.testing.expect(askFits(.{ .width = 80, .height = 6 }, 79, 3));
+    try std.testing.expect(!askFits(.{ .width = 80, .height = 5 }, 79, 3));
+    // A long command wraps: 1000 bytes take 13 rows of 80.
+    try std.testing.expect(askFits(.{ .width = 80, .height = 18 }, 1000, 0));
+    try std.testing.expect(!askFits(.{ .width = 80, .height = 17 }, 1000, 0));
+    try std.testing.expect(!askFits(.{ .width = 0, .height = 100 }, 1, 0));
+}
+
+/// The client, its connection (which it owns) and the terminal, driven by one `poll` loop.
 const Session = struct {
     gpa: Allocator,
     io: Io,
     stream: Io.net.Stream,
+    /// The command the stream goes through, after a reconnect.
+    child: ?std.process.Child = null,
+    /// A reconnect the server asked for: it runs a command here, so it waits for the user
+    /// to type `yes` and Enter. Meanwhile the server is not read, so nothing draws over it.
+    asked: ?pb.tui.client.Reconnect = null,
+    /// What the user typed at that question so far.
+    answer_buf: [8]u8 = undefined,
+    answer_len: usize = 0,
+    /// The end of what the command wrote to its standard error, shown once the editor ends.
+    err_tail: [4096]u8 = undefined,
+    err_len: usize = 0,
+    notice_buf: [512]u8 = undefined,
     to_server_buf: [4096]u8,
     to_server: Io.net.Stream.Writer,
     stdout_buf: [16 * 1024]u8,
@@ -687,8 +834,77 @@ const Session = struct {
     }
 
     fn deinit(s: *Session) void {
+        if (s.asked) |*r| r.deinit(s.gpa);
         s.client.deinit();
         s.inbox.deinit(s.gpa);
+        s.closeStream();
+    }
+
+    /// Closes the connection, and waits for the command it went through to see that and end.
+    fn closeStream(s: *Session) void {
+        s.stream.close(s.io);
+        // Or it can block writing to a full pipe, and never end.
+        s.drainStderr();
+        if (s.child) |*c| _ = c.wait(s.io) catch {};
+        s.child = null;
+    }
+
+    /// The command's standard error, while there is one to read.
+    fn stderrFd(s: *const Session) posix.fd_t {
+        const c = s.child orelse return -1;
+        return if (c.stderr) |f| f.handle else -1;
+    }
+
+    /// Keeps the last `err_tail.len` bytes of what the command wrote to its standard error.
+    /// False once it has closed it.
+    fn readStderr(s: *Session) bool {
+        var buf: [4096]u8 = undefined;
+        const n = posix.read(s.stderrFd(), &buf) catch 0;
+        if (n == 0) return false;
+        const keep = @min(s.err_len, s.err_tail.len - n);
+        std.mem.copyForwards(u8, s.err_tail[0..keep], s.err_tail[s.err_len - keep .. s.err_len]);
+        @memcpy(s.err_tail[keep..][0..n], buf[0..n]);
+        s.err_len = keep + n;
+        return true;
+    }
+
+    /// Reads the command's standard error until it closes it, or is quiet for half a second.
+    fn drainStderr(s: *Session) void {
+        var fd = [_]posix.pollfd{.{ .fd = s.stderrFd(), .events = posix.POLL.IN, .revents = 0 }};
+        if (fd[0].fd < 0) return;
+        while ((posix.poll(&fd, 500) catch 0) > 0 and s.readStderr()) {}
+    }
+
+    /// Leaves this server for the one `r.command` reaches (`editor.reconnect`), attaching
+    /// to `r.document` there. The terminal stays as it is; the new client redraws it all.
+    /// When the command cannot start, stays and says why.
+    fn reconnect(s: *Session, r: pb.tui.client.Reconnect, size: protocol.view.ViewportSize) !void {
+        const through = pb.app.connect.throughCommand(s.io, r.command) catch |err| {
+            s.client.notice = std.fmt.bufPrint(&s.notice_buf, "! cannot run {s} to reconnect: {t}", .{ r.command[0], err }) catch "! cannot reconnect";
+            s.client.sendRequestFullSync() catch {}; // to show it
+            return;
+        };
+        s.client.sendDetach() catch {};
+        // The next server sets the mouse again if its config wants it.
+        if (s.client.display.mouse) {
+            s.stdout.interface.writeAll(pb.tui.client.mouse_off) catch {};
+            s.stdout.interface.flush() catch {};
+        }
+        const env = s.client.env;
+        s.client.deinit();
+        s.closeStream();
+        s.inbox.clearRetainingCapacity();
+        s.stream = through.stream;
+        s.child = through.child;
+        const stream = through.stream;
+        s.to_server = stream.writer(s.io, &s.to_server_buf);
+        s.client = .init(s.gpa, &s.to_server.interface);
+        s.client.env = env;
+        // The command can end before the server answers (a stopped container, say).
+        s.client.startSession("pb", r.document, size) catch |err| switch (err) {
+            error.WriteFailed => return error.ReconnectFailed,
+            else => |e| return e,
+        };
     }
 
     fn run(s: *Session, file: ?[]const u8) !void {
@@ -698,6 +914,8 @@ const Session = struct {
         var fds = [_]posix.pollfd{
             .{ .fd = 0, .events = posix.POLL.IN, .revents = 0 },
             .{ .fd = s.stream.socket.handle, .events = posix.POLL.IN, .revents = 0 },
+            // The reconnect command's standard error.
+            .{ .fd = -1, .events = posix.POLL.IN, .revents = 0 },
         };
         var buf: [64 * 1024]u8 = undefined;
         while (true) {
@@ -708,16 +926,46 @@ const Session = struct {
             if (fds[0].revents != 0) {
                 const n = posix.read(0, &buf) catch 0;
                 if (n == 0) return s.client.sendDetach() catch {};
-                if (try s.client.onStdin(buf[0..n]) == .quit) return;
-                try s.client.flush(&s.stdout.interface);
+                if (s.asked != null) {
+                    // The server cannot run commands here by itself: the user says yes first.
+                    if (try s.onAnswer(buf[0..n], size)) |answered| {
+                        // Not polled while asking, so its revents are 0 this round: the new
+                        // stream is not read before poll says it has data.
+                        fds[1].fd = answered;
+                        fds[2].fd = s.stderrFd();
+                    }
+                } else {
+                    if (try s.client.onStdin(buf[0..n]) == .quit) return;
+                    try s.client.flush(&s.stdout.interface);
+                }
             }
+            if (fds[2].revents != 0 and !s.readStderr()) fds[2].fd = -1;
             if (fds[1].revents != 0) {
                 const n = posix.read(s.stream.socket.handle, &buf) catch 0;
-                if (n == 0) return; // The server went away.
+                if (n == 0) {
+                    // The server went away; after a reconnect, maybe before there was one.
+                    if (s.child != null and s.client.view_state == null) return error.ReconnectFailed;
+                    return;
+                }
                 try s.inbox.appendSlice(s.gpa, buf[0..n]);
-                if (try s.handleFrames() == .quit) return;
+                switch (try s.handleFrames()) {
+                    .quit => return,
+                    .reconnect => {
+                        s.asked = s.client.reconnect_to.?;
+                        s.client.reconnect_to = null;
+                        s.answer_len = 0;
+                        // Keys typed before the question was shown do not answer it.
+                        var pending = [_]posix.pollfd{.{ .fd = 0, .events = posix.POLL.IN, .revents = 0 }};
+                        while ((posix.poll(&pending, 0) catch 0) > 0) {
+                            if ((posix.read(0, &buf) catch 0) == 0) break;
+                        }
+                        fds[1].fd = if (s.drawAsk(size)) -1 else s.refuseAsk();
+                    },
+                    .@"continue", .rendered => {},
+                }
             }
-            if (ready == 0) {
+            // Not while asking: it can draw the editor over the question.
+            if (ready == 0 and s.asked == null) {
                 if (try s.client.onStdinTimeout() == .quit) return;
                 try s.client.flush(&s.stdout.interface);
             }
@@ -725,8 +973,70 @@ const Session = struct {
             if (terminal.currentSize()) |now| if (!std.meta.eql(now, size)) {
                 size = now;
                 try s.client.onResize(size);
+                if (s.asked != null and !s.drawAsk(size)) fds[1].fd = s.refuseAsk();
             };
         }
+    }
+
+    /// Draws the reconnect question over the whole screen: the server's statusline could
+    /// hide it or cut the command short. False, drawing nothing, when it does not fit: the
+    /// user must see all of the command, and what scrolls off the screen is gone.
+    fn drawAsk(s: *Session, size: protocol.view.ViewportSize) bool {
+        const answer = s.answer_buf[0..s.answer_len];
+        // `writeCommand` never writes an argument shorter than it is: a command too long
+        // as it is need not be escaped (a server can send megabytes) to be refused.
+        var raw_len: usize = 0;
+        for (s.asked.?.command) |a| raw_len += a.len + 1;
+        if (!askFits(size, raw_len -| 1, answer.len)) return false;
+        var command: Io.Writer.Allocating = .init(s.gpa);
+        defer command.deinit();
+        writeCommand(&command.writer, s.asked.?.command) catch return false;
+        if (!askFits(size, command.written().len, answer.len)) return false;
+        const w = &s.stdout.interface;
+        w.print("\x1b[0m\x1b[2J\x1b[H{s}\r\n\r\n{s}\r\n\r\n{s}\r\n> {s}\x1b[?25h", .{ ask_header, command.written(), ask_footer, answer }) catch {};
+        w.flush() catch {};
+        return true;
+    }
+
+    /// Drops the reconnect question that cannot be shown, and says so. Returns the socket
+    /// to poll again.
+    fn refuseAsk(s: *Session) posix.fd_t {
+        var r = s.asked.?;
+        s.asked = null;
+        r.deinit(s.gpa);
+        s.client.renderer.invalidate();
+        s.client.notice = "! reconnect refused: its command does not fit in the terminal";
+        s.client.sendRequestFullSync() catch {};
+        return s.stream.socket.handle;
+    }
+
+    /// Takes terminal input while the reconnect question is up. Once it is answered,
+    /// returns the socket to poll from then on.
+    fn onAnswer(s: *Session, bytes: []const u8, size: protocol.view.ViewportSize) !?posix.fd_t {
+        // Escape sequences (keys, mouse, pastes) do not answer it.
+        if (std.mem.indexOfScalar(u8, bytes, 0x1b) != null) return null;
+        for (bytes) |b| switch (b) {
+            '\r', '\n' => {
+                var r = s.asked.?;
+                s.asked = null;
+                defer r.deinit(s.gpa);
+                const yes = std.mem.eql(u8, s.answer_buf[0..s.answer_len], "yes");
+                s.client.renderer.invalidate();
+                if (yes) {
+                    try s.reconnect(r, size);
+                } else {
+                    s.client.notice = "reconnect declined";
+                    s.client.sendRequestFullSync() catch {};
+                }
+                return s.stream.socket.handle;
+            },
+            0x7f, 0x08 => s.answer_len -|= 1,
+            else => if (s.answer_len < s.answer_buf.len and b >= 0x20) {
+                s.answer_buf[s.answer_len] = b;
+                s.answer_len += 1;
+            },
+        };
+        return if (s.drawAsk(size)) null else s.refuseAsk();
     }
 
     /// Handles every whole frame in `inbox`.
@@ -747,7 +1057,10 @@ const Session = struct {
             pos += 4 + len;
             const msg = try protocol.serde.parse(protocol.ServerMessage, s.gpa, payload);
             defer msg.deinit();
-            if (try s.client.onServer(msg.value, false, &s.stdout.interface) == .quit) return .quit;
+            switch (try s.client.onServer(msg.value, false, &s.stdout.interface)) {
+                .quit, .reconnect => |a| return a,
+                .@"continue", .rendered => {},
+            }
         }
         return .@"continue";
     }

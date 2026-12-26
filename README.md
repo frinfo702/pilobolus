@@ -56,6 +56,7 @@ another server binary for tests.
 | `pb --server [--socket <path>]` | The headless workspace server. |
 | `pb server stop\|status [--socket <path>]` | Stops or checks the server over its socket. |
 | `pb query [--json] <command> [args]` | Asks the server (or a read-only index) about the code. See [docs/pb-query.md](docs/pb-query.md). |
+| `pb proxy` | The workspace's server on stdin and stdout, for a client a plugin moved there (`editor.reconnect`); the [`devcontainer`](official-plugins/devcontainer/) plugin runs it in a dev container. |
 | `pb run -- <cmd> [args]` | Runs one command under a pseudo-terminal and records it. |
 | `pb shell` | Runs `$SHELL` under a pseudo-terminal, recording each command. |
 | `pb update [--check] [<tag>]` | Replaces this binary with a release; servers switch when they restart. |
