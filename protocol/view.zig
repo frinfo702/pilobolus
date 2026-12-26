@@ -155,6 +155,19 @@ pub const ThemePreset = enum {
     pub const serde: wire.Options = .{ .case = .lower };
 };
 
+/// Which of the configured themes the client uses (`theme.mode`). When null, the client
+/// uses one static theme (`theme`).
+pub const ThemeMode = enum {
+    /// Always use `theme_light`.
+    light,
+    /// Always use `theme_dark`.
+    dark,
+    /// Follow the terminal's dark or light color scheme.
+    system,
+
+    pub const serde: wire.Options = .{ .case = .lower };
+};
+
 pub const ClientConfigSpec = struct {
     layout: LayoutOptions,
     syntax_colors: bool,
@@ -163,6 +176,12 @@ pub const ClientConfigSpec = struct {
     /// The environment variables plugins asked for (`permissions.client_env`): the client
     /// answers with `client_env`. Nothing else of its environment is sent.
     client_env: []const []const u8 = &.{},
+    /// `theme.mode`: when set, the client selects the theme for the terminal's appearance
+    /// (or the fixed `light`/`dark` choice) instead of always using `theme`.
+    theme_mode: ?ThemeMode = null,
+    /// `theme.light` / `theme.dark`: the themes for the two terminal appearances.
+    theme_light: ?ThemeWireSpec = null,
+    theme_dark: ?ThemeWireSpec = null,
 
     pub const default: ClientConfigSpec = .{
         .layout = .default,
@@ -170,7 +189,7 @@ pub const ClientConfigSpec = struct {
         .theme = .{},
     };
 
-    pub const serde: wire.Options = .{ .skip_if_empty = &.{ "display", "client_env" } };
+    pub const serde: wire.Options = .{ .skip_if_empty = &.{ "display", "client_env", "theme_mode", "theme_light", "theme_dark" } };
 };
 
 pub const PromptView = struct {

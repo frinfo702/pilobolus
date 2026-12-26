@@ -129,6 +129,11 @@ pub const Config = struct {
     keymap: server_config.Keymap = .{},
     /// Cell style overrides for the client (`theme`).
     theme: view_.ThemeWireSpec = .{},
+    /// `theme.mode`: light, dark or system; null for one static theme.
+    theme_mode: ?view_.ThemeMode = null,
+    /// `theme.light` / `theme.dark`: the themes for the two terminal appearances.
+    theme_light: ?view_.ThemeWireSpec = null,
+    theme_dark: ?view_.ThemeWireSpec = null,
 
     pub fn layoutOptions(c: Config) layout.LayoutOptions {
         return .{
@@ -160,6 +165,9 @@ pub const Config = struct {
             .syntax_colors = c.syntax_colors,
             .theme = c.theme,
             .display = if (std.meta.eql(display, view_.DisplaySpec{})) null else display,
+            .theme_mode = c.theme_mode,
+            .theme_light = c.theme_light,
+            .theme_dark = c.theme_dark,
         };
     }
 };
@@ -650,6 +658,10 @@ pub const Server = struct {
     floats: std.AutoArrayHashMapUnmanaged(ViewId, Float) = .empty,
     /// Environment variables plugins want from clients (owned).
     client_env: std.ArrayList([]const u8) = .empty,
+    /// The mode chosen with `:theme` at runtime, overriding `config.theme_mode` for every client.
+    theme_mode_override: ?view_.ThemeMode = null,
+    /// The preset chosen with `:theme` at runtime, overriding the preset of `config.theme` and its variants.
+    theme_preset_override: ?view_.ThemePreset = null,
 
     pub fn init(gpa: Allocator, io: Io) Server {
         return .{
@@ -1499,9 +1511,7 @@ pub const Server = struct {
                     o.fail(null, "protocol version mismatch: client={d}, server={d}", .{ h.protocol_version, view_.protocol_version });
                 } else {
                     o.reply(.{ .welcome = .{ .protocol_version = view_.protocol_version } });
-                    var spec = s.config.clientSpec();
-                    spec.client_env = s.client_env.items;
-                    o.reply(.{ .client_config = spec });
+                    o.reply(.{ .client_config = s.clientSpec() });
                 }
             },
             .attach_view => |a| if (a.float_of) |parent|
@@ -1806,6 +1816,79 @@ pub const Server = struct {
     fn setStatus(s: *Server, v: *ViewSession, comptime fmt: []const u8, args: anytype) void {
         if (v.status_message) |old| s.gpa.free(old);
         v.status_message = std.fmt.allocPrint(s.gpa, fmt, args) catch oom();
+    }
+
+    /// The client config with any `:theme` overrides laid over `s.config`.
+    fn clientSpec(s: *const Server) view_.ClientConfigSpec {
+        var spec = s.config.clientSpec();
+        spec.client_env = s.client_env.items;
+        if (s.theme_mode_override) |mode| spec.theme_mode = mode;
+        if (s.theme_preset_override) |preset| {
+            spec.theme.preset = preset;
+            if (spec.theme_light) |*t| t.preset = preset;
+            if (spec.theme_dark) |*t| t.preset = preset;
+        }
+        return spec;
+    }
+
+    /// Applies a `:theme` choice to every attached client and says what was chosen in the
+    /// view's statusline.
+    fn setThemeChoice(s: *Server, o: *Outcome, view_id: ViewId, choice: nav.ThemeChoice) void {
+        switch (choice) {
+            .mode => |mode| s.theme_mode_override = mode,
+            .preset => |preset| s.theme_preset_override = preset,
+        }
+        if (s.views.get(view_id)) |v| switch (choice) {
+            .mode => |mode| s.setStatus(v, "theme: {s}", .{@tagName(mode)}),
+            .preset => |preset| s.setStatus(v, "theme: {s}", .{@tagName(preset)}),
+        };
+        const spec = s.clientSpec();
+        for (s.views.keys()) |id| o.broadcast(id, .{ .client_config = spec });
+        for (s.floats.keys()) |id| o.broadcast(id, .{ .client_config = spec });
+    }
+
+    fn hasThemeVariants(s: *const Server) bool {
+        return s.config.theme_light != null or s.config.theme_dark != null;
+    }
+
+    /// The `:theme` picker: the modes (when light/dark themes are configured), then the
+    /// built-in presets.
+    fn openThemePicker(s: *Server, v: *ViewSession) void {
+        if (v.nav.picker) |*old| old.deinit();
+        var entries: [6]nav.PickerEntry = undefined;
+        var n: usize = 0;
+        if (s.hasThemeVariants()) {
+            entries[n] = .{ .label = "system", .detail = "follow the terminal's dark or light appearance", .loc = .{ .path = "", .line = 0, .col = 0 }, .theme = .{ .mode = .system } };
+            n += 1;
+            entries[n] = .{ .label = "light", .detail = "always use the light theme", .loc = .{ .path = "", .line = 0, .col = 0 }, .theme = .{ .mode = .light } };
+            n += 1;
+            entries[n] = .{ .label = "dark", .detail = "always use the dark theme", .loc = .{ .path = "", .line = 0, .col = 0 }, .theme = .{ .mode = .dark } };
+            n += 1;
+        }
+        entries[n] = .{ .label = "zed", .detail = "preset: Zed One Light", .loc = .{ .path = "", .line = 0, .col = 0 }, .theme = .{ .preset = .zed } };
+        n += 1;
+        entries[n] = .{ .label = "quiet", .detail = "preset: the terminal's ANSI colors", .loc = .{ .path = "", .line = 0, .col = 0 }, .theme = .{ .preset = .quiet } };
+        n += 1;
+        entries[n] = .{ .label = "bare", .detail = "preset: no filled surfaces", .loc = .{ .path = "", .line = 0, .col = 0 }, .theme = .{ .preset = .bare } };
+        n += 1;
+        var picker = nav.Picker.init(s.gpa, "theme", null, entries[0..n]);
+        var current: ?nav.ThemeChoice = null;
+        if (s.theme_mode_override) |mode| {
+            current = .{ .mode = mode };
+        } else if (s.theme_preset_override) |preset| {
+            current = .{ .preset = preset };
+        } else if (s.hasThemeVariants() and s.config.theme_mode != null) {
+            current = .{ .mode = s.config.theme_mode.? };
+        } else if (s.config.theme.preset) |preset| {
+            current = .{ .preset = preset };
+        }
+        if (current) |choice| {
+            for (entries[0..n], 0..) |entry, i| if (std.meta.eql(entry.theme.?, choice)) {
+                picker.moveSelection(@intCast(i));
+                break;
+            };
+        }
+        v.nav.picker = picker;
     }
 
     fn handleInput(s: *Server, o: *Outcome, view_id: ViewId, seq: u64, event: input.InputEvent) void {
@@ -3034,7 +3117,9 @@ pub const Server = struct {
                     }
                 },
                 .enter => if (p.current()) |e| {
-                    if (p.plugin_callback) |cb| {
+                    if (e.theme) |choice| {
+                        action = .{ .theme = choice };
+                    } else if (p.plugin_callback) |cb| {
                         action = .{ .plugin_select = .{
                             .plugin_id = gpa.dupe(u8, cb.plugin_id) catch oom(),
                             .callback_id = cb.callback_id,
@@ -3116,6 +3201,13 @@ pub const Server = struct {
                 .view_id = v.id,
             } };
             o.jobs.append(o.arena(), .{ .plugin = job }) catch oom();
+        }
+        if (action == .theme) {
+            const choice = action.theme;
+            var picker = v.nav.picker.?;
+            v.nav.picker = null;
+            picker.deinit();
+            s.setThemeChoice(o, v.id, choice);
         }
         if (action == .requery) {
             if (s.requeryPicker(o, v)) |job| o.jobs.append(o.arena(), .{ .view = job }) catch oom();
@@ -3725,6 +3817,23 @@ pub const Server = struct {
                     }
                     return s.replyViewDiff(o, view_id);
                 },
+                .theme => {
+                    const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+                    if (arg) |a| {
+                        if (std.meta.stringToEnum(view_.ThemeMode, a)) |mode| {
+                            if (!s.hasThemeVariants())
+                                return o.fail(view_id, "no light or dark theme is configured (set theme.light or theme.dark)", .{});
+                            s.setThemeChoice(o, view_id, .{ .mode = mode });
+                        } else if (std.meta.stringToEnum(view_.ThemePreset, a)) |preset| {
+                            s.setThemeChoice(o, view_id, .{ .preset = preset });
+                        } else {
+                            return o.fail(view_id, "usage: :theme <system|light|dark|zed|quiet|bare>", .{});
+                        }
+                    } else {
+                        s.openThemePicker(v);
+                    }
+                    return s.replyViewDiff(o, view_id);
+                },
                 .format => {
                     const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
                     s.requestFormat(o, v, null);
@@ -3937,6 +4046,7 @@ pub const Server = struct {
         const gpa = s.gpa;
         const e = (if (p.loading) null else p.current()) orelse
             return p.setPreview(.{ .key_path = gpa.dupe(u8, "") catch oom(), .key_line = 0 });
+        if (e.theme != null) return p.setPreview(null);
         const rows: u32 = @max(@min(view_rows, box_rows), 1);
         if (p.preview) |*pv| if (pv.isDiskPreviewOf(e, rows)) return;
         var pv: nav.Picker.Preview = .{ .key_path = gpa.dupe(u8, e.loc.path) catch oom(), .key_line = e.loc.line, .rows = rows };

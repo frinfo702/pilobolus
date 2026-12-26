@@ -11,6 +11,7 @@ const KeyCode = input.KeyCode;
 const KeyEvent = input.KeyEvent;
 const Modifiers = input.Modifiers;
 const num = @import("num.zig");
+const appearance = @import("appearance.zig");
 
 pub const DecodedInput = union(enum) {
     event: InputEvent,
@@ -18,6 +19,12 @@ pub const DecodedInput = union(enum) {
     ignored_release,
     /// A mouse report, at a screen cell (0-based); the client finds the text under it.
     mouse: Mouse,
+    /// `OSC 11`: the terminal's background color, scaled to 8-bit RGB.
+    background: [3]u8,
+    /// `CSI ? 997 ; Ps n`: DEC mode 2031's color-scheme report.
+    color_scheme: appearance.Appearance,
+    /// `CSI ? 997 n`: the terminal's color scheme changed; ask again.
+    color_scheme_changed,
 };
 
 /// An SGR mouse report the editor acts on: the left button pressed or dragged, or the wheel.
@@ -28,6 +35,18 @@ pub const Mouse = struct {
 };
 
 const paste_end = "\x1b[201~";
+
+/// How a decode pass treats escape sequences that are not complete yet.
+const Flush = enum {
+    /// Wait for more bytes.
+    none,
+    /// A lone trailing `ESC` is the Escape key; everything else incomplete waits.
+    escape,
+    /// A lone `ESC` is Escape, and an ambiguous OSC prefix (`ESC ]` or selector digits
+    /// only) becomes Alt+] with the digits decoded normally; incomplete CSI and OSC
+    /// bodies still wait.
+    all,
+};
 
 pub const InputDecoder = struct {
     gpa: Allocator,
@@ -55,26 +74,28 @@ pub const InputDecoder = struct {
     /// next call; a lone trailing `ESC` waits for what follows it.
     pub fn feed(d: *InputDecoder, bytes: []const u8) Allocator.Error![]const DecodedInput {
         try d.buf.appendSlice(d.gpa, bytes);
-        return d.drain(false);
+        return d.drain(.none);
     }
 
     /// Like `feed`, but a lone trailing `ESC` is the Escape key: one read from the terminal
-    /// holds a whole escape sequence.
+    /// holds a whole escape sequence. Incomplete CSI, UTF-8 and OSC prefixes (including
+    /// `ESC ]` and selector digits only) stay buffered.
     pub fn feedComplete(d: *InputDecoder, bytes: []const u8) Allocator.Error![]const DecodedInput {
         try d.buf.appendSlice(d.gpa, bytes);
-        return d.drain(true);
+        return d.drain(.escape);
     }
 
-    /// Emits a buffered lone `ESC` as the Escape key.
+    /// An idle flush: emits a buffered lone `ESC` as the Escape key, and an ambiguous OSC
+    /// prefix (`ESC ]` or selector digits only) as Alt+] followed by its digits.
     pub fn flushPendingEscape(d: *InputDecoder) Allocator.Error![]const DecodedInput {
-        return d.drain(true);
+        return d.drain(.all);
     }
 
     fn emitKey(d: *InputDecoder, key: KeyEvent) Allocator.Error!void {
         try d.out.append(d.gpa, .{ .event = .{ .key = key } });
     }
 
-    fn drain(d: *InputDecoder, flush_esc: bool) Allocator.Error![]const DecodedInput {
+    fn drain(d: *InputDecoder, flush: Flush) Allocator.Error![]const DecodedInput {
         d.out.clearRetainingCapacity();
         _ = d.pastes.reset(.retain_capacity);
         var pos: usize = 0;
@@ -104,7 +125,7 @@ pub const InputDecoder = struct {
 
             const b0 = buf[0];
             if (b0 == 0x1b) {
-                const parsed = parseEscape(buf, flush_esc) orelse break;
+                const parsed = parseEscape(buf, flush) orelse break;
                 pos += parsed.len;
                 switch (parsed.result) {
                     .enter_paste => d.in_paste = true,
@@ -160,10 +181,10 @@ pub const InputDecoder = struct {
     };
 
     /// Decodes the escape at the front of `buf` (which starts with `ESC`); `null` if it is
-    /// not complete yet.
-    fn parseEscape(buf: []const u8, flush_esc: bool) ?Escape {
+    /// not complete yet. `flush` decides whether an ambiguous prefix is resolved.
+    fn parseEscape(buf: []const u8, flush: Flush) ?Escape {
         if (buf.len == 1) {
-            if (!flush_esc) return null;
+            if (flush == .none) return null;
             return .{ .len = 1, .result = .{ .emit = keyItem(.key(.escape)) } };
         }
 
@@ -175,6 +196,9 @@ pub const InputDecoder = struct {
                 const b = buf[idx];
                 if (b >= 0x40 and b <= 0x7E) {
                     if (std.mem.eql(u8, buf[2 .. idx + 1], "200~")) return .{ .len = idx + 1, .result = .enter_paste };
+                    if (b == 'n') {
+                        if (decodeColorScheme(buf[2..idx])) |item| return .{ .len = idx + 1, .result = .{ .emit = item } };
+                    }
                     const item = decodeCsi(buf[2..idx], b);
                     return .{ .len = idx + 1, .result = if (item) |it| .{ .emit = it } else .discard };
                 }
@@ -182,6 +206,8 @@ pub const InputDecoder = struct {
             }
             return null;
         }
+
+        if (b1 == ']') return parseOsc(buf, flush);
 
         if (b1 == 'O') {
             if (buf.len < 3) return null;
@@ -209,6 +235,65 @@ pub const InputDecoder = struct {
         return .{ .len = 1 + len, .result = .{ .emit = keyItem(withMods(.char(cp), .{ .alt = true })) } };
     }
 };
+
+/// Alt + `]`, for a `ESC ]` that is not a terminal OSC reply.
+fn altBracketEscape() InputDecoder.Escape {
+    return .{ .len = 2, .result = .{ .emit = keyItem(withMods(.char(']'), .{ .alt = true })) } };
+}
+
+/// `ESC ] <number> ; <body> (BEL | ESC \)`: a terminal OSC reply. `11` carries the
+/// background color; other replies are dropped rather than typed as Alt+] and text.
+/// An incomplete `ESC ]` or selector waits unless `flush` is `.all`.
+fn parseOsc(buf: []const u8, flush: Flush) ?InputDecoder.Escape {
+    if (buf.len == 2) {
+        if (flush != .all) return null;
+        return altBracketEscape();
+    }
+    if (!std.ascii.isDigit(buf[2])) return altBracketEscape();
+    var i: usize = 2;
+    while (i < buf.len and std.ascii.isDigit(buf[i])) : (i += 1) {}
+    if (i == buf.len) {
+        if (flush != .all) return null;
+        return altBracketEscape();
+    }
+    if (buf[i] != ';') return altBracketEscape();
+    const selector = buf[2..i];
+    const body_start = i + 1;
+    var idx = body_start;
+    while (idx < buf.len) : (idx += 1) {
+        if (buf[idx] == 0x07) return oscEscape(selector, buf[body_start..idx], idx + 1);
+        if (buf[idx] == 0x1b) {
+            if (idx + 1 >= buf.len) return null;
+            if (buf[idx + 1] == '\\') return oscEscape(selector, buf[body_start..idx], idx + 2);
+            return .{ .len = idx + 1, .result = .discard };
+        }
+    }
+    // A terminal that never ends an OSC should not grow the input buffer forever.
+    if (buf.len > 4096) return .{ .len = buf.len, .result = .discard };
+    return null;
+}
+
+fn oscEscape(selector: []const u8, body: []const u8, len: usize) InputDecoder.Escape {
+    if (std.mem.eql(u8, selector, "11")) {
+        if (appearance.parseColor(body)) |rgb| {
+            return .{ .len = len, .result = .{ .emit = .{ .background = rgb } } };
+        }
+    }
+    return .{ .len = len, .result = .discard };
+}
+
+/// DEC mode 2031's color-scheme reports: `CSI ? 997 ; 1 n` (dark), `; 2 n` (light) and
+/// `CSI ? 997 n` (the scheme changed; query it again).
+fn decodeColorScheme(params: []const u8) ?DecodedInput {
+    if (!std.mem.startsWith(u8, params, "?997")) return null;
+    const rest = params[4..];
+    if (rest.len == 0) return .color_scheme_changed;
+    if (!std.mem.startsWith(u8, rest, ";")) return null;
+    const value = rest[1..];
+    if (std.mem.eql(u8, value, "1")) return .{ .color_scheme = .dark };
+    if (std.mem.eql(u8, value, "2")) return .{ .color_scheme = .light };
+    return null;
+}
 
 /// `CSI < b ; x ; y M` (a press or motion) or `… m` (a release): only the left button and
 /// the wheel are kept. Coordinates are 1-based on the wire.
@@ -369,13 +454,9 @@ fn scalar(n: u32) ?u21 {
 
 const testing = std.testing;
 
-/// Decodes `bytes` in one read and writes the events in key notation, pastes quoted.
-fn expectDecoded(bytes: []const u8, want: []const u8) !void {
-    var d: InputDecoder = .init(testing.allocator);
-    defer d.deinit();
-    var out: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer out.deinit();
-    for (try d.feedComplete(bytes)) |item| switch (item) {
+/// Writes decoded items in key notation, pastes quoted.
+fn formatDecoded(out: *std.Io.Writer.Allocating, items: []const DecodedInput) !void {
+    for (items) |item| switch (item) {
         .event => |ev| switch (ev) {
             .key => |k| try out.writer.print("{f}", .{k}),
             .paste => |p| try out.writer.print("[{s}]", .{p}),
@@ -383,8 +464,24 @@ fn expectDecoded(bytes: []const u8, want: []const u8) !void {
         },
         .ignored_release => try out.writer.writeAll("(release)"),
         .mouse => |m| try out.writer.print("(mouse {t} {d},{d})", .{ m.kind, m.row, m.col }),
+        .background => |rgb| try out.writer.print("(bg #{x:0>2}{x:0>2}{x:0>2})", .{ rgb[0], rgb[1], rgb[2] }),
+        .color_scheme => |a| try out.writer.print("(scheme {t})", .{a}),
+        .color_scheme_changed => try out.writer.writeAll("(scheme?)"),
     };
+}
+
+fn expectDecodedItems(items: []const DecodedInput, want: []const u8) !void {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try formatDecoded(&out, items);
     try testing.expectEqualStrings(want, out.written());
+}
+
+/// Decodes `bytes` in one read and writes the events in key notation, pastes quoted.
+fn expectDecoded(bytes: []const u8, want: []const u8) !void {
+    var d: InputDecoder = .init(testing.allocator);
+    defer d.deinit();
+    try expectDecodedItems(try d.feedComplete(bytes), want);
 }
 
 test "plain bytes, control keys and UTF-8" {
@@ -432,4 +529,56 @@ test "an escape split across reads waits for the rest" {
     try testing.expectEqual(0, (try d.feed("\x1b")).len);
     try testing.expectEqual(0, (try d.feed("[1;")).len);
     try testing.expectEqual(KeyCode.up, (try d.feed("2A"))[0].event.key.code);
+}
+
+test "terminal color replies decode as reports, not keys" {
+    try expectDecoded("\x1b]11;rgb:fafa/fafa/fafa\x07\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\", "(bg #fafafa)(bg #1e1e1e)");
+    try expectDecoded("\x1b[?997;1n\x1b[?997;2n\x1b[?997n", "(scheme dark)(scheme light)(scheme?)");
+    // An OSC we did not ask for is swallowed rather than typed out.
+    try expectDecoded("\x1b]10;rgb:ffff/ffff/ffff\x07", "");
+    // Alt+] followed by a letter or digits that are not a selector stay keys.
+    try expectDecoded("\x1b]a", "<A-]>a");
+    try expectDecoded("\x1b]1a", "<A-]>1a");
+
+    var d: InputDecoder = .init(testing.allocator);
+    defer d.deinit();
+    try testing.expectEqual(0, (try d.feed("\x1b]11;rgb:ffff/")).len);
+    const items = try d.feed("ffff/ffff\x1b");
+    try testing.expectEqual(0, items.len);
+    const done = try d.feed("\\");
+    try testing.expectEqual([3]u8{ 0xff, 0xff, 0xff }, done[0].background);
+}
+
+test "terminal color replies wait through split feedComplete reads" {
+    var d: InputDecoder = .init(testing.allocator);
+    defer d.deinit();
+
+    // Split right after `ESC ]`.
+    try testing.expectEqual(0, (try d.feedComplete("\x1b]")).len);
+    try expectDecodedItems(try d.feedComplete("11;rgb:fafa/fafa/fafa\x07"), "(bg #fafafa)");
+
+    // Split inside the selector digits: `1` then `1;...`.
+    try testing.expectEqual(0, (try d.feedComplete("\x1b]1")).len);
+    try expectDecodedItems(try d.feedComplete("1;rgb:fafa/fafa/fafa\x07"), "(bg #fafafa)");
+
+    // Split inside the body.
+    try testing.expectEqual(0, (try d.feedComplete("\x1b]11;rgb:fa")).len);
+    try expectDecodedItems(try d.feedComplete("fa/fafa/fafa\x07"), "(bg #fafafa)");
+}
+
+test "terminal color: an idle flush resolves an ambiguous OSC prefix" {
+    var d: InputDecoder = .init(testing.allocator);
+    defer d.deinit();
+    try testing.expectEqual(0, (try d.feedComplete("\x1b]")).len);
+    try expectDecodedItems(try d.flushPendingEscape(), "<A-]>");
+    try testing.expectEqual(0, (try d.feedComplete("\x1b]1")).len);
+    try expectDecodedItems(try d.flushPendingEscape(), "<A-]>1");
+
+    // Incomplete OSC bodies and CSI sequences still wait after an idle flush.
+    try testing.expectEqual(0, (try d.feedComplete("\x1b]11;rgb:")).len);
+    try testing.expectEqual(0, (try d.flushPendingEscape()).len);
+    try expectDecodedItems(try d.feedComplete("fafa/fafa/fafa\x07"), "(bg #fafafa)");
+    try testing.expectEqual(0, (try d.feedComplete("\x1b[")).len);
+    try testing.expectEqual(0, (try d.flushPendingEscape()).len);
+    try expectDecodedItems(try d.feedComplete("A"), "<up>");
 }

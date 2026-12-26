@@ -494,6 +494,9 @@ fn runServer(gpa: Allocator, io: Io, socket: []const u8, root: []const u8, confi
         .breadcrumb = c.breadcrumb,
         .syntax_colors = c.theme.syntax_colors,
         .theme = c.theme.styles,
+        .theme_mode = c.theme.mode,
+        .theme_light = c.theme.light,
+        .theme_dark = c.theme.dark,
         .watch = c.watch,
         .debounce_ms = c.debounce_ms,
         .index_enabled = c.index_enabled,
@@ -916,8 +919,9 @@ const Session = struct {
         };
         var buf: [64 * 1024]u8 = undefined;
         while (true) {
-            // Wake every 50 ms to notice a resize, as the Rust client does.
-            _ = try posix.poll(&fds, 50);
+            // Wake every 50 ms to notice a resize, as the Rust client does, and to flush an
+            // ambiguous escape prefix that no later byte arrived to complete.
+            const ready = try posix.poll(&fds, 50);
 
             if (fds[0].revents != 0) {
                 const n = posix.read(0, &buf) catch 0;
@@ -930,7 +934,10 @@ const Session = struct {
                         fds[1].fd = answered;
                         fds[2].fd = s.stderrFd();
                     }
-                } else if (try s.client.onStdin(buf[0..n]) == .quit) return;
+                } else {
+                    if (try s.client.onStdin(buf[0..n]) == .quit) return;
+                    try s.client.flush(&s.stdout.interface);
+                }
             }
             if (fds[2].revents != 0 and !s.readStderr()) fds[2].fd = -1;
             if (fds[1].revents != 0) {
@@ -956,6 +963,11 @@ const Session = struct {
                     },
                     .@"continue", .rendered => {},
                 }
+            }
+            // Not while asking: it can draw the editor over the question.
+            if (ready == 0 and s.asked == null) {
+                if (try s.client.onStdinTimeout() == .quit) return;
+                try s.client.flush(&s.stdout.interface);
             }
 
             if (terminal.currentSize()) |now| if (!std.meta.eql(now, size)) {
