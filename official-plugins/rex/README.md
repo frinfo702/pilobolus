@@ -14,8 +14,9 @@ Opens the editor's windows as [Rex](https://www.superlogical.com/rex/docs) panes
   the pane as any other; closing it (or `q` in it) closes the image.
 
 The completion menu, the key hints and the `:` line stay in the editor: they follow the cursor
-while you type. Outside Rex, when a Rex call fails, or when another Rex window is active by the
-time they open, pickers, popups and images are drawn in the editor as without the plugin.
+while you type. Outside Rex or when a Rex call fails, pickers, popups and images are drawn in
+the editor as without the plugin; so are pickers and popups when another Rex window is active
+by the time they open. An image, which does not take the focus, still opens as a pane.
 
 The `rex` command must be in the `PATH` of the workspace server.
 

@@ -452,8 +452,12 @@ pub const Manager = struct {
             if (!w.matches(ev.path)) continue;
             const closed = ev.kind == .closed;
             const due = now + if (closed) 0 else @as(i64, w.debounce_ms);
+            // Keyed on the path too: a document saved as another file closes under its old
+            // path and changes under the new one in the same batch, and both are sent, the
+            // close first (it is due at once).
             const found: ?*DocumentQueue.Pending = for (q.pending.items) |*p| {
-                if (p.document_id == ev.document_id and std.mem.eql(u8, p.plugin_id, w.plugin_id)) break p;
+                if (p.document_id == ev.document_id and std.mem.eql(u8, p.plugin_id, w.plugin_id) and
+                    std.mem.eql(u8, p.path, ev.path)) break p;
             } else null;
             if (found) |p| {
                 p.closed = p.closed or closed;

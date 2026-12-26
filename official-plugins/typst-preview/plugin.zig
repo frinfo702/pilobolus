@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const Value = std.json.Value;
+const pages = @import("pages.zig");
 
 extern "pb" fn pb_host_call(op_ptr: u32, op_len: u32, req_ptr: u32, req_len: u32, out_ptr: u32, out_cap: u32) i32;
 extern "pb" fn pb_host_take(out_ptr: u32, out_cap: u32) i32;
@@ -176,13 +177,10 @@ fn forget() void {
 fn turnPage(view_id: u64, how: []const u8) void {
     const p = &(preview orelse return status(view_id, "typst-preview: no preview is shown", .{}));
     if (p.view_id != view_id) return status(view_id, "typst-preview: no preview is shown in this view", .{});
-    const want: u32 = if (std.mem.eql(u8, how, "next") or how.len == 0)
-        p.page + 1
-    else if (std.mem.eql(u8, how, "prev"))
-        @max(p.page, 2) - 1
-    else
-        std.fmt.parseInt(u32, how, 10) catch return status(view_id, "typst-preview-page: next, prev or a page number", .{});
-    if (want == 0) return status(view_id, "typst-preview-page: pages start at 1", .{});
+    const want = pages.wanted(p.page, how) catch |e| return switch (e) {
+        error.NotAPage => status(view_id, "typst-preview-page: next, prev or a page number", .{}),
+        error.PageZero => status(view_id, "typst-preview-page: pages start at 1", .{}),
+    };
     if (want == p.page) return;
     const before = p.page;
     if (!render(p, want)) return;
@@ -192,9 +190,8 @@ fn turnPage(view_id: u64, how: []const u8) void {
 }
 
 /// Compiles page `page` of the previewed buffer and shows it. A page past the end shows
-/// the last one: going back a page at a time a few times (the document got a little
-/// shorter), then halving the gap. False when nothing could be compiled (no `typst`,
-/// an unknown document).
+/// the last one (`pages.Search`). False when nothing could be compiled (no `typst`, an
+/// unknown document).
 fn render(p: *Preview, page: u32) bool {
     const a = call_arena.allocator();
     const buffer = host("editor.get_buffer_text", .{ .document_id = p.document_id }) orelse return false;
@@ -202,15 +199,12 @@ fn render(p: *Preview, page: u32) bool {
     // imports and absolute paths start from.
     const dir = std.fs.path.dirname(p.path) orelse "/";
     const ppi = std.fmt.allocPrint(a, "{d}", .{settings.ppi}) catch return false;
-    var want = page;
-    // The last page known to exist (0: none yet) and its image; the first known not to.
-    var found: u32 = 0;
+    var search: pages.Search = .init(page);
+    // The image of `search.found`.
     var found_png: []const u8 = "";
-    var missing: ?u32 = null;
-    var tries: u32 = 0;
-    const png = while (true) : (tries += 1) {
-        const pages = std.fmt.allocPrint(a, "{d}", .{want}) catch return false;
-        const common = [_][]const u8{ "compile", "--root", dir, "--format", "png", "--ppi", ppi, "--pages", pages, "--diagnostic-format", "short" };
+    const shown: u32 = while (true) {
+        const want = std.fmt.allocPrint(a, "{d}", .{search.want}) catch return false;
+        const common = [_][]const u8{ "compile", "--root", dir, "--format", "png", "--ppi", ppi, "--pages", want, "--diagnostic-format", "short" };
         // The input and the output, `-` both.
         const with_system_fonts = common ++ [_][]const u8{ "-", "-" };
         const without_system_fonts = common ++ [_][]const u8{ "--ignore-system-fonts", "-", "-" };
@@ -231,27 +225,21 @@ fn render(p: *Preview, page: u32) bool {
             setError(firstError(a, text(res, "stderr")));
             return true;
         }
+        // No output: no such page, the document is shorter.
         const out = text(res, "stdout");
-        if (out.len > 0) {
-            found = want;
-            found_png = out;
-        } else {
-            // No such page: the document is shorter.
-            missing = want;
-        }
-        const end = missing orelse break out;
-        if (found + 1 >= end) {
-            if (found == 0) {
+        if (out.len > 0) found_png = out;
+        switch (search.next(out.len > 0)) {
+            .compile => {},
+            .show => |n| break n,
+            .no_pages => {
                 setError("typst: the document has no pages");
                 return true;
-            }
-            want = found;
-            break found_png;
+            },
         }
-        want = if (found == 0 and tries < 3) end - 1 else found + (end - found) / 2;
     };
     setError(null);
-    p.page = want;
+    p.page = shown;
+    const png = found_png;
     const hash = std.hash.Wyhash.hash(0, png);
     if (p.shown_hash == hash) return true;
     if (host("ui.show_image", .{ .view_id = p.view_id, .png = png, .width = settings.width }) == null) {

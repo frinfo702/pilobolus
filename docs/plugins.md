@@ -221,7 +221,7 @@ When decoding fails the file opens as its own text and is saved as it is. When e
 
 After `backend.watch_documents`, the plugin gets `document_changed` when a document of a watched file opens or its text changes (typed, undone, applied by a plugin or a language server, merged from disk), unsaved edits included, and `document_closed` when it closes or is saved as another file. Read the text with `editor.get_buffer_text`.
 
-A burst of changes is one event: it is sent once the document has been left alone for `debounce_ms` (200 by default, at most 5000), and changes that land while the plugin handles an event come as one more event after it. A close is sent at once.
+A burst of changes is one event: it is sent once the document has been left alone for `debounce_ms` (200 by default, at most 5000), and changes that land while the plugin handles an event come as one more event after it. A close does not wait for `debounce_ms`.
 
 ### Processes
 
