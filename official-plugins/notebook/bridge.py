@@ -142,6 +142,16 @@ def short(name):
     return f"{os.path.basename(sys.prefix)} ({version})" if sys.prefix != sys.base_prefix else f"python {version}"
 
 
+def started(kernel):
+    """The status when `kernel` has started."""
+    label = sys.executable if kernel.name == "python3" else kernel.name
+    # The notebook's kernel is not installed: said once, as the cells run in Python instead.
+    if kernel.missing:
+        label += f" ({kernel.missing} is not installed)"
+        kernel.missing = None
+    return f"kernel: {label}"
+
+
 def execute(kernel, request, pending):
     """Whether the cell failed; None when the bridge is to quit."""
     outputs, count, clear, failed = [], None, False, False
@@ -152,12 +162,7 @@ def execute(kernel, request, pending):
             # The statusline would name a kernel that is not running.
             send(kernel=None)
             raise
-        label = sys.executable if kernel.name == "python3" else kernel.name
-        # The notebook's kernel is not installed: said once, as the cells run in Python instead.
-        if kernel.missing:
-            label += f" ({kernel.missing} is not installed)"
-            kernel.missing = None
-        send(view_id=request.get("view_id"), status=f"kernel: {label}", kernel=short(kernel.name))
+        send(view_id=request.get("view_id"), status=started(kernel), kernel=short(kernel.name))
     msg_id = kernel.client.execute(request["code"], allow_stdin=False)
     dirty, sent = False, 0.0
     while True:
@@ -297,15 +302,17 @@ def list_kernels(root=""):
     print(json.dumps(items))
 
 
-def main(choice="", root="", path=""):
-    kind, name, missing = resolve(choice, root, path)
+def main(choice="", root="", path="", missing=""):
+    # `missing`: the run again resolves the interpreter it was given, so it is told this.
+    kind, name, unnamed = resolve(choice, root, path)
+    missing = unnamed or missing or None
     # Set on the run again: there sys.executable can still differ from `name` (a .venv linked
     # elsewhere, a wrapper script), and comparing them again would run it again forever.
     again = os.environ.pop(REEXEC, None)
     if kind == "python" and not again and os.path.abspath(name) != os.path.abspath(sys.executable):
         try:
             # The `python3` kernel of that interpreter.
-            os.execve(name, [name, "-u", "-c", LAUNCHER, SOURCE, name, root, path], os.environ | {REEXEC: "1"})
+            os.execve(name, [name, "-u", "-c", LAUNCHER, SOURCE, name, root, path, missing or ""], os.environ | {REEXEC: "1"})
         except OSError:  # a broken .venv: this interpreter's kernel, which the status names
             pass
     # The editor ends the bridge this way: leave through `finally`, which stops the kernel.
@@ -392,6 +399,18 @@ def check():
                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
             assert run.returncode == 0 and run.stderr.count("run") == 1, run.stderr[:200]
 
+            # A notebook naming a kernel that is not installed: the run again still says so.
+            notebook = os.path.join(root, "a.ipynb")
+            with open(notebook, "w") as f:
+                json.dump({"metadata": {"kernelspec": {"name": "no-such-kernel"}}}, f)
+            call = "\n    serve(kernel, pending)\n"
+            assert SOURCE.count(call) == 1
+            status = SOURCE.replace(call, "\n    print(started(kernel))\n")
+            run = subprocess.run([sys.executable, "-u", "-c", LAUNCHER, status, "", root, notebook], cwd=root,
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+            assert run.stderr.count("run") == 1, run.stderr[:200]
+            assert run.stdout.endswith("(no-such-kernel is not installed)\n"), run.stdout[:200]
+
     # No image opener (a headless machine): said, and the reader goes on.
     def missing(*_, **__):
         raise FileNotFoundError("xdg-open")
@@ -460,7 +479,10 @@ def check():
             assert resolve("", tmp, notebook) == ("python", venv, None)
             assert resolve("/usr/bin/python3", tmp, notebook) == ("python", "/usr/bin/python3", None)
             assert resolve("ir", tmp, notebook) == ("spec", "ir", None)
-            assert short("ir") == "ir" and short("python3").endswith("%d.%d" % sys.version_info[:2])
+            version = "%d.%d" % sys.version_info[:2]
+            # In a virtual environment, as in `nix develop`'s Python, which has none.
+            here = f"{os.path.basename(sys.prefix)} ({version})" if sys.prefix != sys.base_prefix else f"python {version}"
+            assert short("ir") == "ir" and short("python3") == here, short("python3")
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 list_kernels(tmp)
