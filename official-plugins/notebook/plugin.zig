@@ -17,8 +17,9 @@ const Kernel = struct { document_id: u64, process_id: u64 };
 /// A cell waiting for output.
 const Run = struct { request: u64, document_id: u64, process_id: u64, block: u64, form: nb.Form };
 
-/// The kernel chosen for a buffer (`nb-kernel`).
-const Choice = struct { document_id: u64, kernel: []const u8 = "" };
+/// The kernel chosen for a buffer (`nb-kernel`), and in a notebook the block that carries it
+/// until a save.
+const Choice = struct { document_id: u64, kernel: []const u8 = "", block: ?u64 = null };
 
 var kernels: std.ArrayList(Kernel) = .empty;
 var choices: std.ArrayList(Choice) = .empty;
@@ -380,36 +381,27 @@ fn choose(view_id: u64, item: []const u8) !void {
     const h = try here(view_id) orelse return;
     const picked = std.json.parseFromSliceLeaky(Value, a, item, .{}) catch return;
     const spec = field(picked, "kernelspec") orelse return;
+    const c = choiceOf(h.document_id) orelse blk: {
+        try choices.append(gpa, .{ .document_id = h.document_id });
+        break :blk &choices.items[choices.items.len - 1];
+    };
     // ponytail: on the first cell's marker, so cutting that cell before a save loses it;
     // a block on no line would keep it.
     if (h.form == .notebook) {
-        // Every earlier choice goes, wherever its cell moved: a save puts a new cell's id in
-        // place of a block on that cell's line, which would bring an older choice back.
-        const all = host("editor.get_blocks", .{ .document_id = h.document_id, .data = false }) orelse
-            return status(view_id, "cannot read the notebook's blocks");
-        var last: ?u64 = null;
-        for (field(all, "blocks").?.array.items) |b| {
-            // Unbadged blocks carry a cell's identity or the kernel; read each line once.
-            const line = number(b, "line");
-            if (text(b, "badge").len > 0 or last == line) continue;
-            last = line;
+        // The earlier choice goes, wherever its cell moved, unless a save gave its block a
+        // new cell's id in its place.
+        if (c.block) |id| if (lineOf(h, id)) |line| {
             const got = host("editor.get_blocks", .{ .document_id = h.document_id, .from = line, .to = line + 1 }) orelse
-                return status(view_id, "a cell's output is too large to save the kernel with (:nb-clear removes outputs)");
-            for (field(got, "blocks").?.array.items) |o| if (nb.isKernelspec(text(o, "data"))) {
-                _ = host("editor.remove_blocks", .{ .document_id = h.document_id, .id = number(o, "id") });
+                return status(view_id, "cannot pick again: the cell the kernel was picked on has too large outputs and attachments");
+            for (field(got, "blocks").?.array.items) |b| if (number(b, "id") == id and nb.isKernelspec(text(b, "data"))) {
+                _ = host("editor.remove_blocks", .{ .document_id = h.document_id, .id = id });
             };
-        }
+        };
         const data = try std.json.Stringify.valueAlloc(a, .{ .kernelspec = spec }, .{});
-        _ = host("editor.set_block", .{ .document_id = h.document_id, .line = @as(u32, 0), .until = nb.marker, .data = data });
+        const set = host("editor.set_block", .{ .document_id = h.document_id, .line = @as(u32, 0), .until = nb.marker, .data = data });
+        c.block = if (set) |got| number(got, "id") else null;
     }
     const kernel = try gpa.dupe(u8, text(picked, "kernel"));
-    const c = choiceOf(h.document_id) orelse blk: {
-        choices.append(gpa, .{ .document_id = h.document_id }) catch |e| {
-            gpa.free(kernel);
-            return e;
-        };
-        break :blk &choices.items[choices.items.len - 1];
-    };
     gpa.free(c.kernel);
     c.kernel = kernel;
     if (kernelOf(h.document_id)) |k| {
@@ -417,6 +409,13 @@ fn choose(view_id: u64, item: []const u8) !void {
         drop(k.process_id);
     }
     status(view_id, try std.fmt.allocPrint(a, "kernel: {s}; the next run starts it", .{text(spec, "display_name")}));
+}
+
+/// The row of block `id`, read without any block's data.
+fn lineOf(h: Here, id: u64) ?u32 {
+    const all = host("editor.get_blocks", .{ .document_id = h.document_id, .data = false }) orelse return null;
+    for (field(all, "blocks").?.array.items) |b| if (number(b, "id") == id) return @intCast(number(b, "line"));
+    return null;
 }
 
 fn choiceOf(document_id: u64) ?*Choice {

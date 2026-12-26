@@ -817,6 +817,8 @@ fn sendKeys(s: *server_.Server, view_id: view_.ViewId, keys: []const u8) !void {
     }
 }
 
+const notebook_empty = "{\"cells\":[],\"metadata\":{},\"nbformat\":4,\"nbformat_minor\":5}\n";
+
 test "Plugin: the notebook plugin reads and writes .ipynb through its format" {
     if (!@hasDecl(build_options, "notebook_wasm")) return;
     const plugin_host = @import("../plugin/host.zig");
@@ -997,6 +999,29 @@ test "Plugin: the notebook plugin reads and writes .ipynb through its format" {
     try t.expect(std.mem.indexOf(u8, back, "\"it's (\\n\"") != null);
     // Its metadata is c.ipynb's, not a new notebook's.
     try t.expect(std.mem.indexOf(u8, back, "kernelspec") == null);
+
+    // A kernel picked on a new cell's marker is saved, and the save gives that block the
+    // cell's id in its place: the plugin must then leave it, not take it for the kernel.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "k.ipynb", .data = notebook_empty });
+    const kpath = try std.fs.path.join(gpa, &.{ root, "k.ipynb" });
+    defer gpa.free(kpath);
+    var k_view = server.handle(.{ .attach_view = .{ .document = kpath, .size = .{ .width = 40, .height = 20 } } });
+    defer k_view.deinit();
+    const kv = k_view.attached_view.?;
+    const kid = server.views.get(kv).?.document_id;
+    try sendKeys(&server, kv, "i# %%<ret>1<esc>");
+    const picked = server.setBlock(&o, "notebook", kid, null, .{ .line = 0, .until = "# %%", .data =
+        \\{"kernelspec":{"name":"julia","display_name":"Julia","language":"julia"}}
+    }).?;
+    try sendKeys(&server, kv, ":w<ret>");
+    const with_kernel = try tmp.dir.readFileAlloc(t.io, "k.ipynb", gpa, .limited(4096));
+    defer gpa.free(with_kernel);
+    try t.expect(std.mem.indexOf(u8, with_kernel, "\"julia\"") != null);
+    var replaced = false;
+    for (server.getBlocks(o.arena(), "notebook", kid).?) |blk| if (blk.id == picked) {
+        replaced = std.mem.startsWith(u8, blk.data, "{\"cell\":");
+    };
+    try t.expect(replaced);
 
     // A script saved as a notebook gets its cells filled, so Enter adds a line to the cell.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "e.py", .data = "# %%\na\n# %%\nb\n" });

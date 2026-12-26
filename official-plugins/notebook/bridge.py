@@ -314,7 +314,10 @@ def serve(kernel, pending):
                     failed_batch = batch
             except Exception as error:  # reported under the cell
                 failed_batch = batch
-                hint = f" ({sys.executable} -m pip install ipykernel)" if isinstance(error, ImportError) else ""
+                # Without ipykernel, jupyter_client has no `python3` spec to start.
+                missing = isinstance(error, ImportError) or (
+                    type(error).__name__ == "NoSuchKernel" and kernel.name == "python3")
+                hint = f" ({sys.executable} -m pip install ipykernel)" if missing else ""
                 send(id=request["id"], count=None, done=True, outputs=[{
                     "output_type": "error", "ename": type(error).__name__,
                     "evalue": f"{error}{hint}", "traceback": []}])
@@ -365,6 +368,24 @@ def check():
     pending.read()
     assert sent[0]["view_id"] == 7 and "xdg-open" in sent[0]["status"], sent
     assert pending.work.get()["id"] == 5
+
+    # jupyter_client without ipykernel: only `python3` is told how to install it.
+    class NoSuchKernel(Exception):
+        pass
+    class Missing:
+        manager = None
+        def __init__(self, name):
+            self.name = name
+        def start(self):
+            raise NoSuchKernel(self.name)
+        def stop(self):
+            pass
+    for name, hinted in [("python3", True), ("julia", False)]:
+        sent[:], pending = [], Pending()
+        pending.work.put({"op": "execute", "id": 6, "code": "1"})
+        pending.work.put(None)
+        serve(Missing(name), pending)
+        assert ("pip install ipykernel" in sent[0]["outputs"][0]["evalue"]) == hinted, sent
 
     # The nearest .venv up to the root, which a notebook's `python3` kernelspec leaves alone.
     with tempfile.TemporaryDirectory() as tmp:

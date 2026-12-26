@@ -111,7 +111,8 @@ keys; when selecting cells, these come first.
 - Images and HTML are not drawn in the terminal; an image shows as a placeholder.
 - `input()` is not supported.
 - A pasted cell comes without its output.
-- Each buffer has its own kernel, which lives until `:nb-restart` or the server stops.
+- Each buffer has its own kernel, which lives until `:nb-restart`, `:nb-kernel` or the server
+  stops.
   It starts in the file's folder, or in the workspace root when the plugin may not go there.
 - A copied cell, or a cut one pasted a second time, comes without its id and attachments.
 - A cell's output over about 2 MB is dropped, with a note.
@@ -122,6 +123,7 @@ keys; when selecting cells, these come first.
   both saved as `python3`, so the notebook reopens in the `.venv` when there is one. Its
   `language_info` is left as it was.
 - A kernel picked and not yet saved is lost when the first cell is cut.
-- A kernel cannot be picked in a notebook whose first cell has an output too large for one
-  reply (over about 4 MB); `:nb-clear` first.
+- A kernel cannot be picked again while the cell the last one was picked on (the first cell
+  then) has outputs and attachments over about 4 MB in all. `:nb-clear` removes outputs;
+  a markdown cell's attachments stay until it is cut.
 - Notebooks up to a few tens of megabytes; opening one must finish within 5 seconds.

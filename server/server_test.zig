@@ -728,7 +728,7 @@ test "a plugin indicator for a document shows only in views of it" {
     defer s.deinit();
     const v = try attach(&s, null);
     const here = s.views.get(v).?.document_id;
-    const elsewhere: protocol.view.DocumentId = @fromBackingInt(@intFromEnum(here) + 1);
+    const elsewhere: protocol.view.DocumentId = @fromBackingInt(@backingInt(here) + 1);
 
     var o: Outcome = .init(t.allocator);
     defer o.deinit();
