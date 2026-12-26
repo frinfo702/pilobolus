@@ -309,7 +309,7 @@ pub const HostCallbacks = struct {
     set_mode: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, view_id: ?u64, name: []const u8) bool = null,
     /// Shows a PNG (checked base64) beside the view's text, taking `width_percent` of the
     /// terminal, or takes the one shown away when `png_base64` is null. False: no such view.
-    show_image: ?*const fn (ctx: ?*anyopaque, view_id: ?u64, png_base64: ?[]const u8, width_percent: u8) bool = null,
+    show_image: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, view_id: ?u64, png_base64: ?[]const u8, width_percent: u8) bool = null,
 };
 
 const LoadedPlugin = struct {
@@ -755,20 +755,35 @@ pub const Manager = struct {
 
     /// Asks the plugin to show an overlay in a window of its own; whether it said it will
     /// (`{"handled": true}`).
-    pub fn dispatchSurfaceOpen(m: *Manager, plugin_id: []const u8, surface: Surface, title: []const u8, view_id: u64) bool {
+    /// `width_percent` is the share of the terminal an image asked for (0 for an overlay).
+    pub fn dispatchSurfaceOpen(m: *Manager, plugin_id: []const u8, surface: Surface, title: []const u8, view_id: u64, width_percent: u8) bool {
         var arena_state: std.heap.ArenaAllocator = .init(m.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
-        const payload = std.json.Stringify.valueAlloc(a, .{
+        const payload = (if (surface == .image) std.json.Stringify.valueAlloc(a, .{
             .kind = "surface_open",
             .surface = @tagName(surface),
             .title = title,
             .view_id = view_id,
-        }, .{}) catch oom();
+            .width = width_percent,
+        }, .{}) else std.json.Stringify.valueAlloc(a, .{
+            .kind = "surface_open",
+            .surface = @tagName(surface),
+            .title = title,
+            .view_id = view_id,
+        }, .{})) catch oom();
         const res = m.callPluginResult(plugin_id, payload) orelse return false;
         defer m.gpa.free(res);
         const parsed = std.json.parseFromSliceLeaky(Value, a, res, .{}) catch return false;
         return boolField(parsed, "handled") orelse false;
+    }
+
+    /// Tells the plugin that the window of the image it showed beside the view was closed.
+    pub fn dispatchImageClosed(m: *Manager, plugin_id: []const u8, view_id: u64) void {
+        var arena_state: std.heap.ArenaAllocator = .init(m.gpa);
+        defer arena_state.deinit();
+        const payload = std.json.Stringify.valueAlloc(arena_state.allocator(), .{ .kind = "image_closed", .view_id = view_id }, .{}) catch oom();
+        m.callPlugin(plugin_id, payload);
     }
 
     pub fn callPlugin(m: *Manager, plugin_id: []const u8, payload_json: []const u8) void {
@@ -1032,11 +1047,11 @@ pub const Manager = struct {
             if (!isBase64Png(png)) return errJson(arena, "png is not a base64-encoded PNG");
             const width = std.math.clamp(u32Field(parsed, "width") orelse 50, 10, 90);
             const cb = m.callbacks.show_image orelse return errJson(arena, "unavailable");
-            return if (cb(m.callbacks.ctx, u64Field(parsed, "view_id"), png, @intCast(width))) "{\"ok\":true}" else errJson(arena, "no active view");
+            return if (cb(m.callbacks.ctx, p.manifest.id, u64Field(parsed, "view_id"), png, @intCast(width))) "{\"ok\":true}" else errJson(arena, "no active view");
         }
         if (std.mem.eql(u8, op, "ui.close_image")) {
             const cb = m.callbacks.show_image orelse return errJson(arena, "unavailable");
-            return if (cb(m.callbacks.ctx, u64Field(parsed, "view_id"), null, 0)) "{\"ok\":true}" else errJson(arena, "no active view");
+            return if (cb(m.callbacks.ctx, p.manifest.id, u64Field(parsed, "view_id"), null, 0)) "{\"ok\":true}" else errJson(arena, "no active view");
         }
 
         if (std.mem.eql(u8, op, "ui.claim_surface")) {
@@ -1730,7 +1745,7 @@ test "plugin.Manager: ui.show_image takes only a base64 PNG, and watch_documents
         png: ?[]const u8 = null,
         width: u8 = 0,
         calls: usize = 0,
-        fn cb(ctx: ?*anyopaque, _: ?u64, png: ?[]const u8, width: u8) bool {
+        fn cb(ctx: ?*anyopaque, _: []const u8, _: ?u64, png: ?[]const u8, width: u8) bool {
             const s: *@This() = @ptrCast(@alignCast(ctx.?));
             s.png = png;
             s.width = width;

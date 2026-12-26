@@ -9,10 +9,13 @@ Opens the editor's windows as [Rex](https://www.superlogical.com/rex/docs) panes
 - `:pane-left`, `:pane-down`, `:pane-up` and `:pane-right` move between panes.
 - Pickers (files, buffers, grep, symbols, references, plugin pickers) and popups (hover) open in
   floating panes. In a popup, `j`/`k`, `d`/`u` and the wheel scroll; `q`, `Esc` or `Enter` closes.
+- Images plugins show beside the text (such as [`typst-preview`](../typst-preview/)) open in a
+  pane on the right, taking the share they ask for; the editor keeps the focus. Resize or move
+  the pane as any other; closing it (or `q` in it) closes the image.
 
 The completion menu, the key hints and the `:` line stay in the editor: they follow the cursor
 while you type. Outside Rex, when a Rex call fails, or when another Rex window is active by the
-time they open, pickers and popups are drawn in the editor as without the plugin.
+time they open, pickers, popups and images are drawn in the editor as without the plugin.
 
 The `rex` command must be in the `PATH` of the workspace server.
 
@@ -27,6 +30,7 @@ return {
       settings = {
         float_pickers = true,
         float_popups = true,
+        split_images = true,
         picker_bounds = { 0.1, 0.1, 0.8, 0.75 },
         popup_bounds = { 0.5, 0.6, 0.48, 0.36 },
         term_position = "float", -- or "below", "above", "left", "right"

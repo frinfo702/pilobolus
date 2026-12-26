@@ -3,10 +3,12 @@
 Shows a page of the Typst file you are editing beside its text, and draws it again as the
 buffer changes, unsaved edits included.
 
-![A Typst file in the editor, with its first page drawn on the right](screenshot.png)
+![A Typst file in the editor, with its first page in a Rex pane on the right](screenshot.png)
 
 - `:typst-preview` shows the preview of the current `.typ` file on the right of the
-  terminal, or hides it.
+  terminal, or hides it. With the [`rex`](../rex/) plugin the page opens in a Rex pane on the
+  right instead, which can be resized and moved as any other; closing the pane hides the
+  preview.
 - `:typst-preview-page next`, `prev` or a page number turns the page. A page past the end
   shows the last one.
 - When the document does not compile, the statusline shows the first error and the last
@@ -15,7 +17,7 @@ buffer changes, unsaved edits included.
 The page is compiled by the `typst` CLI, which must be in the `PATH` of the workspace server
 (`brew install typst`, or see [typst.app](https://github.com/typst/typst#installation)). It is
 drawn with the [kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/),
-so the terminal must support it: kitty, Ghostty and WezTerm do. Inside tmux the image does
+so the terminal must support it: kitty, Ghostty, WezTerm and Rex do. Inside tmux the image does
 not show.
 
 The buffer is compiled as `typst compile` compiles the file: its directory is the project

@@ -139,6 +139,11 @@ export fn pb_handle(ptr: u32, len: u32) u64 {
         const p = preview orelse return 0;
         if (number(event, "document_id") != p.document_id) return 0;
         close();
+    } else if (std.mem.eql(u8, kind, "image_closed")) {
+        // Its window was closed (a pane of a terminal multiplexer): the image is gone already.
+        const p = preview orelse return 0;
+        if (number(event, "view_id") != p.view_id) return 0;
+        forget();
     }
     return 0;
 }
@@ -157,6 +162,12 @@ fn toggle(view_id: u64) void {
 fn close() void {
     const p = preview orelse return;
     _ = host("ui.close_image", .{ .view_id = p.view_id });
+    forget();
+}
+
+/// Drops the preview, its image already gone.
+fn forget() void {
+    const p = preview orelse return;
     setError(null);
     gpa.free(p.path);
     preview = null;

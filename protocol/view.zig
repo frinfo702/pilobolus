@@ -481,8 +481,11 @@ pub const ClientMessage = union(enum) {
         /// Show the picker or popup of this view instead of a document, and take its input.
         /// The view is detached when that closes.
         float_of: ?ViewId = null,
+        /// Show the image beside this view (`ServerMessage.image`), filling the terminal,
+        /// instead of a document. The view is detached when the image goes away.
+        image_of: ?ViewId = null,
 
-        pub const serde: wire.Options = .{ .skip_if_empty = &.{ "beside", "float_of" } };
+        pub const serde: wire.Options = .{ .skip_if_empty = &.{ "beside", "float_of", "image_of" } };
     },
     /// What `ClientConfigSpec.client_env` asked for, as far as it is set.
     client_env: struct { view_id: ViewId, vars: []const EnvVar },

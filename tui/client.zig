@@ -1566,6 +1566,9 @@ pub const TuiClient = struct {
     beside: ?view.ViewId = null,
     /// Attach as the window of this view's picker or popup (`attach_view.float_of`).
     float_of: ?view.ViewId = null,
+    /// Attach as the window of this view's image (`attach_view.image_of`): draw it over the
+    /// whole terminal, and nothing else.
+    image_of: ?view.ViewId = null,
     /// Where the variables the server asks for are looked up; without it none are sent.
     env: ?*const std.process.Environ.Map = null,
     /// What of them is set (names owned, values borrowed from `env`).
@@ -1629,7 +1632,7 @@ pub const TuiClient = struct {
         c.exited = false;
         c.pending_full_sync = false;
         try c.send(.{ .hello = .{ .protocol_version = protocol.protocol_version, .client_name = client_name } });
-        try c.send(.{ .attach_view = .{ .document = document, .size = size, .beside = c.beside, .float_of = c.float_of } });
+        try c.send(.{ .attach_view = .{ .document = document, .size = size, .beside = c.beside, .float_of = c.float_of, .image_of = c.image_of } });
     }
 
     /// Decodes terminal input and handles each event.
@@ -1718,13 +1721,25 @@ pub const TuiClient = struct {
                 else => {},
             }
         }
+        // An image's window takes no keys but those that close it.
+        if (c.image_of != null) {
+            const close = event == .key and !event.key.modifiers.ctrl and switch (event.key.code) {
+                .escape => true,
+                .char => |ch| ch.cp == 'q',
+                else => false,
+            };
+            if (!close) return .@"continue";
+            c.exited = true;
+            c.sendDetach() catch {};
+            return .quit;
+        }
         if (c.viewId() != null) _ = try c.sendInput(event);
         return .@"continue";
     }
 
     /// A click, drag or wheel turn: sent with the place in the document under it.
     pub fn onMouse(c: *TuiClient, m: @import("input_decoder.zig").Mouse) !void {
-        if (!c.display.mouse) return;
+        if (!c.display.mouse or c.image_of != null) return;
         const s = if (c.view_state) |*s| s else return;
         // On the image beside the view.
         if (m.col >= s.viewport.size.width) return;
@@ -1761,9 +1776,18 @@ pub const TuiClient = struct {
 
     /// What the view gets of the terminal: all of it, or what the image leaves.
     pub fn viewSize(c: *const TuiClient) view.ViewportSize {
+        if (c.image_of != null) return c.initial_size;
         const img = c.image orelse return c.initial_size;
         const split = imageSplit(c.initial_size.width, img.width_percent) orelse return c.initial_size;
         return .{ .width = split.text, .height = c.initial_size.height };
+    }
+
+    /// The first column and the number of columns the image is drawn in: the right of the
+    /// terminal beside the view, or all of it in an image's window. Null when there is no room.
+    fn imageColumns(c: *const TuiClient, img: Image) ?struct { col: u16, cols: u16 } {
+        if (c.image_of != null) return if (c.initial_size.width > 0) .{ .col = 0, .cols = c.initial_size.width } else null;
+        const split = imageSplit(c.initial_size.width, img.width_percent) orelse return null;
+        return .{ .col = split.image_col, .cols = split.image_cols };
     }
 
     /// The id of the client's one image in the terminal (kitty graphics protocol).
@@ -1786,11 +1810,13 @@ pub const TuiClient = struct {
     fn drawImage(c: *TuiClient, out: *Writer) !void {
         c.image_dirty = false;
         const img = c.image orelse return;
-        const split = imageSplit(c.initial_size.width, img.width_percent) orelse return;
-        const fit = fitImage(img.px, split.image_cols, c.initial_size.height, c.cell_px orelse .{ 8, 16 });
-        const col = split.image_col + (split.image_cols - fit.cols) / 2;
-        // In one synchronized update, so the old picture and the new one never both miss.
-        try out.print("\x1b[?2026h\x1b7{s}\x1b[1;{d}H", .{ image_delete, col + 1 });
+        const area = c.imageColumns(img) orelse return;
+        const fit = fitImage(img.px, area.cols, c.initial_size.height, c.cell_px orelse .{ 8, 16 });
+        const col = area.col + (area.cols - fit.cols) / 2;
+        // In one synchronized update, so the old picture and the new one never both miss. An
+        // image's window has no frames of text, so it clears its own screen.
+        const clear = if (c.image_of != null) "\x1b[2J\x1b[?25l" else "";
+        try out.print("\x1b[?2026h\x1b7{s}{s}\x1b[1;{d}H", .{ clear, image_delete, col + 1 });
         var rest: []const u8 = img.png_base64;
         var first = true;
         while (true) {
@@ -1826,7 +1852,7 @@ pub const TuiClient = struct {
         }
         if (spec) |sp| c.image = .{
             .png_base64 = try c.gpa.dupe(u8, sp.png_base64),
-            .width_percent = std.math.clamp(sp.width_percent, 10, 90),
+            .width_percent = if (c.image_of != null) 100 else std.math.clamp(sp.width_percent, 10, 90),
             .px = px.?,
         };
         c.image_dirty = c.image != null;
@@ -2103,6 +2129,38 @@ test "an image takes the right of the terminal, and the view what is left" {
     try testing.expectEqualStrings(TuiClient.image_delete, out.written());
     try testing.expectEqual(view.ViewportSize{ .width = 100, .height = 30 }, c.viewSize());
     try testing.expect(std.mem.indexOf(u8, to_server.written(), "\"width\":100") != null);
+}
+
+test "an image's window draws it over the whole terminal, and leaves on q" {
+    var to_server: Writer.Allocating = .init(testing.allocator);
+    defer to_server.deinit();
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var c: TuiClient = .init(testing.allocator, &to_server.writer);
+    defer c.deinit();
+    c.image_of = @fromBackingInt(@intCast(1));
+    try c.startSession("test", null, .{ .width = 60, .height = 20 });
+    try testing.expect(std.mem.indexOf(u8, to_server.written(), "\"image_of\":1") != null);
+    const w: view.ViewId = @fromBackingInt(@intCast(5));
+    _ = try c.onServer(.{ .view_attached = .{ .view_id = w, .document_id = @fromBackingInt(@intCast(1)) } }, false, &out.writer);
+
+    // A square image in a terminal 600 by 400 pixels: 40 columns by 20 rows, in the middle.
+    c.cell_px = .{ 10, 20 };
+    const head = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x64\x00\x00\x00\x64";
+    var b64: [32]u8 = undefined;
+    const png = std.base64.standard.Encoder.encode(&b64, head);
+    to_server.clearRetainingCapacity();
+    _ = try c.onServer(.{ .image = .{ .view_id = w, .image = .{ .png_base64 = png, .width_percent = 100 } } }, false, &out.writer);
+    try testing.expectEqual(@as(usize, 0), to_server.written().len);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\x1b[2J") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\x1b[1;11H") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "c=40,r=20") != null);
+
+    // Keys do not reach the server, but q closes the window.
+    try testing.expectEqual(Action.@"continue", try c.onInputEvent(.{ .key = .char('j') }));
+    try testing.expectEqual(@as(usize, 0), to_server.written().len);
+    try testing.expectEqual(Action.quit, try c.onInputEvent(.{ .key = .char('q') }));
+    try testing.expect(std.mem.indexOf(u8, to_server.written(), "DetachView") != null);
 }
 
 test "a diff that does not apply leaves the state as it was" {

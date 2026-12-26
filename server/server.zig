@@ -324,8 +324,9 @@ const Completion = struct {
     }
 };
 
-/// The overlays of a view a plugin can claim and show in a window of its own.
-pub const Surface = enum { picker, popup };
+/// The overlays of a view a plugin can claim and show in a window of its own: its picker, its
+/// popup, and the image beside it (`ui.show_image`).
+pub const Surface = enum { picker, popup, image };
 
 /// Where a view's open overlay is drawn.
 const SurfaceState = enum {
@@ -346,6 +347,26 @@ const Float = struct {
     revision: u64 = 0,
     /// First line of a popup shown.
     scroll: u32 = 0,
+};
+
+/// The image a plugin shows beside a view (`ui.show_image`). It is drawn by the view's own
+/// client, beside the text, or by a client attached as its window (`attach_view.image_of`).
+const ViewImage = struct {
+    /// Owned.
+    png_base64: []u8,
+    width_percent: u8,
+    /// The plugin that showed it, told when its window closes (owned).
+    plugin_id: []u8,
+    state: SurfaceState,
+    /// Tells one showing of an image from the next, among the tokens of overlays.
+    token: u64 = 0,
+    /// The client drawing it, when `state` is `floating`.
+    window: ?ViewId = null,
+
+    fn deinit(img: ViewImage, gpa: Allocator) void {
+        gpa.free(img.png_base64);
+        gpa.free(img.plugin_id);
+    }
 };
 
 const ViewSession = struct {
@@ -382,6 +403,8 @@ const ViewSession = struct {
     surface_state: SurfaceState = .in_view,
     /// Tells one opening of an overlay from the next.
     surface_token: u64 = 0,
+    /// The image beside the view.
+    image: ?ViewImage = null,
     /// The client's environment variables plugins asked for (owned).
     env: []const view_.EnvVar = &.{},
 };
@@ -495,6 +518,13 @@ pub const PluginJob = struct {
             title: []const u8,
             view_id: ViewId,
             token: u64,
+            /// Of the terminal, for an image: the share its window may take.
+            width_percent: u8 = 0,
+        },
+        /// The window of the plugin's image was closed: the image is gone.
+        image_closed: struct {
+            plugin_id: []const u8,
+            view_id: ViewId,
         },
     };
 
@@ -659,6 +689,8 @@ pub const Server = struct {
     next_surface_token: u64 = 0,
     /// Clients showing another view's overlay.
     floats: std.AutoArrayHashMapUnmanaged(ViewId, Float) = .empty,
+    /// Clients showing another view's image, each with that view.
+    image_windows: std.AutoArrayHashMapUnmanaged(ViewId, ViewId) = .empty,
     /// Environment variables plugins want from clients (owned).
     client_env: std.ArrayList([]const u8) = .empty,
     /// The mode chosen with `:theme` at runtime, overriding `config.theme_mode` for every client.
@@ -705,6 +737,7 @@ pub const Server = struct {
         s.plugin_indicators.deinit(gpa);
         for (s.surface_owners.values) |owner| if (owner) |id| gpa.free(id);
         s.floats.deinit(gpa);
+        s.image_windows.deinit(gpa);
         for (s.client_env.items) |n| gpa.free(n);
         s.client_env.deinit(gpa);
         s.config.keymap.deinit(gpa);
@@ -770,6 +803,7 @@ pub const Server = struct {
         v.last_points.deinit(gpa);
         v.mru.deinit(gpa);
         clone.free([]const view_.EnvVar, gpa, v.env);
+        if (v.image) |img| img.deinit(gpa);
         gpa.destroy(v);
     }
 
@@ -1541,7 +1575,24 @@ pub const Server = struct {
             if (s.views.get(kv.value.parent)) |parent| s.closeSurface(o, parent);
             return true;
         }
+        if (s.image_windows.fetchOrderedRemove(view_id)) |kv| {
+            // Closing the image's window closes the image, and its plugin hears of it.
+            const parent = s.views.get(kv.value) orelse return true;
+            const img = parent.image orelse return true;
+            if (img.window == null or img.window.? != view_id) return true;
+            const job = s.gpa.create(PluginJob) catch oom();
+            job.* = .{ .arena_state = .init(s.gpa), .kind = undefined };
+            job.kind = .{ .image_closed = .{
+                .plugin_id = job.arena_state.allocator().dupe(u8, img.plugin_id) catch oom(),
+                .view_id = parent.id,
+            } };
+            o.jobs.append(o.arena(), .{ .plugin = job }) catch oom();
+            img.deinit(s.gpa);
+            parent.image = null;
+            return true;
+        }
         s.closeFloats(o, view_id);
+        if (s.views.get(view_id)) |v| s.closeImageWindow(o, v);
         const v = (s.views.fetchOrderedRemove(view_id) orelse return false).value;
         if (s.documents.get(v.document_id)) |m| m.doc.closeViewContext(&v.ctx);
         s.freeView(v);
@@ -1566,6 +1617,8 @@ pub const Server = struct {
             },
             .attach_view => |a| if (a.float_of) |parent|
                 s.attachFloat(&o, parent, a.size)
+            else if (a.image_of) |parent|
+                s.attachImageWindow(&o, parent)
             else
                 s.handleAttachView(&o, a.document, a.size, a.beside),
             .client_env => |e| if (s.views.get(e.view_id)) |v| {
@@ -1579,6 +1632,11 @@ pub const Server = struct {
                     s.broadcastView(&o, f.parent);
                     return o;
                 }
+                // An image's window draws it again at its new size.
+                if (s.image_windows.get(r.view_id)) |parent| {
+                    s.sendImageTo(&o, r.view_id, parent);
+                    return o;
+                }
                 const v = s.views.get(r.view_id) orelse return failed(&o, r.view_id);
                 v.size = clampSize(r.size);
                 s.replyViewDiff(&o, r.view_id);
@@ -1587,6 +1645,10 @@ pub const Server = struct {
                 // Every update of a float is a full one.
                 if (s.floats.get(r.view_id)) |f| {
                     s.broadcastView(&o, f.parent);
+                    return o;
+                }
+                if (s.image_windows.get(r.view_id)) |parent| {
+                    s.sendImageTo(&o, r.view_id, parent);
                     return o;
                 }
                 const v = s.views.get(r.view_id) orelse return failed(&o, r.view_id);
@@ -1829,14 +1891,59 @@ pub const Server = struct {
     /// Whether the overlay opened as `token` still waits for its window.
     pub fn surfaceWaiting(s: *const Server, view_id: ViewId, token: u64) bool {
         const v = s.views.get(view_id) orelse return false;
+        if (v.image) |img| if (img.token == token) return img.state == .asked;
         return v.surface_token == token and v.surface_state == .asked;
     }
 
     /// No window is coming for the overlay opened as `token`: the view draws it itself.
     pub fn declineSurface(s: *Server, o: *Outcome, view_id: ViewId, token: u64) void {
         if (!s.surfaceWaiting(view_id, token)) return;
-        s.views.get(view_id).?.surface_state = .in_view;
+        const v = s.views.get(view_id).?;
+        if (v.image) |*img| if (img.token == token) {
+            img.state = .in_view;
+            return s.sendImageTo(o, v.id, v.id);
+        };
+        v.surface_state = .in_view;
         s.broadcastView(o, view_id);
+    }
+
+    /// Attaches a client as the window drawing `parent_id`'s image, taking it from the view's
+    /// own client if that drew it. When there is none the client is told to go at once.
+    fn attachImageWindow(s: *Server, o: *Outcome, parent_id: ViewId) void {
+        const id: ViewId = @fromBackingInt(@intCast(s.next_view_id));
+        s.next_view_id += 1;
+        const parent = s.views.get(parent_id);
+        const doc_id: DocumentId = if (parent) |p| p.document_id else @fromBackingInt(0);
+        o.reply(.{ .view_attached = .{ .view_id = id, .document_id = doc_id } });
+        const p = parent orelse return o.reply(.{ .view_detached = .{ .view_id = id } });
+        const img = if (p.image) |*img| img else return o.reply(.{ .view_detached = .{ .view_id = id } });
+        s.closeImageWindow(o, p);
+        if (img.state == .in_view) o.broadcast(p.id, .{ .image = .{ .view_id = p.id } });
+        img.state = .floating;
+        img.window = id;
+        s.image_windows.put(s.gpa, id, parent_id) catch oom();
+        o.attached_view = id;
+        s.sendImageTo(o, id, parent_id);
+    }
+
+    /// Sends the client drawing the view's image away; the image stays, undrawn.
+    fn closeImageWindow(s: *Server, o: *Outcome, v: *ViewSession) void {
+        const img = if (v.image) |*img| img else return;
+        const window = img.window orelse return;
+        img.window = null;
+        _ = s.image_windows.orderedRemove(window);
+        o.broadcast(window, .{ .view_detached = .{ .view_id = window } });
+    }
+
+    /// Sends `parent`'s image to the client of `to`: the view's own, or its image's window,
+    /// which takes all of its terminal.
+    fn sendImageTo(s: *Server, o: *Outcome, to: ViewId, parent: ViewId) void {
+        const v = s.views.get(parent) orelse return;
+        const img = v.image orelse return;
+        o.broadcast(to, .{ .image = .{ .view_id = to, .image = .{
+            .png_base64 = o.arena().dupe(u8, img.png_base64) catch oom(),
+            .width_percent = if (to == parent) img.width_percent else 100,
+        } } });
     }
 
     /// The whole of what a float shows; its updates are never incremental.
@@ -1943,6 +2050,8 @@ pub const Server = struct {
 
     fn handleInput(s: *Server, o: *Outcome, view_id: ViewId, seq: u64, event: input.InputEvent) void {
         if (s.floats.getPtr(view_id)) |f| return s.handleFloatInput(o, f, seq, event);
+        // An image's window takes no input; its client leaves on `q`.
+        if (s.image_windows.contains(view_id)) return;
         s.handleInputWith(o, view_id, seq, event, .typed);
     }
 
@@ -4570,16 +4679,61 @@ pub const Server = struct {
         o.broadcast(v.id, .{ .reconnect = .{ .command = owned, .document = doc } });
     }
 
-    /// Tells the view's client to show a PNG beside the text, or to take the one it shows
-    /// away when `png_base64` is null (`ui.show_image`, `ui.close_image`). The server keeps
-    /// none of it: the client sizes the view to what is left, as after a resize.
-    pub fn showImageForView(s: *Server, o: *Outcome, view_id: ?ViewId, png_base64: ?[]const u8, width_percent: u8) bool {
+    /// Shows a PNG beside the view, in place of the one shown, or takes it away when
+    /// `png_base64` is null (`ui.show_image`, `ui.close_image`). A new image goes to the
+    /// plugin that claimed the `image` surface to open a window for, as an overlay does;
+    /// without one, or until a window attaches, the view's client draws it beside the text
+    /// and sizes the view to what is left.
+    pub fn showImageForView(s: *Server, o: *Outcome, plugin_id: []const u8, view_id: ?ViewId, png_base64: ?[]const u8, width_percent: u8) bool {
+        const gpa = s.gpa;
         const v = s.resolveView(view_id) orelse return false;
-        const image: ?view_.ImageView = if (png_base64) |png|
-            .{ .png_base64 = o.arena().dupe(u8, png) catch oom(), .width_percent = width_percent }
-        else
-            null;
-        o.broadcast(v.id, .{ .image = .{ .view_id = v.id, .image = image } });
+        const png = png_base64 orelse {
+            const img = v.image orelse return true;
+            s.closeImageWindow(o, v);
+            if (img.state == .in_view) o.broadcast(v.id, .{ .image = .{ .view_id = v.id } });
+            img.deinit(gpa);
+            v.image = null;
+            return true;
+        };
+        if (v.image) |*img| {
+            gpa.free(img.png_base64);
+            img.png_base64 = gpa.dupe(u8, png) catch oom();
+            img.width_percent = width_percent;
+            if (!std.mem.eql(u8, img.plugin_id, plugin_id)) {
+                gpa.free(img.plugin_id);
+                img.plugin_id = gpa.dupe(u8, plugin_id) catch oom();
+            }
+            switch (img.state) {
+                .in_view => s.sendImageTo(o, v.id, v.id),
+                .floating => if (img.window) |w| s.sendImageTo(o, w, v.id),
+                .asked => {},
+            }
+            return true;
+        }
+        v.image = .{
+            .png_base64 = gpa.dupe(u8, png) catch oom(),
+            .width_percent = width_percent,
+            .plugin_id = gpa.dupe(u8, plugin_id) catch oom(),
+            .state = .in_view,
+        };
+        const owner = s.surface_owners.get(.image) orelse {
+            s.sendImageTo(o, v.id, v.id);
+            return true;
+        };
+        s.next_surface_token += 1;
+        v.image.?.token = s.next_surface_token;
+        v.image.?.state = .asked;
+        const job = gpa.create(PluginJob) catch oom();
+        job.* = .{ .arena_state = .init(gpa), .kind = undefined };
+        job.kind = .{ .surface_open = .{
+            .plugin_id = job.arena_state.allocator().dupe(u8, owner) catch oom(),
+            .surface = .image,
+            .title = "image",
+            .view_id = v.id,
+            .token = v.image.?.token,
+            .width_percent = width_percent,
+        } };
+        o.jobs.append(o.arena(), .{ .plugin = job }) catch oom();
         return true;
     }
 

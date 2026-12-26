@@ -112,13 +112,13 @@ const PluginBridge = struct {
         };
     }
 
-    fn showImage(ctx: ?*anyopaque, view_id: ?u64, png_base64: ?[]const u8, width_percent: u8) bool {
+    fn showImage(ctx: ?*anyopaque, plugin_id: []const u8, view_id: ?u64, png_base64: ?[]const u8, width_percent: u8) bool {
         const s = selfOf(ctx);
         s.server_mutex.lockUncancelable(s.io);
         defer s.server_mutex.unlock(s.io);
         var o: Outcome = .init(s.gpa);
         defer o.deinit();
-        const ok = s.server.showImageForView(&o, if (view_id) |v| @fromBackingInt(v) else null, png_base64, width_percent);
+        const ok = s.server.showImageForView(&o, plugin_id, if (view_id) |v| @fromBackingInt(v) else null, png_base64, width_percent);
         s.deliver(&o);
         return ok;
     }
@@ -899,6 +899,7 @@ pub const SocketServer = struct {
         switch (j.kind) {
             .command => |c| pm.dispatchCommand(c.plugin_id, c.name, c.args, @backingInt(c.view_id), @backingInt(c.document_id)),
             .picker_select => |p| pm.dispatchPickerSelect(p.plugin_id, p.callback_id, p.item_id, @backingInt(p.view_id)),
+            .image_closed => |c| pm.dispatchImageClosed(c.plugin_id, @backingInt(c.view_id)),
             .surface_open => unreachable,
         }
     }
@@ -942,7 +943,7 @@ pub const SocketServer = struct {
         defer j.destroy(s.gpa);
         const so = j.kind.surface_open;
         const pm = s.plugins orelse return s.declineSurface(so.view_id, so.token);
-        if (!pm.dispatchSurfaceOpen(so.plugin_id, so.surface, so.title, @backingInt(so.view_id)))
+        if (!pm.dispatchSurfaceOpen(so.plugin_id, so.surface, so.title, @backingInt(so.view_id), so.width_percent))
             s.declineSurface(so.view_id, so.token);
     }
 
