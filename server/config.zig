@@ -1750,16 +1750,18 @@ test "defaults, a dialect, and the editor, syntax and ui sections" {
     try t.expect(d.statusline);
     try t.expect(d.tab_bar);
     try t.expect(d.breadcrumb);
+    try t.expect(d.path_line);
     try t.expectEqual(view.ThemePreset.zed, d.theme.styles.preset.?);
 
     d.deinit();
-    d = try evalOk("return { dialect = 'vim', editor = { tab_width = 8, insert_spaces = false, auto_indent = false, clipboard = 'osc52' }, syntax = { highlight = false }, ui = { line_numbers = false, relative_line_numbers = true, statusline = false, tab_bar = false, breadcrumb = false } }");
+    d = try evalOk("return { dialect = 'vim', editor = { tab_width = 8, insert_spaces = false, auto_indent = false, clipboard = 'osc52', path_line = false }, syntax = { highlight = false }, ui = { line_numbers = false, relative_line_numbers = true, statusline = false, tab_bar = false, breadcrumb = false } }");
     defer d.deinit();
     try t.expectEqual(Dialect.vim, d.dialect);
     try t.expectEqual(@as(u8, 8), d.tab_width);
     try t.expect(!d.insert_spaces);
     try t.expect(!d.auto_indent);
     try t.expectEqual(.osc52, d.clipboard);
+    try t.expect(!d.path_line);
     try t.expect(d.syntax_enabled);
     try t.expect(!d.syntax_highlight);
     try t.expect(!d.line_numbers);

@@ -58,9 +58,10 @@ opens the picked one at line 34, open already or not. `editor = { path_line = fa
 
 A file without write permission opens with `[RO]` on the status line and a note saying so;
 it can still be edited (the first change warns), and `:w` refuses with the reason, so
-`:w <path>` saves a copy elsewhere. A failed open or save says why: permission denied, a
-directory, not UTF-8 text, no space left, a read-only file system. `:e` on a file that does
-not exist yet says `[new file]`.
+`:w <path>` saves it under another path, which the buffer then follows. `:e!` checks the
+permission again. A failed open or save says why: permission denied, a directory, not UTF-8
+text, no space left, a read-only file system. `:e` on a file that does not exist yet says
+`[new file]`.
 
 Buffers stay open when a view leaves them, saved or not, and each view comes back to a
 buffer where it left it. `:q` still refuses to leave the last view on unsaved changes, and

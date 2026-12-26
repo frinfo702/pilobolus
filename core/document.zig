@@ -30,7 +30,8 @@ const Subscription = crdt.Subscription;
 const LineEnding = crdt.LineEnding;
 const chars = @import("../unicode/chars.zig");
 const diff = @import("../diff/diff.zig");
-const tab_width_default = @import("../protocol/width.zig").tab_width;
+const display_width = @import("../protocol/width.zig");
+const tab_width_default = display_width.tab_width;
 const command = @import("command.zig");
 const Actor = command.Actor;
 const Command = command.Command;
@@ -2150,11 +2151,18 @@ fn ropeText(gpa: Allocator, r_: *const Rope, start: usize, end: usize) []u8 {
 
 /// The rows of line `row` as `wrap` lays it out, with the line's text they point into.
 const WrappedLine = struct {
+    /// Where the line starts in the rope.
+    start: usize,
     text: []u8,
     wrapped: layout.Wrapped,
     /// Rows a cursor can be on: outside insert mode, not the empty row a line that fills
     /// its last row exactly gets for its end.
     rows: usize,
+    /// The line column (`goal_column`'s unit, counted from the line's start as `move_line`
+    /// counts it) of each cell of `wrapped`, then of the line's end. A tab after a wrap
+    /// indicator takes other columns on screen than in the line, so the two can drift
+    /// apart within a row.
+    line_cols: []u32,
 
     fn init(gpa: Allocator, r_: *const Rope, row: u32, wrap: layout.Wrap, insert_mode: bool) WrappedLine {
         const range = g.lineContentRange(r_, row);
@@ -2162,12 +2170,35 @@ const WrappedLine = struct {
         const wrapped = layout.wrapLineWith(gpa, text, wrap) catch oom();
         const all = wrapped.rows;
         const rows = if (!insert_mode and all.len > 1 and all[all.len - 1].cells.len == 0) all.len - 1 else all.len;
-        return .{ .text = text, .wrapped = wrapped, .rows = rows };
+        const line_cols = gpa.alloc(u32, wrapped.cells.len + 1) catch oom();
+        var col: u32 = 0;
+        for (wrapped.cells, line_cols[0..wrapped.cells.len]) |c, *lc| {
+            lc.* = col;
+            col +|= display_width.clusterWidth(text[c.byte_start..c.byte_end], col, wrap.tab_size);
+        }
+        line_cols[wrapped.cells.len] = col;
+        return .{ .start = range.start, .text = text, .wrapped = wrapped, .rows = rows, .line_cols = line_cols };
     }
 
     fn deinit(w: WrappedLine, gpa: Allocator) void {
+        gpa.free(w.line_cols);
         w.wrapped.deinit(gpa);
         gpa.free(w.text);
+    }
+
+    /// The line columns of row `vrow`'s cells, then of where the row's text ends.
+    fn rowLineCols(w: *const WrappedLine, vrow: usize) []const u32 {
+        var first: usize = 0;
+        for (w.wrapped.rows[0..vrow]) |r| first += r.cells.len;
+        return w.line_cols[first..][0 .. w.wrapped.rows[vrow].cells.len + 1];
+    }
+
+    /// The column after row `vrow`'s text.
+    fn rowEndCol(w: *const WrappedLine, vrow: usize) u32 {
+        const row = w.wrapped.rows[vrow];
+        if (row.cells.len == 0) return row.eol_col;
+        const last = row.cells[row.cells.len - 1];
+        return @as(u32, last.col) + last.width;
     }
 
     /// The byte of the line under column `goal` of row `vrow`, or the row's last character
@@ -2179,10 +2210,37 @@ const WrappedLine = struct {
         if (row.cells.len > 0) return row.cells[row.cells.len - 1].byte_start;
         return row.byte_start;
     }
+
+    /// The column of row `vrow` that line column `line_col` falls on, or null when it is
+    /// before the row's text. Past the row's text, as many columns past its end.
+    fn screenCol(w: *const WrappedLine, vrow: usize, line_col: u32) ?u32 {
+        const row = w.wrapped.rows[vrow];
+        const lcs = w.rowLineCols(vrow);
+        if (line_col < lcs[0]) return null;
+        for (row.cells, 0..) |c, i| if (line_col < lcs[i + 1]) {
+            return @as(u32, c.col) + @min(line_col - lcs[i], c.width - 1);
+        };
+        return w.rowEndCol(vrow) + (line_col - lcs[row.cells.len]);
+    }
+
+    /// The line column that column `col` of row `vrow` stands for: within the wrap
+    /// indicator, that many columns before the row's first character; past the row's text,
+    /// that many past its end.
+    fn lineCol(w: *const WrappedLine, vrow: usize, col: u32) u32 {
+        const row = w.wrapped.rows[vrow];
+        const lcs = w.rowLineCols(vrow);
+        for (row.cells, 0..) |c, i| if (col < @as(u32, c.col) + c.width) {
+            if (col < c.col) return lcs[i] -| (c.col - col);
+            return lcs[i] + @min(col - c.col, lcs[i + 1] - lcs[i] - 1);
+        };
+        const end = w.rowEndCol(vrow);
+        return if (col >= end) lcs[row.cells.len] + (col - end) else lcs[row.cells.len] -| (end - col);
+    }
 };
 
 /// `r` moved `m.count` rows of the view up or down, keeping the column it is on within its
-/// row (`goal_column`) as `move_line` keeps its column within the line.
+/// row. `goal_column` stays in `move_line`'s unit (columns from the line's start), so `j`/`k`
+/// and `gj`/`gk` can be mixed as in Vim.
 fn movedVisualRow(gpa: Allocator, r_: *const Rope, r: SelectionRange, m: anytype, wrap: layout.Wrap, insert_mode: bool) SelectionRange {
     const max_row = r_.maxPoint().row;
     const p = r_.offsetToPoint(r.cursor(r_));
@@ -2191,7 +2249,12 @@ fn movedVisualRow(gpa: Allocator, r_: *const Rope, r: SelectionRange, m: anytype
     defer line.deinit(gpa);
     const pos = layout.byteColToVisualPosWith(line.text, p.column, wrap);
     var vrow: usize = @min(pos.row, line.rows - 1);
-    const goal = r.goal_column orelse pos.col;
+    // `goal_column` counts from the line's start, as `j`/`k` keep it; within a row it is
+    // the column of the row it falls on, and like Vim no further right than the row's last.
+    const goal: u32 = if (r.goal_column) |col|
+        (if (line.screenCol(vrow, col)) |c| @min(c, wrap.width -| 1) else pos.col)
+    else
+        pos.col;
     var left = m.count;
     while (left > 0) : (left -= 1) {
         switch (m.dir) {
@@ -2213,9 +2276,9 @@ fn movedVisualRow(gpa: Allocator, r_: *const Rope, r: SelectionRange, m: anytype
             } else break,
         }
     }
-    const target = g.lineContentRange(r_, row).start + line.byteAt(vrow, goal, insert_mode);
+    const target = line.start + line.byteAt(vrow, goal, insert_mode);
     var moved = r.putCursor(r_, target, m.behavior == .extend);
-    moved.goal_column = goal;
+    moved.goal_column = line.lineCol(vrow, goal);
     return moved;
 }
 

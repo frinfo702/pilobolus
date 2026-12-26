@@ -142,15 +142,31 @@ pub fn isBuiltin(name: []const u8) bool {
 
 /// The command `word` is likely a typo of, for "unknown command": the closest name or alias
 /// one or two edits away (one for short words), or null. Words under 3 letters guess nothing.
+/// A trailing `!` is not counted and only names that take one are offered; the caller puts
+/// it back on the suggestion.
 pub fn suggest(word: []const u8, extra: []const Command) ?[]const u8 {
-    if (word.len < 3 or word.len > 32) return null;
-    const max: usize = if (word.len < 5) 1 else 2;
+    const bang = std.mem.endsWith(u8, word, "!");
+    const base = if (bang) word[0 .. word.len - 1] else word;
+    if (base.len < 3 or base.len > 32) return null;
+    const max: usize = if (base.len < 5) 1 else 2;
     var best: ?[]const u8 = null;
     var best_d: usize = max + 1;
-    for (commands) |c| consider(word, c.name, &best, &best_d);
-    for (builtin_table) |e| consider(word, e.name, &best, &best_d);
-    for (extra) |c| consider(word, c.name, &best, &best_d);
+    if (!bang) for (commands) |c| consider(base, c.name, &best, &best_d);
+    for (builtin_table) |e| {
+        if (!bang or e.allows_bang) consider(base, e.name, &best, &best_d);
+    }
+    if (!bang) for (extra) |c| consider(base, c.name, &best, &best_d);
     return best;
+}
+
+/// Whether `cmd` is a built-in that does not take the `!` it ends with (`:write!`).
+pub fn refusesBang(cmd: []const u8) bool {
+    if (!std.mem.endsWith(u8, cmd, "!")) return false;
+    const base = cmd[0 .. cmd.len - 1];
+    for (builtin_table) |entry| {
+        if (std.mem.eql(u8, entry.name, base)) return !entry.allows_bang;
+    }
+    return false;
 }
 
 fn consider(word: []const u8, name: []const u8, best: *?[]const u8, best_d: *usize) void {
@@ -239,6 +255,16 @@ test "a typo suggests the closest command" {
     try testing.expectEqualStrings("zig-check", suggest("zig-chek", &.{.{ .name = "zig-check", .detail = "" }}).?);
     try testing.expectEqual(null, suggest("ex", &.{}));
     try testing.expectEqual(null, suggest("nosuch", &.{}));
+}
+
+test "a trailing ! is not counted and only commands taking ! are suggested" {
+    try testing.expectEqualStrings("quit", suggest("qut!", &.{}).?);
+    try testing.expectEqualStrings("edit", suggest("edt!", &.{}).?);
+    try testing.expectEqual(null, suggest("wrte!", &.{}));
+    try testing.expect(refusesBang("write!"));
+    try testing.expect(!refusesBang("quit!"));
+    try testing.expect(!refusesBang("write"));
+    try testing.expect(!refusesBang("nosuch!"));
 }
 
 test "every completion command resolves in builtin_table" {
