@@ -3,6 +3,8 @@
 Shows a page of the Typst file you are editing beside its text, and draws it again as the
 buffer changes, unsaved edits included.
 
+![A Typst file in the editor, with its first page drawn on the right](screenshot.png)
+
 - `:typst-preview` shows the preview of the current `.typ` file on the right of the
   terminal, or hides it.
 - `:typst-preview-page next`, `prev` or a page number turns the page. A page past the end
