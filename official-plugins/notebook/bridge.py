@@ -6,7 +6,16 @@ import sys
 if sys.path and sys.path[0] == "":
     del sys.path[0]
 
-import base64, json, queue, signal, subprocess, tempfile, threading, time
+import base64, contextlib, io, json, os, queue, signal, subprocess, tempfile, threading, time
+
+# The plugin starts it as `python3 -u -c LAUNCHER <this file> <kernel> <root> <path>`, so that
+# it can run itself again under another interpreter (`main`).
+LAUNCHER = "import sys; exec(sys.argv[1])"
+if sys.argv[0] == "-c":
+    SOURCE, ARGS = sys.argv[1], sys.argv[2:]
+else:
+    with open(__file__, encoding="utf-8") as f:
+        SOURCE, ARGS = f.read(), sys.argv[1:]
 
 # A cell's output is resent whole, so it is kept small enough for one message.
 MAX_TEXT = 200_000
@@ -30,16 +39,18 @@ def send(**message):
 
 
 class Kernel:
-    def __init__(self):
-        self.manager = self.client = None
+    def __init__(self, name="python3"):
+        self.name, self.manager, self.client = name, None, None
 
     def start(self):
         if self.manager:
             return
         from jupyter_client import KernelManager
+        from jupyter_client.kernelspec import KernelSpecManager
 
-        manager = KernelManager(kernel_name="python3")
-        # The `python3` kernel spec means "this interpreter".
+        # `python3` is this interpreter: an installed spec of that name may run another one.
+        specs = {"kernel_spec_manager": KernelSpecManager(kernel_dirs=[])} if self.name == "python3" else {}
+        manager = KernelManager(kernel_name=self.name, **specs)
         manager.start_kernel(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         client = manager.client()
         try:
@@ -120,10 +131,21 @@ def add(outputs, kind, content):
     outputs.append(output)
 
 
+def short(name):
+    """The kernel as the status line keeps it: the spec, or this Python's environment."""
+    if name != "python3":
+        return name
+    version = "%d.%d" % sys.version_info[:2]
+    return f"{os.path.basename(sys.prefix)} ({version})" if sys.prefix != sys.base_prefix else f"python {version}"
+
+
 def execute(kernel, request, pending):
     """Whether the cell failed; None when the bridge is to quit."""
     outputs, count, clear, failed = [], None, False, False
-    kernel.start()
+    if not kernel.manager:
+        kernel.start()
+        label = sys.executable if kernel.name == "python3" else kernel.name
+        send(view_id=request.get("view_id"), status=f"kernel: {label}", kernel=short(kernel.name))
     msg_id = kernel.client.execute(request["code"], allow_stdin=False)
     dirty, sent = False, 0.0
     while True:
@@ -201,10 +223,73 @@ class Pending:
         self.work.put(None)
 
 
-def main():
+def find_venv(start, root):
+    """The python of the nearest `.venv` from `start` up to `root`, or None."""
+    d = os.path.abspath(start)
+    root = os.path.abspath(root) if root else d
+    while True:
+        for parts in (("bin", "python"), ("Scripts", "python.exe")):
+            python = os.path.join(d, ".venv", *parts)
+            if os.path.isfile(python):
+                return python
+        if d == root or os.path.commonpath([d, root]) != root:
+            return None
+        d = os.path.dirname(d)
+
+
+def resolve(choice, root, path):
+    """("python", interpreter) or ("spec", kernel spec name): the one chosen, else the
+    notebook's kernelspec, else the nearest `.venv`, else this interpreter."""
+    if choice:
+        return ("python" if os.path.isabs(choice) else "spec"), choice
+    if path.lower().endswith(".ipynb"):
+        try:
+            with open(path, encoding="utf-8") as f:
+                name = json.load(f)["metadata"]["kernelspec"]["name"]
+            # `python3` names whatever Python is at hand.
+            if name != "python3":
+                from jupyter_client.kernelspec import KernelSpecManager
+                KernelSpecManager().get_kernel_spec(name)
+                return "spec", name
+        except Exception:  # no such spec, no jupyter_client, no metadata: as if unnamed
+            pass
+    return "python", find_venv(os.getcwd(), root) or sys.executable
+
+
+def list_kernels(root=""):
+    """`--list`: the kernels to choose from, as picker items."""
+    python = {"name": "python3", "display_name": "Python 3", "language": "python"}
+    items = []
+
+    def item(kernel, label, detail, spec):
+        items.append({"id": json.dumps({"kernel": kernel, "kernelspec": spec}), "label": label, "detail": detail})
+
+    venv = find_venv(os.getcwd(), root)
+    if venv:
+        item(venv, ".venv", venv, python | {"display_name": "Python 3 (.venv)"})
+    item(sys.executable, "python3", sys.executable, python)
+    try:
+        from jupyter_client.kernelspec import KernelSpecManager
+        for name, found in sorted(KernelSpecManager().get_all_specs().items()):
+            if name != "python3":
+                spec = found["spec"]
+                item(name, spec["display_name"], name, {"name": name, "display_name": spec["display_name"], "language": spec["language"]})
+    except Exception:  # without jupyter_client, only the interpreters
+        pass
+    print(json.dumps(items))
+
+
+def main(choice="", root="", path=""):
+    kind, name = resolve(choice, root, path)
+    if kind == "python" and os.path.abspath(name) != os.path.abspath(sys.executable):
+        try:
+            # The `python3` kernel of that interpreter; it is passed as the choice to stop here.
+            os.execv(name, [name, "-u", "-c", LAUNCHER, SOURCE, name, root, path])
+        except OSError:  # a broken .venv: this interpreter's kernel, which the status names
+            pass
     # The editor ends the bridge this way: leave through `finally`, which stops the kernel.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit())
-    kernel, pending = Kernel(), Pending()
+    kernel, pending = Kernel("python3" if kind == "python" else name), Pending()
     threading.Thread(target=pending.read, daemon=True).start()
     serve(kernel, pending)
 
@@ -229,7 +314,7 @@ def serve(kernel, pending):
                     failed_batch = batch
             except Exception as error:  # reported under the cell
                 failed_batch = batch
-                hint = " (pip install jupyter_client ipykernel)" if isinstance(error, ImportError) else ""
+                hint = f" ({sys.executable} -m pip install ipykernel)" if isinstance(error, ImportError) else ""
                 send(id=request["id"], count=None, done=True, outputs=[{
                     "output_type": "error", "ename": type(error).__name__,
                     "evalue": f"{error}{hint}", "traceback": []}])
@@ -280,10 +365,60 @@ def check():
     pending.read()
     assert sent[0]["view_id"] == 7 and "xdg-open" in sent[0]["status"], sent
     assert pending.work.get()["id"] == 5
+
+    # The nearest .venv up to the root, which a notebook's `python3` kernelspec leaves alone.
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = os.path.realpath(tmp)
+        venv = os.path.join(tmp, ".venv", "bin", "python")
+        sub = os.path.join(tmp, "sub")
+        os.makedirs(os.path.dirname(venv))
+        os.makedirs(sub)
+        open(venv, "w").close()
+        notebook = os.path.join(sub, "a.ipynb")
+        with open(notebook, "w") as f:
+            json.dump({"metadata": {"kernelspec": {"name": "python3"}}}, f)
+        assert find_venv(sub, tmp) == venv
+        assert find_venv(sub, sub) is None
+        cwd = os.getcwd()
+        os.chdir(sub)
+        try:
+            assert resolve("", tmp, notebook) == ("python", venv)
+            assert resolve("/usr/bin/python3", tmp, notebook) == ("python", "/usr/bin/python3")
+            assert resolve("ir", tmp, notebook) == ("spec", "ir")
+            assert short("ir") == "ir" and short("python3").endswith("%d.%d" % sys.version_info[:2])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                list_kernels(tmp)
+            items = json.loads(out.getvalue())
+            assert [json.loads(i["id"])["kernel"] for i in items[:2]] == [venv, sys.executable], items
+            assert json.loads(items[0]["id"])["kernelspec"]["name"] == "python3", items
+            # A notebook naming an installed kernel reopens in it, not in the .venv.
+            with open(notebook, "w") as f:
+                json.dump({"metadata": {"kernelspec": {"name": "ir"}}}, f)
+            fake = type(sys)("jupyter_client.kernelspec")
+            fake.KernelSpecManager = type("KernelSpecManager", (), {"get_kernel_spec": lambda self, name: name})
+            saved = {m: sys.modules.get(m) for m in ("jupyter_client", "jupyter_client.kernelspec")}
+            sys.modules.update({"jupyter_client": type(sys)("jupyter_client"), "jupyter_client.kernelspec": fake})
+            try:
+                assert resolve("", tmp, notebook) == ("spec", "ir")
+                upper = os.path.join(sub, "B.IPYNB")
+                os.rename(notebook, upper)
+                assert resolve("", tmp, upper) == ("spec", "ir")
+            finally:
+                for m, module in saved.items():
+                    if module is None:
+                        sys.modules.pop(m)
+                    else:
+                        sys.modules[m] = module
+        finally:
+            os.chdir(cwd)
     print("ok")
 
 
-if __name__ == "__main__" and sys.argv[1:] == ["--check"]:
-    check()
-else:
-    main()
+if __name__ == "__main__":
+    if ARGS == ["--check"]:
+        check()
+    elif ARGS[:1] == ["--list"]:
+        list_kernels(*ARGS[1:])
+    else:
+        main(*ARGS)

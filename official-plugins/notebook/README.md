@@ -5,12 +5,14 @@ Jupyter kernel and shows their output under each cell.
 
 ## Requirements
 
-`python3` on the server's `PATH` with `jupyter_client` and `ipykernel`. To use a virtual
-environment, activate it before starting the server (`pb server stop` first if one runs):
+`python3` on the server's `PATH`, and `ipykernel` in the Python that runs the cells:
 
 ```sh
-pip install jupyter_client ipykernel
+uv pip install -p .venv ipykernel   # a project's .venv
+pip install jupyter_client ipykernel  # or the python3 itself, without a .venv
 ```
+
+Other kernels (`jupyter kernelspec list`) need `jupyter_client` in that `python3`.
 
 ## Install
 
@@ -43,6 +45,21 @@ metadata and attachments, and writes outputs as Jupyter does.
 In a `.py` file a cell starts at a `# %%` line, shown as it is; `# %% [markdown]` and
 `# %% [raw]` start the other kinds, with their lines commented out. `:w name.py` from a
 notebook writes such a file, and `:w name.ipynb` from one makes a notebook.
+
+### Kernels
+
+As in JupyterLab, a notebook runs in the kernel its metadata names. When it names none, or
+`python3`, cells run in the nearest `.venv` from the file's folder up to the workspace root,
+else in `python3`. While it runs, the statusline of the buffer's views names it
+(`kernel: .venv (3.12)`); to leave it out:
+
+```lua
+plugins = { notebook = { settings = { kernel_indicator = false } } }
+```
+
+`:nb-kernel` (`<space>k`) lists the `.venv`, `python3` and the installed kernels; the one picked
+starts at the next run, and saving a notebook writes it to its `kernelspec`. Picking one stops
+the running kernel, and a running cell with it.
 
 ### Keys
 
@@ -86,6 +103,7 @@ keys; when selecting cells, these come first.
 | `:nb-output` | The cell's whole output, in a buffer (under the cell, 30 lines) |
 | `:nb-open` | Open the cell's PNG or JPEG output in the system's viewer |
 | `:nb-interrupt` / `:nb-restart` | Stop the running cell, or the kernel |
+| `:nb-kernel` | Pick the kernel |
 | `:nb-clear` | Remove every output |
 
 ## Limits
@@ -100,4 +118,10 @@ keys; when selecting cells, these come first.
 - A line starting with `# %%` always starts a cell, in a notebook too, even inside a string
   or markdown.
 - Only code cells can be pasted between a notebook and a `.py` file.
+- A `.py` file's kernel is kept for the buffer only. In a notebook, `.venv` and `python3` are
+  both saved as `python3`, so the notebook reopens in the `.venv` when there is one. Its
+  `language_info` is left as it was.
+- A kernel picked and not yet saved is lost when the first cell is cut.
+- A kernel cannot be picked in a notebook whose first cell has an output too large for one
+  reply (over about 4 MB); `:nb-clear` first.
 - Notebooks up to a few tens of megabytes; opening one must finish within 5 seconds.

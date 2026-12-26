@@ -526,12 +526,12 @@ test "Plugin Server: applyTextEdits errors and no-op indicator/status deduplicat
     // Repeated identical indicator or status updates should not broadcast redundant diffs.
     var o1: server_.Outcome = .init(gpa);
     defer o1.deinit();
-    srv.setPluginIndicator(&o1, "p", "ind", "ready", .normal);
+    srv.setPluginIndicator(&o1, "p", "ind", "ready", .normal, null);
     try t.expect(o1.broadcasts.items.len > 0);
 
     var o2: server_.Outcome = .init(gpa);
     defer o2.deinit();
-    srv.setPluginIndicator(&o2, "p", "ind", "ready", .normal);
+    srv.setPluginIndicator(&o2, "p", "ind", "ready", .normal, null);
     try t.expectEqual(@as(usize, 0), o2.broadcasts.items.len);
 
     var o3: server_.Outcome = .init(gpa);
