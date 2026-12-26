@@ -1314,6 +1314,92 @@ const NotebookBridge = struct {
     }
 };
 
+test "Plugin: a notebook's PNG output is drawn under its cell, and named where images are not drawn" {
+    if (!@hasDecl(build_options, "notebook_wasm")) return;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", gpa);
+    defer gpa.free(root);
+
+    var server: server_.Server = .init(gpa, t.io);
+    defer server.deinit();
+    var plugins = NotebookBridge.plugin_host.Manager.init(gpa, t.io, root, .{
+        .ctx = &server,
+        .get_active_view = NotebookBridge.activeView,
+        .get_buffer_text = NotebookBridge.bufferText,
+        .set_block = NotebookBridge.setBlock,
+        .remove_blocks = NotebookBridge.removeBlocks,
+        .get_blocks = NotebookBridge.getBlocks,
+    });
+    defer plugins.deinit();
+    const wasm = try Io.Dir.cwd().readFileAlloc(t.io, build_options.notebook_wasm, gpa, .limited(4 * 1024 * 1024));
+    defer gpa.free(wasm);
+    var manifest = try plugin_manifest.Manifest.defaultForId(gpa, "notebook", "plugin.wasm");
+    defer manifest.deinit(gpa);
+    try plugins.loadPlugin(manifest, wasm, "{}");
+    server.formats = &plugins;
+
+    // A 600 x 400 figure, as Jupyter saves it: 75 columns and 25 rows under the cell.
+    const head = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x02\x58\x00\x00\x01\x90";
+    var b64: [32]u8 = undefined;
+    const png = std.base64.standard.Encoder.encode(&b64, head);
+    const notebook = try std.fmt.allocPrint(gpa,
+        \\{{"cells":[
+        \\{{"cell_type":"code","execution_count":1,"id":"a","metadata":{{}},"outputs":[{{"output_type":"display_data","data":{{"image/png":"{s}","text/plain":"<Figure>"}},"metadata":{{}}}}],"source":["plot()"]}}
+        \\],"metadata":{{}},"nbformat":4,"nbformat_minor":5}}
+    , .{png});
+    defer gpa.free(notebook);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "i.ipynb", .data = notebook });
+    const path = try std.fs.path.join(gpa, &.{ root, "i.ipynb" });
+    defer gpa.free(path);
+    var attached = server.handle(.{ .attach_view = .{ .document = path, .size = .{ .width = 100, .height = 40 } } });
+    defer attached.deinit();
+    const v = attached.attached_view.?;
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const rowsUnder = struct {
+        fn f(s: *server_.Server, arena: std.mem.Allocator, view_id: view_.ViewId) []const view_.BlockLine {
+            const diff = s.fullViewDiff(arena, view_id).?;
+            var out: std.ArrayList(view_.BlockLine) = .empty;
+            for (diff.line_ops[0].splice.insert) |line| out.appendSlice(arena, line.below) catch unreachable;
+            return out.items;
+        }
+    }.f;
+
+    const drawn = rowsUnder(&server, a, v);
+    var image_rows: usize = 0;
+    var id: u64 = 0;
+    for (drawn) |row| if (row.image) |img| {
+        if (img.row == 0) id = img.id;
+        try t.expectEqual(75, img.cols);
+        try t.expectEqual(25, img.rows);
+        image_rows += 1;
+    };
+    try t.expectEqual(25, image_rows);
+    // The view is sent the picture once, with its first update.
+    var sent: usize = 0;
+    for (attached.broadcasts.items) |b| if (b.msg == .block_image) {
+        try t.expectEqual(id, b.msg.block_image.id);
+        try t.expectEqualStrings(png, b.msg.block_image.png_base64.?);
+        sent += 1;
+    };
+    try t.expectEqual(1, sent);
+    var again = server.handle(.{ .request_full_sync = .{ .view_id = v } });
+    defer again.deinit();
+
+    // A terminal that draws no images gets the row that names it.
+    var plain = server.handle(.{ .graphics = .{ .view_id = v, .supported = false } });
+    defer plain.deinit();
+    const named = rowsUnder(&server, a, v);
+    for (named) |row| try t.expectEqual(null, row.image);
+    const has_name = for (named) |row| {
+        if (std.mem.eql(u8, row.text, "[image/png]  :nb-open opens it")) break true;
+    } else false;
+    try t.expect(has_name);
+}
+
 test "Plugin: a kernel picked again, before and after a save, keeps one kernelspec block and the cell's" {
     if (!@hasDecl(build_options, "notebook_wasm")) return;
     var tmp = t.tmpDir(.{});

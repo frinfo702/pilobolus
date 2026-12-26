@@ -58,6 +58,16 @@ first run says so. While it runs, the statusline of the buffer's views names it
 return { plugins = { notebook = { settings = { kernel_indicator = false } } } }
 ```
 
+### Images
+
+A cell's PNG output (a matplotlib figure, say) is drawn under the cell, in place of its
+`[image/png]` row, as in JupyterLab: when the cell runs, and when the notebook opens with its
+outputs. It is drawn with the [kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/)
+(kitty, Ghostty, WezTerm, Rex and others) at its size in cells of 8 × 16 pixels, at most 80
+columns wide, and scrolls with the text. A terminal without the protocol (Terminal.app, and
+tmux or GNU screen in any terminal) keeps the `[image/png]` row; `:nb-open` (`<space>i`)
+opens the image in the system's viewer, JPEG images too.
+
 `:nb-kernel` (`<space>k`) lists the `.venv`, `python3` and the installed kernels; the one picked
 starts at the next run, and saving a notebook writes it to its `kernelspec`. Picking one stops
 the running kernel, and a running cell with it.
@@ -109,7 +119,8 @@ keys; when selecting cells, these come first.
 
 ## Limits
 
-- Images and HTML are not drawn in the terminal; an image shows as a placeholder.
+- HTML is not drawn, nor an image other than a PNG, nor a PNG over 1 MB in base64; their row
+  names them.
 - `input()` is not supported.
 - A pasted cell comes without its output.
 - Each buffer has its own kernel, which lives until `:nb-restart`, `:nb-kernel` or the server

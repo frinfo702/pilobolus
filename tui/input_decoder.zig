@@ -25,6 +25,12 @@ pub const DecodedInput = union(enum) {
     color_scheme: appearance.Appearance,
     /// `CSI ? 997 n`: the terminal's color scheme changed; ask again.
     color_scheme_changed,
+    /// `APC G i=31 ; OK ST`: the terminal answered the kitty graphics query
+    /// (`terminal.graphics_query`), so it draws images.
+    graphics_supported,
+    /// `CSI ? … c`: the terminal's primary device attributes, which it answers after the
+    /// graphics query; without that answer first, it does not draw images.
+    device_attributes,
 };
 
 /// An SGR mouse report the editor acts on: the left button pressed or dragged, or the wheel.
@@ -208,6 +214,7 @@ pub const InputDecoder = struct {
         }
 
         if (b1 == ']') return parseOsc(buf, flush);
+        if (b1 == '_') return parseApc(buf, flush);
 
         if (b1 == 'O') {
             if (buf.len < 3) return null;
@@ -280,6 +287,28 @@ fn oscEscape(selector: []const u8, body: []const u8, len: usize) InputDecoder.Es
         }
     }
     return .{ .len = len, .result = .discard };
+}
+
+/// `ESC _ G <body> ESC \\`: a kitty graphics reply. Only the answer to the graphics query
+/// (`i=31`) is kept; others are dropped rather than typed as Alt+_ and text. `ESC _` not
+/// followed by `G` is Alt+_. Like `parseOsc`, only the ambiguous prefix (`ESC _` or
+/// `ESC _ G`) is Alt+_ at an idle flush (`flush == .all`); once a body has begun, a split
+/// reply waits whatever `flush` is, so its rest is not typed as text.
+fn parseApc(buf: []const u8, flush: Flush) ?InputDecoder.Escape {
+    const alt_underscore: InputDecoder.Escape = .{ .len = 2, .result = .{ .emit = keyItem(withMods(.char('_'), .{ .alt = true })) } };
+    if (buf.len >= 3 and buf[2] != 'G') return alt_underscore;
+    if (buf.len <= 3) return if (flush == .all) alt_underscore else null;
+    var idx: usize = 3;
+    while (idx < buf.len) : (idx += 1) {
+        if (buf[idx] != 0x1b) continue;
+        if (idx + 1 >= buf.len) return null;
+        if (buf[idx + 1] != '\\') return .{ .len = idx, .result = .discard };
+        const body = buf[3..idx];
+        const ok = std.mem.eql(u8, body, "i=31;OK");
+        return .{ .len = idx + 2, .result = if (ok) .{ .emit = .graphics_supported } else .discard };
+    }
+    if (buf.len > 4096) return .{ .len = buf.len, .result = .discard };
+    return null;
 }
 
 /// DEC mode 2031's color-scheme reports: `CSI ? 997 ; 1 n` (dark), `; 2 n` (light) and
@@ -376,6 +405,7 @@ fn decodeCsi(params: []const u8, final: u8) ?DecodedInput {
     const p1 = parts.next();
     const mt = parseModsAndEventType(p1);
     if (final == 'u') return decodeKittyKey(p0, mt);
+    if (final == 'c' and std.mem.startsWith(u8, params, "?")) return .device_attributes;
     if (mt.event_type == 3) return .ignored_release;
     if (final == 'Z') {
         // Back-tab: Shift-Tab without the Kitty protocol.
@@ -467,6 +497,8 @@ fn formatDecoded(out: *std.Io.Writer.Allocating, items: []const DecodedInput) !v
         .background => |rgb| try out.writer.print("(bg #{x:0>2}{x:0>2}{x:0>2})", .{ rgb[0], rgb[1], rgb[2] }),
         .color_scheme => |a| try out.writer.print("(scheme {t})", .{a}),
         .color_scheme_changed => try out.writer.writeAll("(scheme?)"),
+        .graphics_supported => try out.writer.writeAll("(graphics)"),
+        .device_attributes => try out.writer.writeAll("(da)"),
     };
 }
 
@@ -547,6 +579,25 @@ test "terminal color replies decode as reports, not keys" {
     try testing.expectEqual(0, items.len);
     const done = try d.feed("\\");
     try testing.expectEqual([3]u8{ 0xff, 0xff, 0xff }, done[0].background);
+}
+
+test "the kitty graphics query's replies decode as reports, not keys" {
+    try expectDecoded("\x1b_Gi=31;OK\x1b\\\x1b[?62;22;52c", "(graphics)(da)");
+    // An error, or a reply to another image, is swallowed.
+    try expectDecoded("\x1b_Gi=31;EINVAL:bad\x1b\\\x1b_Gi=7062;OK\x1b\\", "");
+    // Alt+_ stays a key.
+    try expectDecoded("\x1b_a", "<A-_>a");
+    var d: InputDecoder = .init(testing.allocator);
+    defer d.deinit();
+    try testing.expectEqual(0, (try d.feedComplete("\x1b_Gi=31;O")).len);
+    try expectDecodedItems(try d.feedComplete("K\x1b\\"), "(graphics)");
+    // A reply split inside its body waits through an idle flush instead of becoming text.
+    try testing.expectEqual(0, (try d.feedComplete("\x1b_Gi=31;O")).len);
+    try testing.expectEqual(0, (try d.flushPendingEscape()).len);
+    try expectDecodedItems(try d.feedComplete("K\x1b\\"), "(graphics)");
+    // Alt+_ then G, typed: an idle flush makes them keys, not a reply that never ends.
+    try testing.expectEqual(0, (try d.feedComplete("\x1b_G")).len);
+    try expectDecodedItems(try d.flushPendingEscape(), "<A-_>G");
 }
 
 test "terminal color replies wait through split feedComplete reads" {

@@ -18,10 +18,32 @@ const viewport = @import("viewport.zig");
 const max_rows = 200;
 const max_row_bytes = 4096;
 
+/// A row of a block as plugins hand it over: with `image`, the image's rows take its place
+/// in views whose terminal draws images, and its text is what the others show.
+pub const SpecLine = struct {
+    text: []const u8,
+    style: view.BlockStyle = .normal,
+    image: ?SpecImage = null,
+};
+
+/// A PNG, standard base64, shown in `rows` rows of `cols` columns.
+pub const SpecImage = struct {
+    png: []const u8,
+    cols: u16,
+    rows: u16,
+};
+
+/// An image takes at most this many rows and columns.
+const max_image_rows = 100;
+const max_image_cols = 500;
+
+/// Image ids are unique on the server, as clients keep images by id across buffers.
+var next_image_id: std.atomic.Value(u64) = .init(1);
+
 /// A block as plugins hand it over and get it back.
 pub const Spec = struct {
     line: u32,
-    lines: []const view.BlockLine = &.{},
+    lines: []const SpecLine = &.{},
     until: ?[]const u8 = null,
     /// Labels the cell the line is in, in a document shown as cells ("[3]").
     badge: []const u8 = "",
@@ -31,18 +53,35 @@ pub const Spec = struct {
 
 pub const Info = struct { id: u64, line: u32, badge: []const u8, data: []const u8 };
 
+pub const Image = struct {
+    id: u64,
+    /// Owned.
+    png: []u8,
+    cols: u16,
+    rows: u16,
+};
+
+const Line = struct {
+    text: []u8,
+    style: view.BlockStyle,
+    image: ?Image = null,
+};
+
 const Block = struct {
     id: u64,
     plugin_id: []u8,
     anchor: text_mod.Anchor,
-    lines: []view.BlockLine,
+    lines: []Line,
     until: ?[]u8,
     badge: []u8,
     data: []u8,
 
     fn deinit(b: *Block, gpa: Allocator) void {
         gpa.free(b.plugin_id);
-        for (b.lines) |l| gpa.free(l.text);
+        for (b.lines) |l| {
+            gpa.free(l.text);
+            if (l.image) |img| gpa.free(img.png);
+        }
         gpa.free(b.lines);
         if (b.until) |u| gpa.free(u);
         gpa.free(b.badge);
@@ -67,8 +106,13 @@ pub const Blocks = struct {
         } else return null else null;
         const rope = &snapshot.visible_text;
         const offset = rope.pointToOffset(.{ .row = @min(spec.line, rope.maxPoint().row), .column = 0 });
-        const lines = gpa.alloc(view.BlockLine, @min(spec.lines.len, max_rows)) catch oom();
-        for (lines, spec.lines[0..lines.len]) |*dst, src| dst.* = .{ .text = sanitize(gpa, src.text), .style = src.style };
+        const lines = gpa.alloc(Line, @min(spec.lines.len, max_rows)) catch oom();
+        const before: []const Line = if (old) |i| s.list.items[i].lines else &.{};
+        for (lines, spec.lines[0..lines.len]) |*dst, src| dst.* = .{
+            .text = sanitize(gpa, src.text),
+            .style = src.style,
+            .image = if (src.image) |img| storeImage(gpa, img, before) else null,
+        };
         var block: Block = .{
             .id = id orelse s.next_id,
             .plugin_id = gpa.dupe(u8, plugin_id) catch oom(),
@@ -119,8 +163,15 @@ pub const Blocks = struct {
         return out.items;
     }
 
-    /// The rows to draw, by line, sorted.
-    pub fn layout(s: *const Blocks, arena: Allocator, snapshot: *const text_mod.BufferSnapshot) []const viewport.Block {
+    /// The image `id`, if a block still has it. Borrowed.
+    pub fn image(s: *const Blocks, id: u64) ?Image {
+        for (s.list.items) |b| for (b.lines) |l| if (l.image) |img| if (img.id == id) return img;
+        return null;
+    }
+
+    /// The rows to draw, by line, sorted. An image takes its rows when `graphics` (the
+    /// view's terminal draws images); otherwise its line shows its text.
+    pub fn layout(s: *const Blocks, arena: Allocator, snapshot: *const text_mod.BufferSnapshot, graphics: bool) []const viewport.Block {
         if (s.list.items.len == 0) return &.{};
         const rope = &snapshot.visible_text;
         var out: std.ArrayList(viewport.Block) = .empty;
@@ -128,9 +179,20 @@ pub const Blocks = struct {
             if (b.lines.len == 0 and b.badge.len == 0) continue;
             var row = rowOf(snapshot, b) orelse continue;
             if (b.until) |prefix| row = sectionEnd(rope, row, prefix);
-            const rows = arena.alloc(view.BlockLine, b.lines.len) catch oom();
-            for (rows, b.lines) |*dst, src| dst.* = .{ .text = arena.dupe(u8, src.text) catch oom(), .style = src.style };
-            out.append(arena, .{ .line = row, .rows = rows, .badge = arena.dupe(u8, b.badge) catch oom() }) catch oom();
+            var rows: std.ArrayList(view.BlockLine) = .empty;
+            for (b.lines) |src| {
+                const img = (if (graphics) src.image else null) orelse {
+                    rows.append(arena, .{ .text = arena.dupe(u8, src.text) catch oom(), .style = src.style }) catch oom();
+                    continue;
+                };
+                for (0..img.rows) |r| rows.append(arena, .{ .text = "", .image = .{
+                    .id = img.id,
+                    .row = @intCast(r),
+                    .rows = img.rows,
+                    .cols = img.cols,
+                } }) catch oom();
+            }
+            out.append(arena, .{ .line = row, .rows = rows.items, .badge = arena.dupe(u8, b.badge) catch oom() }) catch oom();
         }
         std.mem.sort(viewport.Block, out.items, {}, struct {
             fn f(_: void, a: viewport.Block, b: viewport.Block) bool {
@@ -186,6 +248,37 @@ pub fn section(rope: *const Rope, row: u32, prefix: []const u8) view.LineRange {
     return .{ .start = head, .end = sectionEnd(rope, head, prefix) };
 }
 
+/// `img` kept, under the id of the same image in `before` (the lines it replaces) so that
+/// clients that have it are not sent it again; null when it is not a PNG.
+fn storeImage(gpa: Allocator, img: SpecImage, before: []const Line) ?Image {
+    if (!isBase64Png(img.png)) return null;
+    const id = for (before) |l| {
+        if (l.image) |had| if (std.mem.eql(u8, had.png, img.png)) break had.id;
+    } else next_image_id.fetchAdd(1, .monotonic);
+    return .{
+        .id = id,
+        .png = gpa.dupe(u8, img.png) catch oom(),
+        .cols = std.math.clamp(img.cols, 1, max_image_cols),
+        .rows = std.math.clamp(img.rows, 1, max_image_rows),
+    };
+}
+
+/// Whether `s` is padded standard base64 of a file starting with PNG's signature and
+/// header. Clients pass it on to their terminal as it is, so nothing else may be in it.
+pub fn isBase64Png(s: []const u8) bool {
+    // The signature, then IHDR's length, type, width and height: 24 bytes, 32 characters.
+    if (s.len < 32 or s.len % 4 != 0) return false;
+    for (s, 0..) |c, i| switch (c) {
+        'A'...'Z', 'a'...'z', '0'...'9', '+', '/' => {},
+        // Only at the end, at most two.
+        '=' => if (i < s.len - 2 or (i == s.len - 2 and s[s.len - 1] != '=')) return false,
+        else => return false,
+    };
+    var head: [24]u8 = undefined;
+    std.base64.standard.Decoder.decode(&head, s[0..32]) catch return false;
+    return std.mem.eql(u8, head[0..8], "\x89PNG\r\n\x1a\n") and std.mem.eql(u8, head[12..16], "IHDR");
+}
+
 /// `text` as it may reach a terminal: tabs expanded and control characters dropped, so a
 /// program's output cannot send escape sequences to the client.
 pub fn sanitize(gpa: Allocator, text: []const u8) []u8 {
@@ -222,15 +315,61 @@ test "a block follows its section and hides with its line" {
     var blocks: Blocks = .{};
     defer blocks.deinit(gpa);
     const id = blocks.set(gpa, doc.snapshot(), "p", null, .{ .line = 0, .until = "# %%", .lines = &.{.{ .text = "1" }} }).?;
-    try std.testing.expectEqual(1, blocks.layout(a, doc.snapshot())[0].line);
+    try std.testing.expectEqual(1, blocks.layout(a, doc.snapshot(), true)[0].line);
 
     var ctx = doc.newViewContext();
     defer ctx.deinit(gpa);
     defer doc.closeViewContext(&ctx);
     _ = try doc.applyPointEditsFor(&ctx, &.{.{ .start = .{ .row = 1, .column = 5 }, .end = .{ .row = 1, .column = 5 }, .new_text = "\nc = 2" }});
-    try std.testing.expectEqual(2, blocks.layout(a, doc.snapshot())[0].line);
+    try std.testing.expectEqual(2, blocks.layout(a, doc.snapshot(), true)[0].line);
 
     _ = try doc.applyPointEditsFor(&ctx, &.{.{ .start = .{ .row = 0, .column = 0 }, .end = .{ .row = 1, .column = 0 }, .new_text = "" }});
-    try std.testing.expectEqual(0, blocks.layout(a, doc.snapshot()).len);
+    try std.testing.expectEqual(0, blocks.layout(a, doc.snapshot(), true).len);
     try std.testing.expect(blocks.remove(gpa, "p", id));
+}
+
+test "an image takes its rows where terminals draw images, its line's text elsewhere, and keeps its id" {
+    const gpa = std.testing.allocator;
+    const Document = @import("../core/document.zig").Document;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var doc: Document = .init(gpa, "# %%\nplot()\n");
+    defer doc.deinit();
+    var blocks: Blocks = .{};
+    defer blocks.deinit(gpa);
+    var b64: [32]u8 = undefined;
+    const png = std.base64.standard.Encoder.encode(&b64, "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x02\x00\x00\x00\x01");
+    const lines = [_]SpecLine{
+        .{ .text = "out" },
+        .{ .text = "[image/png]", .style = .muted, .image = .{ .png = png, .cols = 10, .rows = 3 } },
+        // Not a PNG: only its text shows.
+        .{ .text = "[bad]", .image = .{ .png = "AAAA", .cols = 10, .rows = 3 } },
+    };
+    const id = blocks.set(gpa, doc.snapshot(), "p", null, .{ .line = 0, .until = "# %%", .lines = &lines }).?;
+
+    const drawn = blocks.layout(a, doc.snapshot(), true)[0].rows;
+    try std.testing.expectEqual(5, drawn.len);
+    try std.testing.expectEqualStrings("out", drawn[0].text);
+    const img = drawn[1].image.?;
+    try std.testing.expectEqual(0, img.row);
+    try std.testing.expectEqual(2, drawn[3].image.?.row);
+    try std.testing.expectEqual(10, img.cols);
+    try std.testing.expectEqualStrings("[bad]", drawn[4].text);
+    try std.testing.expectEqualStrings(png, blocks.image(img.id).?.png);
+
+    const plain = blocks.layout(a, doc.snapshot(), false)[0].rows;
+    try std.testing.expectEqual(3, plain.len);
+    try std.testing.expectEqualStrings("[image/png]", plain[1].text);
+    try std.testing.expectEqual(null, plain[1].image);
+
+    // Set again with the same picture, it keeps its id; with another, it gets a new one.
+    _ = blocks.set(gpa, doc.snapshot(), "p", id, .{ .line = 0, .until = "# %%", .lines = &lines });
+    try std.testing.expectEqual(img.id, blocks.layout(a, doc.snapshot(), true)[0].rows[1].image.?.id);
+    var other_b64: [32]u8 = undefined;
+    const other = std.base64.standard.Encoder.encode(&other_b64, "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x03\x00\x00\x00\x01");
+    _ = blocks.set(gpa, doc.snapshot(), "p", id, .{ .line = 0, .until = "# %%", .lines = &.{.{ .text = "", .image = .{ .png = other, .cols = 10, .rows = 3 } }} });
+    const next = blocks.layout(a, doc.snapshot(), true)[0].rows[0].image.?.id;
+    try std.testing.expect(next != img.id);
+    try std.testing.expectEqual(null, blocks.image(img.id));
 }

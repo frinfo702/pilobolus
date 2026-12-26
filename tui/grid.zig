@@ -67,6 +67,20 @@ pub const Cell = struct {
 
 pub const Pos = struct { row: u16, col: u16 };
 
+/// A row of the grid that a row of an image is drawn over, from column `col`: blank cells
+/// of `style` until something else (an overlay) is drawn on them.
+pub const ImageRow = struct {
+    row: u16,
+    col: u16,
+    /// Columns the image may take from `col`.
+    cols: u16,
+    id: u64,
+    /// The image's row drawn here, of `rows`.
+    image_row: u16,
+    rows: u16,
+    style: CellStyle,
+};
+
 /// A `width × height` grid of cells, with where the cursor is and its shape.
 pub const ScreenGrid = struct {
     gpa: Allocator,
@@ -75,6 +89,8 @@ pub const ScreenGrid = struct {
     cells: []Cell,
     cursor_pos: ?Pos = null,
     cursor_shape: CursorShape = .block,
+    /// The rows images are drawn over, top to bottom.
+    images: std.ArrayList(ImageRow) = .empty,
 
     /// A blank grid of spaces, at least 1×1.
     pub fn init(gpa: Allocator, width: u16, height: u16) Allocator.Error!ScreenGrid {
@@ -88,6 +104,7 @@ pub const ScreenGrid = struct {
     pub fn deinit(g: *ScreenGrid) void {
         for (g.cells) |*c| c.glyph.deinit(g.gpa);
         g.gpa.free(g.cells);
+        g.images.deinit(g.gpa);
         g.* = undefined;
     }
 
@@ -108,6 +125,19 @@ pub const ScreenGrid = struct {
         g.width = w;
         g.height = h;
         g.cursor_pos = null;
+        g.images.clearRetainingCapacity();
+    }
+
+    /// Whether the cells of image row `r` are still as it left them: nothing was drawn
+    /// over them since.
+    pub fn imageRowClear(g: *const ScreenGrid, r: ImageRow, cols: u16) bool {
+        var col = r.col;
+        while (col < r.col +| cols) : (col += 1) {
+            const c = g.cell(r.row, col) orelse return false;
+            const t = c.text() orelse return false;
+            if (!std.mem.eql(u8, t, " ") or !c.style.eql(r.style)) return false;
+        }
+        return true;
     }
 
     /// Blanks every cell.

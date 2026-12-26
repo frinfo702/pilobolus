@@ -23,7 +23,18 @@ pub const Form = enum {
 };
 
 pub const Style = enum { normal, muted, @"error" };
-pub const Line = struct { text: []const u8, style: Style = .normal };
+/// A row under a cell. With `image`, the image's rows take its place in a terminal that
+/// draws images, and the text is what the others show.
+pub const Line = struct { text: []const u8, style: Style = .normal, image: ?Image = null };
+/// A PNG (standard base64) drawn in `rows` rows of `cols` columns.
+pub const Image = struct { png: []const u8, cols: u16, rows: u16 };
+
+/// An image is drawn at its size in cells of 8 × 16 pixels (as a browser shows it at 100%),
+/// at most this wide; the client fits it to the cells the terminal has.
+const image_max_cols = 80;
+const image_cell_px = [2]u32{ 8, 16 };
+/// A larger PNG is only named: it and the output that holds it must fit in a host call.
+const image_max_base64 = 1024 * 1024;
 
 /// Output rows shown under a cell; `:nb-output` has the rest.
 const shown_rows = 30;
@@ -505,7 +516,15 @@ pub fn render(a: Allocator, outputs: []const Value, count: Value, full: bool, fo
             var types = data.object.iterator();
             while (types.next()) |e| if (std.mem.startsWith(u8, e.key_ptr.*, "image/")) {
                 has_image = true;
-                try rows.append(a, .{ .text = try std.fmt.allocPrint(a, "[{s}]  :nb-open shows it", .{e.key_ptr.*}), .style = .muted });
+                const png = std.mem.eql(u8, e.key_ptr.*, "image/png");
+                // A PNG is drawn in its place; where it cannot be, and for a JPEG, the row
+                // names the command that opens it in the system's viewer.
+                const how = if (png or std.mem.eql(u8, e.key_ptr.*, "image/jpeg")) "  :nb-open opens it" else "";
+                try rows.append(a, .{
+                    .text = try std.fmt.allocPrint(a, "[{s}]{s}", .{ e.key_ptr.*, how }),
+                    .style = .muted,
+                    .image = if (png) try cellImage(a, try joined(a, e.value_ptr.*)) else null,
+                });
             };
             // A figure's text is only its repr.
             if (!has_image) try addText(a, &rows, try joined(a, data.object.get("text/plain")), .normal);
@@ -523,6 +542,30 @@ pub fn render(a: Allocator, outputs: []const Value, count: Value, full: bool, fo
     return rows.items;
 }
 
+/// A PNG output as it is drawn under its cell: its size in cells of `image_cell_px`, at
+/// most `image_max_cols` wide. Null when it is too large to send, or not a PNG.
+fn cellImage(a: Allocator, saved: []const u8) !?Image {
+    const png = try compactBase64(a, saved);
+    if (png.len > image_max_base64 or png.len < 32) return null;
+    var head: [24]u8 = undefined;
+    std.base64.standard.Decoder.decode(&head, png[0..32]) catch return null;
+    if (!std.mem.eql(u8, head[0..8], "\x89PNG\r\n\x1a\n") or !std.mem.eql(u8, head[12..16], "IHDR")) return null;
+    const w: u64 = @max(std.mem.readInt(u32, head[16..20], .big), 1);
+    const h: u64 = @max(std.mem.readInt(u32, head[20..24], .big), 1);
+    const cols = std.math.clamp((w + image_cell_px[0] - 1) / image_cell_px[0], 1, image_max_cols);
+    // Its height at that width, rounded.
+    const rows = (2 * h * cols * image_cell_px[0] + w * image_cell_px[1]) / (2 * w * image_cell_px[1]);
+    return .{ .png = png, .cols = @intCast(cols), .rows = @intCast(std.math.clamp(rows, 1, 60)) };
+}
+
+/// `b64` without the line breaks a saved notebook may wrap it in.
+pub fn compactBase64(a: Allocator, b64: []const u8) ![]const u8 {
+    if (std.mem.indexOfAny(u8, b64, " \t\r\n") == null) return b64;
+    var out: std.ArrayList(u8) = try .initCapacity(a, b64.len);
+    for (b64) |ch| if (!std.ascii.isWhitespace(ch)) out.appendAssumeCapacity(ch);
+    return out.items;
+}
+
 /// The first image of `outputs`, as base64, with its MIME subtype.
 pub fn image(a: Allocator, outputs: []const Value) !?struct { kind: []const u8, base64: []const u8 } {
     for (outputs) |o| {
@@ -536,6 +579,51 @@ pub fn image(a: Allocator, outputs: []const Value) !?struct { kind: []const u8, 
 }
 
 const testing = std.testing;
+
+/// A PNG's signature and header, `w` × `h` pixels, in base64.
+fn pngHead(buf: *[32]u8, w: u32, h: u32) []const u8 {
+    var head: [24]u8 = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".* ++ @as([8]u8, undefined);
+    std.mem.writeInt(u32, head[16..20], w, .big);
+    std.mem.writeInt(u32, head[20..24], h, .big);
+    return std.base64.standard.Encoder.encode(buf, &head);
+}
+
+test "a PNG output is drawn under its cell at its size in cells, and other images are named" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var small: [32]u8 = undefined;
+    var wide: [32]u8 = undefined;
+    const json = try std.fmt.allocPrint(a,
+        \\[{{"output_type":"display_data","data":{{"image/png":"{s}","text/plain":"<Figure>"}}}},
+        \\ {{"output_type":"display_data","data":{{"image/png":["{s}","{s}"]}}}},
+        \\ {{"output_type":"display_data","data":{{"image/jpeg":"A"}}}},
+        \\ {{"output_type":"display_data","data":{{"image/png":"bm90IGEgcG5n"}}}}]
+    , .{ pngHead(&small, 600, 400), pngHead(&wide, 4000, 1000)[0..16], pngHead(&wide, 4000, 1000)[16..] });
+    const outputs = try std.json.parseFromSliceLeaky(Value, a, json, .{});
+    const rows = try render(a, outputs.array.items, .null, false, .notebook);
+    try testing.expectEqual(4, rows.len);
+    // 600 × 400 pixels: 75 columns, and 25 rows of twice their width.
+    try testing.expectEqualStrings("[image/png]  :nb-open opens it", rows[0].text);
+    try testing.expectEqual(75, rows[0].image.?.cols);
+    try testing.expectEqual(25, rows[0].image.?.rows);
+    // A wide one is cut to 80 columns, its height with it; saved in lines, it is joined.
+    try testing.expectEqual(80, rows[1].image.?.cols);
+    try testing.expectEqual(10, rows[1].image.?.rows);
+    try testing.expectEqualStrings(pngHead(&wide, 4000, 1000), rows[1].image.?.png);
+    try testing.expectEqualStrings("[image/jpeg]  :nb-open opens it", rows[2].text);
+    try testing.expectEqual(null, rows[2].image);
+    // Not a PNG after all: only named.
+    try testing.expectEqual(null, rows[3].image);
+}
+
+test "an image's base64 loses the line breaks it was saved with" {
+    const a = testing.allocator;
+    try testing.expectEqualStrings("iVBORw0K", try compactBase64(a, "iVBORw0K"));
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    try testing.expectEqualStrings("iVBORw0KGgo=", try compactBase64(arena.allocator(), "iVBO\nRw0K\r\nGgo=\n"));
+}
 
 const sample =
     \\{
