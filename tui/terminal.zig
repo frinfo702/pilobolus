@@ -93,6 +93,15 @@ pub fn currentSize() ?ViewportSize {
     return .{ .width = @max(ws.col, 1), .height = @max(ws.row, 1) };
 }
 
+/// The size of a cell in pixels (width, height), or `null` when the terminal does not say.
+pub fn cellPixels() ?[2]u16 {
+    var ws: posix.winsize = undefined;
+    const req: c_int = @bitCast(@as(u32, posix.T.IOCGWINSZ));
+    if (std.c.ioctl(stdout_fd, req, &ws) != 0) return null;
+    if (ws.xpixel == 0 or ws.ypixel == 0 or ws.col == 0 or ws.row == 0) return null;
+    return .{ ws.xpixel / ws.col, ws.ypixel / ws.row };
+}
+
 test "raw mode clears line discipline and keeps the rest" {
     var t = std.mem.zeroes(posix.termios);
     t.lflag.ICANON = true;

@@ -526,12 +526,12 @@ test "Plugin Server: applyTextEdits errors and no-op indicator/status deduplicat
     // Repeated identical indicator or status updates should not broadcast redundant diffs.
     var o1: server_.Outcome = .init(gpa);
     defer o1.deinit();
-    srv.setPluginIndicator(&o1, "p", "ind", "ready", .normal);
+    srv.setPluginIndicator(&o1, "p", "ind", "ready", .normal, null);
     try t.expect(o1.broadcasts.items.len > 0);
 
     var o2: server_.Outcome = .init(gpa);
     defer o2.deinit();
-    srv.setPluginIndicator(&o2, "p", "ind", "ready", .normal);
+    srv.setPluginIndicator(&o2, "p", "ind", "ready", .normal, null);
     try t.expectEqual(@as(usize, 0), o2.broadcasts.items.len);
 
     var o3: server_.Outcome = .init(gpa);
@@ -817,6 +817,8 @@ fn sendKeys(s: *server_.Server, view_id: view_.ViewId, keys: []const u8) !void {
     }
 }
 
+const notebook_empty = "{\"cells\":[],\"metadata\":{},\"nbformat\":4,\"nbformat_minor\":5}\n";
+
 test "Plugin: the notebook plugin reads and writes .ipynb through its format" {
     if (!@hasDecl(build_options, "notebook_wasm")) return;
     const plugin_host = @import("../plugin/host.zig");
@@ -998,6 +1000,29 @@ test "Plugin: the notebook plugin reads and writes .ipynb through its format" {
     // Its metadata is c.ipynb's, not a new notebook's.
     try t.expect(std.mem.indexOf(u8, back, "kernelspec") == null);
 
+    // A kernel picked on a new cell's marker is saved, and the save gives that block the
+    // cell's id in its place: the plugin must then leave it, not take it for the kernel.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "k.ipynb", .data = notebook_empty });
+    const kpath = try std.fs.path.join(gpa, &.{ root, "k.ipynb" });
+    defer gpa.free(kpath);
+    var k_view = server.handle(.{ .attach_view = .{ .document = kpath, .size = .{ .width = 40, .height = 20 } } });
+    defer k_view.deinit();
+    const kv = k_view.attached_view.?;
+    const kid = server.views.get(kv).?.document_id;
+    try sendKeys(&server, kv, "i# %%<ret>1<esc>");
+    const picked = server.setBlock(&o, "notebook", kid, null, .{ .line = 0, .until = "# %%", .data =
+        \\{"kernelspec":{"name":"julia","display_name":"Julia","language":"julia"}}
+    }).?;
+    try sendKeys(&server, kv, ":w<ret>");
+    const with_kernel = try tmp.dir.readFileAlloc(t.io, "k.ipynb", gpa, .limited(4096));
+    defer gpa.free(with_kernel);
+    try t.expect(std.mem.indexOf(u8, with_kernel, "\"julia\"") != null);
+    var replaced = false;
+    for (server.getBlocks(o.arena(), "notebook", kid).?) |blk| if (blk.id == picked) {
+        replaced = std.mem.startsWith(u8, blk.data, "{\"cell\":");
+    };
+    try t.expect(replaced);
+
     // A script saved as a notebook gets its cells filled, so Enter adds a line to the cell.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "e.py", .data = "# %%\na\n# %%\nb\n" });
     const py = try std.fs.path.join(gpa, &.{ root, "e.py" });
@@ -1107,4 +1132,249 @@ test "Plugin: the notebook plugin reads and writes .ipynb through its format" {
     const again_json = try std.json.parseFromSlice(std.json.Value, gpa, again, .{});
     defer again_json.deinit();
     try t.expectEqual(1, again_json.value.object.get("cells").?.array.items.len);
+}
+
+fn typstInstalled() bool {
+    const res = std.process.run(gpa, t.io, .{ .argv = &.{ "typst", "--version" } }) catch return false;
+    gpa.free(res.stdout);
+    gpa.free(res.stderr);
+    return res.term == .exited and res.term.exited == 0;
+}
+
+/// The PNG of the next image message (owned), or null for one taking the image away.
+fn waitImage(c: *Client) !?[]u8 {
+    for (0..400) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value != .image) continue;
+        const img = msg.value.image.image orelse return null;
+        return try gpa.dupe(u8, img.png_base64);
+    }
+    return error.NoImage;
+}
+
+test "Plugin E2E: typst-preview shows the page beside the text and draws it again as the buffer changes" {
+    if (!@hasDecl(build_options, "typst_preview_wasm")) return;
+    if (!typstInstalled()) return error.SkipZigTest;
+    const plugin_host = @import("../plugin/host.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const sock = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/pb.sock", .{&tmp.sub_path});
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.typ", .data = "= Hello\n" });
+
+    var registry: lang.LanguageRegistry = .builtin(gpa);
+    defer registry.deinit();
+    var services: services_.Services = .init(gpa, t.io, root, &registry);
+    defer services.deinit();
+    var srv = server_.Server.init(gpa, t.io);
+    srv.setWorkspaceRoot(root);
+    srv.config.index_enabled = false;
+    srv.config.watch = false;
+    const socket = try ipc.SocketServer.bind(gpa, t.io, sock, srv, &services);
+    defer socket.destroy();
+
+    const wasm = try Io.Dir.cwd().readFileAlloc(t.io, build_options.typst_preview_wasm, gpa, .limited(4 * 1024 * 1024));
+    defer gpa.free(wasm);
+    var m = try plugin_manifest.Manifest.defaultForId(gpa, "typst-preview", "plugin.wasm");
+    defer m.deinit(gpa);
+    const exec_list = try gpa.alloc([]u8, 1);
+    exec_list[0] = try gpa.dupe(u8, "typst");
+    m.permissions.exec = exec_list;
+    try socket.loadPlugin(m, wasm, "{\"width\":40}");
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn run(s: *ipc.SocketServer) void {
+            s.run() catch {};
+        }
+    }.run, .{socket});
+    defer thread.join();
+    defer socket.requestShutdown();
+
+    const c = try Client.connect(sock);
+    defer c.close();
+    const path = try std.fs.path.join(a, &.{ root, "a.typ" });
+    const v = try attachTo(c, .{ .document = path, .size = test_size });
+    var seq: u64 = 0;
+    try c.sendKeys(v, &seq, ":typst-preview");
+    try c.sendEnter(v, &seq);
+    try c.writer.interface.flush();
+    const first = (try waitImage(c)) orelse return error.TestUnexpectedResult;
+    defer gpa.free(first);
+    try t.expect(plugin_host.isBase64Png(first));
+
+    // An unsaved edit is drawn too.
+    try c.sendKeys(v, &seq, "OWorld");
+    seq += 1;
+    try c.send(.{ .input = .{ .view_id = v, .seq = seq, .event = .{ .key = .{ .code = .escape, .modifiers = .{} } } } });
+    try c.writer.interface.flush();
+    const second = (try waitImage(c)) orelse return error.TestUnexpectedResult;
+    defer gpa.free(second);
+    try t.expect(plugin_host.isBase64Png(second));
+    try t.expect(!std.mem.eql(u8, first, second));
+
+    try c.sendKeys(v, &seq, ":typst-preview");
+    try c.sendEnter(v, &seq);
+    try c.writer.interface.flush();
+    // Pages of edits made before it may come first.
+    while (try waitImage(c)) |png| gpa.free(png);
+}
+
+test "Plugin: a watched document reports its opening, its changes and its closing" {
+    if (!@hasDecl(build_options, "typst_preview_wasm")) return;
+    const plugin_host = @import("../plugin/host.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", gpa);
+    defer gpa.free(root);
+    var plugins = plugin_host.Manager.init(gpa, t.io, root, .{});
+    defer plugins.deinit();
+    const wasm = try Io.Dir.cwd().readFileAlloc(t.io, build_options.typst_preview_wasm, gpa, .limited(4 * 1024 * 1024));
+    defer gpa.free(wasm);
+    var manifest = try plugin_manifest.Manifest.defaultForId(gpa, "typst-preview", "plugin.wasm");
+    defer manifest.deinit(gpa);
+    // It watches `.typ` files from `pb_init`.
+    try plugins.loadPlugin(manifest, wasm, "{}");
+
+    var server: server_.Server = .init(gpa, t.io);
+    defer server.deinit();
+    server.formats = &plugins;
+    var o: server_.Outcome = .init(gpa);
+    defer o.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.typ", .data = "= A\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "b.txt", .data = "b\n" });
+    var why: []const u8 = "";
+    const doc = try server.openFile(&o, try std.fs.path.join(a, &.{ root, "a.typ" }), &why);
+    _ = try server.openFile(&o, try std.fs.path.join(a, &.{ root, "b.txt" }), &why);
+
+    const opened = server.takeDocumentEvents(a);
+    try t.expectEqual(1, opened.len);
+    try t.expectEqual(.changed, opened[0].kind);
+    try t.expectEqual(@backingInt(doc), opened[0].document_id);
+    try t.expect(std.mem.endsWith(u8, opened[0].path, "a.typ"));
+    try t.expectEqual(0, server.takeDocumentEvents(a).len);
+
+    const edit = [_]@import("../lsp/manager.zig").TextEdit{.{
+        .start = @import("../rope/rope.zig").Point.init(0, 0),
+        .end = @import("../rope/rope.zig").Point.init(0, 0),
+        .new_text = "x",
+    }};
+    _ = try server.applyTextEdits(&o, doc, &edit);
+    const changed = server.takeDocumentEvents(a);
+    try t.expectEqual(1, changed.len);
+    try t.expectEqual(.changed, changed[0].kind);
+
+    server.removeDocument(doc);
+    const closed = server.takeDocumentEvents(a);
+    try t.expectEqual(1, closed.len);
+    try t.expectEqual(.closed, closed[0].kind);
+    try t.expectEqual(0, server.takeDocumentEvents(a).len);
+}
+
+/// What `choose` needs of the editor, straight to a `Server` (no socket, no lock).
+const NotebookBridge = struct {
+    const plugin_host = @import("../plugin/host.zig");
+    const blocks_ = @import("blocks.zig");
+
+    fn of(ctx: ?*anyopaque) *server_.Server {
+        return @ptrCast(@alignCast(ctx.?));
+    }
+    fn activeView(ctx: ?*anyopaque, arena: std.mem.Allocator, view_id: ?u64) ?plugin_host.ActiveViewResult {
+        const info = of(ctx).activeViewSnapshot(arena, if (view_id) |v| @fromBackingInt(v) else null) orelse return null;
+        return .{
+            .view_id = @backingInt(info.view_id),
+            .document_id = @backingInt(info.document_id),
+            .path = info.path,
+            .language = info.language,
+            .line = info.line,
+            .column_byte = info.column_byte,
+            .dirty = info.dirty,
+        };
+    }
+    fn bufferText(ctx: ?*anyopaque, arena: std.mem.Allocator, doc_id: u64, from: ?u32, to: ?u32) ?[]const u8 {
+        return of(ctx).documentText(arena, @fromBackingInt(doc_id), from, to);
+    }
+    fn setBlock(ctx: ?*anyopaque, plugin_id: []const u8, doc_id: u64, id: ?u64, spec: blocks_.Spec) ?u64 {
+        var o: server_.Outcome = .init(gpa);
+        defer o.deinit();
+        return of(ctx).setBlock(&o, plugin_id, @fromBackingInt(doc_id), id, spec);
+    }
+    fn removeBlocks(ctx: ?*anyopaque, plugin_id: []const u8, doc_id: u64, id: ?u64) bool {
+        var o: server_.Outcome = .init(gpa);
+        defer o.deinit();
+        return of(ctx).removeBlocks(&o, plugin_id, @fromBackingInt(doc_id), id);
+    }
+    fn getBlocks(ctx: ?*anyopaque, arena: std.mem.Allocator, plugin_id: []const u8, doc_id: u64) ?[]const blocks_.Info {
+        return of(ctx).getBlocks(arena, plugin_id, @fromBackingInt(doc_id));
+    }
+};
+
+test "Plugin: a kernel picked again, before and after a save, keeps one kernelspec block and the cell's" {
+    if (!@hasDecl(build_options, "notebook_wasm")) return;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", gpa);
+    defer gpa.free(root);
+
+    var server: server_.Server = .init(gpa, t.io);
+    defer server.deinit();
+    var plugins = NotebookBridge.plugin_host.Manager.init(gpa, t.io, root, .{
+        .ctx = &server,
+        .get_active_view = NotebookBridge.activeView,
+        .get_buffer_text = NotebookBridge.bufferText,
+        .set_block = NotebookBridge.setBlock,
+        .remove_blocks = NotebookBridge.removeBlocks,
+        .get_blocks = NotebookBridge.getBlocks,
+    });
+    defer plugins.deinit();
+    const wasm = try Io.Dir.cwd().readFileAlloc(t.io, build_options.notebook_wasm, gpa, .limited(4 * 1024 * 1024));
+    defer gpa.free(wasm);
+    var manifest = try plugin_manifest.Manifest.defaultForId(gpa, "notebook", "plugin.wasm");
+    defer manifest.deinit(gpa);
+    try plugins.loadPlugin(manifest, wasm, "{}");
+    server.formats = &plugins;
+
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "k.ipynb", .data = notebook_empty });
+    const path = try std.fs.path.join(gpa, &.{ root, "k.ipynb" });
+    defer gpa.free(path);
+    var attached = server.handle(.{ .attach_view = .{ .document = path, .size = .{ .width = 40, .height = 20 } } });
+    defer attached.deinit();
+    const v = attached.attached_view.?;
+    const doc = server.views.get(v).?.document_id;
+    try sendKeys(&server, v, "i# %%<ret>1<esc>");
+
+    // The name each pick saves, and whether a save comes after it.
+    for ([_]struct { []const u8, bool }{ .{ "julia", false }, .{ "ir", true }, .{ "deno", true }, .{ "ir", true } }, 0..) |step, i| {
+        const item = try std.fmt.allocPrint(gpa,
+            \\{{"kernel":"{s}","kernelspec":{{"name":"{s}","display_name":"{s}","language":"x"}}}}
+        , .{ step[0], step[0], step[0] });
+        defer gpa.free(item);
+        plugins.dispatchPickerSelect("notebook", 1, item, @backingInt(v));
+        if (step[1]) try sendKeys(&server, v, ":w<ret>");
+
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        var kernelspecs: usize = 0;
+        var cells: usize = 0;
+        for (server.getBlocks(arena.allocator(), "notebook", doc).?) |b| {
+            if (std.mem.startsWith(u8, b.data, "{\"kernelspec\":")) kernelspecs += 1;
+            if (std.mem.startsWith(u8, b.data, "{\"cell\":")) cells += 1;
+        }
+        // The first save gives the block to the new cell; after that the cell has its own,
+        // and each pick takes the last one's block away.
+        try t.expectEqual(@as(usize, if (i == 1) 0 else 1), kernelspecs);
+        try t.expectEqual(@as(usize, if (i == 0) 0 else 1), cells);
+        if (step[1]) {
+            const file = try tmp.dir.readFileAlloc(t.io, "k.ipynb", gpa, .limited(4096));
+            defer gpa.free(file);
+            const want = try std.fmt.allocPrint(gpa, "\"name\": \"{s}\"", .{step[0]});
+            defer gpa.free(want);
+            try t.expect(std.mem.indexOf(u8, file, want) != null);
+        }
+    }
 }

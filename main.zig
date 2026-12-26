@@ -20,7 +20,7 @@ const usage =
     \\USAGE:
     \\    pb [--socket <path>] [--config <path>] [--server-exe <pb>] [file]
     \\    pb --server [--socket <path>]
-    \\    pb --beside <view> | --float-of <view>   (used by plugins that open windows)
+    \\    pb --beside <view> | --float-of <view> | --image-of <view>   (used by plugins that open windows)
     \\    pb --log-path [--socket <path>]
     \\    pb query [--json] <command> [args] (see pb query --help)
     \\    pb run [--socket <path>] [--config <path>] -- <cmd> [args]
@@ -61,10 +61,17 @@ const Args = struct {
     log_path: bool = false,
     /// Run the server instead of the client.
     server: bool = false,
-    /// The view to split from, and the view whose picker or popup to show. For programs that
-    /// open windows for the editor (plugins), which get the ids from it.
+    /// The view to split from, the view whose picker or popup to show, and the view whose
+    /// image to show. For programs that open windows for the editor (plugins), which get the
+    /// ids from it.
     beside: ?protocol.view.ViewId = null,
     float_of: ?protocol.view.ViewId = null,
+    image_of: ?protocol.view.ViewId = null,
+
+    /// How many of `--beside`, `--float-of` and `--image-of` were given.
+    fn windowFlags(a: Args) u8 {
+        return @as(u8, @intFromBool(a.beside != null)) + @intFromBool(a.float_of != null) + @intFromBool(a.image_of != null);
+    }
 };
 
 /// Why the arguments were refused, for the caller to print.
@@ -84,13 +91,21 @@ fn parseArgs(argv: []const [:0]const u8, why: *ArgError) error{InvalidArgs}!?Arg
             a.server = true;
             continue;
         }
-        if (std.mem.eql(u8, arg, "--beside") or std.mem.eql(u8, arg, "--float-of")) {
+        const window: ?*?protocol.view.ViewId = if (std.mem.eql(u8, arg, "--beside"))
+            &a.beside
+        else if (std.mem.eql(u8, arg, "--float-of"))
+            &a.float_of
+        else if (std.mem.eql(u8, arg, "--image-of"))
+            &a.image_of
+        else
+            null;
+        if (window) |dst| {
             i += 1;
             const id = std.fmt.parseInt(u64, if (i < argv.len) argv[i] else "", 10) catch {
                 why.* = .{ .message = "option requires a view id", .arg = arg };
                 return error.InvalidArgs;
             };
-            (if (arg[2] == 'b') &a.beside else &a.float_of).* = @fromBackingInt(id);
+            dst.* = @fromBackingInt(id);
             continue;
         }
         const value: *?[]const u8 = if (std.mem.eql(u8, arg, "--socket"))
@@ -125,16 +140,16 @@ fn parseArgs(argv: []const [:0]const u8, why: *ArgError) error{InvalidArgs}!?Arg
         why.* = .{ .message = "--server and --log-path take no file, got", .arg = a.file.? };
         return error.InvalidArgs;
     }
-    if (a.beside != null and a.float_of != null) {
-        why.* = .{ .message = "--beside and --float-of cannot be combined" };
+    if (a.windowFlags() > 1) {
+        why.* = .{ .message = "--beside, --float-of and --image-of cannot be combined" };
         return error.InvalidArgs;
     }
-    if ((a.server or a.log_path) and (a.beside != null or a.float_of != null)) {
-        why.* = .{ .message = "--server and --log-path cannot be combined with --beside or --float-of" };
+    if ((a.server or a.log_path) and a.windowFlags() > 0) {
+        why.* = .{ .message = "--server and --log-path cannot be combined with --beside, --float-of or --image-of" };
         return error.InvalidArgs;
     }
-    if (a.float_of != null and a.file != null) {
-        why.* = .{ .message = "--float-of takes no file, got", .arg = a.file.? };
+    if ((a.float_of != null or a.image_of != null) and a.file != null) {
+        why.* = .{ .message = "--float-of and --image-of take no file, got", .arg = a.file.? };
         return error.InvalidArgs;
     }
     return a;
@@ -202,7 +217,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     // Ask about an unreviewed project config while the terminal is still in cooked mode.
     // A window opened from a running editor has nothing to ask about.
-    if (args.beside == null and args.float_of == null) try reviewProjectConfig(gpa, io, config, init.environ_map, root, socket);
+    if (args.windowFlags() == 0) try reviewProjectConfig(gpa, io, config, init.environ_map, root, socket);
 
     const file = if (args.file) |f| try std.fs.path.resolve(gpa, &.{ cwd, f }) else null;
     defer if (file) |f| gpa.free(f);
@@ -221,6 +236,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer client_session.deinit();
     client_session.client.beside = args.beside;
     client_session.client.float_of = args.float_of;
+    client_session.client.image_of = args.image_of;
     client_session.client.env = init.environ_map;
     if (builtin.mode == .debug) client_session.client.notice = pb.tui.client.debug_build_notice;
 
@@ -229,6 +245,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 1;
     };
     const result = client_session.run(file);
+    client_session.client.dropImage(&client_session.stdout.interface);
     raw.leave();
     result catch |err| {
         if (err == error.ReconnectFailed) {
@@ -886,6 +903,7 @@ const Session = struct {
             return;
         };
         s.client.sendDetach() catch {};
+        s.client.dropImage(&s.stdout.interface);
         // The next server sets the mouse again if its config wants it.
         if (s.client.display.mouse) {
             s.stdout.interface.writeAll(pb.tui.client.mouse_off) catch {};
@@ -901,6 +919,7 @@ const Session = struct {
         s.to_server = stream.writer(s.io, &s.to_server_buf);
         s.client = .init(s.gpa, &s.to_server.interface);
         s.client.env = env;
+        s.client.cell_px = terminal.cellPixels();
         // The command can end before the server answers (a stopped container, say).
         s.client.startSession("pb", r.document, size) catch |err| switch (err) {
             error.WriteFailed => return error.ReconnectFailed,
@@ -910,6 +929,7 @@ const Session = struct {
 
     fn run(s: *Session, file: ?[]const u8) !void {
         var size = terminal.currentSize() orelse protocol.view.ViewportSize{ .width = 80, .height = 24 };
+        s.client.cell_px = terminal.cellPixels();
         try s.client.startSession("pb", file, size);
 
         var fds = [_]posix.pollfd{
@@ -973,6 +993,7 @@ const Session = struct {
 
             if (terminal.currentSize()) |now| if (!std.meta.eql(now, size)) {
                 size = now;
+                s.client.cell_px = terminal.cellPixels();
                 try s.client.onResize(size);
                 if (s.asked != null and !s.drawAsk(size)) fds[1].fd = s.refuseAsk();
             };
@@ -1084,6 +1105,9 @@ test "arguments" {
     try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb", "--beside", "x" }, &why));
     try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb", "--beside", "1", "--float-of", "2" }, &why));
     try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb", "--float-of", "2", "notes.txt" }, &why));
+    try t.expectEqual(@as(?protocol.view.ViewId, @fromBackingInt(3)), (try parseArgs(&.{ "pb", "--image-of", "3" }, &why)).?.image_of);
+    try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb", "--image-of", "2", "--float-of", "2" }, &why));
+    try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb", "--image-of", "2", "notes.txt" }, &why));
     try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb", "--server", "--beside", "1" }, &why));
     try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb", "--server", "--log-path" }, &why));
     try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb", "--server", "notes.txt" }, &why));

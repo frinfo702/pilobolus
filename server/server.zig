@@ -45,6 +45,7 @@ const line_ops = @import("line_ops.zig");
 const rope_types = @import("../rope/types.zig");
 const rope_mod = @import("../rope/rope.zig");
 const nav = @import("nav.zig");
+const hover_ = @import("hover.zig");
 const clipboard = @import("clipboard.zig");
 const substitute = @import("substitute.zig");
 const core_search = @import("../core/search.zig");
@@ -330,8 +331,19 @@ const Completion = struct {
     }
 };
 
-/// The overlays of a view a plugin can claim and show in a window of its own.
-pub const Surface = enum { picker, popup };
+/// The overlays of a view a plugin can claim and show in a window of its own: its picker, its
+/// popup, and the image beside it (`ui.show_image`).
+pub const Surface = enum { picker, popup, image };
+
+/// Where the view's client would draw a popup, for a plugin placing its window there: the
+/// anchor's cell on the view's screen, the screen's size, and the cells the popup's text
+/// takes as a float no wider than that screen (one column of margin each side, its long
+/// lines word-wrapped; see `layout.popupFloatSize`).
+pub const SurfacePlacement = struct {
+    anchor: struct { row: u16, col: u16 },
+    view_size: view_.ViewportSize,
+    content: view_.ViewportSize,
+};
 
 /// Where a view's open overlay is drawn.
 const SurfaceState = enum {
@@ -352,6 +364,26 @@ const Float = struct {
     revision: u64 = 0,
     /// First line of a popup shown.
     scroll: u32 = 0,
+};
+
+/// The image a plugin shows beside a view (`ui.show_image`). It is drawn by the view's own
+/// client, beside the text, or by a client attached as its window (`attach_view.image_of`).
+const ViewImage = struct {
+    /// Owned.
+    png_base64: []u8,
+    width_percent: u8,
+    /// The plugin that showed it, told when its window closes (owned).
+    plugin_id: []u8,
+    state: SurfaceState,
+    /// Tells one showing of an image from the next, among the tokens of overlays.
+    token: u64 = 0,
+    /// The client drawing it, when `state` is `floating`.
+    window: ?ViewId = null,
+
+    fn deinit(img: ViewImage, gpa: Allocator) void {
+        gpa.free(img.png_base64);
+        gpa.free(img.plugin_id);
+    }
 };
 
 const ViewSession = struct {
@@ -388,6 +420,8 @@ const ViewSession = struct {
     surface_state: SurfaceState = .in_view,
     /// Tells one opening of an overlay from the next.
     surface_token: u64 = 0,
+    /// The image beside the view.
+    image: ?ViewImage = null,
     /// The client's environment variables plugins asked for (owned).
     env: []const view_.EnvVar = &.{},
 };
@@ -468,6 +502,8 @@ pub const PluginIndicator = struct {
     id: []u8,
     text: []u8,
     level: view_.IndicatorLevel,
+    /// Shown only in views of this document; in every view when null.
+    document_id: ?DocumentId = null,
 
     fn deinit(i: *PluginIndicator, gpa: Allocator) void {
         gpa.free(i.plugin_id);
@@ -501,6 +537,14 @@ pub const PluginJob = struct {
             title: []const u8,
             view_id: ViewId,
             token: u64,
+            placement: ?SurfacePlacement = null,
+            /// Of the terminal, for an image: the share its window may take.
+            width_percent: u8 = 0,
+        },
+        /// The window of the plugin's image was closed: the image is gone.
+        image_closed: struct {
+            plugin_id: []const u8,
+            view_id: ViewId,
         },
     };
 
@@ -665,6 +709,9 @@ pub const Server = struct {
     lsp: lsp_sync.Tracking,
     /// The plugins that read and write file formats, when plugins are loaded.
     formats: ?*plugin_host.Manager = null,
+    /// The text version of each open document plugins watch (`backend.watch_documents`), as
+    /// they last heard of it (paths owned).
+    plugin_watched: std.AutoArrayHashMapUnmanaged(u64, lsp_sync.Tracking.Synced) = .empty,
     /// The captured commands' buffer and records.
     capture: capture.Store = .{},
     /// Dynamic language mappings (built-ins + plugin-registered languages).
@@ -680,6 +727,8 @@ pub const Server = struct {
     next_surface_token: u64 = 0,
     /// Clients showing another view's overlay.
     floats: std.AutoArrayHashMapUnmanaged(ViewId, Float) = .empty,
+    /// Clients showing another view's image, each with that view.
+    image_windows: std.AutoArrayHashMapUnmanaged(ViewId, ViewId) = .empty,
     /// Environment variables plugins want from clients (owned).
     client_env: std.ArrayList([]const u8) = .empty,
     /// The mode chosen with `:theme` at runtime, overriding `config.theme_mode` for every client.
@@ -712,6 +761,11 @@ pub const Server = struct {
         s.watch_changes.deinit(gpa);
         s.freeIndicators();
         s.lsp.deinit();
+        for (s.plugin_watched.values()) |*e| {
+            gpa.free(e.path);
+            e.version.deinit(gpa);
+        }
+        s.plugin_watched.deinit(gpa);
         s.capture.deinit(gpa);
         s.lang_registry.deinit();
         for (s.plugin_commands.items) |*c| c.deinit(gpa);
@@ -721,6 +775,7 @@ pub const Server = struct {
         s.plugin_indicators.deinit(gpa);
         for (s.surface_owners.values) |owner| if (owner) |id| gpa.free(id);
         s.floats.deinit(gpa);
+        s.image_windows.deinit(gpa);
         for (s.client_env.items) |n| gpa.free(n);
         s.client_env.deinit(gpa);
         s.config.keymap.deinit(gpa);
@@ -786,6 +841,7 @@ pub const Server = struct {
         v.last_points.deinit(gpa);
         v.mru.deinit(gpa);
         clone.free([]const view_.EnvVar, gpa, v.env);
+        if (v.image) |img| img.deinit(gpa);
         gpa.destroy(v);
     }
 
@@ -932,6 +988,48 @@ pub const Server = struct {
         return out.toOwnedSlice(gpa) catch oom();
     }
 
+    /// The documents plugins watch (`backend.watch_documents`) whose text changed since the
+    /// last call, opened ones included, and those that closed or now belong to another file
+    /// (strings in `arena`).
+    pub fn takeDocumentEvents(s: *Server, arena: Allocator) []const plugin_host.DocumentEvent {
+        const gpa = s.gpa;
+        const pm = s.formats orelse return &.{};
+        if (s.plugin_watched.count() == 0 and !pm.hasWatches()) return &.{};
+        var out: std.ArrayList(plugin_host.DocumentEvent) = .empty;
+        var i: usize = 0;
+        while (i < s.plugin_watched.count()) {
+            const id = s.plugin_watched.keys()[i];
+            const seen = &s.plugin_watched.values()[i];
+            const same = if (s.documents.get(@fromBackingInt(id))) |m| if (m.path) |p| std.mem.eql(u8, p, seen.path) else false else false;
+            if (same) {
+                i += 1;
+                continue;
+            }
+            out.append(arena, .{ .document_id = id, .path = arena.dupe(u8, seen.path) catch oom(), .kind = .closed }) catch oom();
+            gpa.free(seen.path);
+            seen.version.deinit(gpa);
+            s.plugin_watched.swapRemoveAt(i);
+        }
+        for (s.documents.values()) |m| {
+            const path = m.path orelse continue;
+            const id = @backingInt(m.id);
+            const version = &m.doc.snapshot().version;
+            if (s.plugin_watched.getPtr(id)) |seen| {
+                if (seen.version.eql(version)) continue;
+                seen.version.deinit(gpa);
+                seen.version = version.clone(gpa) catch oom();
+            } else {
+                if (!pm.watchesPath(path)) continue;
+                s.plugin_watched.put(gpa, id, .{
+                    .path = gpa.dupe(u8, path) catch oom(),
+                    .version = version.clone(gpa) catch oom(),
+                }) catch oom();
+            }
+            out.append(arena, .{ .document_id = id, .path = arena.dupe(u8, path) catch oom(), .kind = .changed }) catch oom();
+        }
+        return out.items;
+    }
+
     /// Hands out a reparse for every document whose syntax tree is stale, appended to
     /// `out`. Each must come back through `finishSyntaxJob` or `cancelSyntaxJob`.
     pub fn takeSyntaxJobs(s: *Server, out: *std.ArrayList(SyntaxJob)) void {
@@ -1061,6 +1159,14 @@ pub const Server = struct {
     /// Drops `doc_id` and stops tracking its file.
     pub fn removeDocument(s: *Server, doc_id: DocumentId) void {
         const m = (s.documents.fetchOrderedRemove(doc_id) orelse return).value;
+        var i = s.plugin_indicators.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (s.plugin_indicators.items[i].document_id == doc_id) {
+                var removed = s.plugin_indicators.orderedRemove(i);
+                removed.deinit(s.gpa);
+            }
+        }
         if (m.path) |p| {
             _ = s.path_index.remove(p);
             s.unwatchDirOf(p);
@@ -1559,7 +1665,24 @@ pub const Server = struct {
             if (s.views.get(kv.value.parent)) |parent| s.closeSurface(o, parent);
             return true;
         }
+        if (s.image_windows.fetchOrderedRemove(view_id)) |kv| {
+            // Closing the image's window closes the image, and its plugin hears of it.
+            const parent = s.views.get(kv.value) orelse return true;
+            const img = parent.image orelse return true;
+            if (img.window == null or img.window.? != view_id) return true;
+            const job = s.gpa.create(PluginJob) catch oom();
+            job.* = .{ .arena_state = .init(s.gpa), .kind = undefined };
+            job.kind = .{ .image_closed = .{
+                .plugin_id = job.arena_state.allocator().dupe(u8, img.plugin_id) catch oom(),
+                .view_id = parent.id,
+            } };
+            o.jobs.append(o.arena(), .{ .plugin = job }) catch oom();
+            img.deinit(s.gpa);
+            parent.image = null;
+            return true;
+        }
         s.closeFloats(o, view_id);
+        if (s.views.get(view_id)) |v| s.closeImageWindow(o, v);
         const v = (s.views.fetchOrderedRemove(view_id) orelse return false).value;
         if (s.documents.get(v.document_id)) |m| m.doc.closeViewContext(&v.ctx);
         s.freeView(v);
@@ -1584,6 +1707,8 @@ pub const Server = struct {
             },
             .attach_view => |a| if (a.float_of) |parent|
                 s.attachFloat(&o, parent, a.size)
+            else if (a.image_of) |parent|
+                s.attachImageWindow(&o, parent)
             else
                 s.handleAttachView(&o, a.document, a.size, a.beside),
             .client_env => |e| if (s.views.get(e.view_id)) |v| {
@@ -1597,6 +1722,11 @@ pub const Server = struct {
                     s.broadcastView(&o, f.parent);
                     return o;
                 }
+                // An image's window draws it again at its new size.
+                if (s.image_windows.get(r.view_id)) |parent| {
+                    s.sendImageTo(&o, r.view_id, parent);
+                    return o;
+                }
                 const v = s.views.get(r.view_id) orelse return failed(&o, r.view_id);
                 v.size = clampSize(r.size);
                 s.replyViewDiff(&o, r.view_id);
@@ -1605,6 +1735,10 @@ pub const Server = struct {
                 // Every update of a float is a full one.
                 if (s.floats.get(r.view_id)) |f| {
                     s.broadcastView(&o, f.parent);
+                    return o;
+                }
+                if (s.image_windows.get(r.view_id)) |parent| {
+                    s.sendImageTo(&o, r.view_id, parent);
                     return o;
                 }
                 const v = s.views.get(r.view_id) orelse return failed(&o, r.view_id);
@@ -1841,21 +1975,94 @@ pub const Server = struct {
             .title = a.dupe(u8, if (v.nav.picker) |p| p.title else "hover") catch oom(),
             .view_id = v.id,
             .token = v.surface_token,
+            .placement = if (surface == .popup) s.popupPlacement(o.arena(), v) else null,
         } };
         o.jobs.append(o.arena(), .{ .plugin = job }) catch oom();
+    }
+
+    /// Where the view's popup would be drawn in it (`renderPopup`); null when its anchor is
+    /// off screen.
+    pub fn popupPlacement(s: *Server, arena: Allocator, v: *const ViewSession) ?SurfacePlacement {
+        const pop = v.nav.popup orelse return null;
+        const m = s.documents.get(v.document_id) orelse return null;
+        const opts = s.viewOptions(m);
+        const cells = s.cellsOf(arena, m);
+        // As the next update will scroll.
+        var scroll = v.scroll;
+        const snap = viewport.compute(arena, &m.doc, &v.ctx, v.size, opts, &scroll, m.blocks.layout(arena, m.doc.snapshot()), cells);
+        const w = @max(v.size.width, 1);
+        const h = @max(v.size.height, 1);
+        const area = layout.textAreaFor(snap.total_lines, w, opts.layout.line_numbers, cells.len > 0);
+        const wrap: layout.Wrap = .of(area.width, @max(opts.layout.tab_width, 1), opts.wrap_indent, opts.soft_wrap);
+        const ed_rows = layout.editorRowsForLayout(w, h, opts.layout);
+        const left_col = if (opts.soft_wrap) 0 else scroll.left_col;
+        const cell = layout.anchorCell(snap.visible_lines, scroll.top_line, scroll.sub_line_row_offset, left_col, wrap, pop.anchor.line, pop.anchor.column_byte, ed_rows, area.width) orelse return null;
+        // No wider than the view's screen: the window holding it is at least as wide, so a
+        // float of this size is never narrowed further, and its text wraps as counted here.
+        const size = layout.popupFloatSize(pop.lines, w);
+        return .{
+            .anchor = .{ .row = layout.headerRowsFor(w, h, opts.layout) + cell.row, .col = area.left + cell.col },
+            .view_size = v.size,
+            .content = .{ .width = size.width, .height = size.height },
+        };
     }
 
     /// Whether the overlay opened as `token` still waits for its window.
     pub fn surfaceWaiting(s: *const Server, view_id: ViewId, token: u64) bool {
         const v = s.views.get(view_id) orelse return false;
+        if (v.image) |img| if (img.token == token) return img.state == .asked;
         return v.surface_token == token and v.surface_state == .asked;
     }
 
     /// No window is coming for the overlay opened as `token`: the view draws it itself.
     pub fn declineSurface(s: *Server, o: *Outcome, view_id: ViewId, token: u64) void {
         if (!s.surfaceWaiting(view_id, token)) return;
-        s.views.get(view_id).?.surface_state = .in_view;
+        const v = s.views.get(view_id).?;
+        if (v.image) |*img| if (img.token == token) {
+            img.state = .in_view;
+            return s.sendImageTo(o, v.id, v.id);
+        };
+        v.surface_state = .in_view;
         s.broadcastView(o, view_id);
+    }
+
+    /// Attaches a client as the window drawing `parent_id`'s image, taking it from the view's
+    /// own client if that drew it. When there is none the client is told to go at once.
+    fn attachImageWindow(s: *Server, o: *Outcome, parent_id: ViewId) void {
+        const id: ViewId = @fromBackingInt(@intCast(s.next_view_id));
+        s.next_view_id += 1;
+        const parent = s.views.get(parent_id);
+        const doc_id: DocumentId = if (parent) |p| p.document_id else @fromBackingInt(0);
+        o.reply(.{ .view_attached = .{ .view_id = id, .document_id = doc_id } });
+        const p = parent orelse return o.reply(.{ .view_detached = .{ .view_id = id } });
+        const img = if (p.image) |*img| img else return o.reply(.{ .view_detached = .{ .view_id = id } });
+        s.closeImageWindow(o, p);
+        if (img.state == .in_view) o.broadcast(p.id, .{ .image = .{ .view_id = p.id } });
+        img.state = .floating;
+        img.window = id;
+        s.image_windows.put(s.gpa, id, parent_id) catch oom();
+        o.attached_view = id;
+        s.sendImageTo(o, id, parent_id);
+    }
+
+    /// Sends the client drawing the view's image away; the image stays, undrawn.
+    fn closeImageWindow(s: *Server, o: *Outcome, v: *ViewSession) void {
+        const img = if (v.image) |*img| img else return;
+        const window = img.window orelse return;
+        img.window = null;
+        _ = s.image_windows.orderedRemove(window);
+        o.broadcast(window, .{ .view_detached = .{ .view_id = window } });
+    }
+
+    /// Sends `parent`'s image to the client of `to`: the view's own, or its image's window,
+    /// which takes all of its terminal.
+    fn sendImageTo(s: *Server, o: *Outcome, to: ViewId, parent: ViewId) void {
+        const v = s.views.get(parent) orelse return;
+        const img = v.image orelse return;
+        o.broadcast(to, .{ .image = .{ .view_id = to, .image = .{
+            .png_base64 = o.arena().dupe(u8, img.png_base64) catch oom(),
+            .width_percent = if (to == parent) img.width_percent else 100,
+        } } });
     }
 
     /// The whole of what a float shows; its updates are never incremental.
@@ -1877,6 +2084,7 @@ pub const Server = struct {
             .popup = if (v.nav.popup) |pop| .{
                 .anchor = pop.anchor,
                 .lines = clone.clone([]const []const u8, arena, pop.lines) catch oom(),
+                .spans = clone.clone([]const []const view_.SemanticSpan, arena, pop.spans) catch oom(),
             } else null,
             .read_only = true,
         };
@@ -1962,6 +2170,8 @@ pub const Server = struct {
 
     fn handleInput(s: *Server, o: *Outcome, view_id: ViewId, seq: u64, event: input.InputEvent) void {
         if (s.floats.getPtr(view_id)) |f| return s.handleFloatInput(o, f, seq, event);
+        // An image's window takes no input; its client leaves on `q`.
+        if (s.image_windows.contains(view_id)) return;
         s.handleInputWith(o, view_id, seq, event, .typed);
     }
 
@@ -3042,10 +3252,13 @@ pub const Server = struct {
                 .hover => |at| switch (answer) {
                     .hover => |h| switch (h) {
                         .lines => |lines| {
-                            // The answer lives in the job's arena; the view keeps its copy.
-                            const owned = gpa.alloc([]const u8, lines.len) catch oom();
-                            for (owned, lines) |*o2, l| o2.* = gpa.dupe(u8, l) catch oom();
-                            s.setPopup(v, .{ .anchor = at, .lines = owned });
+                            // The answer lives in the job's arena; the view keeps its rendering.
+                            const lang = if (s.documents.get(v.document_id)) |m| m.doc.language() else null;
+                            const r = hover_.render(gpa, lines, lang, s.config.syntax);
+                            if (r.lines.len == 0) {
+                                hover_.free(gpa, r);
+                                s.setStatus(v, "nothing to show under the cursor", .{});
+                            } else s.setPopup(v, .{ .anchor = at, .lines = r.lines, .spans = r.spans });
                             changed = true;
                         },
                         .err => |e| {
@@ -4527,6 +4740,7 @@ pub const Server = struct {
             .popup = if (v.surface_state != .in_view) null else if (v.nav.popup) |pop| .{
                 .anchor = pop.anchor,
                 .lines = clone.clone([]const []const u8, arena, pop.lines) catch oom(),
+                .spans = clone.clone([]const []const view_.SemanticSpan, arena, pop.spans) catch oom(),
             } else null,
             .completion = if (v.completion) |*c| completionView(arena, c) else null,
             .key_hints = if (s.config.key_hints) s.keyHints(arena, v) else null,
@@ -4535,7 +4749,7 @@ pub const Server = struct {
                 (if (m.path) |p| s.displayPath(arena, p) else m.title)
             else
                 null,
-            .indicators = s.allIndicators(arena),
+            .indicators = s.allIndicators(arena, v.document_id),
             // `[RO]` on the status line, also for a file that cannot be saved.
             .read_only = m.read_only or m.write_protected,
             .diagnostics = diagnosticCounts(m),
@@ -4572,14 +4786,16 @@ pub const Server = struct {
         return null;
     }
 
-    fn allIndicators(s: *const Server, arena: Allocator) []const view_.StatusIndicator {
+    /// The indicators a view of `doc_id` shows.
+    fn allIndicators(s: *const Server, arena: Allocator, doc_id: DocumentId) []const view_.StatusIndicator {
         if (s.plugin_indicators.items.len == 0) return s.indicators;
-        const out = arena.alloc(view_.StatusIndicator, s.indicators.len + s.plugin_indicators.items.len) catch oom();
-        @memcpy(out[0..s.indicators.len], s.indicators);
-        for (out[s.indicators.len..], s.plugin_indicators.items) |*dst, src| {
-            dst.* = .{ .text = arena.dupe(u8, src.text) catch oom(), .level = src.level };
+        var out: std.ArrayList(view_.StatusIndicator) = .empty;
+        out.appendSlice(arena, s.indicators) catch oom();
+        for (s.plugin_indicators.items) |src| {
+            if (src.document_id) |d| if (d != doc_id) continue;
+            out.append(arena, .{ .text = arena.dupe(u8, src.text) catch oom(), .level = src.level }) catch oom();
         }
-        return out;
+        return out.items;
     }
 
     pub fn registerLanguage(
@@ -4672,11 +4888,16 @@ pub const Server = struct {
         id: []const u8,
         text: ?[]const u8,
         level: view_.IndicatorLevel,
+        document_id: ?DocumentId,
     ) void {
         const gpa = s.gpa;
+        // A closed document's (a kernel's first output after it): removeDocument has run, and
+        // its id is never used again, so the entry would stay unseen until the server ends.
+        if (document_id) |doc| if (!s.documents.contains(doc)) return;
         var found: ?usize = null;
+        // One per document: a plugin uses the same `id` for each.
         for (s.plugin_indicators.items, 0..) |ind, i| {
-            if (std.mem.eql(u8, ind.plugin_id, plugin_id) and std.mem.eql(u8, ind.id, id)) {
+            if (std.mem.eql(u8, ind.plugin_id, plugin_id) and std.mem.eql(u8, ind.id, id) and ind.document_id == document_id) {
                 found = i;
                 break;
             }
@@ -4694,6 +4915,7 @@ pub const Server = struct {
                     .id = gpa.dupe(u8, id) catch oom(),
                     .text = gpa.dupe(u8, t) catch oom(),
                     .level = level,
+                    .document_id = document_id,
                 }) catch oom();
             }
         } else if (found) |idx| {
@@ -4703,6 +4925,8 @@ pub const Server = struct {
             return;
         }
         for (s.views.values()) |v| {
+            // One document's indicator shows only in its views.
+            if (document_id) |doc| if (v.document_id != doc) continue;
             if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
         }
     }
@@ -4763,6 +4987,64 @@ pub const Server = struct {
         const owned = clone.clone([]const []const u8, a, argv) catch oom();
         const doc = if (path) |p| a.dupe(u8, p) catch oom() else null;
         o.broadcast(v.id, .{ .reconnect = .{ .command = owned, .document = doc } });
+    }
+
+    /// Shows a PNG beside the view, in place of the one shown, or takes it away when
+    /// `png_base64` is null (`ui.show_image`, `ui.close_image`). A new image goes to the
+    /// plugin that claimed the `image` surface to open a window for, as an overlay does;
+    /// without one, or until a window attaches, the view's client draws it beside the text
+    /// and sizes the view to what is left.
+    pub fn showImageForView(s: *Server, o: *Outcome, plugin_id: []const u8, view_id: ?ViewId, png_base64: ?[]const u8, width_percent: u8) bool {
+        const gpa = s.gpa;
+        const v = s.resolveView(view_id) orelse return false;
+        const png = png_base64 orelse {
+            const img = v.image orelse return true;
+            s.closeImageWindow(o, v);
+            if (img.state == .in_view) o.broadcast(v.id, .{ .image = .{ .view_id = v.id } });
+            img.deinit(gpa);
+            v.image = null;
+            return true;
+        };
+        if (v.image) |*img| {
+            gpa.free(img.png_base64);
+            img.png_base64 = gpa.dupe(u8, png) catch oom();
+            img.width_percent = width_percent;
+            if (!std.mem.eql(u8, img.plugin_id, plugin_id)) {
+                gpa.free(img.plugin_id);
+                img.plugin_id = gpa.dupe(u8, plugin_id) catch oom();
+            }
+            switch (img.state) {
+                .in_view => s.sendImageTo(o, v.id, v.id),
+                .floating => if (img.window) |w| s.sendImageTo(o, w, v.id),
+                .asked => {},
+            }
+            return true;
+        }
+        v.image = .{
+            .png_base64 = gpa.dupe(u8, png) catch oom(),
+            .width_percent = width_percent,
+            .plugin_id = gpa.dupe(u8, plugin_id) catch oom(),
+            .state = .in_view,
+        };
+        const owner = s.surface_owners.get(.image) orelse {
+            s.sendImageTo(o, v.id, v.id);
+            return true;
+        };
+        s.next_surface_token += 1;
+        v.image.?.token = s.next_surface_token;
+        v.image.?.state = .asked;
+        const job = gpa.create(PluginJob) catch oom();
+        job.* = .{ .arena_state = .init(gpa), .kind = undefined };
+        job.kind = .{ .surface_open = .{
+            .plugin_id = job.arena_state.allocator().dupe(u8, owner) catch oom(),
+            .surface = .image,
+            .title = "image",
+            .view_id = v.id,
+            .token = v.image.?.token,
+            .width_percent = width_percent,
+        } };
+        o.jobs.append(o.arena(), .{ .plugin = job }) catch oom();
+        return true;
     }
 
     pub fn setStatusForView(s: *Server, o: *Outcome, view_id: ?ViewId, text: []const u8) bool {

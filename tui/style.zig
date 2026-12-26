@@ -111,6 +111,8 @@ pub const Theme = struct {
     text: CellStyle = .{},
     gutter: CellStyle = fgOnly(8),
     gutter_active: CellStyle = .{ .attrs = bold },
+    /// The frame of the cells a plugin mode acts on (`CELL`), in the color that names it.
+    cell_selected: CellStyle = .{ .fg = .{ .ansi = 5 }, .attrs = bold },
     eof_tilde: CellStyle = fgOnly(8),
     cursorline: CellStyle = .{ .bg = .{ .ansi = 0 } },
     selection_primary: CellStyle = .{ .bg = .{ .ansi = 4 } },
@@ -197,6 +199,7 @@ pub const Theme = struct {
         .text = .{ .fg = rgb(0x24, 0x25, 0x29), .bg = rgb(0xfa, 0xfa, 0xfa) },
         .gutter = .{ .fg = rgb(0x9a, 0x9b, 0xa0) },
         .gutter_active = .{ .fg = rgb(0x24, 0x25, 0x29), .attrs = bold },
+        .cell_selected = .{ .fg = rgb(0xa2, 0x4b, 0xa7), .attrs = bold },
         .eof_tilde = .{ .fg = rgb(0xc4, 0xc5, 0xc9) },
         .cursorline = .{ .bg = rgb(0xef, 0xef, 0xf0) },
         .selection_primary = .{ .fg = rgb(0x24, 0x25, 0x29), .bg = rgb(0xcf, 0xe0, 0xff) },

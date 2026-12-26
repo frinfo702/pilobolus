@@ -351,22 +351,24 @@ pub const ClientViewState = struct {
             const skip_rows: usize = if (vis_idx == 0) s.viewport.sub_line_row_offset else 0;
             const line_len: u32 = @truncate(line.text.len);
             const in_section = if (s.overlay.section) |r| logical_line >= r.start and logical_line <= r.end else false;
-            const on_cursorline = in_section or (cursorline_on and primary_line == logical_line);
+            // A framed section shows in its frame's color, without the cursorline in it, as
+            // its mode acts on whole cells; one without a frame is filled.
+            const filled = in_section and !framed;
+            const on_cursorline = filled or (cursorline_on and !in_section and primary_line == logical_line);
             // What the line's cells start from: the text, over the cursorline on its line.
-            const base = if (in_section) section_base else if (on_cursorline) over(theme.cursorline, theme.text) else theme.text;
+            const base = if (filled) section_base else if (on_cursorline) over(theme.cursorline, theme.text) else theme.text;
 
             const active = if (active_cell) |r| logical_line >= r.start and logical_line <= r.end else false;
             const part: ?view.CellLine.Part = if (line.cell) |c| c.part else null;
             // In a cell the cursorline stops at its frame: the frame and the gutter beside it
             // stay on the text.
-            const outer = if (in_section or part == null) base else theme.text;
-            const edge = over(outer, if (active) theme.gutter_active else theme.gutter);
+            const outer = if (filled or part == null) base else theme.text;
+            const edge = over(outer, if (in_section) theme.cell_selected else if (active) theme.gutter_active else theme.gutter);
 
             for (wrapped.rows, 0..) |row, sub_row| {
                 if (sub_row < skip_rows) continue;
                 if (screen_row >= ed_end) break;
                 if (framed and part == .head) {
-                    if (in_section) grid.fillRect(screen_row, 0, w, 1, base);
                     try drawEdge(grid, screen_row, number_w, w, "╭", "╮", edge);
                     try grid.putGrapheme(screen_row, gutter_w, " ", 1, edge);
                     const used = try writeTruncatedText(grid, screen_row, gutter_w + 1, text_w - 2, line.text, edge);
@@ -400,7 +402,6 @@ pub const ClientViewState = struct {
                     }
                 }
                 if (framed and part == .body) {
-                    if (in_section) grid.fillRect(screen_row, number_w, w - number_w, 1, base);
                     try grid.putGrapheme(screen_row, number_w, "│", 1, edge);
                     try grid.putGrapheme(screen_row, w - 1, "│", 1, edge);
                 }
@@ -471,9 +472,9 @@ pub const ClientViewState = struct {
             for (line.below, wrapped.rows.len..) |block, sub_row| {
                 if (sub_row < skip_rows) continue;
                 if (screen_row >= ed_end) break;
-                const under = if (in_section) base else theme.text;
+                const under = if (filled) base else theme.text;
                 if (block.style == .frame) {
-                    if (in_section) grid.fillRect(screen_row, 0, w, 1, under);
+                    if (filled) grid.fillRect(screen_row, 0, w, 1, under);
                     if (framed) try drawEdge(grid, screen_row, number_w, w, "╰", "╯", edge);
                     screen_row += 1;
                     continue;
@@ -483,7 +484,7 @@ pub const ClientViewState = struct {
                     .muted => over(under, theme.comment),
                     .@"error" => over(under, .{ .fg = theme.diagnostic(.@"error").fg }),
                 };
-                if (in_section) grid.fillRect(screen_row, 0, w, 1, under);
+                if (filled) grid.fillRect(screen_row, 0, w, 1, under);
                 _ = try writeTruncatedText(grid, screen_row, gutter_w, text_w, block.text, st);
                 screen_row += 1;
             }
@@ -531,44 +532,34 @@ pub const ClientViewState = struct {
         }
         const popup = s.overlay.popup orelse return;
         grid.fillRect(0, 0, w, h, theme.popup);
-        if (w < 4) return;
+        // A margin column each side and at least one for text; a narrower float
+        // (`layout.popupFloatSize` on a terminal under three columns) stays empty.
+        if (w < 3) return;
         var row: u16 = 0;
-        for (popup.lines[@min(s.viewport.top_line, popup.lines.len)..]) |line| {
-            // Lines that fit keep their indentation; longer ones wrap at words.
-            if (width.strWidth(line, width.tab_width) <= w - 2) {
+        const first = @min(s.viewport.top_line, popup.lines.len);
+        for (popup.lines[first..], first..) |line, ix| {
+            const spans = popupSpans(popup, ix);
+            // Lines that fit keep their indentation; longer ones wrap at words. The server
+            // counts the rows the same way (`layout.popupFloatSize`).
+            if (layout.floatLineFits(line, w - 2)) {
                 if (row >= h) return;
-                _ = try writeClippedText(grid, row, 1, w - 2, line, theme.popup);
+                _ = try writeHighlightedLine(grid, row, 1, w - 2, line, spans, theme.popup, theme, s.syntax_colors);
                 row += 1;
                 continue;
             }
             var it: WrapIter = .{ .text = line, .max_w = w - 2 };
             while (it.next()) |part| : (row += 1) {
                 if (row >= h) return;
-                _ = try writeClippedText(grid, row, 1, w - 2, part, theme.popup);
+                const part_spans = try shiftSpans(scratch, spans, @intCast(part.ptr - line.ptr));
+                _ = try writeHighlightedLine(grid, row, 1, w - 2, part, part_spans, theme.popup, theme, s.syntax_colors);
             }
         }
     }
 
     /// The anchor's visual row (relative to the editor top) and column, when its line is
     /// on screen.
-    fn anchorPosition(s: *const ClientViewState, anchor: TextPoint, ed_rows: u16, text_w: u16) ?struct { row: u16, col: u16 } {
-        if (anchor.line < s.viewport.top_line) return null;
-        const target: u32 = anchor.line - s.viewport.top_line;
-        if (target >= s.visible_lines.items.len) return null;
-        const wrap = s.wrapFor(text_w);
-        var row: u32 = 0;
-        var i: u32 = 0;
-        while (i < target) : (i += 1) {
-            const n = layout.visualRowCountWith(s.visible_lines.items[i].text, wrap) +| @as(u32, @intCast(s.visible_lines.items[i].below.len));
-            const skip: u32 = if (i == 0) s.viewport.sub_line_row_offset else 0;
-            row +|= n -| skip;
-        }
-        const line = s.visible_lines.items[target];
-        const pos = layout.byteColToVisualPosWith(line.text, anchor.column_byte, wrap);
-        const skip: u32 = if (target == 0) s.viewport.sub_line_row_offset else 0;
-        if (pos.row < skip or row + (pos.row - skip) >= ed_rows) return null;
-        const col: u16 = @intCast(@min(pos.col -| s.leftCol(), text_w -| 1));
-        return .{ .row = @intCast(row + (pos.row - skip)), .col = col };
+    fn anchorPosition(s: *const ClientViewState, anchor: TextPoint, ed_rows: u16, text_w: u16) ?layout.AnchorCell {
+        return layout.anchorCell(s.visible_lines.items, s.viewport.top_line, s.viewport.sub_line_row_offset, s.leftCol(), s.wrapFor(text_w), anchor.line, anchor.column_byte, ed_rows, text_w);
     }
 
     /// Where the document's text goes on a row `w` wide.
@@ -653,10 +644,10 @@ pub const ClientViewState = struct {
     fn renderPopup(s: *const ClientViewState, grid: *ScreenGrid, popup: view.PopupView, top_row: u16, ed_rows: u16, gutter_w: u16, text_w: u16, theme: *const Theme) Allocator.Error!void {
         const w = grid.width;
         if (popup.lines.len == 0 or w < 6 or ed_rows < 4) return;
-        var rows: u16 = @min(@as(u16, @truncate(popup.lines.len)), ed_rows -| 3, 12);
+        var rows: u16 = @min(@as(u16, @truncate(popup.lines.len)), ed_rows -| 3, layout.popup_rows);
         var widest: u16 = 0;
         for (popup.lines) |l| widest = @max(widest, @as(u16, @truncate(width.strWidth(l, width.tab_width))));
-        const box_w = @min(widest +| 4, @max(w -| gutter_w, 6), 84);
+        const box_w = @min(widest +| 4, @max(w -| gutter_w, 6), layout.popup_text_width + 4);
         const anchor = s.anchorPosition(popup.anchor, ed_rows, text_w) orelse return;
         const anchor_row = anchor.row;
         const anchor_col = anchor.col;
@@ -681,7 +672,8 @@ pub const ClientViewState = struct {
         const st = theme.popup;
         try drawBox(grid, top_row + top, left, box_w, rows + 2, st, over(st, theme.popup_border));
         for (popup.lines[0..rows], 0..) |line, i| {
-            _ = try writeTruncatedText(grid, top_row + top + 1 + @as(u16, @intCast(i)), left + 2, box_w -| 4, line, st);
+            const row = top_row + top + 1 + @as(u16, @intCast(i));
+            _ = try writeTruncatedHighlighted(grid, row, left + 2, box_w -| 4, line, popupSpans(popup, i), st, theme, s.syntax_colors);
         }
     }
 
@@ -1044,64 +1036,8 @@ fn drawEdge(grid: *ScreenGrid, row: u16, from: u16, w: u16, left: []const u8, ri
     try grid.putGrapheme(row, w - 1, right, 1, st);
 }
 
-/// Greedy word wrapping for the documentation pane.
-const WrapIter = struct {
-    text: []const u8,
-    max_w: u16,
-    pos: usize = 0,
-
-    fn next(it: *WrapIter) ?[]const u8 {
-        while (it.pos < it.text.len and (it.text[it.pos] == ' ' or it.text[it.pos] == '\t')) it.pos += 1;
-        if (it.pos >= it.text.len) return null;
-        const start = it.pos;
-        var i = start;
-        var w: u16 = 0;
-        var first = true;
-        var prev_end = start;
-        while (i < it.text.len) {
-            const word_start = i;
-            var word_w: u16 = 0;
-            while (i < it.text.len and it.text[i] != ' ' and it.text[i] != '\t') {
-                const g = grapheme.decode(it.text[i..]);
-                word_w +|= @intCast(width.strWidth(it.text[i .. i + g.len], width.tab_width));
-                i += g.len;
-            }
-            if (first) {
-                if (word_w > it.max_w) {
-                    var k = word_start;
-                    var kw: u16 = 0;
-                    while (k < i) {
-                        const g = grapheme.decode(it.text[k..]);
-                        const gw: u16 = @intCast(width.strWidth(it.text[k .. k + g.len], width.tab_width));
-                        if (kw > 0 and kw +| gw > it.max_w) break;
-                        kw +|= gw;
-                        k += g.len;
-                    }
-                    it.pos = k;
-                    return it.text[word_start..k];
-                }
-                w = word_w;
-                first = false;
-            } else if (w + 1 + word_w <= it.max_w) {
-                w += 1 + word_w;
-            } else {
-                it.pos = word_start;
-                return std.mem.trimEnd(u8, it.text[start..prev_end], " \t");
-            }
-            const word_end = i;
-            var j = i;
-            while (j < it.text.len and (it.text[j] == ' ' or it.text[j] == '\t')) j += 1;
-            if (j >= it.text.len) {
-                it.pos = it.text.len;
-                return std.mem.trimEnd(u8, it.text[start..word_end], " \t");
-            }
-            prev_end = word_end;
-            i = j;
-        }
-        it.pos = it.text.len;
-        return std.mem.trimEnd(u8, it.text[start..i], " \t");
-    }
-};
+/// Greedy word wrapping for the documentation pane and floats.
+const WrapIter = layout.WordWrap;
 
 /// The tab strip at the top: the active tab sits on the editor's background, the others on
 /// the bar, each with a close mark and a dirty mark when needed. The active tab is kept in
@@ -1483,6 +1419,29 @@ fn writeHighlightedLine(grid: *ScreenGrid, row: u16, start_col: u16, max_w: u16,
     return dx;
 }
 
+/// The spans of a popup's line `i`, if it has any.
+fn popupSpans(popup: view.PopupView, i: usize) []const view.SemanticSpan {
+    return if (popup.spans.len == popup.lines.len) popup.spans[i] else &.{};
+}
+
+/// `spans` for the part of a line that starts `offset` bytes into it.
+fn shiftSpans(scratch: Allocator, spans: []const view.SemanticSpan, offset: u32) Allocator.Error![]const view.SemanticSpan {
+    if (spans.len == 0) return spans;
+    const out = try scratch.alloc(view.SemanticSpan, spans.len);
+    for (out, spans) |*o, sp| o.* = .{ .start_byte = sp.start_byte -| offset, .end_byte = sp.end_byte -| offset, .kind = sp.kind };
+    return out;
+}
+
+/// `writeHighlightedLine`, ending in `…` when `line` does not fit in `max_w`.
+fn writeTruncatedHighlighted(grid: *ScreenGrid, row: u16, start_col: u16, max_w: u16, line: []const u8, spans: []const view.SemanticSpan, base: CellStyle, theme: *const Theme, syntax_colors: bool) Allocator.Error!u16 {
+    if (spans.len == 0) return writeTruncatedText(grid, row, start_col, max_w, line, base);
+    if (max_w == 0) return 0;
+    if (width.strWidth(line, width.tab_width) <= max_w) return writeHighlightedLine(grid, row, start_col, max_w, line, spans, base, theme, syntax_colors);
+    const dx = try writeHighlightedLine(grid, row, start_col, max_w - 1, line, spans, base, theme, syntax_colors);
+    try grid.putGrapheme(row, start_col + dx, "…", 1, base);
+    return dx + 1;
+}
+
 /// `writeClippedText`, ending in `…` when `text` does not fit in `max_w`.
 fn writeTruncatedText(grid: *ScreenGrid, row: u16, start_col: u16, max_w: u16, text: []const u8, st: CellStyle) Allocator.Error!u16 {
     if (max_w == 0) return 0;
@@ -1566,6 +1525,9 @@ pub const TuiClient = struct {
     beside: ?view.ViewId = null,
     /// Attach as the window of this view's picker or popup (`attach_view.float_of`).
     float_of: ?view.ViewId = null,
+    /// Attach as the window of this view's image (`attach_view.image_of`): draw it over the
+    /// whole terminal, and nothing else.
+    image_of: ?view.ViewId = null,
     /// Where the variables the server asks for are looked up; without it none are sent.
     env: ?*const std.process.Environ.Map = null,
     /// What of them is set (names owned, values borrowed from `env`).
@@ -1575,6 +1537,21 @@ pub const TuiClient = struct {
     fatal_message: ?[]const u8 = null,
     /// Set when `onServer` answers `.reconnect`; the caller takes it.
     reconnect_to: ?Reconnect = null,
+    /// The picture shown beside the view's text (`ServerMessage.image`).
+    image: ?Image = null,
+    /// Draw the image again after the next frame (it changed, or the screen was cleared).
+    image_dirty: bool = false,
+    /// The size of a cell in pixels (width, height), when the terminal says: the image is
+    /// fitted to it so that it is not stretched.
+    cell_px: ?[2]u16 = null,
+
+    pub const Image = struct {
+        /// Owned; checked by the server to be a PNG in base64 and nothing else.
+        png_base64: []u8,
+        width_percent: u8,
+        /// Its width and height in pixels, from the PNG header.
+        px: [2]u32,
+    };
 
     pub fn init(gpa: Allocator, to_server: *Writer) TuiClient {
         return .{
@@ -1594,6 +1571,7 @@ pub const TuiClient = struct {
         if (c.grid) |*g| g.deinit();
         if (c.fatal_message) |m| c.gpa.free(m);
         if (c.reconnect_to) |*r| r.deinit(c.gpa);
+        if (c.image) |img| c.gpa.free(img.png_base64);
         for (c.env_vars.items) |v| c.gpa.free(v.name);
         c.env_vars.deinit(c.gpa);
         c.* = undefined;
@@ -1613,7 +1591,7 @@ pub const TuiClient = struct {
         c.exited = false;
         c.pending_full_sync = false;
         try c.send(.{ .hello = .{ .protocol_version = protocol.protocol_version, .client_name = client_name } });
-        try c.send(.{ .attach_view = .{ .document = document, .size = size, .beside = c.beside, .float_of = c.float_of } });
+        try c.send(.{ .attach_view = .{ .document = document, .size = size, .beside = c.beside, .float_of = c.float_of, .image_of = c.image_of } });
     }
 
     /// Decodes terminal input and handles each event.
@@ -1702,14 +1680,28 @@ pub const TuiClient = struct {
                 else => {},
             }
         }
+        // An image's window takes no keys but those that close it.
+        if (c.image_of != null) {
+            const close = event == .key and !event.key.modifiers.ctrl and switch (event.key.code) {
+                .escape => true,
+                .char => |ch| ch.cp == 'q',
+                else => false,
+            };
+            if (!close) return .@"continue";
+            c.exited = true;
+            c.sendDetach() catch {};
+            return .quit;
+        }
         if (c.viewId() != null) _ = try c.sendInput(event);
         return .@"continue";
     }
 
     /// A click, drag or wheel turn: sent with the place in the document under it.
     pub fn onMouse(c: *TuiClient, m: @import("input_decoder.zig").Mouse) !void {
-        if (!c.display.mouse) return;
+        if (!c.display.mouse or c.image_of != null) return;
         const s = if (c.view_state) |*s| s else return;
+        // On the image beside the view.
+        if (m.col >= s.viewport.size.width) return;
         c.notice = null;
         const point = s.pointAt(m.row, m.col);
         switch (m.kind) {
@@ -1738,7 +1730,98 @@ pub const TuiClient = struct {
     pub fn onResize(c: *TuiClient, size: view.ViewportSize) !void {
         c.initial_size = size;
         c.renderer.invalidate();
-        if (c.viewId()) |view_id| try c.send(.{ .resize = .{ .view_id = view_id, .size = size } });
+        if (c.viewId()) |view_id| try c.send(.{ .resize = .{ .view_id = view_id, .size = c.viewSize() } });
+    }
+
+    /// What the view gets of the terminal: all of it, or what the image leaves.
+    pub fn viewSize(c: *const TuiClient) view.ViewportSize {
+        if (c.image_of != null) return c.initial_size;
+        const img = c.image orelse return c.initial_size;
+        const split = imageSplit(c.initial_size.width, img.width_percent) orelse return c.initial_size;
+        return .{ .width = split.text, .height = c.initial_size.height };
+    }
+
+    /// The first column and the number of columns the image is drawn in: the right of the
+    /// terminal beside the view, or all of it in an image's window. Null when there is no room.
+    fn imageColumns(c: *const TuiClient, img: Image) ?struct { col: u16, cols: u16 } {
+        if (c.image_of != null) return if (c.initial_size.width > 0) .{ .col = 0, .cols = c.initial_size.width } else null;
+        const split = imageSplit(c.initial_size.width, img.width_percent) orelse return null;
+        return .{ .col = split.image_col, .cols = split.image_cols };
+    }
+
+    /// The id of the client's one image in the terminal (kitty graphics protocol).
+    const image_id = 7062;
+    /// Removes it from the terminal, data included; quietly (`q=2`), as nothing reads
+    /// the answer.
+    const image_delete = "\x1b_Ga=d,d=I,i=7062,q=2\x1b\\";
+
+    /// Takes the image off the terminal, for leaving it as it was found.
+    pub fn dropImage(c: *TuiClient, out: *Writer) void {
+        const img = c.image orelse return;
+        c.gpa.free(img.png_base64);
+        c.image = null;
+        out.writeAll(image_delete) catch {};
+        out.flush() catch {};
+    }
+
+    /// Draws the image in its columns, fitted to them and to the rows without stretching,
+    /// with the kitty graphics protocol. Terminals without it ignore the sequences.
+    fn drawImage(c: *TuiClient, out: *Writer) !void {
+        c.image_dirty = false;
+        const img = c.image orelse return;
+        const area = c.imageColumns(img) orelse return;
+        const fit = fitImage(img.px, area.cols, c.initial_size.height, c.cell_px orelse .{ 8, 16 });
+        const col = area.col + (area.cols - fit.cols) / 2;
+        // In one synchronized update, so the old picture and the new one never both miss. An
+        // image's window has no frames of text, so it clears its own screen.
+        const clear = if (c.image_of != null) "\x1b[2J\x1b[?25l" else "";
+        try out.print("\x1b[?2026h\x1b7{s}{s}\x1b[1;{d}H", .{ clear, image_delete, col + 1 });
+        var rest: []const u8 = img.png_base64;
+        var first = true;
+        while (true) {
+            const n = @min(rest.len, 4096);
+            const more: u8 = @intFromBool(rest.len > n);
+            if (first) {
+                try out.print("\x1b_Ga=T,f=100,i={d},p=1,c={d},r={d},C=1,q=2,m={d};", .{ image_id, fit.cols, fit.rows, more });
+            } else try out.print("\x1b_Gm={d};", .{more});
+            try out.writeAll(rest[0..n]);
+            try out.writeAll("\x1b\\");
+            rest = rest[n..];
+            first = false;
+            if (more == 0) break;
+        }
+        try out.writeAll("\x1b8\x1b[?2026l");
+        try out.flush();
+    }
+
+    /// Takes the image of `msg` in place of the one shown. When the view's share of the
+    /// terminal changes, the server is told and the next frame redraws everything;
+    /// otherwise only the image is drawn again.
+    fn setImage(c: *TuiClient, spec: ?view.ImageView, out: *Writer) !void {
+        const before = c.viewSize();
+        const px: ?[2]u32 = if (spec) |sp| pngSize(sp.png_base64) else null;
+        if (spec != null and px == null) return;
+        if (c.image) |old| {
+            c.gpa.free(old.png_base64);
+            c.image = null;
+            if (spec == null) {
+                try out.writeAll(image_delete);
+                try out.flush();
+            }
+        }
+        if (spec) |sp| c.image = .{
+            .png_base64 = try c.gpa.dupe(u8, sp.png_base64),
+            .width_percent = if (c.image_of != null) 100 else std.math.clamp(sp.width_percent, 10, 90),
+            .px = px.?,
+        };
+        c.image_dirty = c.image != null;
+        const after = c.viewSize();
+        if (!std.meta.eql(before, after)) {
+            c.renderer.invalidate();
+            if (c.viewId()) |view_id| try c.send(.{ .resize = .{ .view_id = view_id, .size = after } });
+            return;
+        }
+        if (c.view_state != null and c.image_dirty) try c.drawImage(out);
     }
 
     pub fn sendSave(c: *TuiClient) !void {
@@ -1767,6 +1850,9 @@ pub const TuiClient = struct {
         c.view_state.?.notice = c.notice;
         try c.view_state.?.renderGridInto(grid, &c.theme);
         try c.renderer.renderFrame(grid, force_full, out);
+        // Clearing the screen took the image away.
+        if (c.renderer.last_full) c.image_dirty = c.image != null;
+        if (c.image_dirty) try c.drawImage(out);
         return .rendered;
     }
 
@@ -1892,6 +1978,11 @@ pub const TuiClient = struct {
                 c.reconnect_to = .{ .command = command, .document = document };
                 return .reconnect;
             },
+            .image => |m| {
+                if (c.viewId() == null or c.viewId().? != m.view_id) return .@"continue";
+                try c.setImage(m.image, out);
+                return .@"continue";
+            },
             // The terminal client asks no queries and subscribes to nothing.
             // requests; all it shows arrives in view diffs.
             .query_result, .query_error, .event, .lsp_response => return .@"continue",
@@ -1899,7 +1990,137 @@ pub const TuiClient = struct {
     }
 };
 
+/// The columns of a terminal `cols` wide left for the text, and those of an image taking
+/// `percent` of it after a blank column; null when it is too narrow for both.
+fn imageSplit(cols: u16, percent: u8) ?struct { text: u16, image_col: u16, image_cols: u16 } {
+    const share: u16 = @intCast(@as(u32, cols) * percent / 100);
+    if (share < 9 or cols - share < 20) return null;
+    const text = cols - share;
+    return .{ .text = text, .image_col = text + 1, .image_cols = share - 1 };
+}
+
+/// The cells an image of `px` pixels covers when it is as large as fits in `max_cols` by
+/// `max_rows` cells of `cell` pixels, keeping its shape.
+fn fitImage(px: [2]u32, max_cols: u16, max_rows: u16, cell: [2]u16) struct { cols: u16, rows: u16 } {
+    const iw: u64 = @max(px[0], 1);
+    const ih: u64 = @max(px[1], 1);
+    const cw: u64 = @max(cell[0], 1);
+    const ch: u64 = @max(cell[1], 1);
+    var cols: u64 = @max(max_cols, 1);
+    // Its height at that width, in rows, rounded.
+    var rows: u64 = (2 * ih * cols * cw + iw * ch) / (2 * iw * ch);
+    if (rows > max_rows) {
+        rows = max_rows;
+        cols = (2 * iw * rows * ch + ih * cw) / (2 * ih * cw);
+    }
+    return .{ .cols = @intCast(std.math.clamp(cols, 1, max_cols)), .rows = @intCast(std.math.clamp(rows, 1, @max(max_rows, 1))) };
+}
+
+/// Width and height of the PNG `b64` encodes, from its header; null when it is not one.
+fn pngSize(b64: []const u8) ?[2]u32 {
+    if (b64.len < 32) return null;
+    var head: [24]u8 = undefined;
+    std.base64.standard.Decoder.decode(&head, b64[0..32]) catch return null;
+    if (!std.mem.eql(u8, head[0..8], "\x89PNG\r\n\x1a\n") or !std.mem.eql(u8, head[12..16], "IHDR")) return null;
+    return .{ std.mem.readInt(u32, head[16..20], .big), std.mem.readInt(u32, head[20..24], .big) };
+}
+
 const testing = std.testing;
+
+test "an image fits its columns and rows without stretching" {
+    // A tall page is as high as the rows; a wide one as wide as the columns.
+    try testing.expectEqual(@as(u16, 30), fitImage(.{ 1000, 2000 }, 40, 30, .{ 10, 20 }).cols);
+    try testing.expectEqual(@as(u16, 30), fitImage(.{ 1000, 2000 }, 40, 30, .{ 10, 20 }).rows);
+    try testing.expectEqual(@as(u16, 40), fitImage(.{ 2000, 1000 }, 40, 30, .{ 10, 20 }).cols);
+    try testing.expectEqual(@as(u16, 10), fitImage(.{ 2000, 1000 }, 40, 30, .{ 10, 20 }).rows);
+    try testing.expectEqual(null, imageSplit(30, 50));
+    const split = imageSplit(100, 40).?;
+    try testing.expectEqual(@as(u16, 60), split.text);
+    try testing.expectEqual(@as(u16, 61), split.image_col);
+    try testing.expectEqual(@as(u16, 39), split.image_cols);
+}
+
+test "an image takes the right of the terminal, and the view what is left" {
+    var to_server: Writer.Allocating = .init(testing.allocator);
+    defer to_server.deinit();
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var c: TuiClient = .init(testing.allocator, &to_server.writer);
+    defer c.deinit();
+    c.initial_size = .{ .width = 100, .height = 30 };
+    const v: view.ViewId = @fromBackingInt(@intCast(1));
+    _ = try c.onServer(.{ .view_attached = .{ .view_id = v, .document_id = @fromBackingInt(@intCast(1)) } }, false, &out.writer);
+
+    const head = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x03\x20\x00\x00\x04\xb0";
+    var b64: [32]u8 = undefined;
+    const png = std.base64.standard.Encoder.encode(&b64, head);
+    try testing.expectEqual([2]u32{ 800, 1200 }, pngSize(png).?);
+    // Another view's image is not this one's.
+    _ = try c.onServer(.{ .image = .{ .view_id = @fromBackingInt(@intCast(2)), .image = .{ .png_base64 = png } } }, false, &out.writer);
+    try testing.expectEqual(null, c.image);
+
+    to_server.clearRetainingCapacity();
+    _ = try c.onServer(.{ .image = .{ .view_id = v, .image = .{ .png_base64 = png, .width_percent = 40 } } }, false, &out.writer);
+    try testing.expectEqual(view.ViewportSize{ .width = 60, .height = 30 }, c.viewSize());
+    // The server hears of the narrower view; the image waits for the frame it answers.
+    try testing.expect(std.mem.indexOf(u8, to_server.written(), "\"width\":60") != null);
+    try testing.expectEqual(true, c.image_dirty);
+    _ = try c.render(false, &out.writer);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\x1b_Ga=T,f=100,i=7062,p=1,c=") != null);
+    try testing.expect(!c.image_dirty);
+
+    // The same share: only the image is drawn again.
+    out.clearRetainingCapacity();
+    to_server.clearRetainingCapacity();
+    _ = try c.onServer(.{ .image = .{ .view_id = v, .image = .{ .png_base64 = png, .width_percent = 40 } } }, false, &out.writer);
+    try testing.expectEqual(@as(usize, 0), to_server.written().len);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "a=T") != null);
+
+    // Clicks on it do not reach the text (once the server answered with the narrower view).
+    c.display.mouse = true;
+    c.view_state.?.viewport.size = c.viewSize();
+    try c.onMouse(.{ .kind = .press, .row = 2, .col = 70 });
+    try testing.expectEqual(@as(usize, 0), to_server.written().len);
+
+    out.clearRetainingCapacity();
+    _ = try c.onServer(.{ .image = .{ .view_id = v } }, false, &out.writer);
+    try testing.expectEqual(null, c.image);
+    try testing.expectEqualStrings(TuiClient.image_delete, out.written());
+    try testing.expectEqual(view.ViewportSize{ .width = 100, .height = 30 }, c.viewSize());
+    try testing.expect(std.mem.indexOf(u8, to_server.written(), "\"width\":100") != null);
+}
+
+test "an image's window draws it over the whole terminal, and leaves on q" {
+    var to_server: Writer.Allocating = .init(testing.allocator);
+    defer to_server.deinit();
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var c: TuiClient = .init(testing.allocator, &to_server.writer);
+    defer c.deinit();
+    c.image_of = @fromBackingInt(@intCast(1));
+    try c.startSession("test", null, .{ .width = 60, .height = 20 });
+    try testing.expect(std.mem.indexOf(u8, to_server.written(), "\"image_of\":1") != null);
+    const w: view.ViewId = @fromBackingInt(@intCast(5));
+    _ = try c.onServer(.{ .view_attached = .{ .view_id = w, .document_id = @fromBackingInt(@intCast(1)) } }, false, &out.writer);
+
+    // A square image in a terminal 600 by 400 pixels: 40 columns by 20 rows, in the middle.
+    c.cell_px = .{ 10, 20 };
+    const head = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x64\x00\x00\x00\x64";
+    var b64: [32]u8 = undefined;
+    const png = std.base64.standard.Encoder.encode(&b64, head);
+    to_server.clearRetainingCapacity();
+    _ = try c.onServer(.{ .image = .{ .view_id = w, .image = .{ .png_base64 = png, .width_percent = 100 } } }, false, &out.writer);
+    try testing.expectEqual(@as(usize, 0), to_server.written().len);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\x1b[2J") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\x1b[1;11H") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "c=40,r=20") != null);
+
+    // Keys do not reach the server, but q closes the window.
+    try testing.expectEqual(Action.@"continue", try c.onInputEvent(.{ .key = .char('j') }));
+    try testing.expectEqual(@as(usize, 0), to_server.written().len);
+    try testing.expectEqual(Action.quit, try c.onInputEvent(.{ .key = .char('q') }));
+    try testing.expect(std.mem.indexOf(u8, to_server.written(), "DetachView") != null);
+}
 
 test "a diff that does not apply leaves the state as it was" {
     var s: ClientViewState = .initEmpty(testing.allocator, @fromBackingInt(@intCast(1)), @fromBackingInt(@intCast(1)), .{ .width = 10, .height = 3 });
@@ -2383,6 +2604,46 @@ test "a plugin mode names itself and highlights its section, in a theme with a t
         try testing.expectEqual(bg, grid.cell(@intCast(row), 20).?.style.bg);
 }
 
+test "a plugin mode's section of framed cells shows in its frame's color, not a fill" {
+    var s: ClientViewState = .initEmpty(testing.allocator, @fromBackingInt(@intCast(1)), @fromBackingInt(@intCast(1)), .{ .width = 24, .height = 8 });
+    defer s.deinit();
+    var vp = s.viewport;
+    vp.total_lines = 4;
+    try s.applyDiff(.{
+        .view_id = @fromBackingInt(@intCast(1)),
+        .document_id = @fromBackingInt(@intCast(1)),
+        .revision = 1,
+        .ack_seq = 0,
+        .is_full = true,
+        .viewport = vp,
+        .mode = .normal,
+        .dirty = false,
+        .title = "a.ipynb",
+        .line_ops = &.{.{ .splice = .{ .index = 0, .delete_count = 0, .insert = &.{
+            .{ .text = "[1]", .spans = &.{}, .cell = .{ .part = .head } },
+            .{ .text = "x = 1", .spans = &.{}, .cell = .{ .part = .body, .number = 1 }, .below = &.{.{ .text = "", .style = .frame }} },
+            .{ .text = "", .spans = &.{}, .cell = .{ .part = .gap } },
+            .{ .text = "Markdown", .spans = &.{}, .cell = .{ .part = .head } },
+        } } }},
+        .selections = &.{.{ .start = .{ .line = 1, .column_byte = 0 }, .end = .{ .line = 1, .column_byte = 0 }, .cursor = .{ .line = 1, .column_byte = 0 }, .is_primary = true }},
+        .mode_label = "CELL",
+        .section = .{ .start = 0, .end = 1 },
+    });
+    const theme = Theme.zed;
+    var grid = try s.renderGrid(&theme);
+    defer grid.deinit();
+    const top = layout.headerRowsFor(24, 8, s.layout);
+    // The selected cell's top, side and bottom, then the next cell's top.
+    for ([_]u16{ top, top + 1, top + 2 }) |row| {
+        const edge = grid.cell(row, 23).?.style;
+        try testing.expectEqual(theme.cell_selected.fg, edge.fg);
+        try testing.expectEqual(theme.text.bg, edge.bg);
+    }
+    try testing.expectEqual(theme.gutter.fg, grid.cell(top + 4, 23).?.style.fg);
+    // Inside the frame: the text's background, as outside it.
+    try testing.expectEqual(theme.text.bg, grid.cell(top + 1, 20).?.style.bg);
+}
+
 test "cells are framed, with their label, line numbers and output" {
     var s: ClientViewState = .initEmpty(testing.allocator, @fromBackingInt(@intCast(1)), @fromBackingInt(@intCast(1)), .{ .width = 24, .height = 7 });
     defer s.deinit();
@@ -2473,7 +2734,7 @@ test "a reconnect is kept for the caller, which leaves the server" {
     try testing.expectEqual(Action.@"continue", try c.onServer(.{ .reconnect = .{ .command = &.{} } }, false, &out.writer));
 }
 
-fn floatState(size: view.ViewportSize, scroll: u32, popup: ?[]const []const u8, picker: ?view.PickerView) !ClientViewState {
+fn floatState(size: view.ViewportSize, scroll: u32, popup: ?[]const []const u8, picker: ?view.PickerView, spans: []const []const view.SemanticSpan) !ClientViewState {
     var s: ClientViewState = .initEmpty(testing.allocator, @fromBackingInt(@intCast(1)), @fromBackingInt(@intCast(1)), size);
     errdefer s.deinit();
     s.float = true;
@@ -2489,7 +2750,7 @@ fn floatState(size: view.ViewportSize, scroll: u32, popup: ?[]const []const u8, 
         .title = "",
         .line_ops = &.{},
         .selections = &.{},
-        .popup = if (popup) |lines| .{ .anchor = .{ .line = 0, .column_byte = 0 }, .lines = lines } else null,
+        .popup = if (popup) |lines| .{ .anchor = .{ .line = 0, .column_byte = 0 }, .lines = lines, .spans = spans } else null,
         .picker = picker,
     });
     return s;
@@ -2498,7 +2759,7 @@ fn floatState(size: view.ViewportSize, scroll: u32, popup: ?[]const []const u8, 
 test "a float fills the terminal with its popup, wrapped and scrolled" {
     const theme: Theme = .{};
     const lines: []const []const u8 = &.{ "first", "  code", "one two three", "last" };
-    var s = try floatState(.{ .width = 10, .height = 4 }, 0, lines, null);
+    var s = try floatState(.{ .width = 10, .height = 4 }, 0, lines, null, &.{});
     defer s.deinit();
     var grid = try s.renderGrid(&theme);
     defer grid.deinit();
@@ -2507,7 +2768,7 @@ test "a float fills the terminal with its popup, wrapped and scrolled" {
     try expectRow(&grid, 2, " one two  ");
     try expectRow(&grid, 3, " three    ");
 
-    var down = try floatState(.{ .width = 10, .height = 4 }, 2, lines, null);
+    var down = try floatState(.{ .width = 10, .height = 4 }, 2, lines, null, &.{});
     defer down.deinit();
     var dgrid = try down.renderGrid(&theme);
     defer dgrid.deinit();
@@ -2515,6 +2776,49 @@ test "a float fills the terminal with its popup, wrapped and scrolled" {
     try expectRow(&dgrid, 1, " three    ");
     try expectRow(&dgrid, 2, " last     ");
     try expectRow(&dgrid, 3, "          ");
+}
+
+test "a float as narrow as a popup of one-column lines still shows them" {
+    const theme: Theme = .{};
+    const lines: []const []const u8 = &.{ "x", "y" };
+    const size = layout.popupFloatSize(lines, 80);
+    var s = try floatState(.{ .width = size.width, .height = size.height }, 0, lines, null, &.{});
+    defer s.deinit();
+    var grid = try s.renderGrid(&theme);
+    defer grid.deinit();
+    try expectRow(&grid, 0, " x ");
+    try expectRow(&grid, 1, " y ");
+}
+
+test "a float's wrapped popup line keeps each part's syntax colors" {
+    const theme: Theme = .{};
+    const line_spans: []const view.SemanticSpan = &.{
+        .{ .start_byte = 0, .end_byte = 2, .kind = .keyword },
+        .{ .start_byte = 3, .end_byte = 8, .kind = .function },
+        .{ .start_byte = 9, .end_byte = 19, .kind = .type },
+    };
+    var s = try floatState(.{ .width = 12, .height = 3 }, 0, &.{"fn alpha beta_gamma"}, null, &.{line_spans});
+    defer s.deinit();
+    var grid = try s.renderGrid(&theme);
+    defer grid.deinit();
+    try expectRow(&grid, 0, " fn alpha   ");
+    try expectRow(&grid, 1, " beta_gamma ");
+    try testing.expectEqual(theme.keyword.fg, grid.cell(0, 1).?.style.fg);
+    try testing.expectEqual(theme.function.fg, grid.cell(0, 4).?.style.fg);
+    // The second part starts 9 bytes in: its span is moved back to its first column.
+    try testing.expectEqual(theme.type_name.fg, grid.cell(1, 1).?.style.fg);
+    try testing.expectEqual(theme.type_name.fg, grid.cell(1, 10).?.style.fg);
+}
+
+test "a highlighted line too long for its room ends in an ellipsis and keeps its colors" {
+    const theme: Theme = .{};
+    const spans: []const view.SemanticSpan = &.{.{ .start_byte = 0, .end_byte = 2, .kind = .keyword }};
+    var grid = try ScreenGrid.init(testing.allocator, 8, 1);
+    defer grid.deinit();
+    try testing.expectEqual(6, try writeTruncatedHighlighted(&grid, 0, 0, 6, "fn alpha", spans, .{}, &theme, true));
+    try expectRow(&grid, 0, "fn al…  ");
+    try testing.expectEqual(theme.keyword.fg, grid.cell(0, 0).?.style.fg);
+    try testing.expectEqual(theme.keyword.fg, grid.cell(0, 1).?.style.fg);
 }
 
 test "a system theme follows the terminal's dark and light color scheme" {
@@ -2688,7 +2992,7 @@ test "a float's picker reaches every edge of the terminal" {
         .selected = 0,
         .total = 0,
         .loading = false,
-    });
+    }, &.{});
     defer s.deinit();
     var grid = try s.renderGrid(&theme);
     defer grid.deinit();

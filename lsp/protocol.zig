@@ -87,7 +87,8 @@ pub const client_capabilities = .{
         .implementation = .{ .linkSupport = true },
         .references = Empty{},
         .documentSymbol = .{ .hierarchicalDocumentSymbolSupport = true },
-        .hover = .{ .contentFormat = .{ "plaintext", "markdown" } },
+        // Markdown first: the popup highlights its code blocks.
+        .hover = .{ .contentFormat = .{ "markdown", "plaintext" } },
         .completion = .{ .completionItem = .{
             .snippetSupport = false,
             .documentationFormat = .{ "plaintext", "markdown" },
@@ -184,11 +185,26 @@ fn isBlank(line: []const u8) bool {
     return chars.trimWhitespace(line).len == 0;
 }
 
-/// A `MarkedString`, `MarkupContent` or an array of them, as text.
+/// A `MarkedString`, `MarkupContent` or an array of them, as markdown: a `MarkedString`'s
+/// code goes in a fence of its language, and plain text is escaped.
 fn appendHoverText(arena: Allocator, out: *std.ArrayList(u8), c: Value) void {
     switch (c) {
         .string => |s| out.appendSlice(arena, s) catch oom(),
-        .object => if (field(c, "value")) |v| if (v == .string) out.appendSlice(arena, v.string) catch oom(),
+        .object => if (field(c, "value")) |v| if (v == .string) {
+            if (field(c, "language")) |lang| if (lang == .string) {
+                out.print(arena, "```{s}\n{s}\n```", .{ lang.string, v.string }) catch oom();
+                return;
+            };
+            const kind = field(c, "kind");
+            if (kind != null and kind.? == .string and std.mem.eql(u8, kind.?.string, "plaintext")) {
+                for (v.string) |ch| {
+                    if (std.mem.indexOfScalar(u8, "\\`*[]#~-_", ch) != null) out.append(arena, '\\') catch oom();
+                    out.append(arena, ch) catch oom();
+                }
+                return;
+            }
+            out.appendSlice(arena, v.string) catch oom();
+        },
         .array => |a| for (a.items, 0..) |item, i| {
             if (i > 0) out.appendSlice(arena, "\n\n") catch oom();
             appendHoverText(arena, out, item);
@@ -426,7 +442,8 @@ test "hover contents become lines" {
         }
     }.f;
     try expectLines(&.{ "```rust", "fn a()", "```" }, hoverLines(a, parse(a, "{\"contents\": {\"kind\":\"markdown\",\"value\":\"\\n```rust\\nfn a()\\n```\\n\"}}")));
-    try expectLines(&.{ "a", "", "b" }, hoverLines(a, parse(a, "{\"contents\": [\"a\", {\"language\":\"rust\",\"value\":\"b\"}]}")));
+    try expectLines(&.{ "a", "", "```rust", "b", "```" }, hoverLines(a, parse(a, "{\"contents\": [\"a\", {\"language\":\"rust\",\"value\":\"b\"}]}")));
+    try expectLines(&.{"\\*a\\* b"}, hoverLines(a, parse(a, "{\"contents\": {\"kind\":\"plaintext\",\"value\":\"*a* b\"}}")));
     try expectLines(&.{}, hoverLines(a, .null));
     // `\r\n` endings, and blank lines of Unicode spaces around the text.
     try expectLines(&.{ "x", "\u{3000}", "y" }, hoverLines(a, parse(a, "{\"contents\": \"\\u3000\\r\\nx\\r\\n\\u3000\\r\\ny\\r\\n \\u00a0\\n\"}")));

@@ -8,7 +8,7 @@ const input = @import("input.zig");
 const query = @import("query.zig");
 const LayoutOptions = @import("layout.zig").LayoutOptions;
 
-pub const protocol_version: u32 = 7;
+pub const protocol_version: u32 = 8;
 
 pub const ViewId = enum(u64) { _ };
 pub const DocumentId = enum(u64) { _ };
@@ -81,6 +81,7 @@ pub const ThemeWireSpec = struct {
     text: ?WireCellStyle = null,
     gutter: ?WireCellStyle = null,
     gutter_active: ?WireCellStyle = null,
+    cell_selected: ?WireCellStyle = null,
     eof_tilde: ?WireCellStyle = null,
     selection_primary: ?WireCellStyle = null,
     selection_secondary: ?WireCellStyle = null,
@@ -329,6 +330,10 @@ pub const PickerPreview = struct {
 pub const PopupView = struct {
     anchor: TextPoint,
     lines: []const []const u8,
+    /// Syntax spans per line, parallel to `lines`; empty when nothing is highlighted.
+    spans: []const []const SemanticSpan = &.{},
+
+    pub const serde: wire.Options = .{ .skip_if_empty = &.{"spans"} };
 };
 
 /// One key the waiting key sequence can continue with, and what it does.
@@ -455,6 +460,16 @@ pub const ViewDiff = struct {
     };
 };
 
+/// A picture a plugin shows beside the text (`ui.show_image`). The client gives it the right
+/// part of the terminal, draws it with the kitty graphics protocol, and tells the server the
+/// size left for the view.
+pub const ImageView = struct {
+    /// The PNG file, base64-encoded.
+    png_base64: []const u8,
+    /// The share of the terminal's columns it takes, in percent (10 to 90).
+    width_percent: u8 = 50,
+};
+
 /// Lines `start` to `end`, both included.
 pub const LineRange = struct { start: u32, end: u32 };
 
@@ -471,8 +486,11 @@ pub const ClientMessage = union(enum) {
         /// Show the picker or popup of this view instead of a document, and take its input.
         /// The view is detached when that closes.
         float_of: ?ViewId = null,
+        /// Show the image beside this view (`ServerMessage.image`), filling the terminal,
+        /// instead of a document. The view is detached when the image goes away.
+        image_of: ?ViewId = null,
 
-        pub const serde: wire.Options = .{ .skip_if_empty = &.{ "beside", "float_of" } };
+        pub const serde: wire.Options = .{ .skip_if_empty = &.{ "beside", "float_of", "image_of" } };
     },
     /// What `ClientConfigSpec.client_env` asked for, as far as it is set.
     client_env: struct { view_id: ViewId, vars: []const EnvVar },
@@ -511,6 +529,13 @@ pub const ServerMessage = union(enum) {
         document: ?[]const u8 = null,
 
         pub const serde: wire.Options = .{ .skip_if_empty = &.{"document"} };
+    },
+    /// Show `image` beside the view's text, in place of the one shown; null takes it away.
+    image: struct {
+        view_id: ViewId,
+        image: ?ImageView = null,
+
+        pub const serde: wire.Options = .{ .skip_if_empty = &.{"image"} };
     },
     lsp_response: struct {
         id: u64,
