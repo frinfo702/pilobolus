@@ -81,6 +81,7 @@ pub const ThemeWireSpec = struct {
     text: ?WireCellStyle = null,
     gutter: ?WireCellStyle = null,
     gutter_active: ?WireCellStyle = null,
+    cell_selected: ?WireCellStyle = null,
     eof_tilde: ?WireCellStyle = null,
     selection_primary: ?WireCellStyle = null,
     selection_secondary: ?WireCellStyle = null,

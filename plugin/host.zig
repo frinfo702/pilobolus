@@ -282,7 +282,7 @@ pub const HostCallbacks = struct {
     register_command: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, name: []const u8, detail: []const u8) bool = null,
     set_status: ?*const fn (ctx: ?*anyopaque, view_id: ?u64, text: []const u8) bool = null,
     post_message: ?*const fn (ctx: ?*anyopaque, level: protocol.query.MessageLevel, source: []const u8, text: []const u8, show: bool) void = null,
-    set_indicator: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, id: []const u8, text: ?[]const u8, level: protocol.view.IndicatorLevel) void = null,
+    set_indicator: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, id: []const u8, text: ?[]const u8, level: protocol.view.IndicatorLevel, doc_id: ?u64) void = null,
     show_popup: ?*const fn (ctx: ?*anyopaque, view_id: ?u64, anchor: ?protocol.view.TextPoint, lines: []const []const u8) bool = null,
     close_popup: ?*const fn (ctx: ?*anyopaque, view_id: ?u64) bool = null,
     open_picker: ?*const fn (ctx: ?*anyopaque, view_id: ?u64, plugin_id: []const u8, callback_id: u64, title: []const u8, items: []const PickerItemInput) bool = null,
@@ -1016,7 +1016,7 @@ pub const Manager = struct {
             const id = strField(parsed, "id") orelse return errJson(arena, "missing id");
             const text = strField(parsed, "text");
             const level = parseIndicatorLevel(strField(parsed, "level") orelse "normal");
-            if (m.callbacks.set_indicator) |cb| cb(m.callbacks.ctx, p.manifest.id, id, text, level);
+            if (m.callbacks.set_indicator) |cb| cb(m.callbacks.ctx, p.manifest.id, id, text, level, u64Field(parsed, "document_id"));
             return "{\"ok\":true}";
         }
         if (std.mem.eql(u8, op, "ui.show_popup")) {

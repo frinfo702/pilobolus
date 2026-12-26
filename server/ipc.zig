@@ -271,13 +271,13 @@ const PluginBridge = struct {
         _ = services.messages.post(level, source, text, show);
     }
 
-    fn setIndicator(ctx: ?*anyopaque, plugin_id: []const u8, id: []const u8, text: ?[]const u8, level: protocol.view.IndicatorLevel) void {
+    fn setIndicator(ctx: ?*anyopaque, plugin_id: []const u8, id: []const u8, text: ?[]const u8, level: protocol.view.IndicatorLevel, doc_id: ?u64) void {
         const s = selfOf(ctx);
         s.server_mutex.lockUncancelable(s.io);
         defer s.server_mutex.unlock(s.io);
         var o: Outcome = .init(s.gpa);
         defer o.deinit();
-        s.server.setPluginIndicator(&o, plugin_id, id, text, level);
+        s.server.setPluginIndicator(&o, plugin_id, id, text, level, if (doc_id) |d| @fromBackingInt(d) else null);
         s.deliver(&o);
     }
 

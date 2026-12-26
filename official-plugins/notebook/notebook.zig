@@ -202,6 +202,14 @@ pub fn isIdentity(data: []const u8) bool {
     return std.mem.startsWith(u8, data, identity_prefix);
 }
 
+const kernelspec_prefix = "{\"kernelspec\":";
+
+/// Whether a block's data is the notebook's `{"kernelspec": {…}}`, chosen in the editor and
+/// put into its metadata on save.
+pub fn isKernelspec(data: []const u8) bool {
+    return std.mem.startsWith(u8, data, kernelspec_prefix);
+}
+
 /// What a cell is besides its text and outputs (id, attachments, metadata), as
 /// `{"cell": {…}}`. A block on its marker carries it, unseen, so that a save gives it back
 /// to the same cell wherever the cell went.
@@ -337,7 +345,7 @@ pub fn encode(a: Allocator, text: []const u8, previous: []const u8, blocks: []co
     // with its id, so the file's cell may since have another title or kind.
     var carried: std.StringHashMapUnmanaged(void) = .empty;
     for (cells, prior, saved, has_block) |c, *was, *outputs, *has| for (blocks) |b| {
-        if (b.line < c.head or b.line >= c.end or b.data.len == 0) continue;
+        if (b.line < c.head or b.line >= c.end or b.data.len == 0 or isKernelspec(b.data)) continue;
         const v = try std.json.parseFromSliceLeaky(Value, a, b.data, keep_numbers);
         if (get(v, "cell")) |cell| {
             was.* = cell;
@@ -428,6 +436,12 @@ pub fn encode(a: Allocator, text: []const u8, previous: []const u8, blocks: []co
         try out.append(.{ .object = cell });
     }
     try root.object.put(a, "cells", .{ .array = out });
+    for (blocks) |b| if (isKernelspec(b.data)) {
+        const v = try std.json.parseFromSliceLeaky(Value, a, b.data, keep_numbers);
+        const metadata = try root.object.getOrPut(a, "metadata");
+        if (!metadata.found_existing or metadata.value_ptr.* != .object) metadata.value_ptr.* = .{ .object = .empty };
+        try metadata.value_ptr.object.put(a, "kernelspec", get(v, "kernelspec").?);
+    };
     // As Jupyter writes it, so that saving in either makes a small diff.
     return .{
         .text = try std.mem.concat(a, u8, &.{ try std.json.Stringify.valueAlloc(a, root, .{ .whitespace = .indent_1 }), "\n" }),
@@ -758,6 +772,21 @@ test "a cell with an id is matched by it, whatever its block says of the rest" {
     const cells = (try std.json.parseFromSliceLeaky(Value, a, out, .{})).object.get("cells").?.array.items;
     try testing.expectEqualStrings("orig", str(get(cells[1], "id")));
     try testing.expect(!std.mem.eql(u8, "orig", str(get(cells[0], "id"))));
+}
+
+test "a kernelspec block goes into the notebook's metadata, not the cell's outputs" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const previous = (try encode(a, "# %%\nx\n", "", &.{})).text;
+    // After the outputs, where it would replace them.
+    const blocks = [_]Saved{
+        .{ .line = 0, .data = "{\"execution_count\":1,\"outputs\":[{\"name\":\"stdout\",\"output_type\":\"stream\",\"text\":[\"1\"]}]}" },
+        .{ .line = 0, .data = "{\"kernelspec\":{\"name\":\"ir\",\"display_name\":\"R\",\"language\":\"R\"}}" },
+    };
+    const root = try std.json.parseFromSliceLeaky(Value, a, (try encode(a, "# %%\nx\n", previous, &blocks)).text, .{});
+    try testing.expectEqualStrings("ir", get(get(get(root, "metadata").?, "kernelspec").?, "name").?.string);
+    try testing.expectEqual(1, get(get(root, "cells").?.array.items[0], "outputs").?.array.items.len);
 }
 
 test "editing keeps ids and metadata, and a removed block clears the output" {

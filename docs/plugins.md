@@ -260,7 +260,7 @@ Plugins handling `pb_handle` events should forward the `view_id` provided in the
 - `ui.register_mode` *(init only)*, `ui.register_keymap` *(init only)* and `ui.set_mode`: see [Keys and modes](#keys-and-modes).
 - `ui.set_status`: `{"view_id": 1, "text": "..."}`
 - `ui.post_message`: `{"level": "info", "text": "...", "show": true}`
-- `ui.set_indicator`: `{"id": "status", "text": "zig", "level": "normal"}` (`text: null` clears it)
+- `ui.set_indicator`: `{"id": "status", "text": "zig", "level": "normal", "document_id": null}` (`text: null` clears it). With `document_id`, only views of that document show it, and it goes when the document closes; each document has its own indicator of the same `id`.
 - `ui.show_popup`: `{"view_id": 1, "anchor": {"line": 0, "column_byte": 0}, "lines": ["..."]}`
 - `ui.close_popup`: `{"view_id": 1}`
 - `ui.open_picker`: `{"view_id": 1, "title": "...", "callback_id": 1, "items": [{"id": "a", "label": "Alpha", "detail": "..."}]}`

@@ -28,6 +28,7 @@ return {
         text = "default",
         gutter = "muted",
         gutter_active = { bold = true },
+        cell_selected = { fg = "magenta", bold = true }, -- the frame of the cells `CELL` acts on
         eof_tilde = "muted",
         cursorline = { bg = "surface" },
         selection_primary = { bg = "blue" },

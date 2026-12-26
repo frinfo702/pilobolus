@@ -351,22 +351,24 @@ pub const ClientViewState = struct {
             const skip_rows: usize = if (vis_idx == 0) s.viewport.sub_line_row_offset else 0;
             const line_len: u32 = @truncate(line.text.len);
             const in_section = if (s.overlay.section) |r| logical_line >= r.start and logical_line <= r.end else false;
-            const on_cursorline = in_section or (cursorline_on and primary_line == logical_line);
+            // A framed section shows in its frame's color, without the cursorline in it, as
+            // its mode acts on whole cells; one without a frame is filled.
+            const filled = in_section and !framed;
+            const on_cursorline = filled or (cursorline_on and !in_section and primary_line == logical_line);
             // What the line's cells start from: the text, over the cursorline on its line.
-            const base = if (in_section) section_base else if (on_cursorline) over(theme.cursorline, theme.text) else theme.text;
+            const base = if (filled) section_base else if (on_cursorline) over(theme.cursorline, theme.text) else theme.text;
 
             const active = if (active_cell) |r| logical_line >= r.start and logical_line <= r.end else false;
             const part: ?view.CellLine.Part = if (line.cell) |c| c.part else null;
             // In a cell the cursorline stops at its frame: the frame and the gutter beside it
             // stay on the text.
-            const outer = if (in_section or part == null) base else theme.text;
-            const edge = over(outer, if (active) theme.gutter_active else theme.gutter);
+            const outer = if (filled or part == null) base else theme.text;
+            const edge = over(outer, if (in_section) theme.cell_selected else if (active) theme.gutter_active else theme.gutter);
 
             for (wrapped.rows, 0..) |row, sub_row| {
                 if (sub_row < skip_rows) continue;
                 if (screen_row >= ed_end) break;
                 if (framed and part == .head) {
-                    if (in_section) grid.fillRect(screen_row, 0, w, 1, base);
                     try drawEdge(grid, screen_row, number_w, w, "╭", "╮", edge);
                     try grid.putGrapheme(screen_row, gutter_w, " ", 1, edge);
                     const used = try writeTruncatedText(grid, screen_row, gutter_w + 1, text_w - 2, line.text, edge);
@@ -400,7 +402,6 @@ pub const ClientViewState = struct {
                     }
                 }
                 if (framed and part == .body) {
-                    if (in_section) grid.fillRect(screen_row, number_w, w - number_w, 1, base);
                     try grid.putGrapheme(screen_row, number_w, "│", 1, edge);
                     try grid.putGrapheme(screen_row, w - 1, "│", 1, edge);
                 }
@@ -471,9 +472,9 @@ pub const ClientViewState = struct {
             for (line.below, wrapped.rows.len..) |block, sub_row| {
                 if (sub_row < skip_rows) continue;
                 if (screen_row >= ed_end) break;
-                const under = if (in_section) base else theme.text;
+                const under = if (filled) base else theme.text;
                 if (block.style == .frame) {
-                    if (in_section) grid.fillRect(screen_row, 0, w, 1, under);
+                    if (filled) grid.fillRect(screen_row, 0, w, 1, under);
                     if (framed) try drawEdge(grid, screen_row, number_w, w, "╰", "╯", edge);
                     screen_row += 1;
                     continue;
@@ -483,7 +484,7 @@ pub const ClientViewState = struct {
                     .muted => over(under, theme.comment),
                     .@"error" => over(under, .{ .fg = theme.diagnostic(.@"error").fg }),
                 };
-                if (in_section) grid.fillRect(screen_row, 0, w, 1, under);
+                if (filled) grid.fillRect(screen_row, 0, w, 1, under);
                 _ = try writeTruncatedText(grid, screen_row, gutter_w, text_w, block.text, st);
                 screen_row += 1;
             }
@@ -2643,6 +2644,46 @@ test "a plugin mode names itself and highlights its section, in a theme with a t
     // Two lines and the output under the second, then a line outside.
     for ([_]style_mod.Color{ Theme.zed.cursorline.bg, Theme.zed.cursorline.bg, Theme.zed.cursorline.bg, Theme.zed.text.bg }, top..) |bg, row|
         try testing.expectEqual(bg, grid.cell(@intCast(row), 20).?.style.bg);
+}
+
+test "a plugin mode's section of framed cells shows in its frame's color, not a fill" {
+    var s: ClientViewState = .initEmpty(testing.allocator, @fromBackingInt(@intCast(1)), @fromBackingInt(@intCast(1)), .{ .width = 24, .height = 8 });
+    defer s.deinit();
+    var vp = s.viewport;
+    vp.total_lines = 4;
+    try s.applyDiff(.{
+        .view_id = @fromBackingInt(@intCast(1)),
+        .document_id = @fromBackingInt(@intCast(1)),
+        .revision = 1,
+        .ack_seq = 0,
+        .is_full = true,
+        .viewport = vp,
+        .mode = .normal,
+        .dirty = false,
+        .title = "a.ipynb",
+        .line_ops = &.{.{ .splice = .{ .index = 0, .delete_count = 0, .insert = &.{
+            .{ .text = "[1]", .spans = &.{}, .cell = .{ .part = .head } },
+            .{ .text = "x = 1", .spans = &.{}, .cell = .{ .part = .body, .number = 1 }, .below = &.{.{ .text = "", .style = .frame }} },
+            .{ .text = "", .spans = &.{}, .cell = .{ .part = .gap } },
+            .{ .text = "Markdown", .spans = &.{}, .cell = .{ .part = .head } },
+        } } }},
+        .selections = &.{.{ .start = .{ .line = 1, .column_byte = 0 }, .end = .{ .line = 1, .column_byte = 0 }, .cursor = .{ .line = 1, .column_byte = 0 }, .is_primary = true }},
+        .mode_label = "CELL",
+        .section = .{ .start = 0, .end = 1 },
+    });
+    const theme = Theme.zed;
+    var grid = try s.renderGrid(&theme);
+    defer grid.deinit();
+    const top = layout.headerRowsFor(24, 8, s.layout);
+    // The selected cell's top, side and bottom, then the next cell's top.
+    for ([_]u16{ top, top + 1, top + 2 }) |row| {
+        const edge = grid.cell(row, 23).?.style;
+        try testing.expectEqual(theme.cell_selected.fg, edge.fg);
+        try testing.expectEqual(theme.text.bg, edge.bg);
+    }
+    try testing.expectEqual(theme.gutter.fg, grid.cell(top + 4, 23).?.style.fg);
+    // Inside the frame: the text's background, as outside it.
+    try testing.expectEqual(theme.text.bg, grid.cell(top + 1, 20).?.style.bg);
 }
 
 test "cells are framed, with their label, line numbers and output" {
