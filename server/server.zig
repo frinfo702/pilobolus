@@ -4445,6 +4445,9 @@ pub const Server = struct {
         document_id: ?DocumentId,
     ) void {
         const gpa = s.gpa;
+        // A closed document's (a kernel's first output after it): removeDocument has run, and
+        // its id is never used again, so the entry would stay unseen until the server ends.
+        if (document_id) |doc| if (!s.documents.contains(doc)) return;
         var found: ?usize = null;
         // One per document: a plugin uses the same `id` for each.
         for (s.plugin_indicators.items, 0..) |ind, i| {

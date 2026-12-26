@@ -1133,3 +1133,106 @@ test "Plugin: the notebook plugin reads and writes .ipynb through its format" {
     defer again_json.deinit();
     try t.expectEqual(1, again_json.value.object.get("cells").?.array.items.len);
 }
+
+/// What `choose` needs of the editor, straight to a `Server` (no socket, no lock).
+const NotebookBridge = struct {
+    const plugin_host = @import("../plugin/host.zig");
+    const blocks_ = @import("blocks.zig");
+
+    fn of(ctx: ?*anyopaque) *server_.Server {
+        return @ptrCast(@alignCast(ctx.?));
+    }
+    fn activeView(ctx: ?*anyopaque, arena: std.mem.Allocator, view_id: ?u64) ?plugin_host.ActiveViewResult {
+        const info = of(ctx).activeViewSnapshot(arena, if (view_id) |v| @fromBackingInt(v) else null) orelse return null;
+        return .{
+            .view_id = @backingInt(info.view_id),
+            .document_id = @backingInt(info.document_id),
+            .path = info.path,
+            .language = info.language,
+            .line = info.line,
+            .column_byte = info.column_byte,
+            .dirty = info.dirty,
+        };
+    }
+    fn bufferText(ctx: ?*anyopaque, arena: std.mem.Allocator, doc_id: u64, from: ?u32, to: ?u32) ?[]const u8 {
+        return of(ctx).documentText(arena, @fromBackingInt(doc_id), from, to);
+    }
+    fn setBlock(ctx: ?*anyopaque, plugin_id: []const u8, doc_id: u64, id: ?u64, spec: blocks_.Spec) ?u64 {
+        var o: server_.Outcome = .init(gpa);
+        defer o.deinit();
+        return of(ctx).setBlock(&o, plugin_id, @fromBackingInt(doc_id), id, spec);
+    }
+    fn removeBlocks(ctx: ?*anyopaque, plugin_id: []const u8, doc_id: u64, id: ?u64) bool {
+        var o: server_.Outcome = .init(gpa);
+        defer o.deinit();
+        return of(ctx).removeBlocks(&o, plugin_id, @fromBackingInt(doc_id), id);
+    }
+    fn getBlocks(ctx: ?*anyopaque, arena: std.mem.Allocator, plugin_id: []const u8, doc_id: u64) ?[]const blocks_.Info {
+        return of(ctx).getBlocks(arena, plugin_id, @fromBackingInt(doc_id));
+    }
+};
+
+test "Plugin: a kernel picked again, before and after a save, keeps one kernelspec block and the cell's" {
+    if (!@hasDecl(build_options, "notebook_wasm")) return;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", gpa);
+    defer gpa.free(root);
+
+    var server: server_.Server = .init(gpa, t.io);
+    defer server.deinit();
+    var plugins = NotebookBridge.plugin_host.Manager.init(gpa, t.io, root, .{
+        .ctx = &server,
+        .get_active_view = NotebookBridge.activeView,
+        .get_buffer_text = NotebookBridge.bufferText,
+        .set_block = NotebookBridge.setBlock,
+        .remove_blocks = NotebookBridge.removeBlocks,
+        .get_blocks = NotebookBridge.getBlocks,
+    });
+    defer plugins.deinit();
+    const wasm = try Io.Dir.cwd().readFileAlloc(t.io, build_options.notebook_wasm, gpa, .limited(4 * 1024 * 1024));
+    defer gpa.free(wasm);
+    var manifest = try plugin_manifest.Manifest.defaultForId(gpa, "notebook", "plugin.wasm");
+    defer manifest.deinit(gpa);
+    try plugins.loadPlugin(manifest, wasm, "{}");
+    server.formats = &plugins;
+
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "k.ipynb", .data = notebook_empty });
+    const path = try std.fs.path.join(gpa, &.{ root, "k.ipynb" });
+    defer gpa.free(path);
+    var attached = server.handle(.{ .attach_view = .{ .document = path, .size = .{ .width = 40, .height = 20 } } });
+    defer attached.deinit();
+    const v = attached.attached_view.?;
+    const doc = server.views.get(v).?.document_id;
+    try sendKeys(&server, v, "i# %%<ret>1<esc>");
+
+    // The name each pick saves, and whether a save comes after it.
+    for ([_]struct { []const u8, bool }{ .{ "julia", false }, .{ "ir", true }, .{ "deno", true }, .{ "ir", true } }, 0..) |step, i| {
+        const item = try std.fmt.allocPrint(gpa,
+            \\{{"kernel":"{s}","kernelspec":{{"name":"{s}","display_name":"{s}","language":"x"}}}}
+        , .{ step[0], step[0], step[0] });
+        defer gpa.free(item);
+        plugins.dispatchPickerSelect("notebook", 1, item, @backingInt(v));
+        if (step[1]) try sendKeys(&server, v, ":w<ret>");
+
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        var kernelspecs: usize = 0;
+        var cells: usize = 0;
+        for (server.getBlocks(arena.allocator(), "notebook", doc).?) |b| {
+            if (std.mem.startsWith(u8, b.data, "{\"kernelspec\":")) kernelspecs += 1;
+            if (std.mem.startsWith(u8, b.data, "{\"cell\":")) cells += 1;
+        }
+        // The first save gives the block to the new cell; after that the cell has its own,
+        // and each pick takes the last one's block away.
+        try t.expectEqual(@as(usize, if (i == 1) 0 else 1), kernelspecs);
+        try t.expectEqual(@as(usize, if (i == 0) 0 else 1), cells);
+        if (step[1]) {
+            const file = try tmp.dir.readFileAlloc(t.io, "k.ipynb", gpa, .limited(4096));
+            defer gpa.free(file);
+            const want = try std.fmt.allocPrint(gpa, "\"name\": \"{s}\"", .{step[0]});
+            defer gpa.free(want);
+            try t.expect(std.mem.indexOf(u8, file, want) != null);
+        }
+    }
+}

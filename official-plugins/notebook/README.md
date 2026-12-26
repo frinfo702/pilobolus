@@ -54,7 +54,7 @@ else in `python3`. While it runs, the statusline of the buffer's views names it
 (`kernel: .venv (3.12)`); to leave it out:
 
 ```lua
-plugins = { notebook = { settings = { kernel_indicator = false } } }
+return { plugins = { notebook = { settings = { kernel_indicator = false } } } }
 ```
 
 `:nb-kernel` (`<space>k`) lists the `.venv`, `python3` and the installed kernels; the one picked

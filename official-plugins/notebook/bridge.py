@@ -11,6 +11,7 @@ import base64, contextlib, io, json, os, queue, signal, subprocess, tempfile, th
 # The plugin starts it as `python3 -u -c LAUNCHER <this file> <kernel> <root> <path>`, so that
 # it can run itself again under another interpreter (`main`).
 LAUNCHER = "import sys; exec(sys.argv[1])"
+REEXEC = "PILOBOLUS_NOTEBOOK_REEXEC"
 if sys.argv[0] == "-c":
     SOURCE, ARGS = sys.argv[1], sys.argv[2:]
 else:
@@ -281,10 +282,13 @@ def list_kernels(root=""):
 
 def main(choice="", root="", path=""):
     kind, name = resolve(choice, root, path)
-    if kind == "python" and os.path.abspath(name) != os.path.abspath(sys.executable):
+    # Set on the run again: there sys.executable can still differ from `name` (a .venv linked
+    # elsewhere, a wrapper script), and comparing them again would run it again forever.
+    again = os.environ.pop(REEXEC, None)
+    if kind == "python" and not again and os.path.abspath(name) != os.path.abspath(sys.executable):
         try:
-            # The `python3` kernel of that interpreter; it is passed as the choice to stop here.
-            os.execv(name, [name, "-u", "-c", LAUNCHER, SOURCE, name, root, path])
+            # The `python3` kernel of that interpreter.
+            os.execve(name, [name, "-u", "-c", LAUNCHER, SOURCE, name, root, path], os.environ | {REEXEC: "1"})
         except OSError:  # a broken .venv: this interpreter's kernel, which the status names
             pass
     # The editor ends the bridge this way: leave through `finally`, which stops the kernel.
@@ -358,6 +362,18 @@ def check():
     assert [m["id"] for m in done] == [1, 2, 3, 4], done
     assert all(o["output_type"] != "error" for o in done[1]["outputs"])  # dropped
     assert done[2]["outputs"] == [] and done[3]["outputs"], done  # 3 skipped, 4 ran
+
+    # A .venv whose Python reports another sys.executable is run once, not again and again.
+    if os.name == "posix":
+        with tempfile.TemporaryDirectory() as root:
+            python = os.path.join(root, ".venv", "bin", "python")
+            os.makedirs(os.path.dirname(python))
+            with open(python, "w") as f:
+                f.write(f'#!/bin/sh\necho run >&2\nexec "{sys.executable}" "$@"\n')
+            os.chmod(python, 0o755)
+            run = subprocess.run([sys.executable, "-u", "-c", LAUNCHER, SOURCE, "", root, ""], cwd=root,
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+            assert run.returncode == 0 and run.stderr.count("run") == 1, run.stderr[:200]
 
     # No image opener (a headless machine): said, and the reader goes on.
     def missing(*_, **__):

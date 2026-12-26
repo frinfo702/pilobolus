@@ -728,7 +728,7 @@ test "a plugin indicator for a document shows only in views of it" {
     defer s.deinit();
     const v = try attach(&s, null);
     const here = s.views.get(v).?.document_id;
-    const elsewhere: protocol.view.DocumentId = @fromBackingInt(@backingInt(here) + 1);
+    const elsewhere = s.openScratchDocument("");
 
     var o: Outcome = .init(t.allocator);
     defer o.deinit();
@@ -743,6 +743,15 @@ test "a plugin indicator for a document shows only in views of it" {
 
     s.setPluginIndicator(&o, "p", "kernel", null, .normal, here);
     try t.expectEqual(@as(usize, 0), s.fullViewDiff(o.arena(), v).?.indicators.len);
+    try t.expectEqual(@as(usize, 1), s.plugin_indicators.items.len);
+
+    // Closing a document takes its indicator, and leaves another document's.
+    s.setPluginIndicator(&o, "p", "kernel", "here", .normal, here);
+    s.removeDocument(elsewhere);
+    try t.expectEqual(@as(usize, 1), s.plugin_indicators.items.len);
+    try t.expectEqual(here, s.plugin_indicators.items[0].document_id.?);
+    // And one set for it after that is not kept.
+    s.setPluginIndicator(&o, "p", "kernel", "late", .normal, elsewhere);
     try t.expectEqual(@as(usize, 1), s.plugin_indicators.items.len);
 }
 
