@@ -108,7 +108,19 @@ const PluginBridge = struct {
             .register_mode = registerMode,
             .register_keymap = registerKeymap,
             .set_mode = setMode,
+            .show_image = showImage,
         };
+    }
+
+    fn showImage(ctx: ?*anyopaque, view_id: ?u64, png_base64: ?[]const u8, width_percent: u8) bool {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        var o: Outcome = .init(s.gpa);
+        defer o.deinit();
+        const ok = s.server.showImageForView(&o, if (view_id) |v| @fromBackingInt(v) else null, png_base64, width_percent);
+        s.deliver(&o);
+        return ok;
     }
 
     fn setBlock(ctx: ?*anyopaque, plugin_id: []const u8, doc_id: u64, id: ?u64, spec: blocks_.Spec) ?u64 {
@@ -373,7 +385,7 @@ const PluginBridge = struct {
         };
         s.deliver(&o);
         s.queueSyntaxJobs();
-        s.syncLspLocked();
+        s.syncDocumentsLocked();
         return .{ .ok = applied };
     }
 
@@ -387,7 +399,7 @@ const PluginBridge = struct {
         const ok = s.server.openFileForView(&o, vid, path, line, col);
         s.deliver(&o);
         s.queueSyntaxJobs();
-        s.syncLspLocked();
+        s.syncDocumentsLocked();
         s.forwardWatchChanges();
         return ok;
     }
@@ -799,7 +811,7 @@ pub const SocketServer = struct {
         }
         s.spawnJobs(conn.id, &o);
         s.queueSyntaxJobs();
-        s.syncLspLocked();
+        s.syncDocumentsLocked();
         s.forwardWatchChanges();
         return o.should_shutdown;
     }
@@ -986,7 +998,7 @@ pub const SocketServer = struct {
                 s.server.finishViewQuery(&o, j.view, j.token, answer);
                 s.deliverAnswer(&o, j.view);
                 s.queueSyntaxJobs();
-                s.syncLspLocked();
+                s.syncDocumentsLocked();
             },
             .plugin => unreachable,
         }
@@ -1112,6 +1124,17 @@ pub const SocketServer = struct {
         defer s.server_mutex.unlock(s.io);
         s.server.setLspTracking(true);
         s.syncLspLocked();
+    }
+
+    /// Hands the documents' changes to the language servers and to the plugins watching
+    /// them. Hold `server_mutex`.
+    fn syncDocumentsLocked(s: *SocketServer) void {
+        s.syncLspLocked();
+        const pm = s.plugins orelse return;
+        var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena_state.deinit();
+        const changes = s.server.takeDocumentEvents(arena_state.allocator());
+        if (changes.len > 0) pm.queueDocumentEvents(changes);
     }
 
     /// Hands the documents' changes to the language servers. Hold `server_mutex`: the events
@@ -1690,7 +1713,7 @@ const Watching = struct {
             log.debug("watch -> merged {s}", .{key});
             s.deliver(&o);
             s.queueSyntaxJobs();
-            s.syncLspLocked();
+            s.syncDocumentsLocked();
         }
     }
 };

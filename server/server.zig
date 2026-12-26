@@ -641,6 +641,9 @@ pub const Server = struct {
     lsp: lsp_sync.Tracking,
     /// The plugins that read and write file formats, when plugins are loaded.
     formats: ?*plugin_host.Manager = null,
+    /// The text version of each open document plugins watch (`backend.watch_documents`), as
+    /// they last heard of it (paths owned).
+    plugin_watched: std.AutoArrayHashMapUnmanaged(u64, lsp_sync.Tracking.Synced) = .empty,
     /// The captured commands' buffer and records.
     capture: capture.Store = .{},
     /// Dynamic language mappings (built-ins + plugin-registered languages).
@@ -688,6 +691,11 @@ pub const Server = struct {
         s.watch_changes.deinit(gpa);
         s.freeIndicators();
         s.lsp.deinit();
+        for (s.plugin_watched.values()) |*e| {
+            gpa.free(e.path);
+            e.version.deinit(gpa);
+        }
+        s.plugin_watched.deinit(gpa);
         s.capture.deinit(gpa);
         s.lang_registry.deinit();
         for (s.plugin_commands.items) |*c| c.deinit(gpa);
@@ -900,6 +908,48 @@ pub const Server = struct {
         }
         s.lsp.saved.clearRetainingCapacity();
         return out.toOwnedSlice(gpa) catch oom();
+    }
+
+    /// The documents plugins watch (`backend.watch_documents`) whose text changed since the
+    /// last call, opened ones included, and those that closed or now belong to another file
+    /// (strings in `arena`).
+    pub fn takeDocumentEvents(s: *Server, arena: Allocator) []const plugin_host.DocumentEvent {
+        const gpa = s.gpa;
+        const pm = s.formats orelse return &.{};
+        if (s.plugin_watched.count() == 0 and !pm.hasWatches()) return &.{};
+        var out: std.ArrayList(plugin_host.DocumentEvent) = .empty;
+        var i: usize = 0;
+        while (i < s.plugin_watched.count()) {
+            const id = s.plugin_watched.keys()[i];
+            const seen = &s.plugin_watched.values()[i];
+            const same = if (s.documents.get(@fromBackingInt(id))) |m| if (m.path) |p| std.mem.eql(u8, p, seen.path) else false else false;
+            if (same) {
+                i += 1;
+                continue;
+            }
+            out.append(arena, .{ .document_id = id, .path = arena.dupe(u8, seen.path) catch oom(), .kind = .closed }) catch oom();
+            gpa.free(seen.path);
+            seen.version.deinit(gpa);
+            s.plugin_watched.swapRemoveAt(i);
+        }
+        for (s.documents.values()) |m| {
+            const path = m.path orelse continue;
+            const id = @backingInt(m.id);
+            const version = &m.doc.snapshot().version;
+            if (s.plugin_watched.getPtr(id)) |seen| {
+                if (seen.version.eql(version)) continue;
+                seen.version.deinit(gpa);
+                seen.version = version.clone(gpa) catch oom();
+            } else {
+                if (!pm.watchesPath(path)) continue;
+                s.plugin_watched.put(gpa, id, .{
+                    .path = gpa.dupe(u8, path) catch oom(),
+                    .version = version.clone(gpa) catch oom(),
+                }) catch oom();
+            }
+            out.append(arena, .{ .document_id = id, .path = arena.dupe(u8, path) catch oom(), .kind = .changed }) catch oom();
+        }
+        return out.items;
     }
 
     /// Hands out a reparse for every document whose syntax tree is stale, appended to
@@ -4518,6 +4568,19 @@ pub const Server = struct {
         const owned = clone.clone([]const []const u8, a, argv) catch oom();
         const doc = if (path) |p| a.dupe(u8, p) catch oom() else null;
         o.broadcast(v.id, .{ .reconnect = .{ .command = owned, .document = doc } });
+    }
+
+    /// Tells the view's client to show a PNG beside the text, or to take the one it shows
+    /// away when `png_base64` is null (`ui.show_image`, `ui.close_image`). The server keeps
+    /// none of it: the client sizes the view to what is left, as after a resize.
+    pub fn showImageForView(s: *Server, o: *Outcome, view_id: ?ViewId, png_base64: ?[]const u8, width_percent: u8) bool {
+        const v = s.resolveView(view_id) orelse return false;
+        const image: ?view_.ImageView = if (png_base64) |png|
+            .{ .png_base64 = o.arena().dupe(u8, png) catch oom(), .width_percent = width_percent }
+        else
+            null;
+        o.broadcast(v.id, .{ .image = .{ .view_id = v.id, .image = image } });
+        return true;
     }
 
     pub fn setStatusForView(s: *Server, o: *Outcome, view_id: ?ViewId, text: []const u8) bool {

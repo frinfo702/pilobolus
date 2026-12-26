@@ -8,7 +8,7 @@ const input = @import("input.zig");
 const query = @import("query.zig");
 const LayoutOptions = @import("layout.zig").LayoutOptions;
 
-pub const protocol_version: u32 = 7;
+pub const protocol_version: u32 = 8;
 
 pub const ViewId = enum(u64) { _ };
 pub const DocumentId = enum(u64) { _ };
@@ -455,6 +455,16 @@ pub const ViewDiff = struct {
     };
 };
 
+/// A picture a plugin shows beside the text (`ui.show_image`). The client gives it the right
+/// part of the terminal, draws it with the kitty graphics protocol, and tells the server the
+/// size left for the view.
+pub const ImageView = struct {
+    /// The PNG file, base64-encoded.
+    png_base64: []const u8,
+    /// The share of the terminal's columns it takes, in percent (10 to 90).
+    width_percent: u8 = 50,
+};
+
 /// Lines `start` to `end`, both included.
 pub const LineRange = struct { start: u32, end: u32 };
 
@@ -511,6 +521,13 @@ pub const ServerMessage = union(enum) {
         document: ?[]const u8 = null,
 
         pub const serde: wire.Options = .{ .skip_if_empty = &.{"document"} };
+    },
+    /// Show `image` beside the view's text, in place of the one shown; null takes it away.
+    image: struct {
+        view_id: ViewId,
+        image: ?ImageView = null,
+
+        pub const serde: wire.Options = .{ .skip_if_empty = &.{"image"} };
     },
     lsp_response: struct {
         id: u64,

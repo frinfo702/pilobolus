@@ -1575,6 +1575,21 @@ pub const TuiClient = struct {
     fatal_message: ?[]const u8 = null,
     /// Set when `onServer` answers `.reconnect`; the caller takes it.
     reconnect_to: ?Reconnect = null,
+    /// The picture shown beside the view's text (`ServerMessage.image`).
+    image: ?Image = null,
+    /// Draw the image again after the next frame (it changed, or the screen was cleared).
+    image_dirty: bool = false,
+    /// The size of a cell in pixels (width, height), when the terminal says: the image is
+    /// fitted to it so that it is not stretched.
+    cell_px: ?[2]u16 = null,
+
+    pub const Image = struct {
+        /// Owned; checked by the server to be a PNG in base64 and nothing else.
+        png_base64: []u8,
+        width_percent: u8,
+        /// Its width and height in pixels, from the PNG header.
+        px: [2]u32,
+    };
 
     pub fn init(gpa: Allocator, to_server: *Writer) TuiClient {
         return .{
@@ -1594,6 +1609,7 @@ pub const TuiClient = struct {
         if (c.grid) |*g| g.deinit();
         if (c.fatal_message) |m| c.gpa.free(m);
         if (c.reconnect_to) |*r| r.deinit(c.gpa);
+        if (c.image) |img| c.gpa.free(img.png_base64);
         for (c.env_vars.items) |v| c.gpa.free(v.name);
         c.env_vars.deinit(c.gpa);
         c.* = undefined;
@@ -1710,6 +1726,8 @@ pub const TuiClient = struct {
     pub fn onMouse(c: *TuiClient, m: @import("input_decoder.zig").Mouse) !void {
         if (!c.display.mouse) return;
         const s = if (c.view_state) |*s| s else return;
+        // On the image beside the view.
+        if (m.col >= s.viewport.size.width) return;
         c.notice = null;
         const point = s.pointAt(m.row, m.col);
         switch (m.kind) {
@@ -1738,7 +1756,87 @@ pub const TuiClient = struct {
     pub fn onResize(c: *TuiClient, size: view.ViewportSize) !void {
         c.initial_size = size;
         c.renderer.invalidate();
-        if (c.viewId()) |view_id| try c.send(.{ .resize = .{ .view_id = view_id, .size = size } });
+        if (c.viewId()) |view_id| try c.send(.{ .resize = .{ .view_id = view_id, .size = c.viewSize() } });
+    }
+
+    /// What the view gets of the terminal: all of it, or what the image leaves.
+    pub fn viewSize(c: *const TuiClient) view.ViewportSize {
+        const img = c.image orelse return c.initial_size;
+        const split = imageSplit(c.initial_size.width, img.width_percent) orelse return c.initial_size;
+        return .{ .width = split.text, .height = c.initial_size.height };
+    }
+
+    /// The id of the client's one image in the terminal (kitty graphics protocol).
+    const image_id = 7062;
+    /// Removes it from the terminal, data included; quietly (`q=2`), as nothing reads
+    /// the answer.
+    const image_delete = "\x1b_Ga=d,d=I,i=7062,q=2\x1b\\";
+
+    /// Takes the image off the terminal, for leaving it as it was found.
+    pub fn dropImage(c: *TuiClient, out: *Writer) void {
+        const img = c.image orelse return;
+        c.gpa.free(img.png_base64);
+        c.image = null;
+        out.writeAll(image_delete) catch {};
+        out.flush() catch {};
+    }
+
+    /// Draws the image in its columns, fitted to them and to the rows without stretching,
+    /// with the kitty graphics protocol. Terminals without it ignore the sequences.
+    fn drawImage(c: *TuiClient, out: *Writer) !void {
+        c.image_dirty = false;
+        const img = c.image orelse return;
+        const split = imageSplit(c.initial_size.width, img.width_percent) orelse return;
+        const fit = fitImage(img.px, split.image_cols, c.initial_size.height, c.cell_px orelse .{ 8, 16 });
+        const col = split.image_col + (split.image_cols - fit.cols) / 2;
+        // In one synchronized update, so the old picture and the new one never both miss.
+        try out.print("\x1b[?2026h\x1b7{s}\x1b[1;{d}H", .{ image_delete, col + 1 });
+        var rest: []const u8 = img.png_base64;
+        var first = true;
+        while (true) {
+            const n = @min(rest.len, 4096);
+            const more: u8 = @intFromBool(rest.len > n);
+            if (first) {
+                try out.print("\x1b_Ga=T,f=100,i={d},p=1,c={d},r={d},C=1,q=2,m={d};", .{ image_id, fit.cols, fit.rows, more });
+            } else try out.print("\x1b_Gm={d};", .{more});
+            try out.writeAll(rest[0..n]);
+            try out.writeAll("\x1b\\");
+            rest = rest[n..];
+            first = false;
+            if (more == 0) break;
+        }
+        try out.writeAll("\x1b8\x1b[?2026l");
+        try out.flush();
+    }
+
+    /// Takes the image of `msg` in place of the one shown. When the view's share of the
+    /// terminal changes, the server is told and the next frame redraws everything;
+    /// otherwise only the image is drawn again.
+    fn setImage(c: *TuiClient, spec: ?view.ImageView, out: *Writer) !void {
+        const before = c.viewSize();
+        const px: ?[2]u32 = if (spec) |sp| pngSize(sp.png_base64) else null;
+        if (spec != null and px == null) return;
+        if (c.image) |old| {
+            c.gpa.free(old.png_base64);
+            c.image = null;
+            if (spec == null) {
+                try out.writeAll(image_delete);
+                try out.flush();
+            }
+        }
+        if (spec) |sp| c.image = .{
+            .png_base64 = try c.gpa.dupe(u8, sp.png_base64),
+            .width_percent = std.math.clamp(sp.width_percent, 10, 90),
+            .px = px.?,
+        };
+        c.image_dirty = c.image != null;
+        const after = c.viewSize();
+        if (!std.meta.eql(before, after)) {
+            c.renderer.invalidate();
+            if (c.viewId()) |view_id| try c.send(.{ .resize = .{ .view_id = view_id, .size = after } });
+            return;
+        }
+        if (c.view_state != null and c.image_dirty) try c.drawImage(out);
     }
 
     pub fn sendSave(c: *TuiClient) !void {
@@ -1767,6 +1865,9 @@ pub const TuiClient = struct {
         c.view_state.?.notice = c.notice;
         try c.view_state.?.renderGridInto(grid, &c.theme);
         try c.renderer.renderFrame(grid, force_full, out);
+        // Clearing the screen took the image away.
+        if (c.renderer.last_full) c.image_dirty = c.image != null;
+        if (c.image_dirty) try c.drawImage(out);
         return .rendered;
     }
 
@@ -1892,6 +1993,11 @@ pub const TuiClient = struct {
                 c.reconnect_to = .{ .command = command, .document = document };
                 return .reconnect;
             },
+            .image => |m| {
+                if (c.viewId() == null or c.viewId().? != m.view_id) return .@"continue";
+                try c.setImage(m.image, out);
+                return .@"continue";
+            },
             // The terminal client asks no queries and subscribes to nothing.
             // requests; all it shows arrives in view diffs.
             .query_result, .query_error, .event, .lsp_response => return .@"continue",
@@ -1899,7 +2005,105 @@ pub const TuiClient = struct {
     }
 };
 
+/// The columns of a terminal `cols` wide left for the text, and those of an image taking
+/// `percent` of it after a blank column; null when it is too narrow for both.
+fn imageSplit(cols: u16, percent: u8) ?struct { text: u16, image_col: u16, image_cols: u16 } {
+    const share: u16 = @intCast(@as(u32, cols) * percent / 100);
+    if (share < 9 or cols - share < 20) return null;
+    const text = cols - share;
+    return .{ .text = text, .image_col = text + 1, .image_cols = share - 1 };
+}
+
+/// The cells an image of `px` pixels covers when it is as large as fits in `max_cols` by
+/// `max_rows` cells of `cell` pixels, keeping its shape.
+fn fitImage(px: [2]u32, max_cols: u16, max_rows: u16, cell: [2]u16) struct { cols: u16, rows: u16 } {
+    const iw: u64 = @max(px[0], 1);
+    const ih: u64 = @max(px[1], 1);
+    const cw: u64 = @max(cell[0], 1);
+    const ch: u64 = @max(cell[1], 1);
+    var cols: u64 = @max(max_cols, 1);
+    // Its height at that width, in rows, rounded.
+    var rows: u64 = (2 * ih * cols * cw + iw * ch) / (2 * iw * ch);
+    if (rows > max_rows) {
+        rows = max_rows;
+        cols = (2 * iw * rows * ch + ih * cw) / (2 * ih * cw);
+    }
+    return .{ .cols = @intCast(std.math.clamp(cols, 1, max_cols)), .rows = @intCast(std.math.clamp(rows, 1, @max(max_rows, 1))) };
+}
+
+/// Width and height of the PNG `b64` encodes, from its header; null when it is not one.
+fn pngSize(b64: []const u8) ?[2]u32 {
+    if (b64.len < 32) return null;
+    var head: [24]u8 = undefined;
+    std.base64.standard.Decoder.decode(&head, b64[0..32]) catch return null;
+    if (!std.mem.eql(u8, head[0..8], "\x89PNG\r\n\x1a\n") or !std.mem.eql(u8, head[12..16], "IHDR")) return null;
+    return .{ std.mem.readInt(u32, head[16..20], .big), std.mem.readInt(u32, head[20..24], .big) };
+}
+
 const testing = std.testing;
+
+test "an image fits its columns and rows without stretching" {
+    // A tall page is as high as the rows; a wide one as wide as the columns.
+    try testing.expectEqual(@as(u16, 30), fitImage(.{ 1000, 2000 }, 40, 30, .{ 10, 20 }).cols);
+    try testing.expectEqual(@as(u16, 30), fitImage(.{ 1000, 2000 }, 40, 30, .{ 10, 20 }).rows);
+    try testing.expectEqual(@as(u16, 40), fitImage(.{ 2000, 1000 }, 40, 30, .{ 10, 20 }).cols);
+    try testing.expectEqual(@as(u16, 10), fitImage(.{ 2000, 1000 }, 40, 30, .{ 10, 20 }).rows);
+    try testing.expectEqual(null, imageSplit(30, 50));
+    const split = imageSplit(100, 40).?;
+    try testing.expectEqual(@as(u16, 60), split.text);
+    try testing.expectEqual(@as(u16, 61), split.image_col);
+    try testing.expectEqual(@as(u16, 39), split.image_cols);
+}
+
+test "an image takes the right of the terminal, and the view what is left" {
+    var to_server: Writer.Allocating = .init(testing.allocator);
+    defer to_server.deinit();
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var c: TuiClient = .init(testing.allocator, &to_server.writer);
+    defer c.deinit();
+    c.initial_size = .{ .width = 100, .height = 30 };
+    const v: view.ViewId = @fromBackingInt(@intCast(1));
+    _ = try c.onServer(.{ .view_attached = .{ .view_id = v, .document_id = @fromBackingInt(@intCast(1)) } }, false, &out.writer);
+
+    const head = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x03\x20\x00\x00\x04\xb0";
+    var b64: [32]u8 = undefined;
+    const png = std.base64.standard.Encoder.encode(&b64, head);
+    try testing.expectEqual([2]u32{ 800, 1200 }, pngSize(png).?);
+    // Another view's image is not this one's.
+    _ = try c.onServer(.{ .image = .{ .view_id = @fromBackingInt(@intCast(2)), .image = .{ .png_base64 = png } } }, false, &out.writer);
+    try testing.expectEqual(null, c.image);
+
+    to_server.clearRetainingCapacity();
+    _ = try c.onServer(.{ .image = .{ .view_id = v, .image = .{ .png_base64 = png, .width_percent = 40 } } }, false, &out.writer);
+    try testing.expectEqual(view.ViewportSize{ .width = 60, .height = 30 }, c.viewSize());
+    // The server hears of the narrower view; the image waits for the frame it answers.
+    try testing.expect(std.mem.indexOf(u8, to_server.written(), "\"width\":60") != null);
+    try testing.expectEqual(true, c.image_dirty);
+    _ = try c.render(false, &out.writer);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "\x1b_Ga=T,f=100,i=7062,p=1,c=") != null);
+    try testing.expect(!c.image_dirty);
+
+    // The same share: only the image is drawn again.
+    out.clearRetainingCapacity();
+    to_server.clearRetainingCapacity();
+    _ = try c.onServer(.{ .image = .{ .view_id = v, .image = .{ .png_base64 = png, .width_percent = 40 } } }, false, &out.writer);
+    try testing.expectEqual(@as(usize, 0), to_server.written().len);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "a=T") != null);
+
+    // Clicks on it do not reach the text (once the server answered with the narrower view).
+    c.display.mouse = true;
+    c.view_state.?.viewport.size = c.viewSize();
+    try c.onMouse(.{ .kind = .press, .row = 2, .col = 70 });
+    try testing.expectEqual(@as(usize, 0), to_server.written().len);
+
+    out.clearRetainingCapacity();
+    _ = try c.onServer(.{ .image = .{ .view_id = v } }, false, &out.writer);
+    try testing.expectEqual(null, c.image);
+    try testing.expectEqualStrings(TuiClient.image_delete, out.written());
+    try testing.expectEqual(view.ViewportSize{ .width = 100, .height = 30 }, c.viewSize());
+    try testing.expect(std.mem.indexOf(u8, to_server.written(), "\"width\":100") != null);
+}
 
 test "a diff that does not apply leaves the state as it was" {
     var s: ClientViewState = .initEmpty(testing.allocator, @fromBackingInt(@intCast(1)), @fromBackingInt(@intCast(1)), .{ .width = 10, .height = 3 });

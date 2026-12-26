@@ -229,6 +229,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 1;
     };
     const result = client_session.run(file);
+    client_session.client.dropImage(&client_session.stdout.interface);
     raw.leave();
     result catch |err| {
         if (err == error.ReconnectFailed) {
@@ -885,6 +886,7 @@ const Session = struct {
             return;
         };
         s.client.sendDetach() catch {};
+        s.client.dropImage(&s.stdout.interface);
         // The next server sets the mouse again if its config wants it.
         if (s.client.display.mouse) {
             s.stdout.interface.writeAll(pb.tui.client.mouse_off) catch {};
@@ -900,6 +902,7 @@ const Session = struct {
         s.to_server = stream.writer(s.io, &s.to_server_buf);
         s.client = .init(s.gpa, &s.to_server.interface);
         s.client.env = env;
+        s.client.cell_px = terminal.cellPixels();
         // The command can end before the server answers (a stopped container, say).
         s.client.startSession("pb", r.document, size) catch |err| switch (err) {
             error.WriteFailed => return error.ReconnectFailed,
@@ -909,6 +912,7 @@ const Session = struct {
 
     fn run(s: *Session, file: ?[]const u8) !void {
         var size = terminal.currentSize() orelse protocol.view.ViewportSize{ .width = 80, .height = 24 };
+        s.client.cell_px = terminal.cellPixels();
         try s.client.startSession("pb", file, size);
 
         var fds = [_]posix.pollfd{
@@ -972,6 +976,7 @@ const Session = struct {
 
             if (terminal.currentSize()) |now| if (!std.meta.eql(now, size)) {
                 size = now;
+                s.client.cell_px = terminal.cellPixels();
                 try s.client.onResize(size);
                 if (s.asked != null and !s.drawAsk(size)) fds[1].fd = s.refuseAsk();
             };

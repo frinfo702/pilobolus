@@ -213,6 +213,59 @@ pub const Decoded = struct {
 const max_format_bytes: u32 = 64 * 1024 * 1024;
 const format_timeout_ms = 5000;
 
+/// A change of an open document, for the plugins watching its file
+/// (`backend.watch_documents`).
+pub const DocumentEvent = struct {
+    document_id: u64,
+    path: []const u8,
+    kind: enum { changed, closed },
+};
+
+pub const default_watch_debounce_ms: u32 = 200;
+const max_watch_debounce_ms: u32 = 5000;
+
+/// The files a plugin watches (`backend.watch_documents`).
+const Watch = struct {
+    plugin_id: []u8,
+    extensions: [][]u8,
+    debounce_ms: u32,
+
+    fn deinit(w: Watch, gpa: Allocator) void {
+        gpa.free(w.plugin_id);
+        for (w.extensions) |e| gpa.free(e);
+        gpa.free(w.extensions);
+    }
+
+    fn matches(w: Watch, path: []const u8) bool {
+        const ext = std.fs.path.extension(path);
+        if (ext.len < 2) return false;
+        for (w.extensions) |e| if (std.ascii.eqlIgnoreCase(e, ext[1..])) return true;
+        return false;
+    }
+};
+
+/// Document events waiting to reach a plugin, one per plugin and document: a burst of
+/// changes is one event, sent once the document has been left alone for the plugin's
+/// `debounce_ms`, and changes that land while the plugin handles one wait for the next.
+const DocumentQueue = struct {
+    mutex: Io.Mutex = .init,
+    cond: Io.Condition = .init,
+    pending: std.ArrayList(Pending) = .empty,
+    worker: ?std.Thread = null,
+    stop: bool = false,
+
+    const Pending = struct {
+        /// Borrowed from its `Watch`, which lives until `unloadAll`.
+        plugin_id: []const u8,
+        document_id: u64,
+        /// Owned.
+        path: []u8,
+        closed: bool,
+        /// When to send it (the awake clock, in ms).
+        due_ms: i64,
+    };
+};
+
 pub const ApplyEditsResult = union(enum) {
     ok: usize,
     err: []const u8,
@@ -254,6 +307,9 @@ pub const HostCallbacks = struct {
     register_mode: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, spec: plugin_keys.ModeSpec) ?[]const u8 = null,
     register_keymap: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, spec: plugin_keys.KeymapSpec) ?[]const u8 = null,
     set_mode: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, view_id: ?u64, name: []const u8) bool = null,
+    /// Shows a PNG (checked base64) beside the view's text, taking `width_percent` of the
+    /// terminal, or takes the one shown away when `png_base64` is null. False: no such view.
+    show_image: ?*const fn (ctx: ?*anyopaque, view_id: ?u64, png_base64: ?[]const u8, width_percent: u8) bool = null,
 };
 
 const LoadedPlugin = struct {
@@ -288,6 +344,8 @@ pub const Manager = struct {
     /// Every process spawned and not yet freed, ended ones included.
     processes: std.ArrayList(*process.Process) = .empty,
     next_process_id: u64 = 1,
+    watches: std.ArrayList(Watch) = .empty,
+    documents: DocumentQueue = .{},
 
     pub fn init(gpa: Allocator, io: Io, workspace_root: ?[]const u8, callbacks: HostCallbacks) Manager {
         return .{
@@ -305,6 +363,8 @@ pub const Manager = struct {
         m.lsp_tools.deinit(m.gpa);
         m.formats.deinit(m.gpa);
         m.processes.deinit(m.gpa);
+        m.watches.deinit(m.gpa);
+        m.documents.pending.deinit(m.gpa);
         if (m.workspace_root) |r| m.gpa.free(r);
     }
 
@@ -318,10 +378,12 @@ pub const Manager = struct {
         for (m.processes.items) |p| p.terminate();
     }
 
-    /// Ends every process and joins its reader, which calls into plugins and the server: the
-    /// server must outlive this. Leaves `shutting_down` set.
+    /// Ends every process and joins its reader, and the thread sending document events; they
+    /// call into plugins and the server: the server must outlive this. Leaves
+    /// `shutting_down` set.
     pub fn endProcesses(m: *Manager) void {
         m.shutting_down.store(true, .release);
+        m.stopDocumentEvents();
         // Taken out under `lock`, so a spawn either sees the flag or is in the list; ended
         // outside it, as the readers take it.
         m.lock.lockUncancelable(m.io);
@@ -348,6 +410,130 @@ pub const Manager = struct {
         m.lsp_tools.clearRetainingCapacity();
         for (m.formats.items) |f| f.deinit(m.gpa);
         m.formats.clearRetainingCapacity();
+        for (m.watches.items) |w| w.deinit(m.gpa);
+        m.watches.clearRetainingCapacity();
+    }
+
+    fn addWatch(m: *Manager, plugin_id: []const u8, extensions: []const []const u8, debounce_ms: u32) void {
+        const exts = m.gpa.alloc([]u8, extensions.len) catch oom();
+        for (exts, extensions) |*dst, e| dst.* = m.gpa.dupe(u8, std.mem.trimStart(u8, e, ".")) catch oom();
+        m.lock.lockUncancelable(m.io);
+        defer m.lock.unlock(m.io);
+        m.watches.append(m.gpa, .{ .plugin_id = m.gpa.dupe(u8, plugin_id) catch oom(), .extensions = exts, .debounce_ms = debounce_ms }) catch oom();
+    }
+
+    /// Whether any plugin watches documents (`backend.watch_documents`).
+    pub fn hasWatches(m: *Manager) bool {
+        m.lock.lockUncancelable(m.io);
+        defer m.lock.unlock(m.io);
+        return m.watches.items.len > 0;
+    }
+
+    /// Whether a plugin watches the file at `path`.
+    pub fn watchesPath(m: *Manager, path: []const u8) bool {
+        m.lock.lockUncancelable(m.io);
+        defer m.lock.unlock(m.io);
+        for (m.watches.items) |w| if (w.matches(path)) return true;
+        return false;
+    }
+
+    /// Queues the events for the plugins watching their files; a thread sends them. Does
+    /// not wait for plugins, so the server may hold its lock.
+    pub fn queueDocumentEvents(m: *Manager, list: []const DocumentEvent) void {
+        if (m.shutting_down.load(.acquire)) return;
+        const now = nowMs(m.io);
+        m.lock.lockUncancelable(m.io);
+        defer m.lock.unlock(m.io);
+        const q = &m.documents;
+        q.mutex.lockUncancelable(m.io);
+        defer q.mutex.unlock(m.io);
+        if (q.stop) return;
+        for (list) |ev| for (m.watches.items) |w| {
+            if (!w.matches(ev.path)) continue;
+            const closed = ev.kind == .closed;
+            const due = now + if (closed) 0 else @as(i64, w.debounce_ms);
+            const found: ?*DocumentQueue.Pending = for (q.pending.items) |*p| {
+                if (p.document_id == ev.document_id and std.mem.eql(u8, p.plugin_id, w.plugin_id)) break p;
+            } else null;
+            if (found) |p| {
+                p.closed = p.closed or closed;
+                p.due_ms = if (p.closed) now else due;
+            } else q.pending.append(m.gpa, .{
+                .plugin_id = w.plugin_id,
+                .document_id = ev.document_id,
+                .path = m.gpa.dupe(u8, ev.path) catch oom(),
+                .closed = closed,
+                .due_ms = due,
+            }) catch oom();
+        };
+        if (q.pending.items.len == 0) return;
+        if (q.worker == null) {
+            q.worker = std.Thread.spawn(.{}, sendDocumentEvents, .{m}) catch |e| {
+                log.err("(plugin.Manager) cannot start the document event thread: {t}", .{e});
+                for (q.pending.items) |p| m.gpa.free(p.path);
+                q.pending.clearRetainingCapacity();
+                return;
+            };
+        }
+        q.cond.signal(m.io);
+    }
+
+    fn nowMs(io: Io) i64 {
+        return Io.Clock.Timestamp.now(io, .awake).raw.toMilliseconds();
+    }
+
+    /// The document event thread: sends each event once it is due, one at a time.
+    fn sendDocumentEvents(m: *Manager) void {
+        const q = &m.documents;
+        while (true) {
+            const next: DocumentQueue.Pending = blk: {
+                q.mutex.lockUncancelable(m.io);
+                defer q.mutex.unlock(m.io);
+                while (q.pending.items.len == 0 and !q.stop) q.cond.waitUncancelable(m.io, &q.mutex);
+                if (q.stop) return;
+                var first: usize = 0;
+                for (q.pending.items, 0..) |p, i| {
+                    if (p.due_ms < q.pending.items[first].due_ms) first = i;
+                }
+                const wait = q.pending.items[first].due_ms - nowMs(m.io);
+                if (wait <= 0) break :blk q.pending.orderedRemove(first);
+                // Wakes for `stop` at least this often; new events only bring the time later
+                // or add later ones, except a close, which waits at most this long.
+                q.mutex.unlock(m.io);
+                Io.sleep(m.io, .fromMilliseconds(@min(wait, 20)), .awake) catch {};
+                q.mutex.lockUncancelable(m.io);
+                continue;
+            };
+            defer m.gpa.free(next.path);
+            var arena_state: std.heap.ArenaAllocator = .init(m.gpa);
+            defer arena_state.deinit();
+            const payload = std.json.Stringify.valueAlloc(arena_state.allocator(), .{
+                .kind = if (next.closed) "document_closed" else "document_changed",
+                .document_id = next.document_id,
+                .path = next.path,
+            }, .{}) catch oom();
+            m.callPlugin(next.plugin_id, payload);
+        }
+    }
+
+    /// Stops the document event thread and drops what it had yet to send; a later event
+    /// starts it again.
+    fn stopDocumentEvents(m: *Manager) void {
+        const q = &m.documents;
+        const worker = blk: {
+            q.mutex.lockUncancelable(m.io);
+            defer q.mutex.unlock(m.io);
+            q.stop = true;
+            q.cond.broadcast(m.io);
+            break :blk q.worker;
+        };
+        if (worker) |t| t.join();
+        q.mutex.lockUncancelable(m.io);
+        defer q.mutex.unlock(m.io);
+        for (q.pending.items) |p| m.gpa.free(p.path);
+        q.pending.clearRetainingCapacity();
+        q.worker = null;
+        q.stop = false;
     }
 
     /// Loads one plugin, runs its `pb_init(config_json)`, and registers it in the manager.
@@ -371,11 +557,11 @@ pub const Manager = struct {
         const prev_lsp = blk: {
             m.lock.lockUncancelable(m.io);
             defer m.lock.unlock(m.io);
-            break :blk .{ m.lsp_specs.items.len, m.lsp_tools.items.len, m.formats.items.len };
+            break :blk .{ m.lsp_specs.items.len, m.lsp_tools.items.len, m.formats.items.len, m.watches.items.len };
         };
         errdefer {
-            // Roll back any LSP specs/tools, formats, languages, commands, or indicators registered
-            // before `pb_init` trapped or timed out.
+            // Roll back any LSP specs/tools, formats, watches, languages, commands, or indicators
+            // registered before `pb_init` trapped or timed out.
             {
                 m.lock.lockUncancelable(m.io);
                 defer m.lock.unlock(m.io);
@@ -388,6 +574,7 @@ pub const Manager = struct {
                     removed.deinit(m.gpa);
                 }
                 while (m.formats.items.len > prev_lsp[2]) m.formats.pop().?.deinit(m.gpa);
+                while (m.watches.items.len > prev_lsp[3]) m.watches.pop().?.deinit(m.gpa);
             }
             if (m.callbacks.unregister_plugin) |cb| cb(m.callbacks.ctx, loaded.manifest.id);
         }
@@ -699,7 +886,18 @@ pub const Manager = struct {
                 }
             else
                 m.workspace_root;
-            return m.runExec(arena, cmd, args, cwd);
+            const encoding = strField(parsed, "stdout_encoding") orelse "text";
+            const base64 = std.mem.eql(u8, encoding, "base64");
+            if (!base64 and !std.mem.eql(u8, encoding, "text")) return errJson(arena, "unknown stdout_encoding");
+            return m.runExec(arena, cmd, args, .{ .cwd = cwd, .stdin = strField(parsed, "stdin"), .stdout_base64 = base64 });
+        }
+        if (std.mem.eql(u8, op, "backend.watch_documents")) {
+            if (!in_init) return errJson(arena, "backend.watch_documents is only allowed during pb_init");
+            const extensions = strArrayField(arena, parsed, "extensions");
+            if (extensions.len == 0) return errJson(arena, "missing extensions");
+            const debounce = u32Field(parsed, "debounce_ms") orelse default_watch_debounce_ms;
+            m.addWatch(p.manifest.id, extensions, @min(debounce, max_watch_debounce_ms));
+            return "{\"ok\":true}";
         }
 
         if (std.mem.eql(u8, op, "backend.register_format")) {
@@ -828,6 +1026,17 @@ pub const Manager = struct {
             else
                 false;
             return if (ok) "{\"ok\":true}" else errJson(arena, "no active view");
+        }
+        if (std.mem.eql(u8, op, "ui.show_image")) {
+            const png = strField(parsed, "png") orelse return errJson(arena, "missing png");
+            if (!isBase64Png(png)) return errJson(arena, "png is not a base64-encoded PNG");
+            const width = std.math.clamp(u32Field(parsed, "width") orelse 50, 10, 90);
+            const cb = m.callbacks.show_image orelse return errJson(arena, "unavailable");
+            return if (cb(m.callbacks.ctx, u64Field(parsed, "view_id"), png, @intCast(width))) "{\"ok\":true}" else errJson(arena, "no active view");
+        }
+        if (std.mem.eql(u8, op, "ui.close_image")) {
+            const cb = m.callbacks.show_image orelse return errJson(arena, "unavailable");
+            return if (cb(m.callbacks.ctx, u64Field(parsed, "view_id"), null, 0)) "{\"ok\":true}" else errJson(arena, "no active view");
         }
 
         if (std.mem.eql(u8, op, "ui.claim_surface")) {
@@ -1087,18 +1296,34 @@ pub const Manager = struct {
         return resolved;
     }
 
-    fn runExec(m: *Manager, arena: Allocator, command: []const u8, args: []const []const u8, cwd: ?[]const u8) []const u8 {
+    const ExecOptions = struct {
+        cwd: ?[]const u8,
+        /// Written to the child's standard input, which is then closed; without it the
+        /// child gets none.
+        stdin: ?[]const u8 = null,
+        /// Answer the standard output base64-encoded, for output that is not text.
+        stdout_base64: bool = false,
+    };
+
+    const exec_stdout_limit = 2 * 1024 * 1024;
+    const exec_stderr_limit = 512 * 1024;
+
+    fn runExec(m: *Manager, arena: Allocator, command: []const u8, args: []const []const u8, opts: ExecOptions) []const u8 {
         var argv = arena.alloc([]const u8, args.len + 1) catch return errJson(arena, "oom");
         argv[0] = command;
         @memcpy(argv[1..], args);
 
-        const res = std.process.run(arena, m.io, .{
-            .argv = argv,
-            .cwd = if (cwd) |d| .{ .path = d } else .inherit,
-            .stdout_limit = .limited(2 * 1024 * 1024),
-            .stderr_limit = .limited(512 * 1024),
-            .timeout = .{ .duration = .{ .raw = .fromMilliseconds(@intCast(default_exec_timeout_ms)), .clock = .awake } },
-        }) catch |e| {
+        const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(@intCast(default_exec_timeout_ms)), .clock = .awake } };
+        const res = (if (opts.stdin) |data|
+            runWithInput(arena, m.io, argv, opts.cwd, data, timeout)
+        else
+            std.process.run(arena, m.io, .{
+                .argv = argv,
+                .cwd = if (opts.cwd) |d| .{ .path = d } else .inherit,
+                .stdout_limit = .limited(exec_stdout_limit),
+                .stderr_limit = .limited(exec_stderr_limit),
+                .timeout = timeout,
+            })) catch |e| {
             const msg = std.fmt.allocPrint(arena, "exec failed: {t}", .{e}) catch "exec failed";
             return errJson(arena, msg);
         };
@@ -1106,14 +1331,89 @@ pub const Manager = struct {
             .exited => |c| @intCast(c),
             else => -1,
         };
+        const stdout = if (opts.stdout_base64) blk: {
+            const enc = std.base64.standard.Encoder;
+            const out = arena.alloc(u8, enc.calcSize(res.stdout.len)) catch return errJson(arena, "oom");
+            break :blk enc.encode(out, res.stdout);
+        } else res.stdout;
         return std.json.Stringify.valueAlloc(arena, .{
             .ok = true,
             .exit_code = code,
-            .stdout = res.stdout,
+            .stdout = stdout,
             .stderr = res.stderr,
         }, .{}) catch errJson(arena, "oom");
     }
+
+    /// `std.process.run` with `input` on the child's standard input. A thread writes it, so
+    /// a child that answers before it has read everything does not block on a full pipe.
+    fn runWithInput(arena: Allocator, io: Io, argv: []const []const u8, cwd: ?[]const u8, input: []const u8, timeout: Io.Timeout) !std.process.RunResult {
+        var child = try std.process.spawn(io, .{
+            .argv = argv,
+            .cwd = if (cwd) |d| .{ .path = d } else .inherit,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .pipe,
+        });
+        defer child.kill(io);
+
+        const Feeder = struct {
+            fn run(file: Io.File, fio: Io, data: []const u8) void {
+                // A child that exits without reading it all closes the pipe: nothing to do.
+                file.writeStreamingAll(fio, data) catch {};
+                file.close(fio);
+            }
+        };
+        const stdin = child.stdin.?;
+        child.stdin = null;
+        const feeder = std.Thread.spawn(.{}, Feeder.run, .{ stdin, io, input }) catch |e| {
+            stdin.close(io);
+            return e;
+        };
+        defer {
+            // A child that is still running (an error, a timeout) is ended first, so a write
+            // it does not read fails instead of blocking the join. Nothing after `wait`.
+            child.kill(io);
+            feeder.join();
+        }
+
+        var multi_reader_buffer: Io.File.MultiReader.Buffer(2) = undefined;
+        var multi_reader: Io.File.MultiReader = undefined;
+        multi_reader.init(arena, io, multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+        defer multi_reader.deinit();
+        const stdout_reader = multi_reader.reader(0);
+        const stderr_reader = multi_reader.reader(1);
+        while (multi_reader.fill(64, timeout)) |_| {
+            if (stdout_reader.buffered().len > exec_stdout_limit) return error.StreamTooLong;
+            if (stderr_reader.buffered().len > exec_stderr_limit) return error.StreamTooLong;
+        } else |err| switch (err) {
+            error.EndOfStream => {},
+            else => |e| return e,
+        }
+        try multi_reader.checkAnyError();
+        const term = try child.wait(io);
+        return .{
+            .stdout = try multi_reader.toOwnedSlice(0),
+            .stderr = try multi_reader.toOwnedSlice(1),
+            .term = term,
+        };
+    }
 };
+
+/// Whether `s` is padded standard base64 of a file starting with PNG's signature and
+/// header. Clients pass it on to their terminal as it is, so nothing else may be in it.
+pub fn isBase64Png(s: []const u8) bool {
+    // The signature, then IHDR's length, type, width and height: 24 bytes, 32 characters.
+    if (s.len < 32 or s.len % 4 != 0) return false;
+    for (s, 0..) |c, i| switch (c) {
+        'A'...'Z', 'a'...'z', '0'...'9', '+', '/' => {},
+        // Only at the end, at most two.
+        '=' => if (i < s.len - 2 or (i == s.len - 2 and s[s.len - 1] != '=')) return false,
+        else => return false,
+    };
+    var head: [24]u8 = undefined;
+    std.base64.standard.Decoder.decode(&head, s[0..32]) catch return false;
+    return std.mem.eql(u8, head[0..8], "\x89PNG\r\n\x1a\n") and std.mem.eql(u8, head[12..16], "IHDR");
+}
 
 fn errJson(arena: Allocator, msg: []const u8) []const u8 {
     return std.json.Stringify.valueAlloc(arena, .{ .ok = false, .@"error" = msg }, .{}) catch "{\"ok\":false}";
@@ -1388,4 +1688,95 @@ test "plugin.Manager: editor.reconnect holds the command to the exec list" {
     try testing.expectEqualStrings("docker", seen.argv[0]);
     try testing.expectEqualStrings("proxy", seen.argv[5]);
     try testing.expectEqualStrings("/w/a.zig", seen.path.?);
+}
+
+test "plugin.Manager: backend.exec feeds stdin and can answer stdout as base64" {
+    const build_options = @import("build_options");
+    if (!@hasDecl(build_options, "test_plugin_wasm")) return;
+    var mgr = Manager.init(testing.allocator, testing.io, "/", .{});
+    defer mgr.deinit();
+    const wasm_bytes = try Io.Dir.cwd().readFileAlloc(testing.io, build_options.test_plugin_wasm, testing.allocator, .limited(4 * 1024 * 1024));
+    defer testing.allocator.free(wasm_bytes);
+    var m = try Manifest.defaultForId(testing.allocator, "exec-test", "plugin.wasm");
+    defer m.deinit(testing.allocator);
+    const exec = try testing.allocator.alloc([]u8, 1);
+    exec[0] = try testing.allocator.dupe(u8, "cat");
+    m.permissions.exec = exec;
+    try mgr.loadPlugin(m, wasm_bytes, "{}");
+    const loaded = mgr.plugins.items[0];
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // More than a pipe holds, so it only works when writing and reading overlap.
+    const input = try a.alloc(u8, 256 * 1024);
+    for (input, 0..) |*b, i| b.* = 'a' + @as(u8, @intCast(i % 26));
+    const req = try std.json.Stringify.valueAlloc(a, .{ .command = "cat", .stdin = input }, .{});
+    const res = try std.json.parseFromSliceLeaky(Value, a, mgr.handleHostCall(loaded, false, a, "backend.exec", req), .{});
+    try testing.expectEqualStrings(input, strField(res, "stdout").?);
+
+    const bin = try std.json.Stringify.valueAlloc(a, .{ .command = "cat", .stdin = "hi", .stdout_encoding = "base64" }, .{});
+    const res2 = try std.json.parseFromSliceLeaky(Value, a, mgr.handleHostCall(loaded, false, a, "backend.exec", bin), .{});
+    try testing.expectEqualStrings("aGk=", strField(res2, "stdout").?);
+
+    const bad = mgr.handleHostCall(loaded, false, a, "backend.exec", "{\"command\":\"cat\",\"stdout_encoding\":\"hex\"}");
+    try testing.expect(std.mem.indexOf(u8, bad, "unknown stdout_encoding") != null);
+}
+
+test "plugin.Manager: ui.show_image takes only a base64 PNG, and watch_documents only in pb_init" {
+    const build_options = @import("build_options");
+    if (!@hasDecl(build_options, "test_plugin_wasm")) return;
+    const Seen = struct {
+        png: ?[]const u8 = null,
+        width: u8 = 0,
+        calls: usize = 0,
+        fn cb(ctx: ?*anyopaque, _: ?u64, png: ?[]const u8, width: u8) bool {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            s.png = png;
+            s.width = width;
+            s.calls += 1;
+            return true;
+        }
+    };
+    var seen: Seen = .{};
+    var mgr = Manager.init(testing.allocator, testing.io, "/", .{ .ctx = &seen, .show_image = Seen.cb });
+    defer mgr.deinit();
+    const wasm_bytes = try Io.Dir.cwd().readFileAlloc(testing.io, build_options.test_plugin_wasm, testing.allocator, .limited(4 * 1024 * 1024));
+    defer testing.allocator.free(wasm_bytes);
+    var m = try Manifest.defaultForId(testing.allocator, "image-test", "plugin.wasm");
+    defer m.deinit(testing.allocator);
+    try mgr.loadPlugin(m, wasm_bytes, "{}");
+    const loaded = mgr.plugins.items[0];
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var head = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x02\x00\x00\x00\x01".*;
+    var b64: [32]u8 = undefined;
+    const png = std.base64.standard.Encoder.encode(&b64, &head);
+    try testing.expect(isBase64Png(png));
+    head[1] = 'X';
+    var other: [32]u8 = undefined;
+    try testing.expect(!isBase64Png(std.base64.standard.Encoder.encode(&other, &head)));
+    // An escape in it would reach the terminal.
+    const escaped = try std.mem.concat(a, u8, &.{ png, "\x1b[2J" });
+    try testing.expect(!isBase64Png(escaped));
+    try testing.expect(!isBase64Png(try std.mem.concat(a, u8, &.{ png[0..28], "=AAA" })));
+
+    const req = try std.json.Stringify.valueAlloc(a, .{ .view_id = 1, .png = png, .width = 200 }, .{});
+    try testing.expectEqualStrings("{\"ok\":true}", mgr.handleHostCall(loaded, false, a, "ui.show_image", req));
+    try testing.expectEqualStrings(png, seen.png.?);
+    try testing.expectEqual(90, seen.width);
+    const refused = try std.json.Stringify.valueAlloc(a, .{ .png = escaped }, .{});
+    try testing.expect(std.mem.indexOf(u8, mgr.handleHostCall(loaded, false, a, "ui.show_image", refused), "not a base64-encoded PNG") != null);
+    try testing.expectEqual(1, seen.calls);
+    try testing.expectEqualStrings("{\"ok\":true}", mgr.handleHostCall(loaded, false, a, "ui.close_image", "{}"));
+    try testing.expectEqual(null, seen.png);
+
+    const watch = "{\"extensions\":[\".typ\"],\"debounce_ms\":50}";
+    try testing.expect(std.mem.indexOf(u8, mgr.handleHostCall(loaded, false, a, "backend.watch_documents", watch), "only allowed during pb_init") != null);
+    try testing.expect(!mgr.hasWatches());
+    try testing.expectEqualStrings("{\"ok\":true}", mgr.handleHostCall(loaded, true, a, "backend.watch_documents", watch));
+    try testing.expect(mgr.watchesPath("/w/a.TYP"));
+    try testing.expect(!mgr.watchesPath("/w/a.typst"));
 }
