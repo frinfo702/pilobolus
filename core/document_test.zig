@@ -840,3 +840,99 @@ test "auto-pairs leave a non-empty selection to the plain insert" {
     defer gpa.free(got);
     try t.expectEqualStrings("(", got);
 }
+
+test "gj and gk move by the rows the view wraps lines into, keeping the column" {
+    var doc: Document = .init(t.allocator, "abcdefghij\nxy");
+    defer doc.deinit();
+    var vim: Dialect = .init(.vim);
+    defer vim.deinit(t.allocator);
+    // Without the view's wrapping, they move by lines as `j` and `k` do.
+    try runKeys(&doc, &vim, "lgj");
+    try expectRanges(&doc, &.{.{ 12, 13 }});
+    try runKeys(&doc, &vim, "gk");
+    try expectRanges(&doc, &.{.{ 1, 2 }});
+
+    // Rows `abcd`, `efgh` and `ij`, then `xy`.
+    doc.visual_wrap = .{ .width = 4, .tab_size = 4 };
+    try runKeys(&doc, &vim, "gj");
+    try expectRanges(&doc, &.{.{ 5, 6 }});
+    try runKeys(&doc, &vim, "gj");
+    try expectRanges(&doc, &.{.{ 9, 10 }});
+    try runKeys(&doc, &vim, "gj");
+    try expectRanges(&doc, &.{.{ 12, 13 }});
+    try runKeys(&doc, &vim, "gj");
+    try expectRanges(&doc, &.{.{ 12, 13 }});
+    try runKeys(&doc, &vim, "3gk");
+    try expectRanges(&doc, &.{.{ 1, 2 }});
+    // A shorter row takes its last character.
+    try runKeys(&doc, &vim, "2lgj");
+    try expectRanges(&doc, &.{.{ 7, 8 }});
+    try runKeys(&doc, &vim, "gj");
+    try expectRanges(&doc, &.{.{ 9, 10 }});
+    try runKeys(&doc, &vim, "gk");
+    try expectRanges(&doc, &.{.{ 7, 8 }});
+}
+
+test "gj and gk keep the column j and k keep, and the other way round" {
+    // Rows `abcd`, `efgh`, `ijkl`, then `1234`, `5678`, `90AB`.
+    var doc: Document = .init(t.allocator, "abcdefghijkl\n1234567890AB");
+    defer doc.deinit();
+    doc.visual_wrap = .{ .width = 4, .tab_size = 4 };
+    var vim: Dialect = .init(.vim);
+    defer vim.deinit(t.allocator);
+    // From `c`, `gj` reaches `g` at line column 6, which `j` keeps: `7`.
+    try runKeys(&doc, &vim, "2lgj");
+    try expectRanges(&doc, &.{.{ 6, 7 }});
+    try runKeys(&doc, &vim, "j");
+    try expectRanges(&doc, &.{.{ 19, 20 }});
+    // `j` leaves line column 6, column 2 of `7`'s row, which `gj` keeps: `A`; `k` keeps 10.
+    try runKeys(&doc, &vim, "gj");
+    try expectRanges(&doc, &.{.{ 23, 24 }});
+    try runKeys(&doc, &vim, "k");
+    try expectRanges(&doc, &.{.{ 10, 11 }});
+}
+
+test "gj and gk keep the column across a tab expanded after the wrap indicator" {
+    // Rows `abcdefgh`, then `↪ ` and the tab in 2 columns (to the stop at 4), `XYZ`; on the
+    // line, the tab takes columns 8..12 and `X` is at 12. Then `01234567`, `↪ 89AB`, `↪ CDEF`.
+    var doc: Document = .init(t.allocator, "abcdefgh\tXYZ\n0123456789ABCDEF");
+    defer doc.deinit();
+    doc.visual_wrap = .{ .width = 8, .tab_size = 4, .indent = 2 };
+    var vim: Dialect = .init(.vim);
+    defer vim.deinit(t.allocator);
+    // `X`, on column 4 of its row, then column 4 of the next row: `4`.
+    try runKeys(&doc, &vim, "j12lk");
+    try expectRanges(&doc, &.{.{ 9, 10 }});
+    try runKeys(&doc, &vim, "gj");
+    try expectRanges(&doc, &.{.{ 17, 18 }});
+    try runKeys(&doc, &vim, "gg0");
+    // From `e`, `gj` reaches `X`, whose line column 12 `j` keeps: `C`.
+    try runKeys(&doc, &vim, "j4lk");
+    try expectRanges(&doc, &.{.{ 4, 5 }});
+    try runKeys(&doc, &vim, "gj");
+    try expectRanges(&doc, &.{.{ 9, 10 }});
+    try runKeys(&doc, &vim, "j");
+    try expectRanges(&doc, &.{.{ 25, 26 }});
+}
+
+test "gj steps over the empty row of a line that fills its last row" {
+    var doc: Document = .init(t.allocator, "abcd\nx");
+    defer doc.deinit();
+    doc.visual_wrap = .{ .width = 4, .tab_size = 4 };
+    var vim: Dialect = .init(.vim);
+    defer vim.deinit(t.allocator);
+    try runKeys(&doc, &vim, "gj");
+    try expectRanges(&doc, &.{.{ 5, 6 }});
+    try runKeys(&doc, &vim, "gk");
+    try expectRanges(&doc, &.{.{ 0, 1 }});
+}
+
+test "visual gj extends the selection by rows" {
+    var doc: Document = .init(t.allocator, "abcdefgh");
+    defer doc.deinit();
+    doc.visual_wrap = .{ .width = 4, .tab_size = 4 };
+    var vim: Dialect = .init(.vim);
+    defer vim.deinit(t.allocator);
+    try runKeys(&doc, &vim, "vgj");
+    try expectPrimary(&doc, "abcde");
+}

@@ -485,6 +485,7 @@ pub const VimDialect = struct {
                 if (plainChar(key)) |ch| switch (ch) {
                     'g' => e.push(.{ .select = .{ .goto_line = .{ .line_1_based = explicit_count orelse 1, .behavior = .extend } } }),
                     'e', 'E' => e.push(.{ .select = .{ .vim_word_motion = .{ .motion = .prev_end, .kind = if (ch == 'E') .long_word else .word, .count = explicit_count orelse 1, .op_scope = null, .behavior = .extend } } }),
+                    'j', 'k' => e.push(.{ .select = .{ .move_visual_line = .{ .dir = if (ch == 'j') .forward else .backward, .count = explicit_count orelse 1, .behavior = .extend } } }),
                     else => {},
                 };
             },
@@ -529,6 +530,11 @@ pub const VimDialect = struct {
                         const count = d.takeCount();
                         d.register = null;
                         e.push(.{ .select = .{ .vim_word_motion = .{ .motion = .prev_end, .kind = if (ch == 'E') .long_word else .word, .count = count, .op_scope = null, .behavior = .move } } });
+                    },
+                    'j', 'k' => {
+                        const count = d.takeCount();
+                        d.register = null;
+                        e.push(.{ .select = .{ .move_visual_line = .{ .dir = if (ch == 'j') .forward else .backward, .count = count, .behavior = .move } } });
                     },
                     '~' => d.pending = .{ .operator = .{ .case = .toggle } },
                     'u' => d.pending = .{ .operator = .{ .case = .lower } },

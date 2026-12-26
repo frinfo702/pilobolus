@@ -35,6 +35,30 @@ pub const Location = struct {
     col: u32,
 };
 
+/// `path:line` or `path:line:col` (1-based), as compilers and grep print them.
+pub const LineSuffix = struct { path: []const u8, line: u32, col: ?u32 };
+
+/// `s` split into a path and the `:line` or `:line:col` it ends with; null when it does not
+/// end in one, or nothing is left of the path.
+pub fn splitLineSuffix(s: []const u8) ?LineSuffix {
+    const last = std.mem.lastIndexOfScalar(u8, s, ':') orelse return null;
+    const n = digits(s[last + 1 ..]) orelse return null;
+    const head = s[0..last];
+    if (std.mem.lastIndexOfScalar(u8, head, ':')) |i| if (digits(head[i + 1 ..])) |line| {
+        if (i == 0) return null;
+        return .{ .path = head[0..i], .line = line, .col = n };
+    };
+    if (head.len == 0) return null;
+    return .{ .path = head, .line = n, .col = null };
+}
+
+/// A non-empty run of decimal digits as a number.
+fn digits(s: []const u8) ?u32 {
+    if (s.len == 0) return null;
+    for (s) |c| if (!std.ascii.isDigit(c)) return null;
+    return std.fmt.parseInt(u32, s, 10) catch null;
+}
+
 /// A place in an open document (jump list entries).
 pub const Jump = struct {
     doc: DocumentId,
@@ -134,6 +158,9 @@ pub const Picker = struct {
     preview: ?Preview = null,
     /// When set, confirming an item dispatches a plugin callback instead of jumping.
     plugin_callback: ?PluginCallback = null,
+    /// A query ending in `:line` or `:line:col` matches by what is before it and opens the
+    /// file there (the file picker, with `editor.path_line`).
+    line_suffix: bool = false,
 
     pub const PluginCallback = struct {
         plugin_id: []u8,
@@ -225,10 +252,24 @@ pub const Picker = struct {
         if (p.plugin_callback) |cb| p.gpa.free(cb.plugin_id);
     }
 
+    /// Where the query asks to open the picked file, with `line_suffix`.
+    pub fn querySuffix(p: *const Picker) ?LineSuffix {
+        return if (p.line_suffix) splitLineSuffix(std.mem.trimEnd(u8, p.query.items, ":")) else null;
+    }
+
+    /// The part of the query items are matched against: without the `:line[:col]`, and the
+    /// trailing `:` typed on the way to one, with `line_suffix`.
+    fn matchedQuery(p: *const Picker) []const u8 {
+        if (!p.line_suffix) return p.query.items;
+        const query = std.mem.trimEnd(u8, p.query.items, ":");
+        return if (splitLineSuffix(query)) |sfx| sfx.path else query;
+    }
+
     pub fn refilter(p: *Picker) void {
         var q: [256]u8 = undefined;
-        const n = @min(p.query.items.len, q.len);
-        for (q[0..n], p.query.items[0..n]) |*o, c| o.* = std.ascii.toLower(c);
+        const query = p.matchedQuery();
+        const n = @min(query.len, q.len);
+        for (q[0..n], query[0..n]) |*o, c| o.* = std.ascii.toLower(c);
         p.visible.clearRetainingCapacity();
         if (p.live != null or n == 0) {
             for (0..p.entries.items.len) |i| p.visible.append(p.gpa, i) catch oom();
@@ -520,6 +561,19 @@ pub const PickerAction = union(enum) {
 };
 
 const t = std.testing;
+
+test "a path splits off the :line or :line:col it ends with" {
+    try t.expectEqualDeep(LineSuffix{ .path = "src/a.py", .line = 34, .col = null }, splitLineSuffix("src/a.py:34").?);
+    try t.expectEqualDeep(LineSuffix{ .path = "a.py", .line = 3, .col = 7 }, splitLineSuffix("a.py:3:7").?);
+    // Only the last two numbers are the place.
+    try t.expectEqualDeep(LineSuffix{ .path = "a:1", .line = 2, .col = 3 }, splitLineSuffix("a:1:2:3").?);
+    try t.expectEqualDeep(LineSuffix{ .path = "a:x", .line = 2, .col = null }, splitLineSuffix("a:x:2").?);
+    try t.expectEqual(null, splitLineSuffix("a.py"));
+    try t.expectEqual(null, splitLineSuffix("a.py:"));
+    try t.expectEqual(null, splitLineSuffix("a.py:+3"));
+    try t.expectEqual(null, splitLineSuffix(":3"));
+    try t.expectEqual(null, splitLineSuffix(":3:4"));
+}
 
 test "jump list goes back and forward" {
     var list: JumpList = .{ .gpa = t.allocator };

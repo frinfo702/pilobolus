@@ -292,6 +292,8 @@ pub const Config = struct {
     scrolloff: u16 = 5,
     /// The terminal reports clicks and the wheel to the editor.
     mouse: bool = true,
+    /// `path:line[:col]` in the file picker and `:e` opens the file at that line.
+    path_line: bool = true,
     /// Files' `.editorconfig` settings lay over these and `languages`.
     editorconfig: bool = true,
     /// `languages.<language>`: overrides of the editor settings, by language. Owned keys.
@@ -1149,7 +1151,7 @@ fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
 
     if (try p.table(root, "editor")) {
         defer vm.pop(1);
-        try p.checkKeys(-1, &(language_keys ++ .{ "clipboard", "scrolloff", "mouse", "editorconfig" }));
+        try p.checkKeys(-1, &(language_keys ++ .{ "clipboard", "scrolloff", "mouse", "editorconfig", "path_line" }));
         var o: settings.Override = .{};
         try readOverride(&p, -1, &o, "editor");
         var s = c.editorSettings();
@@ -1165,6 +1167,7 @@ fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
         c.rulers = s.rulers;
         try p.int(-1, "scrolloff", 0, 1000, &c.scrolloff);
         try p.boolean(-1, "mouse", &c.mouse);
+        try p.boolean(-1, "path_line", &c.path_line);
         try p.boolean(-1, "editorconfig", &c.editorconfig);
         if (try p.string(-1, "clipboard")) |mode| {
             defer p.gpa().free(mode);
@@ -1747,16 +1750,18 @@ test "defaults, a dialect, and the editor, syntax and ui sections" {
     try t.expect(d.statusline);
     try t.expect(d.tab_bar);
     try t.expect(d.breadcrumb);
+    try t.expect(d.path_line);
     try t.expectEqual(view.ThemePreset.zed, d.theme.styles.preset.?);
 
     d.deinit();
-    d = try evalOk("return { dialect = 'vim', editor = { tab_width = 8, insert_spaces = false, auto_indent = false, clipboard = 'osc52' }, syntax = { highlight = false }, ui = { line_numbers = false, relative_line_numbers = true, statusline = false, tab_bar = false, breadcrumb = false } }");
+    d = try evalOk("return { dialect = 'vim', editor = { tab_width = 8, insert_spaces = false, auto_indent = false, clipboard = 'osc52', path_line = false }, syntax = { highlight = false }, ui = { line_numbers = false, relative_line_numbers = true, statusline = false, tab_bar = false, breadcrumb = false } }");
     defer d.deinit();
     try t.expectEqual(Dialect.vim, d.dialect);
     try t.expectEqual(@as(u8, 8), d.tab_width);
     try t.expect(!d.insert_spaces);
     try t.expect(!d.auto_indent);
     try t.expectEqual(.osc52, d.clipboard);
+    try t.expect(!d.path_line);
     try t.expect(d.syntax_enabled);
     try t.expect(!d.syntax_highlight);
     try t.expect(!d.line_numbers);

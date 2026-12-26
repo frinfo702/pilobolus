@@ -1494,6 +1494,352 @@ test "a popup replaced in a float starts from its top" {
     try t.expectEqual(0, s.floats.get(float).?.scroll);
 }
 
+test ":34 goes to the first non-blank of an absolute line, with relative numbers too" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.relative_line_numbers = true;
+    const v = try attachScratch(&s, "a\nb\n  c\nd");
+    try command(&s, v, "3", .{});
+    try t.expectEqual(@as(usize, 6), primaryRange(&s, v)[0]);
+    try command(&s, v, "$", .{});
+    try t.expectEqual(@as(usize, 8), primaryRange(&s, v)[0]);
+    // Past the end is the last line; 0 the first.
+    try command(&s, v, "99", .{});
+    try t.expectEqual(@as(usize, 8), primaryRange(&s, v)[0]);
+    try command(&s, v, "0", .{});
+    try t.expectEqual(@as(usize, 0), primaryRange(&s, v)[0]);
+    // The jump list has where it came from.
+    try sendKeys(&s, v, "<C-o>");
+    try t.expectEqual(@as(usize, 8), primaryRange(&s, v)[0]);
+}
+
+test ":34 on a line of only blanks goes to its last blank, not the newline" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "a\n   \nb");
+    try command(&s, v, "dialect vim", .{});
+    try command(&s, v, "2", .{});
+    try t.expectEqual(@as(usize, 4), primaryRange(&s, v)[0]);
+    try sendKeys(&s, v, "x");
+    try expectText(&s, v, "a\n  \nb");
+}
+
+test ":row-down and :row-up move by the rows the view wraps a line into" {
+    const config = @import("config.zig");
+    var why: []const u8 = "";
+    var cfg = try config.eval(t.allocator, "return { keymap = { vim = { normal = { j = 'row-down', k = 'row-up' }, select = { j = 'row-down' } } } }", &why);
+    defer cfg.deinit();
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.keymap = cfg.keymap;
+    cfg.keymap = .{};
+    var text: [102]u8 = undefined;
+    @memset(text[0..100], 'a');
+    text[100..102].* = "\nb".*;
+    const v = try attachScratch(&s, &text);
+    try command(&s, v, "dialect vim", .{});
+    // The view is 40 columns wide, less the gutter: `j` stays on the long line.
+    try sendKeys(&s, v, "j");
+    const row_width = primaryRange(&s, v)[0];
+    try t.expect(row_width > 30 and row_width < 40);
+    try command(&s, v, "row-down 2", .{});
+    try t.expectEqual(@as(usize, 101), primaryRange(&s, v)[0]);
+    try sendKeys(&s, v, "k");
+    try t.expect(primaryRange(&s, v)[0] < 100);
+    // A count goes to the dialect: `1j` moves by lines.
+    try sendKeys(&s, v, "gg1j");
+    try t.expectEqual(@as(usize, 101), primaryRange(&s, v)[0]);
+    // Visual mode extends, by the binding as by `gj`.
+    try sendKeys(&s, v, "ggvgj");
+    try t.expectEqual([2]usize{ 0, row_width + 1 }, primaryRange(&s, v));
+    try sendKeys(&s, v, "<esc>ggvj");
+    try t.expectEqual([2]usize{ 0, row_width + 1 }, primaryRange(&s, v));
+}
+
+test ":e path:line opens the file at that line" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const a = try d.path("a.txt");
+    defer t.allocator.free(a);
+    try writeFile(a, "one\ntwo\nthree\n");
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "");
+    try command(&s, v, "e {s}:3:2", .{a});
+    try expectText(&s, v, "one\ntwo\nthree\n");
+    try t.expectEqual(@as(usize, 9), primaryRange(&s, v)[0]);
+}
+
+test "with editor.path_line off, :e path:line opens the path as typed" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const a = try d.path("a.txt");
+    defer t.allocator.free(a);
+    try writeFile(a, "one\ntwo\nthree\n");
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.path_line = false;
+    const v = try attachScratch(&s, "");
+    try command(&s, v, "e {s}:3", .{a});
+    try expectText(&s, v, "");
+    try statusIs(&s, v, "a.txt:3 [new file]");
+}
+
+/// The message of the error reply in `o`.
+fn errorOf(o: *const Outcome) ![]const u8 {
+    for (o.direct_replies.items) |r| if (r == .@"error") return r.@"error".message;
+    return error.NoErrorReply;
+}
+
+fn expectError(o: *const Outcome, want: []const u8) !void {
+    const got = try errorOf(o);
+    if (std.mem.indexOf(u8, got, want) == null) {
+        std.debug.print("error reply: {s}\n", .{got});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "saving a file without write permission says why, and the view marks it" {
+    if (std.c.getuid() == 0) return error.SkipZigTest;
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const a = try d.path("ro.txt");
+    defer t.allocator.free(a);
+    try writeFile(a, "one\n");
+    const file = try std.Io.Dir.cwd().openFile(t.io, a, .{});
+    try file.setPermissions(t.io, .fromMode(0o444));
+    file.close(t.io);
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attach(&s, a);
+    try statusIs(&s, v, "ro.txt [readonly]: no write permission");
+    try t.expect(viewOf(&s, v).read_only);
+    // The first change warns; typing on is allowed.
+    try sendKeys(&s, v, "ix");
+    try statusIs(&s, v, "warning: changing ro.txt, which has no write permission");
+    try sendKeys(&s, v, "<esc>");
+    var o = try runCommand(&s, v, "w");
+    defer o.deinit();
+    try expectError(&o, "ro.txt is read-only (no write permission); :w <path> saves it under another path");
+    try expectFile(a, "one\n");
+}
+
+test ":e! checks the write permission again" {
+    if (std.c.getuid() == 0) return error.SkipZigTest;
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const a = try d.path("rw.txt");
+    defer t.allocator.free(a);
+    try writeFile(a, "one\n");
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attach(&s, a);
+    try t.expect(!viewOf(&s, v).read_only);
+    const file = try std.Io.Dir.cwd().openFile(t.io, a, .{});
+    defer file.close(t.io);
+    try file.setPermissions(t.io, .fromMode(0o444));
+    try command(&s, v, "e!", .{});
+    try t.expect(viewOf(&s, v).read_only);
+    try sendKeys(&s, v, "ix");
+    try statusIs(&s, v, "warning: changing rw.txt, which has no write permission");
+    try sendKeys(&s, v, "<esc>");
+    try file.setPermissions(t.io, .fromMode(0o644));
+    try command(&s, v, "e!", .{});
+    try t.expect(!viewOf(&s, v).read_only);
+}
+
+test "a paste or :s into a file without write permission warns too" {
+    if (std.c.getuid() == 0) return error.SkipZigTest;
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const a = try d.path("ro.txt");
+    defer t.allocator.free(a);
+    try writeFile(a, "one\n");
+    const file = try std.Io.Dir.cwd().openFile(t.io, a, .{});
+    try file.setPermissions(t.io, .fromMode(0o444));
+    file.close(t.io);
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attach(&s, a);
+    {
+        var o = s.handle(.{ .input = .{ .view_id = v, .seq = 1, .event = .{ .paste = "x" } } });
+        defer o.deinit();
+    }
+    try statusIs(&s, v, "warning: changing ro.txt, which has no write permission");
+    try command(&s, v, "e!", .{});
+    try command(&s, v, "s/one/two/", .{});
+    try statusIs(&s, v, "warning: changing ro.txt, which has no write permission");
+    // As do edits from a formatter or a language server.
+    try command(&s, v, "e!", .{});
+    var o: Outcome = .init(t.allocator);
+    defer o.deinit();
+    const Point = @import("../rope/rope.zig").Point;
+    const edit = [_]@import("../lsp/manager.zig").TextEdit{.{ .start = Point.init(0, 0), .end = Point.init(0, 0), .new_text = "x" }};
+    _ = try s.applyTextEdits(&o, s.views.get(v).?.document_id, &edit);
+    try statusIs(&s, v, "warning: changing ro.txt, which has no write permission");
+}
+
+test ":w, :wa and :wqa that find a file read-only mark every view on it, once each" {
+    if (std.c.getuid() == 0) return error.SkipZigTest;
+    for ([_][]const u8{ "w", "wa", "wqa" }) |cmd| {
+        var d: Tmp = try .init();
+        defer d.deinit();
+        const a = try d.path("late.txt");
+        defer t.allocator.free(a);
+        try writeFile(a, "one\n");
+        var s: Server = .init(t.allocator, t.io);
+        defer s.deinit();
+        const v = try attach(&s, a);
+        const other = try attach(&s, a);
+        try t.expect(!viewOf(&s, v).read_only);
+        try command(&s, v, "s/one/two/", .{});
+        const file = try std.Io.Dir.cwd().openFile(t.io, a, .{});
+        try file.setPermissions(t.io, .fromMode(0o444));
+        file.close(t.io);
+        var o = try runCommand(&s, v, cmd);
+        defer o.deinit();
+        try expectError(&o, "late.txt is read-only");
+        // The saving view gets one diff, as a direct reply: a broadcast one would reach the
+        // client after it and look like a revision from the past.
+        var direct: usize = 0;
+        for (o.direct_replies.items) |r| if (r == .view_update) {
+            try t.expectEqual(v, r.view_update.view_id);
+            try t.expect(r.view_update.read_only);
+            direct += 1;
+        };
+        try t.expectEqual(@as(usize, 1), direct);
+        var others: usize = 0;
+        for (o.broadcasts.items) |b| if (b.msg == .view_update) {
+            try t.expectEqual(other, b.view_id);
+            try t.expect(b.msg.view_update.read_only);
+            others += 1;
+        };
+        try t.expectEqual(@as(usize, 1), others);
+    }
+}
+
+test "a file that is not text, or a directory, says so when opened" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const bin = try d.path("x.bin");
+    defer t.allocator.free(bin);
+    try writeFile(bin, "\xff\xfe\x00");
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "");
+    {
+        var o = try runCommand(&s, v, try std.fmt.allocPrint(arena.allocator(), "e {s}", .{bin}));
+        defer o.deinit();
+        try expectError(&o, "not UTF-8 text (a binary file?)");
+    }
+    {
+        var o = try runCommand(&s, v, try std.fmt.allocPrint(arena.allocator(), "e {s}", .{d.root}));
+        defer o.deinit();
+        try expectError(&o, "is a directory");
+    }
+    const fresh = try d.path("new.txt");
+    defer t.allocator.free(fresh);
+    try command(&s, v, "e {s}", .{fresh});
+    try statusIs(&s, v, "new.txt [new file]");
+}
+
+test "undo, paste and search say when they have nothing to do" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "foo bar\nfoo");
+    try command(&s, v, "dialect vim", .{});
+    try sendKeys(&s, v, "u");
+    try statusIs(&s, v, "already at oldest change");
+    try sendKeys(&s, v, "<C-r>");
+    try statusIs(&s, v, "already at newest change");
+    try sendKeys(&s, v, "\"ap");
+    try statusIs(&s, v, "nothing in register a");
+    try sendKeys(&s, v, "n");
+    try statusIs(&s, v, "no previous search pattern");
+    try sendKeys(&s, v, "/zzz<ret>");
+    try statusIs(&s, v, "pattern not found: zzz");
+    try sendKeys(&s, v, "/foo<ret>");
+    try t.expectEqual(@as(usize, 8), primaryRange(&s, v)[0]);
+    try sendKeys(&s, v, "n");
+    try statusIs(&s, v, "search hit BOTTOM, continuing at TOP");
+    try sendKeys(&s, v, "N");
+    try statusIs(&s, v, "search hit TOP, continuing at BOTTOM");
+}
+
+test "a search that selects a longer match says when it wrapped to the match it started on" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "foo bar");
+    try command(&s, v, "dialect helix", .{});
+    // The match `foo` is selected as [0, 3), its cursor on the `o` past where the search began.
+    try sendKeys(&s, v, "/foo<ret>");
+    try t.expectEqual([2]usize{ 0, 3 }, primaryRange(&s, v));
+    try statusIs(&s, v, "search hit BOTTOM, continuing at TOP");
+    try sendKeys(&s, v, "N");
+    try statusIs(&s, v, "search hit TOP, continuing at BOTTOM");
+}
+
+test "a search that extends the selection says it wrapped only when it did" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "x foo bar foo baz");
+    try command(&s, v, "dialect vim", .{});
+    try sendKeys(&s, v, "/foo<ret>v");
+    // The selection grows to the next `foo` while its start stays on the first.
+    try sendKeys(&s, v, "n");
+    try t.expectEqual(@as(usize, 2), primaryRange(&s, v)[0]);
+    try t.expect(primaryRange(&s, v)[1] > 10);
+    try t.expectEqual(@as(?[]const u8, null), s.views.get(v).?.status_message);
+    try sendKeys(&s, v, "n");
+    try statusIs(&s, v, "search hit BOTTOM, continuing at TOP");
+
+    // Helix's select mode extends the same way.
+    try sendKeys(&s, v, "<esc>");
+    try command(&s, v, "dialect helix", .{});
+    try sendKeys(&s, v, "gg/foo<ret>vn");
+    try t.expectEqual(@as(usize, 2), primaryRange(&s, v)[0]);
+    try t.expect(primaryRange(&s, v)[1] > 10);
+    try t.expectEqual(@as(?[]const u8, null), s.views.get(v).?.status_message);
+    try sendKeys(&s, v, "n");
+    try statusIs(&s, v, "search hit BOTTOM, continuing at TOP");
+}
+
+test "a search says it wrapped to a match inside the selection it started from" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "xaax");
+    try command(&s, v, "dialect helix", .{});
+    // Forward from the cursor on the last `x`, the next `a` is the one at 1, past the end.
+    try sendKeys(&s, v, "/a<ret>%n");
+    try t.expectEqual([2]usize{ 1, 2 }, primaryRange(&s, v));
+    try statusIs(&s, v, "search hit BOTTOM, continuing at TOP");
+}
+
+test "an unknown command suggests the one it is likely a typo of" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "");
+    var o = try runCommand(&s, v, "wrte");
+    defer o.deinit();
+    try expectError(&o, "unknown command: wrte (did you mean :write?)");
+}
+
+test "a mistyped command with ! suggests one that takes it" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "");
+    {
+        var o = try runCommand(&s, v, "qut!");
+        defer o.deinit();
+        try expectError(&o, "unknown command: qut! (did you mean :quit!?)");
+    }
+    var o = try runCommand(&s, v, "write!");
+    defer o.deinit();
+    try expectError(&o, ":write does not take !");
+}
+
 test "a popup's placement is its anchor's cell on the view's screen and its text's size" {
     var s: Server = .init(t.allocator, t.io);
     defer s.deinit();

@@ -33,6 +33,8 @@ pub const commands = [_]Command{
     .{ .name = "theme", .detail = "switch theme: light, dark, system or a preset" },
     .{ .name = "format", .detail = "format the buffer with its language server" },
     .{ .name = "reload", .detail = "reload init.lua" },
+    .{ .name = "row-down", .detail = "move down a row as long lines wrap (gj)" },
+    .{ .name = "row-up", .detail = "move up a row as long lines wrap (gk)" },
 };
 
 pub const Builtin = enum {
@@ -55,6 +57,8 @@ pub const Builtin = enum {
     reload,
     output,
     ext,
+    row_down,
+    row_up,
 };
 
 pub const ResolvedBuiltin = struct {
@@ -109,6 +113,8 @@ const builtin_table = [_]BuiltinEntry{
     .{ .name = "output", .kind = .output },
     .{ .name = "capture", .kind = .output },
     .{ .name = "ext", .kind = .ext },
+    .{ .name = "row-down", .kind = .row_down },
+    .{ .name = "row-up", .kind = .row_up },
 };
 
 /// Resolves a `:` command word (with optional trailing `!` where supported) to its
@@ -132,6 +138,60 @@ pub fn isBuiltin(name: []const u8) bool {
         if (std.mem.eql(u8, entry.name, base)) return true;
     }
     return false;
+}
+
+/// The command `word` is likely a typo of, for "unknown command": the closest name or alias
+/// one or two edits away (one for short words), or null. Words under 3 letters guess nothing.
+/// A trailing `!` is not counted and only names that take one are offered; the caller puts
+/// it back on the suggestion.
+pub fn suggest(word: []const u8, extra: []const Command) ?[]const u8 {
+    const bang = std.mem.endsWith(u8, word, "!");
+    const base = if (bang) word[0 .. word.len - 1] else word;
+    if (base.len < 3 or base.len > 32) return null;
+    const max: usize = if (base.len < 5) 1 else 2;
+    var best: ?[]const u8 = null;
+    var best_d: usize = max + 1;
+    if (!bang) for (commands) |c| consider(base, c.name, &best, &best_d);
+    for (builtin_table) |e| {
+        if (!bang or e.allows_bang) consider(base, e.name, &best, &best_d);
+    }
+    if (!bang) for (extra) |c| consider(base, c.name, &best, &best_d);
+    return best;
+}
+
+/// Whether `cmd` is a built-in that does not take the `!` it ends with (`:write!`).
+pub fn refusesBang(cmd: []const u8) bool {
+    if (!std.mem.endsWith(u8, cmd, "!")) return false;
+    const base = cmd[0 .. cmd.len - 1];
+    for (builtin_table) |entry| {
+        if (std.mem.eql(u8, entry.name, base)) return !entry.allows_bang;
+    }
+    return false;
+}
+
+fn consider(word: []const u8, name: []const u8, best: *?[]const u8, best_d: *usize) void {
+    if (name.len > 32) return;
+    const d = editDistance(word, name);
+    if (d < best_d.*) {
+        best.* = name;
+        best_d.* = d;
+    }
+}
+
+/// Levenshtein distance of two strings of at most 32 bytes.
+fn editDistance(a: []const u8, b: []const u8) usize {
+    var prev: [33]usize = undefined;
+    var cur: [33]usize = undefined;
+    for (0..b.len + 1) |j| prev[j] = j;
+    for (a, 1..) |ca, i| {
+        cur[0] = i;
+        for (b, 1..) |cb, j| {
+            const sub = prev[j - 1] + @intFromBool(ca != cb);
+            cur[j] = @min(sub, @min(prev[j] + 1, cur[j - 1] + 1));
+        }
+        @memcpy(prev[0 .. b.len + 1], cur[0 .. b.len + 1]);
+    }
+    return prev[b.len];
 }
 
 /// The word `input` completes, or null when it is not a bare command name being typed: empty,
@@ -187,6 +247,24 @@ test "only a bare first word is completed" {
     try testing.expectEqual(null, stem("e src/"));
     try testing.expectEqual(null, stem("'<,'>s"));
     try testing.expectEqual(null, stem("q!"));
+}
+
+test "a typo suggests the closest command" {
+    try testing.expectEqualStrings("write", suggest("wrte", &.{}).?);
+    try testing.expectEqualStrings("bnext", suggest("bnxet", &.{}).?);
+    try testing.expectEqualStrings("zig-check", suggest("zig-chek", &.{.{ .name = "zig-check", .detail = "" }}).?);
+    try testing.expectEqual(null, suggest("ex", &.{}));
+    try testing.expectEqual(null, suggest("nosuch", &.{}));
+}
+
+test "a trailing ! is not counted and only commands taking ! are suggested" {
+    try testing.expectEqualStrings("quit", suggest("qut!", &.{}).?);
+    try testing.expectEqualStrings("edit", suggest("edt!", &.{}).?);
+    try testing.expectEqual(null, suggest("wrte!", &.{}));
+    try testing.expect(refusesBang("write!"));
+    try testing.expect(!refusesBang("quit!"));
+    try testing.expect(!refusesBang("write"));
+    try testing.expect(!refusesBang("nosuch!"));
 }
 
 test "every completion command resolves in builtin_table" {
