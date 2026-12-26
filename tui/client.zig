@@ -1555,6 +1555,12 @@ pub const TuiClient = struct {
     pending_terminal_query: bool = false,
     /// A color-scheme report changed the theme while reading input; `flush` redraws.
     theme_dirty: bool = false,
+    /// Whether the terminal draws images (kitty graphics protocol), as it answered
+    /// `terminal.graphics_query`; null until it has.
+    graphics: ?bool = null,
+    /// The terminal said it draws no images while an image was shown; `flush` takes the
+    /// image's columns back and says why.
+    graphics_dirty: bool = false,
     layout: layout.LayoutOptions = .default,
     display: Display = .{},
     syntax_colors: bool = true,
@@ -1656,6 +1662,16 @@ pub const TuiClient = struct {
             .color_scheme_changed => {
                 if (c.theme_mode == .system and c.hasThemeVariants()) c.pending_terminal_query = true;
             },
+            .graphics_supported => {
+                // Late, after the device attributes said no: the image comes back.
+                if (c.graphics == false) c.graphics_dirty = c.image != null;
+                c.graphics = true;
+            },
+            // Answered after the graphics query: no answer to that came first.
+            .device_attributes => if (c.graphics == null) {
+                c.graphics = false;
+                c.graphics_dirty = c.image != null;
+            },
         };
         return .@"continue";
     }
@@ -1703,6 +1719,40 @@ pub const TuiClient = struct {
             c.theme_dirty = false;
             if (c.view_state != null) _ = try c.render(false, out);
         }
+        if (c.graphics_dirty) {
+            c.graphics_dirty = false;
+            // The image had its columns: the view gets them back, or gives them again.
+            if (c.graphics == true) try c.restoreImage(out) else try c.refuseImage(true, out);
+        }
+    }
+
+    /// The terminal draws images after all: the image takes its columns back and the
+    /// notice that it could not goes.
+    fn restoreImage(c: *TuiClient, out: *Writer) !void {
+        if (c.notice) |n| if (n.ptr == no_graphics_notice.ptr) {
+            c.notice = null;
+        };
+        // An image's window has no text to give columns back from: it draws the image.
+        if (c.image_of != null) return c.drawImage(out);
+        c.image_dirty = c.image != null;
+        c.renderer.invalidate();
+        if (c.viewId()) |view_id| try c.send(.{ .resize = .{ .view_id = view_id, .size = c.viewSize() } });
+        if (c.view_state != null) _ = try c.render(false, out);
+    }
+
+    pub const no_graphics_notice = "! this terminal cannot show images: it does not support the kitty graphics protocol";
+
+    /// The terminal draws no images: the view gets the whole terminal back, the statusline
+    /// says why, and an image's window says it in place of the image.
+    fn refuseImage(c: *TuiClient, resize: bool, out: *Writer) !void {
+        c.notice = no_graphics_notice;
+        if (c.image_of != null) return c.drawImage(out);
+        c.image_dirty = false;
+        if (resize) {
+            c.renderer.invalidate();
+            if (c.viewId()) |view_id| try c.send(.{ .resize = .{ .view_id = view_id, .size = c.viewSize() } });
+        }
+        if (c.view_state != null) _ = try c.render(false, out);
     }
 
     /// `Ctrl+Q` quits and `Ctrl+S` saves; everything else goes to the server.
@@ -1777,7 +1827,7 @@ pub const TuiClient = struct {
 
     /// What the view gets of the terminal: all of it, or what the image leaves.
     pub fn viewSize(c: *const TuiClient) view.ViewportSize {
-        if (c.image_of != null) return c.initial_size;
+        if (c.image_of != null or c.graphics == false) return c.initial_size;
         const img = c.image orelse return c.initial_size;
         const split = imageSplit(c.initial_size.width, img.width_percent) orelse return c.initial_size;
         return .{ .width = split.text, .height = c.initial_size.height };
@@ -1811,6 +1861,13 @@ pub const TuiClient = struct {
     fn drawImage(c: *TuiClient, out: *Writer) !void {
         c.image_dirty = false;
         const img = c.image orelse return;
+        if (c.graphics == false) {
+            if (c.image_of != null) {
+                try out.print("\x1b[2J\x1b[?25l\x1b[1;1H{s}\r\n(q closes this window)", .{no_graphics_notice});
+                try out.flush();
+            }
+            return;
+        }
         const area = c.imageColumns(img) orelse return;
         const fit = fitImage(img.px, area.cols, c.initial_size.height, c.cell_px orelse .{ 8, 16 });
         const col = area.col + (area.cols - fit.cols) / 2;
@@ -1857,6 +1914,7 @@ pub const TuiClient = struct {
             .px = px.?,
         };
         c.image_dirty = c.image != null;
+        if (c.image != null and c.graphics == false) return c.refuseImage(false, out);
         const after = c.viewSize();
         if (!std.meta.eql(before, after)) {
             c.renderer.invalidate();
@@ -2130,6 +2188,59 @@ test "an image takes the right of the terminal, and the view what is left" {
     try testing.expectEqualStrings(TuiClient.image_delete, out.written());
     try testing.expectEqual(view.ViewportSize{ .width = 100, .height = 30 }, c.viewSize());
     try testing.expect(std.mem.indexOf(u8, to_server.written(), "\"width\":100") != null);
+}
+
+test "a terminal without kitty graphics shows no image and says so" {
+    var to_server: Writer.Allocating = .init(testing.allocator);
+    defer to_server.deinit();
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var c: TuiClient = .init(testing.allocator, &to_server.writer);
+    defer c.deinit();
+    c.initial_size = .{ .width = 100, .height = 30 };
+    const v: view.ViewId = @fromBackingInt(@intCast(1));
+    _ = try c.onServer(.{ .view_attached = .{ .view_id = v, .document_id = @fromBackingInt(@intCast(1)) } }, false, &out.writer);
+    const head = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x03\x20\x00\x00\x04\xb0";
+    var b64: [32]u8 = undefined;
+    const png = std.base64.standard.Encoder.encode(&b64, head);
+
+    // Shown before the terminal answered: it takes its columns, as any terminal might draw it.
+    _ = try c.onServer(.{ .image = .{ .view_id = v, .image = .{ .png_base64 = png, .width_percent = 40 } } }, false, &out.writer);
+    try testing.expectEqual(@as(u16, 60), c.viewSize().width);
+    // The device attributes come without a graphics answer before them.
+    to_server.clearRetainingCapacity();
+    out.clearRetainingCapacity();
+    _ = try c.onStdin("\x1b[?62;22c");
+    try c.flush(&out.writer);
+    try testing.expectEqual(@as(?bool, false), c.graphics);
+    try testing.expectEqualStrings(TuiClient.no_graphics_notice, c.notice.?);
+    try testing.expectEqual(@as(u16, 100), c.viewSize().width);
+    try testing.expect(std.mem.indexOf(u8, to_server.written(), "\"width\":100") != null);
+
+    // A later image is not drawn, and says so again after a key cleared the notice.
+    c.notice = null;
+    out.clearRetainingCapacity();
+    _ = try c.onServer(.{ .image = .{ .view_id = v, .image = .{ .png_base64 = png, .width_percent = 40 } } }, false, &out.writer);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "a=T") == null);
+    try testing.expectEqualStrings(TuiClient.no_graphics_notice, c.notice.?);
+
+    // A terminal that answers the query keeps drawing.
+    var d: TuiClient = .init(testing.allocator, &to_server.writer);
+    defer d.deinit();
+    _ = try d.onStdin("\x1b_Gi=31;OK\x1b\\\x1b[?62c");
+    try testing.expectEqual(@as(?bool, true), d.graphics);
+
+    // A graphics answer after the device attributes still counts: the image comes back and
+    // the notice goes.
+    to_server.clearRetainingCapacity();
+    out.clearRetainingCapacity();
+    _ = try c.onStdin("\x1b_Gi=31;OK\x1b\\");
+    try c.flush(&out.writer);
+    try testing.expectEqual(@as(?bool, true), c.graphics);
+    try testing.expectEqual(@as(?[]const u8, null), c.notice);
+    try testing.expectEqual(@as(u16, 60), c.viewSize().width);
+    try testing.expect(std.mem.indexOf(u8, to_server.written(), "\"width\":60") != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "a=T") != null);
 }
 
 test "an image's window draws it over the whole terminal, and leaves on q" {

@@ -505,7 +505,12 @@ pub fn render(a: Allocator, outputs: []const Value, count: Value, full: bool, fo
             var types = data.object.iterator();
             while (types.next()) |e| if (std.mem.startsWith(u8, e.key_ptr.*, "image/")) {
                 has_image = true;
-                try rows.append(a, .{ .text = try std.fmt.allocPrint(a, "[{s}]  :nb-open shows it", .{e.key_ptr.*}), .style = .muted });
+                // Only a PNG is drawn in the terminal, and a JPEG opens in the system's
+                // viewer (`image`); other kinds are only named.
+                const how = if (std.mem.eql(u8, e.key_ptr.*, "image/png"))
+                    "  :nb-image shows it"
+                else if (std.mem.eql(u8, e.key_ptr.*, "image/jpeg")) "  :nb-open opens it" else "";
+                try rows.append(a, .{ .text = try std.fmt.allocPrint(a, "[{s}]{s}", .{ e.key_ptr.*, how }), .style = .muted });
             };
             // A figure's text is only its repr.
             if (!has_image) try addText(a, &rows, try joined(a, data.object.get("text/plain")), .normal);
@@ -535,7 +540,38 @@ pub fn image(a: Allocator, outputs: []const Value) !?struct { kind: []const u8, 
     return null;
 }
 
+/// `b64` without the line breaks a saved notebook may wrap it in.
+pub fn compactBase64(a: Allocator, b64: []const u8) ![]const u8 {
+    if (std.mem.indexOfAny(u8, b64, " \t\r\n") == null) return b64;
+    var out: std.ArrayList(u8) = try .initCapacity(a, b64.len);
+    for (b64) |ch| if (!std.ascii.isWhitespace(ch)) out.appendAssumeCapacity(ch);
+    return out.items;
+}
+
 const testing = std.testing;
+
+test "an image's row names the command that shows it, and none for a kind none shows" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const outputs = try std.json.parseFromSliceLeaky(Value, a,
+        \\[{"output_type":"display_data","data":{"image/png":"A"}},
+        \\ {"output_type":"display_data","data":{"image/jpeg":"A"}},
+        \\ {"output_type":"display_data","data":{"image/svg+xml":"<svg/>"}}]
+    , .{});
+    const rows = try render(a, outputs.array.items, .null, true, .notebook);
+    try testing.expectEqualStrings("[image/png]  :nb-image shows it", rows[0].text);
+    try testing.expectEqualStrings("[image/jpeg]  :nb-open opens it", rows[1].text);
+    try testing.expectEqualStrings("[image/svg+xml]", rows[2].text);
+}
+
+test "an image's base64 loses the line breaks it was saved with" {
+    const a = testing.allocator;
+    try testing.expectEqualStrings("iVBORw0K", try compactBase64(a, "iVBORw0K"));
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    try testing.expectEqualStrings("iVBORw0KGgo=", try compactBase64(arena.allocator(), "iVBO\nRw0K\r\nGgo=\n"));
+}
 
 const sample =
     \\{

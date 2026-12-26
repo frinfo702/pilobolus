@@ -6,7 +6,11 @@ const std = @import("std");
 const posix = std.posix;
 const ViewportSize = @import("../protocol/root.zig").view.ViewportSize;
 
-const enter_sequences = "\x1b[?1049h\x1b[?2004h\x1b[>1u";
+/// Asks whether the terminal draws images with the kitty graphics protocol: a 1x1 image it
+/// only checks (`a=q`), then the primary device attributes (`CSI c`), which every terminal
+/// answers. One that draws images answers the first before the second.
+pub const graphics_query = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
+const enter_sequences = "\x1b[?1049h\x1b[?2004h\x1b[>1u" ++ graphics_query;
 const leave_sequences = "\x1b[?1006l\x1b[?1002l\x1b[<u\x1b[?2004l\x1b[?2031l\x1b[?25h\x1b[0m\x1b[?1049l";
 
 const stdin_fd: posix.fd_t = 0;

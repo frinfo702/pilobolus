@@ -909,6 +909,8 @@ const Session = struct {
             s.stdout.interface.flush() catch {};
         }
         const env = s.client.env;
+        // The terminal answered the graphics query once, when it was entered.
+        const graphics = s.client.graphics;
         s.client.deinit();
         s.closeStream();
         s.inbox.clearRetainingCapacity();
@@ -918,6 +920,7 @@ const Session = struct {
         s.to_server = stream.writer(s.io, &s.to_server_buf);
         s.client = .init(s.gpa, &s.to_server.interface);
         s.client.env = env;
+        s.client.graphics = graphics;
         s.client.cell_px = terminal.cellPixels();
         // The command can end before the server answers (a stopped container, say).
         s.client.startSession("pb", r.document, size) catch |err| switch (err) {
