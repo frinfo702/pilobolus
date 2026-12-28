@@ -177,7 +177,7 @@ Respond with `{"handled": true}` after launching `pb --float-of <view_id>` (for 
 | `backend.set_diagnostics` | — | `{"source":"my-linter","path":"…","items":[{"line":0,"col":0,"end_line":0,"end_col":5,"severity":"error","message":"…"}]}` |
 | `backend.exec` | `exec` (`fs_read` if `cwd` outside root) | `{"command":"zig","args":["fmt","--stdin"],"cwd":"…","stdin":"…","stdout_encoding":"text"\|"base64","output_dir":false,"timeout_ms":5000}` → `{"ok":true,"exit_code":0,"stdout":"…","stderr":"…"}` (plus `"files":["…"]` when `output_dir: true`, replacing `{output_dir}` in `args` with a private `0700` host-managed scratch directory). Timeout defaults to 5 s (max 12 s); stdout ≤ 2 MiB, stderr ≤ 512 KiB. |
 | `backend.read_output` | — | `{"name":"page-1.png","encoding":"text"\|"base64"}` → `{"ok":true,"data":"…"}` — reads a file (≤ 2 MiB, basename only) from this plugin's most recent `backend.exec` `output_dir`. |
-| `backend.watch_documents` | `pb_init` | `{"extensions":["typ"],"debounce_ms":200}` — subscribes to debounced `document_changed` and immediate `document_closed` events (`debounce_ms` ≤ 5000). |
+| `backend.watch_documents` | `pb_init` | `{"extensions":["typ"],"debounce_ms":200}` — subscribes to debounced `document_changed` and `cursor_moved` events and immediate `document_closed` events (`debounce_ms` ≤ 5000). |
 | `backend.register_format` | `pb_init` | `{"extensions":["ipynb"],"language":"python","cells":{…}}` — custom file codec (see [File formats](#file-formats)). |
 | `backend.spawn` | `exec` | `{"command":"python3","args":["-u","-c","…"],"cwd":null}` → `{"ok":true,"process_id":1}` — starts a long-running child process. |
 | `backend.process_write` | — | `{"process_id":1,"data":"…\n"}` — writes to a spawned process's stdin. |

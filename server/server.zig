@@ -425,7 +425,11 @@ const ViewSession = struct {
     /// The image beside the view.
     image: ?ViewImage = null,
     /// A virtual buffer waiting for a split window (`Surface.split`) to attach to it.
-    pending_split: ?struct { token: u64, doc_id: DocumentId } = null,
+    pending_split: ?struct {
+        token: u64,
+        doc_id: DocumentId,
+        initial_cursor: ?rope_types.Point = null,
+    } = null,
     /// Virtual buffer this view was created as a dedicated split pane for (by consuming
     /// another view's `pending_split`). Closing that virtual buffer detaches this view.
     dedicated_split_doc: ?DocumentId = null,
@@ -1923,10 +1927,12 @@ pub const Server = struct {
         const gpa = s.gpa;
         var why: []const u8 = "";
         var dedicated_split_doc: ?DocumentId = null;
+        var pending_cursor: ?rope_types.Point = null;
         const doc_id = if (doc_id_opt) |d| blk: {
             if (!s.documents.contains(d)) return o.fail(null, "unknown document {f}", .{dfmt(d)});
             for (s.views.values()) |other| {
                 if (other.pending_split) |sp| if (sp.doc_id == d) {
+                    if (sp.initial_cursor) |pc| pending_cursor = pc;
                     other.pending_split = null;
                     dedicated_split_doc = d;
                 };
@@ -1955,7 +1961,14 @@ pub const Server = struct {
             .nav = nav.NavState.init(gpa),
             .dedicated_split_doc = dedicated_split_doc,
         };
-        if (if (beside) |b| s.views.get(b) else null) |other| if (other.document_id == doc_id) {
+        if (pending_cursor) |pc| {
+            const r_ = m.doc.rope();
+            const row = @min(pc.row, r_.maxPoint().row);
+            const off = r_.pointToOffset(.{ .row = row, .column = @min(pc.column, r_.lineLen(row)) });
+            m.doc.setCursorFor(&v.ctx, off);
+            v.scroll.top_line = row;
+            v.scroll.sub_line_row_offset = 0;
+        } else if (if (beside) |b| s.views.get(b) else null) |other| if (other.document_id == doc_id) {
             // `setSelectionsFor` takes the copy over.
             m.doc.setSelectionsFor(&v.ctx, m.doc.selectionsFor(&other.ctx));
             v.scroll = other.scroll;
@@ -2138,8 +2151,16 @@ pub const Server = struct {
         };
         if (v.pending_split) |sp| if (sp.token == token) {
             v.pending_split = null;
-            if (s.documents.contains(sp.doc_id)) {
+            if (s.documents.get(sp.doc_id)) |m| {
                 s.switchToDocument(o, v, sp.doc_id);
+                if (sp.initial_cursor) |pc| {
+                    const r_ = m.doc.rope();
+                    const row = @min(pc.row, r_.maxPoint().row);
+                    const off = r_.pointToOffset(.{ .row = row, .column = @min(pc.column, r_.lineLen(row)) });
+                    m.doc.setCursorFor(&v.ctx, off);
+                    v.scroll.top_line = row;
+                    v.scroll.sub_line_row_offset = 0;
+                }
                 s.broadcastView(o, view_id);
             }
             return;
@@ -5501,14 +5522,19 @@ pub const Server = struct {
             const off = r_.pointToOffset(.{ .row = row, .column = @min(col, r_.lineLen(row)) });
             var moved = false;
             for (s.views.values()) |v| {
-                if (v.document_id != did) continue;
-                m.doc.setCursorFor(&v.ctx, off);
-                // Place the target line at the top of the viewport so any block image
-                // attached below it (such as a rendered preview page) is visible.
-                v.scroll.top_line = row;
-                v.scroll.sub_line_row_offset = 0;
-                if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
-                moved = true;
+                if (v.document_id == did) {
+                    m.doc.setCursorFor(&v.ctx, off);
+                    // Place the target line at the top of the viewport so any block image
+                    // attached below it (such as a rendered preview page) is visible.
+                    v.scroll.top_line = row;
+                    v.scroll.sub_line_row_offset = 0;
+                    if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
+                    moved = true;
+                }
+                if (v.pending_split) |*sp| if (sp.doc_id == did) {
+                    sp.initial_cursor = .{ .row = row, .column = @min(col, r_.lineLen(row)) };
+                    moved = true;
+                };
             }
             return moved;
         }

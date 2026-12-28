@@ -1793,6 +1793,75 @@ test "switching away from a dirty editable plugin-owned virtual buffer keeps it 
     try t.expectEqual(@as(usize, 0), o_sw.jobs.items.len);
 }
 
+test "claimed split virtual buffer preserves cursor set before the split view attaches" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "source\n");
+    s.claimSurface("rex", .split);
+
+    // 1. Dedicated split attach path.
+    var o1: Outcome = .init(t.allocator);
+    defer o1.deinit();
+    const vdoc = switch (s.openVirtualBufferWith(&o1, v, "*preview*", "Page 1\nPage 2\nPage 3", .{
+        .read_only = true,
+        .split = true,
+        .owner_plugin = "typst-preview",
+    })) {
+        .ok => |id| id,
+        else => return error.TestUnexpectedResult,
+    };
+    // Before `pb --document` attaches, `setCursorForView` records the target cursor on `pending_split`.
+    var o_cur: Outcome = .init(t.allocator);
+    defer o_cur.deinit();
+    try t.expect(s.setCursorForView(&o_cur, null, vdoc, 2, 0));
+
+    var o_att = s.handle(.{ .attach_view = .{ .document = null, .document_id = vdoc, .size = .{ .width = 40, .height = 10 } } });
+    defer o_att.deinit();
+    const split_v = o_att.attached_view.?;
+    try t.expectEqual(vdoc, s.viewDocument(split_v).?);
+    var saw_page_3 = false;
+    for (o_att.direct_replies.items) |msg| {
+        if (msg == .view_update) {
+            const sels = msg.view_update.selections;
+            if (sels.len > 0 and sels[0].cursor.line == 2 and msg.view_update.viewport.top_line == 2) {
+                saw_page_3 = true;
+            }
+        }
+    }
+    try t.expect(saw_page_3);
+
+    // 2. Declined split fallback path also preserves the pending cursor.
+    var o2: Outcome = .init(t.allocator);
+    defer o2.deinit();
+    const vdoc2 = switch (s.openVirtualBufferWith(&o2, v, "*preview2*", "Page 1\nPage 2\nPage 3", .{
+        .read_only = true,
+        .split = true,
+        .owner_plugin = "typst-preview",
+    })) {
+        .ok => |id| id,
+        else => return error.TestUnexpectedResult,
+    };
+    const tok2 = o2.jobs.items[0].plugin.kind.surface_open.token;
+    var o_cur2: Outcome = .init(t.allocator);
+    defer o_cur2.deinit();
+    try t.expect(s.setCursorForView(&o_cur2, null, vdoc2, 1, 0));
+
+    var o_dec: Outcome = .init(t.allocator);
+    defer o_dec.deinit();
+    s.declineSurface(&o_dec, v, tok2);
+    try t.expectEqual(vdoc2, s.viewDocument(v).?);
+    var saw_page_2 = false;
+    for (o_dec.broadcasts.items) |b| {
+        if (b.view_id == v and b.msg == .view_update) {
+            const sels = b.msg.view_update.selections;
+            if (sels.len > 0 and sels[0].cursor.line == 1 and b.msg.view_update.viewport.top_line == 1) {
+                saw_page_2 = true;
+            }
+        }
+    }
+    try t.expect(saw_page_2);
+}
+
 test "a popup replaced in a float starts from its top" {
     var s: Server = .init(t.allocator, t.io);
     defer s.deinit();

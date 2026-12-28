@@ -55,6 +55,8 @@ const Preview = struct {
     slots: std.ArrayList(PageSlot) = .empty,
     /// Source line -> compiled page mapping, updated on every render.
     page_map: pages.PageMap = .{},
+    /// Whether `page_map` heading anchors need a lazy `typst eval` refresh on cursor sync.
+    heading_pages_stale: bool = false,
     /// Current page for `:typst-preview-page` and cursor sync (1-based).
     page: u32 = 1,
 
@@ -80,9 +82,8 @@ export fn pb_dealloc(ptr: u32, len: u32) void {
     gpa.free(@as([*]u8, @ptrFromInt(ptr))[0..len]);
 }
 
-/// Calls the host; the answer, or null when the call failed. `ok` is not checked.
-fn call(op: []const u8, request: anytype) ?Value {
-    const a = call_arena.allocator();
+/// Calls the host using `a`; the answer, or null when the call failed. `ok` is not checked.
+fn callWith(a: std.mem.Allocator, op: []const u8, request: anytype) ?Value {
     const json = std.json.Stringify.valueAlloc(a, request, .{}) catch return null;
     var out = a.alloc(u8, 16 * 1024) catch return null;
     var n = pb_host_call(@intFromPtr(op.ptr), @intCast(op.len), @intFromPtr(json.ptr), @intCast(json.len), @intFromPtr(out.ptr), @intCast(out.len));
@@ -94,11 +95,21 @@ fn call(op: []const u8, request: anytype) ?Value {
     return std.json.parseFromSliceLeaky(Value, a, out[0..@intCast(n)], .{}) catch null;
 }
 
-/// Calls the host; null when it refused.
-fn host(op: []const u8, request: anytype) ?Value {
-    const answer = call(op, request) orelse return null;
+/// Calls the host; the answer, or null when the call failed. `ok` is not checked.
+fn call(op: []const u8, request: anytype) ?Value {
+    return callWith(call_arena.allocator(), op, request);
+}
+
+/// Calls the host using `a`; null when it refused.
+fn hostWith(a: std.mem.Allocator, op: []const u8, request: anytype) ?Value {
+    const answer = callWith(a, op, request) orelse return null;
     const ok = field(answer, "ok") orelse return null;
     return if (ok == .bool and ok.bool) answer else null;
+}
+
+/// Calls the host; null when it refused.
+fn host(op: []const u8, request: anytype) ?Value {
+    return hostWith(call_arena.allocator(), op, request);
 }
 
 fn field(v: Value, name: []const u8) ?Value {
@@ -220,6 +231,13 @@ fn syncPageToLine(p: *Preview, line: u32) void {
     const pid = p.preview_doc_id orelse return;
     const total: u32 = @intCast(p.slots.items.len);
     if (total == 0) return;
+    if (p.heading_pages_stale) {
+        p.heading_pages_stale = false;
+        if (host("editor.get_buffer_text", .{ .document_id = p.source_doc_id })) |buf| {
+            const dir = std.fs.path.dirname(p.path) orelse "/";
+            queryHeadingPages(call_arena.allocator(), p, dir, text(buf, "text"));
+        }
+    }
     const want = p.page_map.pageForLine(line, total);
     if (want == p.page) return;
     if (host("editor.set_cursor", .{ .document_id = pid, .line = want - 1, .col = 0 }) != null) {
@@ -362,8 +380,12 @@ fn render(p: *Preview) bool {
     }
 
     var read_err: ?[]const u8 = null;
+    var page_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer page_arena.deinit();
     for (page_files.items, 0..) |pf, i| {
-        const read_res = call("backend.read_output", .{ .name = pf.name, .encoding = "base64" }) orelse {
+        defer _ = page_arena.reset(.retain_capacity);
+        const pa = page_arena.allocator();
+        const read_res = callWith(pa, "backend.read_output", .{ .name = pf.name, .encoding = "base64" }) orelse {
             if (read_err == null) read_err = std.fmt.allocPrint(a, "typst: failed to read page {d}", .{i + 1}) catch "typst: failed to read page";
             p.slots.items[i].hash = 0;
             continue;
@@ -388,7 +410,7 @@ fn render(p: *Preview) bool {
         const hash = std.hash.Wyhash.hash(0, png);
         if (!reset_blocks and p.slots.items[i].block_id != null and p.slots.items[i].hash == hash) continue;
         const dims = pageCells(png);
-        const fallback = std.fmt.allocPrint(a, "[page {d}]", .{i + 1}) catch "[page]";
+        const fallback = std.fmt.allocPrint(pa, "[page {d}]", .{i + 1}) catch "[page]";
         const line_item = .{
             .text = fallback,
             .style = "muted",
@@ -399,14 +421,14 @@ fn render(p: *Preview) bool {
             },
         };
         const set_res = if (!reset_blocks and p.slots.items[i].block_id != null)
-            host("editor.set_block", .{
+            hostWith(pa, "editor.set_block", .{
                 .document_id = preview_doc_id,
                 .id = p.slots.items[i].block_id.?,
                 .line = @as(u32, @intCast(i)),
                 .lines = .{line_item},
             })
         else
-            host("editor.set_block", .{
+            hostWith(pa, "editor.set_block", .{
                 .document_id = preview_doc_id,
                 .line = @as(u32, @intCast(i)),
                 .lines = .{line_item},
@@ -422,10 +444,7 @@ fn render(p: *Preview) bool {
     }
     setError(read_err);
 
-    if (page_files.items.len > 1 and p.page_map.headings.items.len > 0) {
-        queryHeadingPages(a, p, dir, src_text);
-    }
-
+    p.heading_pages_stale = page_files.items.len > 1 and p.page_map.headings.items.len > 0;
     p.page = @min(p.page, @as(u32, @intCast(page_files.items.len)));
     return true;
 }
