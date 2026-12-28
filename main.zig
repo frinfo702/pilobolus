@@ -20,7 +20,7 @@ const usage =
     \\USAGE:
     \\    pb [--socket <path>] [--config <path>] [--server-exe <pb>] [file]
     \\    pb --server [--socket <path>]
-    \\    pb --beside <view> | --float-of <view> | --image-of <view>   (used by plugins that open windows)
+    \\    pb --beside <view> | --float-of <view> | --image-of <view> | --document <id>   (used by plugins that open windows)
     \\    pb --log-path [--socket <path>]
     \\    pb query [--json] <command> [args] (see pb query --help)
     \\    pb run [--socket <path>] [--config <path>] -- <cmd> [args]
@@ -61,16 +61,17 @@ const Args = struct {
     log_path: bool = false,
     /// Run the server instead of the client.
     server: bool = false,
-    /// The view to split from, the view whose picker or popup to show, and the view whose
-    /// image to show. For programs that open windows for the editor (plugins), which get the
-    /// ids from it.
+    /// The view to split from, the view whose picker or popup to show, the view whose
+    /// image to show, or an open document id to attach to. For programs that open windows
+    /// for the editor (plugins), which get the ids from it.
     beside: ?protocol.view.ViewId = null,
     float_of: ?protocol.view.ViewId = null,
     image_of: ?protocol.view.ViewId = null,
+    document_id: ?protocol.view.DocumentId = null,
 
-    /// How many of `--beside`, `--float-of` and `--image-of` were given.
+    /// How many of `--beside`, `--float-of`, `--image-of` and `--document` were given.
     fn windowFlags(a: Args) u8 {
-        return @as(u8, @intFromBool(a.beside != null)) + @intFromBool(a.float_of != null) + @intFromBool(a.image_of != null);
+        return @as(u8, @intFromBool(a.beside != null)) + @intFromBool(a.float_of != null) + @intFromBool(a.image_of != null) + @intFromBool(a.document_id != null);
     }
 };
 
@@ -89,6 +90,15 @@ fn parseArgs(argv: []const [:0]const u8, why: *ArgError) error{InvalidArgs}!?Arg
         }
         if (std.mem.eql(u8, arg, "--server")) {
             a.server = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--document")) {
+            i += 1;
+            const id = std.fmt.parseInt(u64, if (i < argv.len) argv[i] else "", 10) catch {
+                why.* = .{ .message = "option requires a document id", .arg = arg };
+                return error.InvalidArgs;
+            };
+            a.document_id = @fromBackingInt(id);
             continue;
         }
         const window: ?*?protocol.view.ViewId = if (std.mem.eql(u8, arg, "--beside"))
@@ -141,15 +151,15 @@ fn parseArgs(argv: []const [:0]const u8, why: *ArgError) error{InvalidArgs}!?Arg
         return error.InvalidArgs;
     }
     if (a.windowFlags() > 1) {
-        why.* = .{ .message = "--beside, --float-of and --image-of cannot be combined" };
+        why.* = .{ .message = "--beside, --float-of, --image-of and --document cannot be combined" };
         return error.InvalidArgs;
     }
     if ((a.server or a.log_path) and a.windowFlags() > 0) {
-        why.* = .{ .message = "--server and --log-path cannot be combined with --beside, --float-of or --image-of" };
+        why.* = .{ .message = "--server and --log-path cannot be combined with --beside, --float-of, --image-of or --document" };
         return error.InvalidArgs;
     }
-    if ((a.float_of != null or a.image_of != null) and a.file != null) {
-        why.* = .{ .message = "--float-of and --image-of take no file, got", .arg = a.file.? };
+    if ((a.float_of != null or a.image_of != null or a.document_id != null) and a.file != null) {
+        why.* = .{ .message = "--float-of, --image-of and --document take no file, got", .arg = a.file.? };
         return error.InvalidArgs;
     }
     return a;
@@ -237,6 +247,7 @@ pub fn main(init: std.process.Init) !u8 {
     client_session.client.beside = args.beside;
     client_session.client.float_of = args.float_of;
     client_session.client.image_of = args.image_of;
+    client_session.client.document_id = args.document_id;
     client_session.client.env = init.environ_map;
     if (builtin.mode == .debug) client_session.client.notice = pb.tui.client.debug_build_notice;
 
@@ -1112,6 +1123,12 @@ test "arguments" {
     try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb", "--beside", "1", "--float-of", "2" }, &why));
     try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb", "--float-of", "2", "notes.txt" }, &why));
     try t.expectEqual(@as(?protocol.view.ViewId, @fromBackingInt(3)), (try parseArgs(&.{ "pb", "--image-of", "3" }, &why)).?.image_of);
+    try t.expectEqual(@as(?protocol.view.DocumentId, @fromBackingInt(5)), (try parseArgs(&.{ "pb", "--document", "5" }, &why)).?.document_id);
+    try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb", "--document" }, &why));
+    try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb", "--document", "x" }, &why));
+    try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb", "--document", "5", "notes.txt" }, &why));
+    try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb", "--beside", "1", "--document", "5" }, &why));
+    try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb", "--server", "--document", "5" }, &why));
     try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb", "--image-of", "2", "--float-of", "2" }, &why));
     try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb", "--image-of", "2", "notes.txt" }, &why));
     try t.expectError(error.InvalidArgs, parseArgs(&.{ "pb", "--server", "--beside", "1" }, &why));

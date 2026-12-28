@@ -1546,6 +1546,8 @@ pub const TuiClient = struct {
     last_drag: ?TextPoint = null,
     /// A full sync was requested after a desync; incremental diffs wait for it.
     pending_full_sync: bool = false,
+    /// Attach to this existing open document id (`attach_view.document_id`).
+    document_id: ?view.DocumentId = null,
     /// Attach next to this view (`attach_view.beside`).
     beside: ?view.ViewId = null,
     /// Attach as the window of this view's picker or popup (`attach_view.float_of`).
@@ -1642,7 +1644,7 @@ pub const TuiClient = struct {
         c.exited = false;
         c.pending_full_sync = false;
         try c.send(.{ .hello = .{ .protocol_version = protocol.protocol_version, .client_name = client_name } });
-        try c.send(.{ .attach_view = .{ .document = document, .size = size, .beside = c.beside, .float_of = c.float_of, .image_of = c.image_of } });
+        try c.send(.{ .attach_view = .{ .document = document, .size = size, .document_id = c.document_id, .beside = c.beside, .float_of = c.float_of, .image_of = c.image_of } });
     }
 
     /// Decodes terminal input and handles each event.

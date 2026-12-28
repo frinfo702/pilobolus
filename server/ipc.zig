@@ -97,6 +97,7 @@ const PluginBridge = struct {
             .apply_edits = applyEdits,
             .open_file = openFile,
             .open_virtual_buffer = openVirtualBuffer,
+            .close_virtual_buffer = closeVirtualBuffer,
             .claim_surface = claimSurface,
             .client_env = clientEnv,
             .server_info = serverInfo,
@@ -152,13 +153,13 @@ const PluginBridge = struct {
         return s.server.getBlocks(arena, plugin_id, @fromBackingInt(doc_id));
     }
 
-    fn setCursor(ctx: ?*anyopaque, view_id: ?u64, line: u32, col: u32) bool {
+    fn setCursor(ctx: ?*anyopaque, view_id: ?u64, doc_id: ?u64, line: u32, col: u32) bool {
         const s = selfOf(ctx);
         s.server_mutex.lockUncancelable(s.io);
         defer s.server_mutex.unlock(s.io);
         var o: Outcome = .init(s.gpa);
         defer o.deinit();
-        const ok = s.server.setCursorForView(&o, if (view_id) |v| @fromBackingInt(v) else null, line, col);
+        const ok = s.server.setCursorForView(&o, if (view_id) |v| @fromBackingInt(v) else null, if (doc_id) |d| @fromBackingInt(d) else null, line, col);
         s.deliver(&o);
         return ok;
     }
@@ -404,17 +405,42 @@ const PluginBridge = struct {
         return ok;
     }
 
-    fn openVirtualBuffer(ctx: ?*anyopaque, view_id: ?u64, title: []const u8, text: []const u8, read_only: bool) ?u64 {
+    fn openVirtualBuffer(ctx: ?*anyopaque, plugin_id: []const u8, view_id: ?u64, title: []const u8, text: []const u8, read_only: bool, split: bool, width_percent: u8, focus: bool, document_id: ?u64) plugin_host.OpenVirtualBufferResult {
         const s = selfOf(ctx);
         s.server_mutex.lockUncancelable(s.io);
         defer s.server_mutex.unlock(s.io);
         var o: Outcome = .init(s.gpa);
         defer o.deinit();
         const vid: ?ViewId = if (view_id) |v| @fromBackingInt(v) else null;
-        const doc_id = s.server.openVirtualBuffer(&o, vid, title, text, read_only) orelse return null;
+        const did: ?protocol.view.DocumentId = if (document_id) |d| @fromBackingInt(d) else null;
+        const res = s.server.openVirtualBufferWith(&o, vid, title, text, .{
+            .read_only = read_only,
+            .split = split,
+            .width_percent = width_percent,
+            .focus = focus,
+            .document_id = did,
+            .owner_plugin = plugin_id,
+        });
+        return switch (res) {
+            .ok => |doc_id| blk: {
+                s.deliver(&o);
+                s.queueSyntaxJobs();
+                break :blk .{ .ok = @backingInt(doc_id) };
+            },
+            .no_view => .no_view,
+            .invalid_document => .invalid_document,
+        };
+    }
+
+    fn closeVirtualBuffer(ctx: ?*anyopaque, plugin_id: []const u8, doc_id: u64) bool {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        var o: Outcome = .init(s.gpa);
+        defer o.deinit();
+        const ok = s.server.closeVirtualBuffer(&o, @fromBackingInt(doc_id), plugin_id);
         s.deliver(&o);
-        s.queueSyntaxJobs();
-        return @backingInt(doc_id);
+        return ok;
     }
 };
 
@@ -900,6 +926,7 @@ pub const SocketServer = struct {
             .command => |c| pm.dispatchCommand(c.plugin_id, c.name, c.args, @backingInt(c.view_id), @backingInt(c.document_id)),
             .picker_select => |p| pm.dispatchPickerSelect(p.plugin_id, p.callback_id, p.item_id, @backingInt(p.view_id)),
             .image_closed => |c| pm.dispatchImageClosed(c.plugin_id, @backingInt(c.view_id)),
+            .virtual_buffer_closed => |c| pm.dispatchVirtualBufferClosed(c.plugin_id, @backingInt(c.document_id)),
             .surface_open => unreachable,
         }
     }
@@ -943,7 +970,7 @@ pub const SocketServer = struct {
         defer j.destroy(s.gpa);
         const so = j.kind.surface_open;
         const pm = s.plugins orelse return s.declineSurface(so.view_id, so.token);
-        if (!pm.dispatchSurfaceOpen(so.plugin_id, so.surface, so.title, @backingInt(so.view_id), so.width_percent, so.placement))
+        if (!pm.dispatchSurfaceOpen(so.plugin_id, so.surface, so.title, @backingInt(so.view_id), so.width_percent, so.placement, if (so.document_id) |d| @backingInt(d) else null, so.focus))
             s.declineSurface(so.view_id, so.token);
     }
 

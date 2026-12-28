@@ -202,6 +202,8 @@ const ManagedDocument = struct {
     encoding: editor_settings.Encoding = .{},
     /// What plugins show under its lines.
     blocks: blocks_.Blocks = .{},
+    /// The plugin that created this virtual buffer (`editor.open_virtual_buffer`), if any (owned).
+    owner_plugin: ?[]u8 = null,
     /// Blocks its format writes to the file changed since the last save.
     blocks_dirty: bool = false,
     /// Its format could not read the file: the buffer holds the file's own text, and is
@@ -331,9 +333,9 @@ const Completion = struct {
     }
 };
 
-/// The overlays of a view a plugin can claim and show in a window of its own: its picker, its
-/// popup, and the image beside it (`ui.show_image`).
-pub const Surface = enum { picker, popup, image };
+/// A surface a plugin can claim (`ui.claim_surface`) to open in a window of its own:
+/// a view's picker, popup, side image (`ui.show_image`), or split virtual buffer.
+pub const Surface = enum { picker, popup, image, split };
 
 /// Where the view's client would draw a popup, for a plugin placing its window there: the
 /// anchor's cell on the view's screen, the screen's size, and the cells the popup's text
@@ -422,6 +424,11 @@ const ViewSession = struct {
     surface_token: u64 = 0,
     /// The image beside the view.
     image: ?ViewImage = null,
+    /// A virtual buffer waiting for a split window (`Surface.split`) to attach to it.
+    pending_split: ?struct { token: u64, doc_id: DocumentId } = null,
+    /// Virtual buffer this view was created as a dedicated split pane for (by consuming
+    /// another view's `pending_split`). Closing that virtual buffer detaches this view.
+    dedicated_split_doc: ?DocumentId = null,
     /// The client's environment variables plugins asked for (owned).
     env: []const view_.EnvVar = &.{},
     /// Whether the client's terminal draws images (`ClientMessage.graphics`): blocks' images
@@ -543,13 +550,22 @@ pub const PluginJob = struct {
             view_id: ViewId,
             token: u64,
             placement: ?SurfacePlacement = null,
-            /// Of the terminal, for an image: the share its window may take.
+            /// Of the terminal, for an image or split: the share its window may take.
             width_percent: u8 = 0,
+            /// For `split`: the open document id the new pane attaches to.
+            document_id: ?DocumentId = null,
+            /// For `split`: whether the new pane takes focus.
+            focus: bool = true,
         },
         /// The window of the plugin's image was closed: the image is gone.
         image_closed: struct {
             plugin_id: []const u8,
             view_id: ViewId,
+        },
+        /// A plugin-owned virtual buffer was closed (via `:bd` or its last view detaching).
+        virtual_buffer_closed: struct {
+            plugin_id: []const u8,
+            document_id: DocumentId,
         },
     };
 
@@ -829,6 +845,7 @@ pub const Server = struct {
         for (m.diagnostics.items) |d| gpa.free(d.message);
         m.diagnostics.deinit(gpa);
         m.blocks.deinit(gpa);
+        if (m.owner_plugin) |p| gpa.free(p);
         m.doc.deinit();
         gpa.destroy(m);
     }
@@ -1690,9 +1707,40 @@ pub const Server = struct {
         s.closeFloats(o, view_id);
         if (s.views.get(view_id)) |v| s.closeImageWindow(o, v);
         const v = (s.views.fetchOrderedRemove(view_id) orelse return false).value;
-        if (s.documents.get(v.document_id)) |m| m.doc.closeViewContext(&v.ctx);
+        const closed_doc = v.document_id;
+        const pending_doc = if (v.pending_split) |sp| sp.doc_id else null;
+        if (s.documents.get(closed_doc)) |m| m.doc.closeViewContext(&v.ctx);
         s.freeView(v);
+        s.maybeCleanupOrphanedVirtualBuffer(o, closed_doc);
+        if (pending_doc) |pd| if (pd != closed_doc) s.maybeCleanupOrphanedVirtualBuffer(o, pd);
         return true;
+    }
+
+    fn maybeCleanupOrphanedVirtualBuffer(s: *Server, o: *Outcome, doc_id: DocumentId) void {
+        const m = s.documents.get(doc_id) orelse return;
+        if (m.path != null) return;
+        const owner = m.owner_plugin orelse return;
+        if (m.isDirty()) return;
+        for (s.views.values()) |other| {
+            if (other.document_id == doc_id) return;
+            if (other.pending_split) |sp| if (sp.doc_id == doc_id) return;
+        }
+        s.emitVirtualBufferClosed(o, owner, doc_id);
+        for (s.views.values()) |other| {
+            _ = other.last_points.remove(doc_id);
+            removeId(&other.mru, doc_id);
+        }
+        s.removeDocument(doc_id);
+    }
+
+    fn emitVirtualBufferClosed(s: *Server, o: *Outcome, plugin_id: []const u8, doc_id: DocumentId) void {
+        const job = s.gpa.create(PluginJob) catch oom();
+        job.* = .{ .arena_state = .init(s.gpa), .kind = undefined };
+        job.kind = .{ .virtual_buffer_closed = .{
+            .plugin_id = job.arena_state.allocator().dupe(u8, plugin_id) catch oom(),
+            .document_id = doc_id,
+        } };
+        o.jobs.append(o.arena(), .{ .plugin = job }) catch oom();
     }
 
     pub fn activeViewCount(s: *const Server) usize {
@@ -1716,7 +1764,7 @@ pub const Server = struct {
             else if (a.image_of) |parent|
                 s.attachImageWindow(&o, parent)
             else
-                s.handleAttachView(&o, a.document, a.size, a.beside),
+                s.handleAttachView(&o, a.document, a.document_id, a.size, a.beside),
             .client_env => |e| if (s.views.get(e.view_id)) |v| {
                 clone.free([]const view_.EnvVar, s.gpa, v.env);
                 v.env = clone.clone([]const view_.EnvVar, s.gpa, e.vars) catch oom();
@@ -1829,10 +1877,20 @@ pub const Server = struct {
         return .{ .width = @max(size.width, 1), .height = @max(size.height, 1) };
     }
 
-    fn handleAttachView(s: *Server, o: *Outcome, path: ?[]const u8, size: view_.ViewportSize, beside: ?ViewId) void {
+    fn handleAttachView(s: *Server, o: *Outcome, path: ?[]const u8, doc_id_opt: ?DocumentId, size: view_.ViewportSize, beside: ?ViewId) void {
         const gpa = s.gpa;
         var why: []const u8 = "";
-        const doc_id = if (path) |p|
+        var dedicated_split_doc: ?DocumentId = null;
+        const doc_id = if (doc_id_opt) |d| blk: {
+            if (!s.documents.contains(d)) return o.fail(null, "unknown document {f}", .{dfmt(d)});
+            for (s.views.values()) |other| {
+                if (other.pending_split) |sp| if (sp.doc_id == d) {
+                    other.pending_split = null;
+                    dedicated_split_doc = d;
+                };
+            }
+            break :blk d;
+        } else if (path) |p|
             s.openFile(o, p, &why) catch return o.fail(null, "{s}", .{why})
         else if (if (beside) |b| s.views.get(b) else null) |other|
             other.document_id
@@ -1853,6 +1911,7 @@ pub const Server = struct {
             .dialect = .init(s.config.dialect),
             .size = clampSize(size),
             .nav = nav.NavState.init(gpa),
+            .dedicated_split_doc = dedicated_split_doc,
         };
         if (if (beside) |b| s.views.get(b) else null) |other| if (other.document_id == doc_id) {
             // `setSelectionsFor` takes the copy over.
@@ -2023,6 +2082,7 @@ pub const Server = struct {
     pub fn surfaceWaiting(s: *const Server, view_id: ViewId, token: u64) bool {
         const v = s.views.get(view_id) orelse return false;
         if (v.image) |img| if (img.token == token) return img.state == .asked;
+        if (v.pending_split) |sp| if (sp.token == token) return true;
         return v.surface_token == token and v.surface_state == .asked;
     }
 
@@ -2033,6 +2093,14 @@ pub const Server = struct {
         if (v.image) |*img| if (img.token == token) {
             img.state = .in_view;
             return s.sendImageTo(o, v.id, v.id);
+        };
+        if (v.pending_split) |sp| if (sp.token == token) {
+            v.pending_split = null;
+            if (s.documents.contains(sp.doc_id)) {
+                s.switchToDocument(o, v, sp.doc_id);
+                s.broadcastView(o, view_id);
+            }
+            return;
         };
         v.surface_state = .in_view;
         s.broadcastView(o, view_id);
@@ -3019,17 +3087,33 @@ pub const Server = struct {
         if (ids[next] != v.document_id) s.switchToDocument(o, v, ids[next]);
     }
 
-    /// `:bd[!]`: closes the view's buffer. Every view showing it moves to the buffer it
-    /// showed before (another open one, or a new scratch buffer).
-    fn deleteBuffer(s: *Server, o: *Outcome, view_id: ViewId, force: bool) void {
-        const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
-        const doc = v.document_id;
-        const m = s.documents.get(doc) orelse return o.fail(view_id, "unknown document {f}", .{dfmt(doc)});
-        if (s.isCaptureDoc(doc)) return o.fail(view_id, "the capture buffer stays open", .{});
-        if (m.isDirty() and !force) return o.fail(view_id, "unsaved changes (add ! to override)", .{});
+    /// Detaches dedicated split views for `doc_id` (keeping at least one view on the
+    /// server), moves any remaining views off `doc_id`, scrubs view references to it, and
+    /// removes the document. Returns whether `requesting_view` itself was detached.
+    /// Callers must have already cleared `m.owner_plugin` if they handle notification
+    /// themselves (or suppress it).
+    fn closeDocumentAndViews(s: *Server, o: *Outcome, doc_id: DocumentId, requesting_view: ?ViewId) bool {
+        var to_detach: std.ArrayList(ViewId) = .empty;
+        for (s.views.values()) |other| {
+            if (other.document_id == doc_id and other.dedicated_split_doc == doc_id) {
+                to_detach.append(o.arena(), other.id) catch oom();
+            }
+        }
+        var detached_self = false;
+        for (to_detach.items) |vid| {
+            if (s.views.count() <= 1) break;
+            if (requesting_view != null and vid == requesting_view.?) {
+                detached_self = true;
+                o.reply(.{ .view_detached = .{ .view_id = vid } });
+            } else {
+                o.broadcast(vid, .{ .view_detached = .{ .view_id = vid } });
+            }
+            _ = s.detachView(o, vid);
+        }
+
         var scratch: ?DocumentId = null;
         for (s.views.values()) |other| {
-            if (other.document_id != doc) continue;
+            if (other.document_id != doc_id) continue;
             const order = s.bufferOrder(o.arena(), other);
             // The current buffer is last; the first is the most recent other one.
             const target = if (order.len >= 2) order[0] else scratch orelse blk: {
@@ -3038,14 +3122,40 @@ pub const Server = struct {
             };
             // Not recorded: the jump list would lead back to a closed buffer.
             s.jumpInView(o, other, target, other.last_points.get(target) orelse .{ .row = 0, .column = 0 }, false);
-            if (other.id != view_id) if (s.buildViewDiff(o, other.id)) |diff| o.broadcast(other.id, .{ .view_update = diff });
+            if (requesting_view == null or other.id != requesting_view.?) {
+                if (s.buildViewDiff(o, other.id)) |diff| o.broadcast(other.id, .{ .view_update = diff });
+            }
         }
         for (s.views.values()) |other| {
-            _ = other.last_points.remove(doc);
-            removeId(&other.mru, doc);
+            _ = other.last_points.remove(doc_id);
+            removeId(&other.mru, doc_id);
+            if (other.pending_split) |sp| if (sp.doc_id == doc_id) {
+                other.pending_split = null;
+            };
         }
-        s.removeDocument(doc);
-        s.replyViewDiff(o, view_id);
+        s.removeDocument(doc_id);
+        return detached_self;
+    }
+
+    /// `:bd[!]`: closes the view's buffer. Dedicated split panes for a virtual buffer are
+    /// detached (while another view remains); every other view showing it moves to the
+    /// buffer it showed before (another open one, or a new scratch buffer).
+    fn deleteBuffer(s: *Server, o: *Outcome, view_id: ViewId, force: bool) void {
+        const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+        const doc = v.document_id;
+        const m = s.documents.get(doc) orelse return o.fail(view_id, "unknown document {f}", .{dfmt(doc)});
+        if (s.isCaptureDoc(doc)) return o.fail(view_id, "the capture buffer stays open", .{});
+        if (m.isDirty() and !force) return o.fail(view_id, "unsaved changes (add ! to override)", .{});
+        // Take ownership of `owner_plugin` before detaching dedicated split panes so
+        // `detachView` and `jumpInView` do not remove `doc` or emit a duplicate
+        // `virtual_buffer_closed`.
+        const owner_plugin: ?[]u8 = if (m.path == null) m.owner_plugin else null;
+        if (owner_plugin != null) m.owner_plugin = null;
+        defer if (owner_plugin) |p| s.gpa.free(p);
+
+        const detached_self = s.closeDocumentAndViews(o, doc, view_id);
+        if (owner_plugin) |owner| s.emitVirtualBufferClosed(o, owner, doc);
+        if (!detached_self) s.replyViewDiff(o, view_id);
     }
 
     /// `:e!`: the view's buffer becomes its file again (undoably).
@@ -3186,16 +3296,27 @@ pub const Server = struct {
     fn jumpInView(s: *Server, o: *Outcome, v: *ViewSession, doc: DocumentId, point: rope_types.Point, record: bool) void {
         const gpa = s.gpa;
         const cur = s.documents.get(v.document_id) orelse return;
+        const prev_doc = cur.id;
         var sel = cur.doc.selectionsFor(&v.ctx);
         defer sel.deinit(gpa);
         const cur_point = cur.doc.rope().offsetToPoint(sel.primary().cursor(cur.doc.rope()));
         if (record) v.nav.jumps.push(.{ .doc = cur.id, .point = cur_point });
+        var stale_pending: ?DocumentId = null;
+        var left_doc: ?DocumentId = null;
         if (doc != v.document_id) {
+            v.dedicated_split_doc = null;
+            if (v.pending_split) |sp| {
+                v.pending_split = null;
+                if (sp.doc_id != doc) stale_pending = sp.doc_id;
+            }
             v.last_points.put(gpa, cur.id, cur_point) catch oom();
             removeId(&v.mru, cur.id);
             removeId(&v.mru, doc);
             v.mru.append(gpa, cur.id) catch oom();
-            const new_m = s.documents.get(doc) orelse return s.setStatus(v, "that buffer is closed", .{});
+            const new_m = s.documents.get(doc) orelse {
+                if (stale_pending) |pd| s.maybeCleanupOrphanedVirtualBuffer(o, pd);
+                return s.setStatus(v, "that buffer is closed", .{});
+            };
             if (s.documents.get(v.document_id)) |old| old.doc.closeViewContext(&v.ctx);
             v.ctx.deinit(gpa);
             v.ctx = new_m.doc.newViewContext();
@@ -3205,7 +3326,10 @@ pub const Server = struct {
             if (v.sent) |sent| freeSent(s.gpa, sent);
             v.sent = null;
             s.noteWriteProtected(v, new_m);
+            left_doc = prev_doc;
         }
+        if (stale_pending) |pd| s.maybeCleanupOrphanedVirtualBuffer(o, pd);
+        if (left_doc) |ld| if (stale_pending == null or stale_pending.? != ld) s.maybeCleanupOrphanedVirtualBuffer(o, ld);
         const m = s.documents.get(v.document_id).?;
         const rope = m.doc.rope();
         const row = @min(point.row, rope.maxPoint().row);
@@ -3215,7 +3339,6 @@ pub const Server = struct {
         // Show the target a few lines from the top rather than on the last row.
         v.scroll.top_line = row -| (v.size.height / 3);
         v.scroll.sub_line_row_offset = 0;
-        _ = o;
     }
 
     /// Takes the answer to a view's request. Answers to requests the view has moved on from
@@ -5139,8 +5262,67 @@ pub const Server = struct {
         return true;
     }
 
+    pub const VirtualBufferOptions = struct {
+        read_only: bool = true,
+        split: bool = false,
+        width_percent: u8 = 50,
+        focus: bool = true,
+        document_id: ?DocumentId = null,
+        owner_plugin: ?[]const u8 = null,
+    };
+
+    pub const VirtualBufferResult = union(enum) {
+        ok: DocumentId,
+        no_view,
+        invalid_document,
+    };
+
     pub fn openVirtualBuffer(s: *Server, o: *Outcome, view_id: ?ViewId, title: []const u8, text: []const u8, read_only: bool) ?DocumentId {
-        const v = s.resolveView(view_id) orelse return null;
+        return switch (s.openVirtualBufferWith(o, view_id, title, text, .{ .read_only = read_only })) {
+            .ok => |id| id,
+            .no_view, .invalid_document => null,
+        };
+    }
+
+    fn virtualBufferOwnedBy(m: *const ManagedDocument, plugin_id: ?[]const u8) bool {
+        const expected = plugin_id orelse return m.owner_plugin == null;
+        const actual = m.owner_plugin orelse return false;
+        return std.mem.eql(u8, actual, expected);
+    }
+
+    pub fn openVirtualBufferWith(s: *Server, o: *Outcome, view_id: ?ViewId, title: []const u8, text: []const u8, opts: VirtualBufferOptions) VirtualBufferResult {
+        if (opts.document_id) |existing_id| {
+            const m = s.documents.get(existing_id) orelse return .invalid_document;
+            if (m.path != null or s.isCaptureDoc(existing_id)) return .invalid_document;
+            if (!virtualBufferOwnedBy(m, opts.owner_plugin)) return .invalid_document;
+            // Resolve the split target view before mutating the document so a `.no_view`
+            // error never leaves unbroadcast diffs or advances view revisions/sent state.
+            const split_view: ?*ViewSession = if (opts.split) blk: {
+                for (s.views.values()) |other| if (other.document_id == existing_id) break :blk null;
+                break :blk s.resolveView(view_id) orelse return .no_view;
+            } else null;
+            const r_ = m.doc.rope();
+            const current_text = r_.toOwnedSlice(o.arena());
+            if (!std.mem.eql(u8, current_text, text)) {
+                const end_pt = r_.maxPoint();
+                var tmp_ctx = m.doc.newViewContext();
+                defer tmp_ctx.deinit(s.gpa);
+                defer m.doc.closeViewContext(&tmp_ctx);
+                _ = m.doc.applyPointEditsUnrecordedFor(&tmp_ctx, &.{.{
+                    .start = .{ .row = 0, .column = 0 },
+                    .end = .{ .row = end_pt.row, .column = end_pt.column },
+                    .new_text = text,
+                }}) catch return .invalid_document;
+                m.doc.resetDiskSnapshotToBuffer();
+                s.buildDiffsForDocument(o, existing_id);
+            }
+            if (split_view) |v| {
+                s.openSplitSurface(o, v, existing_id, if (m.title.len > 0) m.title else title, opts.width_percent, opts.focus);
+            }
+            return .{ .ok = existing_id };
+        }
+
+        const v = s.resolveView(view_id) orelse return .no_view;
         const doc_id: DocumentId = @fromBackingInt(s.next_doc_id);
         s.next_doc_id += 1;
         const m = s.gpa.create(ManagedDocument) catch oom();
@@ -5150,13 +5332,63 @@ pub const Server = struct {
             .title = s.gpa.dupe(u8, title) catch oom(),
             .doc = Document.init(s.gpa, text),
             .disk_synced = false,
-            .read_only = read_only,
+            .read_only = opts.read_only,
+            .owner_plugin = if (opts.owner_plugin) |p| s.gpa.dupe(u8, p) catch oom() else null,
         };
         s.applySettings(m);
         s.documents.put(s.gpa, doc_id, m) catch oom();
-        s.switchToDocument(o, v, doc_id);
-        if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
-        return doc_id;
+        if (opts.split) {
+            s.openSplitSurface(o, v, doc_id, title, opts.width_percent, opts.focus);
+        } else {
+            s.switchToDocument(o, v, doc_id);
+            if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
+        }
+        return .{ .ok = doc_id };
+    }
+
+    fn openSplitSurface(s: *Server, o: *Outcome, v: *ViewSession, doc_id: DocumentId, title: []const u8, width_percent: u8, focus: bool) void {
+        const owner = s.surface_owners.get(.split) orelse {
+            s.switchToDocument(o, v, doc_id);
+            if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
+            return;
+        };
+        if (v.pending_split) |prev| {
+            v.pending_split = null;
+            if (prev.doc_id != doc_id) s.maybeCleanupOrphanedVirtualBuffer(o, prev.doc_id);
+        }
+        s.next_surface_token += 1;
+        v.pending_split = .{ .token = s.next_surface_token, .doc_id = doc_id };
+        const job = s.gpa.create(PluginJob) catch oom();
+        job.* = .{ .arena_state = .init(s.gpa), .kind = undefined };
+        const ja = job.arena_state.allocator();
+        job.kind = .{ .surface_open = .{
+            .plugin_id = ja.dupe(u8, owner) catch oom(),
+            .surface = .split,
+            .title = ja.dupe(u8, title) catch oom(),
+            .view_id = v.id,
+            .token = s.next_surface_token,
+            .width_percent = width_percent,
+            .document_id = doc_id,
+            .focus = focus,
+        } };
+        o.jobs.append(o.arena(), .{ .plugin = job }) catch oom();
+    }
+
+    /// Closes a virtual buffer (`m.path == null`) owned by `plugin_id`: detaches dedicated
+    /// split panes showing it, switches any other view back to its previous buffer, and
+    /// removes the document.
+    pub fn closeVirtualBuffer(s: *Server, o: *Outcome, doc_id: DocumentId, plugin_id: ?[]const u8) bool {
+        const m = s.documents.get(doc_id) orelse return false;
+        if (m.path != null or s.isCaptureDoc(doc_id)) return false;
+        if (!virtualBufferOwnedBy(m, plugin_id)) return false;
+        // Clear owner before detaching views so `detachView` and `jumpInView` do not also
+        // emit `virtual_buffer_closed` for an explicit plugin close.
+        if (m.owner_plugin) |p| {
+            s.gpa.free(p);
+            m.owner_plugin = null;
+        }
+        _ = s.closeDocumentAndViews(o, doc_id, null);
+        return true;
     }
 
     pub fn openFileForView(s: *Server, o: *Outcome, view_id: ?ViewId, path: []const u8, line: ?u32, col: ?u32) bool {
@@ -5210,8 +5442,27 @@ pub const Server = struct {
         s.buildDiffsForDocument(o, m.id);
     }
 
-    /// `editor.set_cursor`.
-    pub fn setCursorForView(s: *Server, o: *Outcome, view_id: ?ViewId, line: u32, col: u32) bool {
+    /// `editor.set_cursor`: moves the cursor in `view_id`, or in every view showing
+    /// `doc_id` when `doc_id` is given.
+    pub fn setCursorForView(s: *Server, o: *Outcome, view_id: ?ViewId, doc_id: ?DocumentId, line: u32, col: u32) bool {
+        if (doc_id) |did| {
+            const m = s.documents.get(did) orelse return false;
+            const r_ = m.doc.rope();
+            const row = @min(line, r_.maxPoint().row);
+            const off = r_.pointToOffset(.{ .row = row, .column = @min(col, r_.lineLen(row)) });
+            var moved = false;
+            for (s.views.values()) |v| {
+                if (v.document_id != did) continue;
+                m.doc.setCursorFor(&v.ctx, off);
+                // Place the target line at the top of the viewport so any block image
+                // attached below it (such as a rendered preview page) is visible.
+                v.scroll.top_line = row;
+                v.scroll.sub_line_row_offset = 0;
+                if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
+                moved = true;
+            }
+            return moved;
+        }
         const v = s.resolveView(view_id) orelse return false;
         const m = s.documents.get(v.document_id) orelse return false;
         const r_ = m.doc.rope();

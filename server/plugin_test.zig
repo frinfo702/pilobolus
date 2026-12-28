@@ -1141,19 +1141,19 @@ fn typstInstalled() bool {
     return res.term == .exited and res.term.exited == 0;
 }
 
-/// The PNG of the next image message (owned), or null for one taking the image away.
-fn waitImage(c: *Client) !?[]u8 {
+/// The PNG of the next non-null block_image message (owned).
+fn waitBlockImage(c: *Client) ![]u8 {
     for (0..400) |_| {
         const msg = try c.recv();
         defer msg.deinit();
-        if (msg.value != .image) continue;
-        const img = msg.value.image.image orelse return null;
-        return try gpa.dupe(u8, img.png_base64);
+        if (msg.value != .block_image) continue;
+        const png = msg.value.block_image.png_base64 orelse continue;
+        return try gpa.dupe(u8, png);
     }
     return error.NoImage;
 }
 
-test "Plugin E2E: typst-preview shows the page beside the text and draws it again as the buffer changes" {
+test "Plugin E2E: typst-preview opens a scrollable preview buffer with block images and updates on edits" {
     if (!@hasDecl(build_options, "typst_preview_wasm")) return;
     if (!typstInstalled()) return error.SkipZigTest;
     const plugin_host = @import("../plugin/host.zig");
@@ -1164,7 +1164,7 @@ test "Plugin E2E: typst-preview shows the page beside the text and draws it agai
     const a = arena_state.allocator();
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     const sock = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/pb.sock", .{&tmp.sub_path});
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.typ", .data = "= Hello\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.typ", .data = "= Hello\n#pagebreak()\n= Page 2\n" });
 
     var registry: lang.LanguageRegistry = .builtin(gpa);
     defer registry.deinit();
@@ -1197,29 +1197,108 @@ test "Plugin E2E: typst-preview shows the page beside the text and draws it agai
     defer c.close();
     const path = try std.fs.path.join(a, &.{ root, "a.typ" });
     const v = try attachTo(c, .{ .document = path, .size = test_size });
+    // A second view on the source file so we can edit it while `v` shows the preview buffer.
+    const c_edit = try Client.connect(sock);
+    defer c_edit.close();
+    const v_edit = try attachTo(c_edit, .{ .document = path, .size = test_size });
+
     var seq: u64 = 0;
     try c.sendKeys(v, &seq, ":typst-preview");
     try c.sendEnter(v, &seq);
     try c.writer.interface.flush();
-    const first = (try waitImage(c)) orelse return error.TestUnexpectedResult;
+    const first = try waitBlockImage(c);
     defer gpa.free(first);
     try t.expect(plugin_host.isBase64Png(first));
 
-    // An unsaved edit is drawn too.
-    try c.sendKeys(v, &seq, "OWorld");
-    seq += 1;
-    try c.send(.{ .input = .{ .view_id = v, .seq = seq, .event = .{ .key = .{ .code = .escape, .modifiers = .{} } } } });
-    try c.writer.interface.flush();
-    const second = (try waitImage(c)) orelse return error.TestUnexpectedResult;
-    defer gpa.free(second);
-    try t.expect(plugin_host.isBase64Png(second));
-    try t.expect(!std.mem.eql(u8, first, second));
+    // Running `:typst-preview-page next` from the source view moves the preview view's
+    // cursor to page 2 (line 1) and scrolls line 1 to the top so page 2's image is visible.
+    var edit_seq: u64 = 0;
+    try c_edit.sendKeys(v_edit, &edit_seq, ":typst-preview-page next");
+    try c_edit.sendEnter(v_edit, &edit_seq);
+    try c_edit.writer.interface.flush();
+    var moved_to_page_2 = false;
+    for (0..400) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .view_update) {
+            const sels = msg.value.view_update.selections;
+            if (sels.len > 0 and sels[0].cursor.line == 1) {
+                try t.expectEqual(@as(u32, 1), msg.value.view_update.viewport.top_line);
+                moved_to_page_2 = true;
+                break;
+            }
+        }
+    }
+    try t.expect(moved_to_page_2);
 
-    try c.sendKeys(v, &seq, ":typst-preview");
-    try c.sendEnter(v, &seq);
-    try c.writer.interface.flush();
-    // Pages of edits made before it may come first.
-    while (try waitImage(c)) |png| gpa.free(png);
+    // An unsaved edit on the visible page (page 2) that keeps the page count at 2 updates
+    // its block image in place (`reset_blocks == false`) without resetting the preview buffer.
+    try c_edit.sendKeys(v_edit, &edit_seq, "GA updated");
+    edit_seq += 1;
+    try c_edit.send(.{ .input = .{ .view_id = v_edit, .seq = edit_seq, .event = .{ .key = .{ .code = .escape, .modifiers = .{} } } } });
+    try c_edit.writer.interface.flush();
+    var updated_page_2: ?[]u8 = null;
+    defer if (updated_page_2) |u| gpa.free(u);
+    for (0..400) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .block_image) {
+            if (msg.value.block_image.png_base64) |png| {
+                if (!std.mem.eql(u8, png, first)) {
+                    try t.expect(plugin_host.isBase64Png(png));
+                    updated_page_2 = try gpa.dupe(u8, png);
+                    break;
+                }
+            }
+        }
+    }
+    try t.expect(updated_page_2 != null);
+
+    // An unsaved edit that adds a 3rd page triggers `reset_blocks` and keeps the preview clean.
+    try c_edit.sendKeys(v_edit, &edit_seq, "Go#pagebreak()");
+    try c_edit.sendEnter(v_edit, &edit_seq);
+    try c_edit.sendKeys(v_edit, &edit_seq, "= Page 3");
+    edit_seq += 1;
+    try c_edit.send(.{ .input = .{ .view_id = v_edit, .seq = edit_seq, .event = .{ .key = .{ .code = .escape, .modifiers = .{} } } } });
+    try c_edit.writer.interface.flush();
+    var saw_three_pages = false;
+    var saw_third_image = false;
+    for (0..400) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .view_update) {
+            if (msg.value.view_update.viewport.total_lines == 3) {
+                try t.expect(!msg.value.view_update.dirty);
+                saw_three_pages = true;
+            }
+        } else if (msg.value == .block_image) {
+            if (msg.value.block_image.png_base64) |png| {
+                try t.expect(plugin_host.isBase64Png(png));
+                saw_third_image = true;
+            }
+        }
+        if (saw_three_pages and saw_third_image) break;
+    }
+    try t.expect(saw_three_pages and saw_third_image);
+
+    // Running `:typst-preview` again closes the preview buffer and returns `v` to `a.typ`.
+    try c_edit.sendKeys(v_edit, &edit_seq, ":typst-preview");
+    try c_edit.sendEnter(v_edit, &edit_seq);
+    try c_edit.writer.interface.flush();
+    var returned_to_source = false;
+    for (0..400) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .view_update) {
+            if (msg.value.view_update.title) |title| {
+                if (std.mem.endsWith(u8, title, "a.typ")) {
+                    returned_to_source = true;
+                    break;
+                }
+            }
+        }
+    }
+    try t.expect(returned_to_source);
 }
 
 test "Plugin: a watched document reports its opening, its changes and its closing" {

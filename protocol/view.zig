@@ -8,7 +8,7 @@ const input = @import("input.zig");
 const query = @import("query.zig");
 const LayoutOptions = @import("layout.zig").LayoutOptions;
 
-pub const protocol_version: u32 = 9;
+pub const protocol_version: u32 = 10;
 
 pub const ViewId = enum(u64) { _ };
 pub const DocumentId = enum(u64) { _ };
@@ -496,6 +496,9 @@ pub const ClientMessage = union(enum) {
     attach_view: struct {
         document: ?[]const u8,
         size: ViewportSize,
+        /// Start on this open document id instead of opening a path (used for virtual buffers
+        /// opened in a split pane).
+        document_id: ?DocumentId = null,
         /// Start on this view's buffer, cursor and scroll position (a split) when `document`
         /// is null.
         beside: ?ViewId = null,
@@ -506,7 +509,7 @@ pub const ClientMessage = union(enum) {
         /// instead of a document. The view is detached when the image goes away.
         image_of: ?ViewId = null,
 
-        pub const serde: wire.Options = .{ .skip_if_empty = &.{ "beside", "float_of", "image_of" } };
+        pub const serde: wire.Options = .{ .skip_if_empty = &.{ "document_id", "beside", "float_of", "image_of" } };
     },
     /// What `ClientConfigSpec.client_env` asked for, as far as it is set.
     client_env: struct { view_id: ViewId, vars: []const EnvVar },

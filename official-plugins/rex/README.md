@@ -11,9 +11,9 @@ Opens the editor's windows as [Rex](https://www.superlogical.com/rex/docs) panes
   floating panes. A popup opens where the editor would draw it: under the cursor's line, or over
   it when there is no room below. In a popup, `j`/`k`, `d`/`u` and the wheel scroll; `q`, `Esc`
   or `Enter` closes.
-- Images plugins show beside the text (such as [`typst-preview`](../typst-preview/)) open in a
-  pane on the right, taking the share they ask for; the editor keeps the focus. Resize or move
-  the pane as any other; closing it (or `q` in it) closes the image.
+- Virtual buffers plugins open in a split (such as [`typst-preview`](../typst-preview/)) and
+  images shown beside the text open in a pane on the right, taking the share they ask for;
+  resize, scroll, move, or close (`:q`) the pane like any other.
 
 ![Hover text in a floating Rex pane, just above the cursor's line](hover.png)
 
@@ -36,6 +36,7 @@ return {
         float_pickers = true,
         float_popups = true,
         split_images = true,
+        split_buffers = true,
         picker_bounds = { 0.1, 0.1, 0.8, 0.75 },
         popup_bounds = { 0.5, 0.6, 0.48, 0.36 }, -- when the cursor is off screen
         term_position = "float", -- or "below", "above", "left", "right"

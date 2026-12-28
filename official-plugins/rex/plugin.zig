@@ -16,6 +16,9 @@ const Settings = struct {
     float_popups: bool = true,
     /// Images plugins show beside the text (`ui.show_image`) open in a pane on the right.
     split_images: bool = true,
+    /// Virtual buffers plugins open in a split (`editor.open_virtual_buffer` with `split = true`)
+    /// open in a Rex pane on the right.
+    split_buffers: bool = true,
     picker_bounds: Bounds = .{ 0.1, 0.1, 0.8, 0.75 },
     popup_bounds: Bounds = .{ 0.5, 0.6, 0.48, 0.36 },
     /// Where `:term` opens: floating at `term_bounds`, or a split `term_size` of the pane.
@@ -80,6 +83,7 @@ export fn pb_init(ptr: u32, len: u32) u64 {
     if (settings.float_pickers) _ = hostCall("ui.claim_surface", .{ .surface = "picker" }) catch {};
     if (settings.float_popups) _ = hostCall("ui.claim_surface", .{ .surface = "popup" }) catch {};
     if (settings.split_images) _ = hostCall("ui.claim_surface", .{ .surface = "image" }) catch {};
+    if (settings.split_buffers) _ = hostCall("ui.claim_surface", .{ .surface = "split" }) catch {};
     return 0;
 }
 
@@ -92,8 +96,11 @@ const Event = struct {
     title: []const u8 = "",
     /// Where the editor would draw a popup, when its anchor is on screen.
     placement: ?Placement = null,
-    /// Of an image: the share of the terminal it asked for, in percent.
+    /// Of an image or split: the share of the terminal it asked for, in percent.
     width: u32 = 50,
+    /// Of a split: the document id to open, and whether the new pane takes focus.
+    document_id: ?u64 = null,
+    focus: bool = true,
 };
 
 const Placement = placement.Placement;
@@ -182,6 +189,7 @@ fn openTerm(ev: Event) !void {
 
 fn openFloat(ev: Event) !void {
     if (std.mem.eql(u8, ev.surface, "image")) return openImage(ev);
+    if (std.mem.eql(u8, ev.surface, "split")) return openSplitBuffer(ev);
     const env = try clientEnv(ev.view_id);
     const window = try findWindow(env);
     // An answer can come after the user went to another window: focusing the float would pull
@@ -196,6 +204,22 @@ fn openFloat(ev: Event) !void {
         .bounds = bounds,
         .focus = true,
         .layout = try pane(ev.title, "--float-of", ev.view_id, null),
+    });
+}
+
+/// A virtual buffer a plugin opened in a split (`editor.open_virtual_buffer` with
+/// `split = true`), in a Rex pane on the right taking the share it asked for.
+fn openSplitBuffer(ev: Event) !void {
+    const doc_id = ev.document_id orelse return error.HostCall;
+    const env = try clientEnv(ev.view_id);
+    const share = @as(f64, @floatFromInt(std.math.clamp(ev.width, 10, 90))) / 100;
+    try rex(env, "session.new_split", .{
+        .anchor_id = env.block,
+        .direction = "horizontal",
+        .side = "after",
+        .ratio = 1 - share,
+        .focus = ev.focus,
+        .layout = try pane(ev.title, "--document", doc_id, null),
     });
 }
 
@@ -215,8 +239,8 @@ fn openImage(ev: Event) !void {
     });
 }
 
-/// A Rex layout of one terminal running `pb <flag> <view> [file]` on this server.
-fn pane(label: []const u8, flag: []const u8, view_id: u64, file: ?[]const u8) !Layout {
+/// A Rex layout of one terminal running `pb <flag> <id> [file]` on this server.
+fn pane(label: []const u8, flag: []const u8, id: u64, file: ?[]const u8) !Layout {
     const a = fba.allocator();
     const info = try hostCall("editor.get_server_info", .{});
     var argv: std.ArrayList([]const u8) = .empty;
@@ -225,7 +249,7 @@ fn pane(label: []const u8, flag: []const u8, view_id: u64, file: ?[]const u8) !L
         "--socket",
         str(info, "socket") orelse return error.HostCall,
         flag,
-        try std.fmt.allocPrint(a, "{d}", .{view_id}),
+        try std.fmt.allocPrint(a, "{d}", .{id}),
     });
     if (file) |f| try argv.append(a, f);
     return .{ .block = .{ .label = label, .options = .{
