@@ -144,8 +144,9 @@ export fn pb_init(ptr: u32, len: u32) u64 {
     } else |_| {}
     settings.width = std.math.clamp(settings.width, 10, 90);
     settings.ppi = std.math.clamp(settings.ppi, 24, 600);
-    _ = host("ui.register_command", .{ .name = "typst-preview", .detail = "show or hide the scrollable preview buffer for this Typst file" });
-    _ = host("ui.register_command", .{ .name = "typst-preview-page", .detail = "jump to the next, previous or n-th page in the preview buffer" });
+    const typst_files = .{ .extensions = .{"typ"} };
+    _ = host("ui.register_command", .{ .name = "typst-preview", .detail = "show or hide the scrollable preview buffer for this Typst file", .files = typst_files });
+    _ = host("ui.register_command", .{ .name = "typst-preview-page", .detail = "jump to the next, previous or n-th page in the preview buffer", .files = typst_files });
     // Changes that land while a page compiles wait for it and come as one, so waiting for
     // more before the first adds only delay.
     _ = host("backend.watch_documents", .{ .extensions = .{"typ"}, .debounce_ms = 30 });

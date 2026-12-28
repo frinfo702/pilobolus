@@ -2258,3 +2258,143 @@ test "a popup's placement counts its long lines wrapped at words in the view's w
     try t.expectEqual(40, p.content.width);
     try t.expectEqual(5, p.content.height);
 }
+
+test "file-scoped plugin commands hide from completion and reject mismatched buffers" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.txt", .data = "plain\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.typ", .data = "= Title\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.ipynb", .data = "# %%\n1 + 1\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "plain.py", .data = "x = 1\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "cells.py", .data = "# %%\nx = 1\n" });
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(dir);
+
+    const p_txt = try std.fs.path.join(t.allocator, &.{ dir, "a.txt" });
+    defer t.allocator.free(p_txt);
+    const p_typ = try std.fs.path.join(t.allocator, &.{ dir, "a.typ" });
+    defer t.allocator.free(p_typ);
+    const p_ipynb = try std.fs.path.join(t.allocator, &.{ dir, "a.ipynb" });
+    defer t.allocator.free(p_ipynb);
+    const p_plain_py = try std.fs.path.join(t.allocator, &.{ dir, "plain.py" });
+    defer t.allocator.free(p_plain_py);
+    const p_cells_py = try std.fs.path.join(t.allocator, &.{ dir, "cells.py" });
+    defer t.allocator.free(p_cells_py);
+
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    try t.expect(s.registerPluginCommand("typst-preview", "typst-preview", "preview typst", &.{
+        .{ .extensions = &.{"typ"} },
+    }));
+    try t.expect(s.registerPluginCommand("notebook", "nb-kernel", "select kernel", &.{
+        .{ .extensions = &.{"ipynb"} },
+        .{ .extensions = &.{"py"}, .line_prefix = "# %%" },
+    }));
+    try t.expect(s.registerPluginCommand("notebook", "nb-run", "run cell", &.{
+        .{ .extensions = &.{"ipynb"} },
+        .{ .extensions = &.{"py"}, .line_prefix = "# %%" },
+    }));
+    try t.expect(s.registerPluginCommand("rex", "term", "open terminal", &.{}));
+
+    // On a .txt file: scoped commands are absent from completions, typo suggestions, and fail directly.
+    const v_txt = try attach(&s, p_txt);
+    {
+        var o: Outcome = .init(t.allocator);
+        defer o.deinit();
+        try sendKeys(&s, v_txt, ":typ");
+        try t.expectEqual(@as(usize, 0), s.fullViewDiff(o.arena(), v_txt).?.prompt.?.completions.len);
+        try sendKeys(&s, v_txt, "<esc>:nb-");
+        try t.expectEqual(@as(usize, 0), s.fullViewDiff(o.arena(), v_txt).?.prompt.?.completions.len);
+        try sendKeys(&s, v_txt, "<esc>:ter");
+        const comps = s.fullViewDiff(o.arena(), v_txt).?.prompt.?.completions;
+        try t.expectEqual(@as(usize, 1), comps.len);
+        try t.expectEqualStrings("term", comps[0].label);
+        try sendKeys(&s, v_txt, "<esc>");
+    }
+    {
+        var o = try runCommand(&s, v_txt, "typst-preview");
+        defer o.deinit();
+        try t.expectEqual(@as(usize, 0), o.jobs.items.len);
+        try expectError(&o, ":typst-preview is only available for .typ files");
+    }
+    {
+        var o = try runCommand(&s, v_txt, "nb-kernel");
+        defer o.deinit();
+        try t.expectEqual(@as(usize, 0), o.jobs.items.len);
+        try expectError(&o, ":nb-kernel is only available for .ipynb, .py (# %%) files");
+    }
+    {
+        var o = try runCommand(&s, v_txt, "typst-prevew");
+        defer o.deinit();
+        try t.expectEqualStrings("unknown command: typst-prevew", try errorOf(&o));
+    }
+
+    // On a .typ file: typst-preview completes and dispatches, while nb-kernel stays blocked.
+    const v_typ = try attach(&s, p_typ);
+    {
+        var o: Outcome = .init(t.allocator);
+        defer o.deinit();
+        try sendKeys(&s, v_typ, ":typ");
+        const comps = s.fullViewDiff(o.arena(), v_typ).?.prompt.?.completions;
+        try t.expectEqual(@as(usize, 1), comps.len);
+        try t.expectEqualStrings("typst-preview", comps[0].label);
+        try sendKeys(&s, v_typ, "<esc>");
+    }
+    {
+        var o = try runCommand(&s, v_typ, "typst-preview");
+        defer o.deinit();
+        try t.expectEqual(@as(usize, 1), o.jobs.items.len);
+        try t.expectEqualStrings("typst-preview", o.jobs.items[0].plugin.kind.command.name);
+    }
+
+    // A virtual buffer owned by typst-preview also allows typst-preview commands.
+    {
+        var o_vb: Outcome = .init(t.allocator);
+        defer o_vb.deinit();
+        const res = s.openVirtualBufferWith(&o_vb, v_typ, "*typst-preview: a.typ*", "Page 1", .{
+            .owner_plugin = "typst-preview",
+        });
+        try t.expect(res == .ok);
+        var o_cmd = try runCommand(&s, v_typ, "typst-preview");
+        defer o_cmd.deinit();
+        try t.expectEqual(@as(usize, 1), o_cmd.jobs.items.len);
+    }
+
+    // Plain .py without `# %%` hides and rejects nb-*; .py with `# %%` and .ipynb allow them.
+    const v_plain_py = try attach(&s, p_plain_py);
+    {
+        var o: Outcome = .init(t.allocator);
+        defer o.deinit();
+        try sendKeys(&s, v_plain_py, ":nb-");
+        try t.expectEqual(@as(usize, 0), s.fullViewDiff(o.arena(), v_plain_py).?.prompt.?.completions.len);
+        try sendKeys(&s, v_plain_py, "<esc>");
+    }
+    {
+        var o = try runCommand(&s, v_plain_py, "nb-kernel");
+        defer o.deinit();
+        try t.expectEqual(@as(usize, 0), o.jobs.items.len);
+        try expectError(&o, ":nb-kernel is only available for .ipynb, .py (# %%) files");
+    }
+    const v_cells_py = try attach(&s, p_cells_py);
+    {
+        var o: Outcome = .init(t.allocator);
+        defer o.deinit();
+        try sendKeys(&s, v_cells_py, ":nb-");
+        const comps = s.fullViewDiff(o.arena(), v_cells_py).?.prompt.?.completions;
+        try t.expectEqual(@as(usize, 2), comps.len);
+        try t.expectEqualStrings("nb-kernel", comps[0].label);
+        try t.expectEqualStrings("nb-run", comps[1].label);
+        try sendKeys(&s, v_cells_py, "<esc>");
+    }
+    {
+        var o = try runCommand(&s, v_cells_py, "nb-kernel");
+        defer o.deinit();
+        try t.expectEqual(@as(usize, 1), o.jobs.items.len);
+    }
+    const v_ipynb = try attach(&s, p_ipynb);
+    {
+        var o = try runCommand(&s, v_ipynb, "nb-kernel");
+        defer o.deinit();
+        try t.expectEqual(@as(usize, 1), o.jobs.items.len);
+    }
+}

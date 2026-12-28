@@ -193,7 +193,7 @@ When an operation accepts an optional `view_id`, always forward the `view_id` fr
 
 | Operation | Request & behavior |
 | --- | --- |
-| `ui.register_command` | `{"name":"hello","detail":"say hello"}` — adds an Ex command to `:` completion and `keymap`. |
+| `ui.register_command` | `{"name":"hello","detail":"say hello","files":{"extensions":["typ"]}}` — adds an Ex command to `:` completion and `keymap`. Optional `files` is a filter object `{extensions, line_prefix}` or an array of them (matching when any filter matches, or on the plugin's own virtual buffers): `extensions` matches case-insensitively with or without a leading `.`, and `line_prefix` requires a line starting with that string. |
 | `ui.register_mode` | *(init only)* `{"name":"cell","label":"CELL","section":"# %%"}` — registers a custom mode (see [Keys and modes](#keys-and-modes)). |
 | `ui.register_keymap` | *(init only)* Binds keys in a mode or file filter (see [Keys and modes](#keys-and-modes)). |
 | `ui.set_mode` | `{"view_id":1,"mode":"cell"}` — switches the view's mode. |

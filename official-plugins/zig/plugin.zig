@@ -68,11 +68,11 @@ export fn pb_init(_: u32, _: u32) u64 {
     );
     _ = hostCall(
         "ui.register_command",
-        "{\"name\":\"zig-check\",\"detail\":\"run zig ast-check and show inline diagnostics\"}",
+        "{\"name\":\"zig-check\",\"detail\":\"run zig ast-check and show inline diagnostics\",\"files\":{\"extensions\":[\"zig\",\"zon\"]}}",
     );
     _ = hostCall(
         "ui.register_command",
-        "{\"name\":\"zig-info\",\"detail\":\"show active Zig buffer info in a popup\"}",
+        "{\"name\":\"zig-info\",\"detail\":\"show active Zig buffer info in a popup\",\"files\":{\"extensions\":[\"zig\",\"zon\"]}}",
     );
     return 0;
 }

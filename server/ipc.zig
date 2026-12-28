@@ -247,11 +247,11 @@ const PluginBridge = struct {
         return null;
     }
 
-    fn registerCommand(ctx: ?*anyopaque, plugin_id: []const u8, name: []const u8, detail: []const u8) bool {
+    fn registerCommand(ctx: ?*anyopaque, plugin_id: []const u8, name: []const u8, detail: []const u8, files: []const plugin_keys.Files) bool {
         const s = selfOf(ctx);
         s.server_mutex.lockUncancelable(s.io);
         defer s.server_mutex.unlock(s.io);
-        return s.server.registerPluginCommand(plugin_id, name, detail);
+        return s.server.registerPluginCommand(plugin_id, name, detail, files);
     }
 
     fn setStatus(ctx: ?*anyopaque, view_id: ?u64, text: []const u8) bool {

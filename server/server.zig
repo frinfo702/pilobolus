@@ -279,10 +279,15 @@ const Prompt = struct {
         p.cycle = null;
     }
 
+    /// The word the `:` prompt completes, or null when nothing is being completed.
+    fn completionWord(p: *const Prompt) ?[]const u8 {
+        if (p.kind != .command) return null;
+        return if (p.cycle) |c| c.stem else cmdline.stem(p.input.items);
+    }
+
     /// What the input offers to complete to, best first.
     fn completions(p: *const Prompt, arena: Allocator, extra: []const cmdline.Command) []const view_.PickerItem {
-        if (p.kind != .command) return &.{};
-        const word = if (p.cycle) |c| c.stem else cmdline.stem(p.input.items) orelse return &.{};
+        const word = p.completionWord() orelse return &.{};
         return cmdline.completeWithExtra(arena, word, extra);
     }
 
@@ -501,14 +506,92 @@ pub const LspJob = struct {
 
 /// A plugin-registered `:` command. Owned by `Server`.
 pub const PluginCommand = struct {
+    pub const FileFilter = struct {
+        extensions: [][]u8,
+        line_prefix: ?[]u8,
+
+        fn deinit(f: *FileFilter, gpa: Allocator) void {
+            for (f.extensions) |ext| gpa.free(ext);
+            gpa.free(f.extensions);
+            if (f.line_prefix) |p| gpa.free(p);
+        }
+    };
+
     plugin_id: []u8,
     name: []u8,
     detail: []u8,
+    /// When non-empty, the command is only offered and allowed on buffers matching one of
+    /// these filters (or virtual buffers owned by `plugin_id`).
+    files: []FileFilter = &.{},
 
     fn deinit(c: *PluginCommand, gpa: Allocator) void {
         gpa.free(c.plugin_id);
         gpa.free(c.name);
         gpa.free(c.detail);
+        for (c.files) |*f| f.deinit(gpa);
+        gpa.free(c.files);
+    }
+
+    fn matchesDocument(c: *const PluginCommand, m: *const ManagedDocument) bool {
+        return c.matchesDocumentWithCache(m, null, null);
+    }
+
+    fn matchesDocumentWithCache(
+        c: *const PluginCommand,
+        m: *const ManagedDocument,
+        arena: ?Allocator,
+        prefix_cache: ?*std.StringHashMapUnmanaged(bool),
+    ) bool {
+        if (c.files.len == 0) return true;
+        if (m.owner_plugin) |owner| {
+            if (std.mem.eql(u8, owner, c.plugin_id)) return true;
+        }
+        const buf: plugin_keys.Buffer = .{ .path = m.path, .rope = m.doc.rope() };
+        for (c.files) |*f| {
+            if (!buf.matchesExtensions(f.extensions)) continue;
+            const prefix = f.line_prefix orelse return true;
+            if (prefix_cache) |cache| {
+                const gop = cache.getOrPut(arena.?, prefix) catch oom();
+                if (!gop.found_existing) gop.value_ptr.* = buf.hasLinePrefix(prefix);
+                if (gop.value_ptr.*) return true;
+            } else if (buf.hasLinePrefix(prefix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn unavailableMessage(c: *const PluginCommand, arena: Allocator) []const u8 {
+        var buf: std.ArrayList(u8) = .empty;
+        buf.appendSlice(arena, ":") catch oom();
+        buf.appendSlice(arena, c.name) catch oom();
+        buf.appendSlice(arena, " is only available for ") catch oom();
+        var count: usize = 0;
+        var has_ext = false;
+        for (c.files) |f| {
+            if (f.extensions.len > 0) {
+                has_ext = true;
+                for (f.extensions) |ext| {
+                    if (count > 0) buf.appendSlice(arena, ", ") catch oom();
+                    buf.append(arena, '.') catch oom();
+                    buf.appendSlice(arena, ext) catch oom();
+                    if (f.line_prefix) |prefix| {
+                        buf.appendSlice(arena, " (") catch oom();
+                        buf.appendSlice(arena, prefix) catch oom();
+                        buf.append(arena, ')') catch oom();
+                    }
+                    count += 1;
+                }
+            } else if (f.line_prefix) |prefix| {
+                if (count > 0) buf.appendSlice(arena, ", ") catch oom();
+                buf.appendSlice(arena, "files containing \"") catch oom();
+                buf.appendSlice(arena, prefix) catch oom();
+                buf.append(arena, '"') catch oom();
+                count += 1;
+            }
+        }
+        if (has_ext) buf.appendSlice(arena, " files") catch oom();
+        return buf.items;
     }
 };
 
@@ -4148,7 +4231,9 @@ pub const Server = struct {
         const p = &(v.prompt.?);
         var submit = false;
         if (event == .key and event.key.code == .tab) {
-            p.cycleCompletion(gpa, o.arena(), event.key.modifiers.shift, s.extraCommands(o.arena()));
+            if (p.completionWord()) |word| {
+                p.cycleCompletion(gpa, o.arena(), event.key.modifiers.shift, s.extraCommands(o.arena(), v.document_id, word));
+            }
             return s.replyViewDiff(o, v.id);
         }
         // Anything else typed keeps the completion as it stands.
@@ -4437,6 +4522,11 @@ pub const Server = struct {
         }
         if (s.findPluginCommand(cmd)) |pc| {
             const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+            if (s.documents.get(v.document_id)) |m| {
+                if (!pc.matchesDocument(m)) {
+                    return o.fail(view_id, "{s}", .{pc.unavailableMessage(o.arena())});
+                }
+            }
             const job = s.gpa.create(PluginJob) catch oom();
             job.* = .{ .arena_state = .init(s.gpa), .kind = undefined };
             const a = job.arena_state.allocator();
@@ -4452,7 +4542,8 @@ pub const Server = struct {
         }
         if (cmdline.refusesBang(cmd))
             return o.fail(view_id, ":{s} does not take !", .{cmd[0 .. cmd.len - 1]});
-        if (cmdline.suggest(cmd, s.extraCommands(o.arena()))) |name| {
+        const suggest_doc: ?DocumentId = if (s.views.get(view_id)) |v| v.document_id else null;
+        if (cmdline.suggest(cmd, s.extraCommands(o.arena(), suggest_doc, null))) |name| {
             const bang: []const u8 = if (std.mem.endsWith(u8, cmd, "!")) "!" else "";
             return o.fail(view_id, "unknown command: {s} (did you mean :{s}{s}?)", .{ cmd, name, bang });
         }
@@ -4955,7 +5046,10 @@ pub const Server = struct {
                 .prefix = p.kind.prefix(),
                 .input = arena.dupe(u8, p.input.items) catch oom(),
                 .cursor_byte = @intCast(p.cursor_byte),
-                .completions = p.completions(arena, s.extraCommands(arena)),
+                .completions = if (p.completionWord()) |word|
+                    p.completions(arena, s.extraCommands(arena, v.document_id, word))
+                else
+                    &.{},
                 .completion_selected = if (p.cycle) |c| c.index else null,
             } else null,
             .status_message = if (v.status_message) |msg| arena.dupe(u8, msg) catch oom() else null,
@@ -4991,13 +5085,17 @@ pub const Server = struct {
     // Plugin host API surface (called under `server_mutex` by the plugin bridge)
     // -------------------------------------------------------------------------
 
-    fn extraCommands(s: *const Server, arena: Allocator) []const cmdline.Command {
+    fn extraCommands(s: *const Server, arena: Allocator, doc_id: ?DocumentId, name_prefix: ?[]const u8) []const cmdline.Command {
         if (s.plugin_commands.items.len == 0) return &.{};
-        const out = arena.alloc(cmdline.Command, s.plugin_commands.items.len) catch oom();
-        for (out, s.plugin_commands.items) |*dst, src| {
-            dst.* = .{ .name = src.name, .detail = src.detail };
+        const m = if (doc_id) |id| s.documents.get(id) else null;
+        var prefix_cache: std.StringHashMapUnmanaged(bool) = .empty;
+        var out: std.ArrayList(cmdline.Command) = .empty;
+        for (s.plugin_commands.items) |*src| {
+            if (name_prefix) |prefix| if (!std.mem.startsWith(u8, src.name, prefix)) continue;
+            if (m) |doc| if (!src.matchesDocumentWithCache(doc, arena, &prefix_cache)) continue;
+            out.append(arena, .{ .name = src.name, .detail = src.detail }) catch oom();
         }
-        return out;
+        return out.items;
     }
 
     fn findPluginCommand(s: *const Server, name: []const u8) ?*const PluginCommand {
@@ -5082,9 +5180,10 @@ pub const Server = struct {
         }
     }
 
-    pub fn registerPluginCommand(s: *Server, plugin_id: []const u8, name: []const u8, detail: []const u8) bool {
+    pub fn registerPluginCommand(s: *Server, plugin_id: []const u8, name: []const u8, detail: []const u8, files: []const plugin_keys.Files) bool {
         if (cmdline.isBuiltin(name)) return false;
         const gpa = s.gpa;
+        const owned_files = cloneCommandFiles(gpa, files);
         for (s.plugin_commands.items) |*existing| {
             if (std.mem.eql(u8, existing.name, name)) {
                 existing.deinit(gpa);
@@ -5092,6 +5191,7 @@ pub const Server = struct {
                     .plugin_id = gpa.dupe(u8, plugin_id) catch oom(),
                     .name = gpa.dupe(u8, name) catch oom(),
                     .detail = gpa.dupe(u8, detail) catch oom(),
+                    .files = owned_files,
                 };
                 return true;
             }
@@ -5100,8 +5200,25 @@ pub const Server = struct {
             .plugin_id = gpa.dupe(u8, plugin_id) catch oom(),
             .name = gpa.dupe(u8, name) catch oom(),
             .detail = gpa.dupe(u8, detail) catch oom(),
+            .files = owned_files,
         }) catch oom();
         return true;
+    }
+
+    fn cloneCommandFiles(gpa: Allocator, files: []const plugin_keys.Files) []PluginCommand.FileFilter {
+        if (files.len == 0) return &.{};
+        const out = gpa.alloc(PluginCommand.FileFilter, files.len) catch oom();
+        for (out, files) |*dst, src| {
+            const exts = gpa.alloc([]u8, src.extensions.len) catch oom();
+            for (exts, src.extensions) |*edst, esrc| {
+                edst.* = gpa.dupe(u8, std.mem.trimStart(u8, esrc, ".")) catch oom();
+            }
+            dst.* = .{
+                .extensions = exts,
+                .line_prefix = if (src.line_prefix) |p| gpa.dupe(u8, p) catch oom() else null,
+            };
+        }
+        return out;
     }
 
     pub fn setPluginIndicator(
