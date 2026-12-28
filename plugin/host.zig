@@ -293,7 +293,7 @@ pub const HostCallbacks = struct {
 
     register_language: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, id: []const u8, extensions: []const []const u8, filenames: []const []const u8) void = null,
     unregister_plugin: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8) void = null,
-    register_command: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, name: []const u8, detail: []const u8) bool = null,
+    register_command: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, name: []const u8, detail: []const u8, files: []const plugin_keys.Files) bool = null,
     set_status: ?*const fn (ctx: ?*anyopaque, view_id: ?u64, text: []const u8) bool = null,
     post_message: ?*const fn (ctx: ?*anyopaque, level: protocol.query.MessageLevel, source: []const u8, text: []const u8, show: bool) void = null,
     set_indicator: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, id: []const u8, text: ?[]const u8, level: protocol.view.IndicatorLevel, doc_id: ?u64) void = null,
@@ -1097,7 +1097,8 @@ pub const Manager = struct {
         if (std.mem.eql(u8, op, "ui.register_command")) {
             const name = strField(parsed, "name") orelse return errJson(arena, "missing name");
             const detail = strField(parsed, "detail") orelse "";
-            const ok = if (m.callbacks.register_command) |cb| cb(m.callbacks.ctx, p.manifest.id, name, detail) else true;
+            const files = parseCommandFiles(arena, parsed) catch return errJson(arena, "invalid files filter");
+            const ok = if (m.callbacks.register_command) |cb| cb(m.callbacks.ctx, p.manifest.id, name, detail, files) else true;
             return if (ok) "{\"ok\":true}" else errJson(arena, "cannot override built-in command");
         }
         if (std.mem.eql(u8, op, "ui.register_mode")) {
@@ -1695,6 +1696,32 @@ fn strArrayField(arena: Allocator, v: Value, name: []const u8) []const []const u
     return out.items;
 }
 
+/// Parses optional `files` on `ui.register_command`: omitted/null means any file,
+/// a single object is one filter, and an array matches if any filter matches.
+fn parseCommandFiles(arena: Allocator, v: Value) error{InvalidFiles}![]const plugin_keys.Files {
+    const f = objField(v, "files") orelse return &.{};
+    switch (f) {
+        .null => return &.{},
+        .object => {
+            const one = std.json.parseFromValueLeaky(plugin_keys.Files, arena, f, .{ .ignore_unknown_fields = true }) catch
+                return error.InvalidFiles;
+            const out = arena.alloc(plugin_keys.Files, 1) catch oom();
+            out[0] = one;
+            return out;
+        },
+        .array => |arr| {
+            const out = arena.alloc(plugin_keys.Files, arr.items.len) catch oom();
+            for (arr.items, 0..) |item, i| {
+                if (item != .object) return error.InvalidFiles;
+                out[i] = std.json.parseFromValueLeaky(plugin_keys.Files, arena, item, .{ .ignore_unknown_fields = true }) catch
+                    return error.InvalidFiles;
+            }
+            return out;
+        },
+        else => return error.InvalidFiles,
+    }
+}
+
 fn parseMsgLevel(s: []const u8) protocol.query.MessageLevel {
     if (std.mem.eql(u8, s, "error")) return .@"error";
     if (std.mem.eql(u8, s, "warning")) return .warning;
@@ -2081,4 +2108,29 @@ test "Plugin host: backend.exec output_dir and backend.read_output" {
     try testing.expect(std.mem.indexOf(u8, mgr.handleHostCall(loaded, false, a, "backend.read_output", "{\"name\":\"sub/p1.txt\"}"), "invalid filename") != null);
     try testing.expect(std.mem.indexOf(u8, mgr.handleHostCall(loaded, false, a, "backend.read_output", "{\"name\":\"link.txt\"}"), "read failed") != null);
     try testing.expect(std.mem.indexOf(u8, mgr.handleHostCall(loaded, false, a, "backend.read_output", "{\"name\":\"missing.bin\"}"), "file not found") != null);
+}
+
+test "parseCommandFiles: accepts omitted, single object, and array, and rejects invalid" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const omitted = try std.json.parseFromSliceLeaky(Value, a, "{\"name\":\"a\"}", .{});
+    try testing.expectEqual(@as(usize, 0), (try parseCommandFiles(a, omitted)).len);
+
+    const single = try std.json.parseFromSliceLeaky(Value, a, "{\"name\":\"a\",\"files\":{\"extensions\":[\"typ\"]}}", .{});
+    const one = try parseCommandFiles(a, single);
+    try testing.expectEqual(@as(usize, 1), one.len);
+    try testing.expectEqualStrings("typ", one[0].extensions[0]);
+    try testing.expectEqual(@as(?[]const u8, null), one[0].line_prefix);
+
+    const multi = try std.json.parseFromSliceLeaky(Value, a, "{\"name\":\"a\",\"files\":[{\"extensions\":[\"ipynb\"]},{\"extensions\":[\"py\"],\"line_prefix\":\"# %%\"}]}", .{});
+    const two = try parseCommandFiles(a, multi);
+    try testing.expectEqual(@as(usize, 2), two.len);
+    try testing.expectEqualStrings("ipynb", two[0].extensions[0]);
+    try testing.expectEqualStrings("py", two[1].extensions[0]);
+    try testing.expectEqualStrings("# %%", two[1].line_prefix.?);
+
+    const bad = try std.json.parseFromSliceLeaky(Value, a, "{\"name\":\"a\",\"files\":123}", .{});
+    try testing.expectError(error.InvalidFiles, parseCommandFiles(a, bad));
 }

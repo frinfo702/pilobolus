@@ -180,12 +180,13 @@ export fn pb_init(ptr: u32, len: u32) u64 {
             .{ .tag = "[raw]", .label = "Raw" },
         },
     } });
-    for (commands) |c| _ = host("ui.register_command", .{ .name = c[0], .detail = c[1] });
-    _ = host("ui.register_mode", .{ .name = "cell", .label = "CELL", .section = nb.marker });
-    _ = host("ui.register_keymap", .{ .mode = "cell", .bindings = &cell_keys });
     // A Python file is a notebook while it has a cell.
     const Files = struct { extensions: [1][]const u8, line_prefix: ?[]const u8 = null };
-    for ([_]Files{ .{ .extensions = .{"ipynb"} }, .{ .extensions = .{"py"}, .line_prefix = nb.marker } }) |files| {
+    const nb_files = [_]Files{ .{ .extensions = .{"ipynb"} }, .{ .extensions = .{"py"}, .line_prefix = nb.marker } };
+    for (commands) |c| _ = host("ui.register_command", .{ .name = c[0], .detail = c[1], .files = nb_files });
+    _ = host("ui.register_mode", .{ .name = "cell", .label = "CELL", .section = nb.marker });
+    _ = host("ui.register_keymap", .{ .mode = "cell", .bindings = &cell_keys });
+    for (nb_files) |files| {
         _ = host("ui.register_keymap", .{ .mode = "normal", .files = files, .bindings = &normal_keys });
         for ([_][]const u8{ "insert", "select" }) |mode|
             _ = host("ui.register_keymap", .{ .mode = mode, .files = files, .bindings = &run_keys });

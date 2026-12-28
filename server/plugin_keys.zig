@@ -69,18 +69,27 @@ pub const Buffer = struct {
     path: ?[]const u8,
     rope: *const Rope,
 
-    // ponytail: scans the buffer for `line_prefix`, but only for a key that a keymap of its
-    // extension binds; cache by buffer version if that ever shows up in a profile.
-    fn matches(b: Buffer, files: Files) bool {
-        if (files.extensions.len > 0) {
-            const ext = std.fs.path.extension(b.path orelse return false);
-            for (files.extensions) |want| {
-                if (ext.len > 0 and std.ascii.eqlIgnoreCase(ext[1..], want)) break;
-            } else return false;
+    pub fn matchesExtensions(b: Buffer, extensions: []const []const u8) bool {
+        if (extensions.len == 0) return true;
+        const ext = std.fs.path.extension(b.path orelse return false);
+        if (ext.len == 0) return false;
+        for (extensions) |want| {
+            if (std.ascii.eqlIgnoreCase(ext[1..], want)) return true;
         }
-        const prefix = files.line_prefix orelse return true;
+        return false;
+    }
+
+    pub fn hasLinePrefix(b: Buffer, prefix: []const u8) bool {
         for (0..b.rope.maxPoint().row + 1) |row| if (lineStartsWith(b.rope, @intCast(row), prefix)) return true;
         return false;
+    }
+
+    // ponytail: scans the buffer for `line_prefix`, but only for a key that a keymap of its
+    // extension binds; cache by buffer version if that ever shows up in a profile.
+    pub fn matches(b: Buffer, files: Files) bool {
+        if (!b.matchesExtensions(files.extensions)) return false;
+        const prefix = files.line_prefix orelse return true;
+        return b.hasLinePrefix(prefix);
     }
 };
 
