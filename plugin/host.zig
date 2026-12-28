@@ -248,9 +248,11 @@ const Watch = struct {
     }
 };
 
-/// Document events waiting to reach a plugin, one per plugin and document: a burst of
-/// changes is one event, sent once the document has been left alone for the plugin's
-/// `debounce_ms`, and changes that land while the plugin handles one wait for the next.
+/// Document and cursor events waiting to reach a plugin: document change/close events
+/// coalesce per `(plugin, document, path)`, and `cursor_moved` events coalesce per
+/// `(plugin, view)`. A burst of changes or cursor moves is sent as one event after the
+/// plugin's `debounce_ms`; closes are sent immediately and drop pending `cursor_moved`
+/// events for the closed document.
 const DocumentQueue = struct {
     mutex: Io.Mutex = .init,
     cond: Io.Condition = .init,
@@ -495,6 +497,20 @@ pub const Manager = struct {
                 continue;
             }
             const closed = ev.kind == .closed;
+            if (closed) {
+                // Drop any debounced `cursor_moved` for this document so a stale cursor
+                // event cannot arrive after `document_closed`.
+                var pi: usize = 0;
+                while (pi < q.pending.items.len) {
+                    const p = q.pending.items[pi];
+                    if (p.kind == .cursor_moved and p.document_id == ev.document_id and std.mem.eql(u8, p.plugin_id, w.plugin_id)) {
+                        m.gpa.free(p.path);
+                        _ = q.pending.orderedRemove(pi);
+                    } else {
+                        pi += 1;
+                    }
+                }
+            }
             const due = now + if (closed) 0 else @as(i64, w.debounce_ms);
             // Keyed on the path too: a document saved as another file closes under its old
             // path and changes under the new one in the same batch, and both are sent, the

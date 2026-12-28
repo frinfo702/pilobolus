@@ -1409,6 +1409,63 @@ test "Plugin: a watched document reports its opening, its changes and its closin
     try t.expectEqual(0, server.takeDocumentEvents(a).len);
 }
 
+test "Plugin: watched views emit cursor_moved and close drops pending cursor events" {
+    if (!@hasDecl(build_options, "typst_preview_wasm")) return;
+    const plugin_host = @import("../plugin/host.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", gpa);
+    defer gpa.free(root);
+    var plugins = plugin_host.Manager.init(gpa, t.io, root, .{});
+    defer plugins.deinit();
+    const wasm = try Io.Dir.cwd().readFileAlloc(t.io, build_options.typst_preview_wasm, gpa, .limited(4 * 1024 * 1024));
+    defer gpa.free(wasm);
+    var manifest = try plugin_manifest.Manifest.defaultForId(gpa, "typst-preview", "plugin.wasm");
+    defer manifest.deinit(gpa);
+    try plugins.loadPlugin(manifest, wasm, "{}");
+
+    var server: server_.Server = .init(gpa, t.io);
+    defer server.deinit();
+    server.formats = &plugins;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.typ", .data = "= Page 1\nline 2\nline 3\n" });
+    const a_path = try std.fs.path.join(a, &.{ root, "a.typ" });
+
+    var o_att = server.handle(.{ .attach_view = .{ .document = a_path, .size = test_size } });
+    defer o_att.deinit();
+    const vid = o_att.attached_view.?;
+    const doc = server.viewDocument(vid).?;
+
+    // Initial attach emits both document `changed` and view `cursor_moved` at line 0.
+    const initial = server.takeDocumentEvents(a);
+    var saw_changed = false;
+    var saw_cursor_0 = false;
+    for (initial) |ev| {
+        if (ev.kind == .changed and ev.document_id == @backingInt(doc)) saw_changed = true;
+        if (ev.kind == .cursor_moved and ev.view_id == @backingInt(vid) and ev.line == 0) saw_cursor_0 = true;
+    }
+    try t.expect(saw_changed and saw_cursor_0);
+    try t.expectEqual(@as(usize, 0), server.takeDocumentEvents(a).len);
+
+    // Moving cursor to line 2 emits a single `cursor_moved` event at line 2.
+    var o_cur: server_.Outcome = .init(gpa);
+    defer o_cur.deinit();
+    try t.expect(server.setCursorForView(&o_cur, vid, null, 2, 0));
+    const moved = server.takeDocumentEvents(a);
+    try t.expectEqual(@as(usize, 1), moved.len);
+    try t.expectEqual(.cursor_moved, moved[0].kind);
+    try t.expectEqual(@as(u32, 2), moved[0].line);
+
+    // Queueing a cursor move followed immediately by a close drops the stale cursor move.
+    plugins.queueDocumentEvents(&.{
+        .{ .document_id = @backingInt(doc), .path = a_path, .kind = .cursor_moved, .view_id = @backingInt(vid), .line = 1 },
+        .{ .document_id = @backingInt(doc), .path = a_path, .kind = .cursor_moved, .view_id = @backingInt(vid), .line = 2 },
+        .{ .document_id = @backingInt(doc), .path = a_path, .kind = .closed },
+    });
+}
+
 /// What `choose` needs of the editor, straight to a `Server` (no socket, no lock).
 const NotebookBridge = struct {
     const plugin_host = @import("../plugin/host.zig");

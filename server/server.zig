@@ -3167,6 +3167,7 @@ pub const Server = struct {
             if (s.views.count() <= 1) break;
             if (requesting_view != null and vid == requesting_view.?) {
                 detached_self = true;
+                o.detached_view = vid;
                 o.reply(.{ .view_detached = .{ .view_id = vid } });
             } else {
                 o.broadcast(vid, .{ .view_detached = .{ .view_id = vid } });
