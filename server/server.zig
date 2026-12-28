@@ -733,6 +733,8 @@ pub const Server = struct {
     /// The text version of each open document plugins watch (`backend.watch_documents`), as
     /// they last heard of it (paths owned).
     plugin_watched: std.AutoArrayHashMapUnmanaged(u64, lsp_sync.Tracking.Synced) = .empty,
+    /// Last watched `(document_id, line)` reported per view for `cursor_moved`.
+    plugin_watched_views: std.AutoArrayHashMapUnmanaged(u64, struct { document_id: u64, line: u32 }) = .empty,
     /// The captured commands' buffer and records.
     capture: capture.Store = .{},
     /// Dynamic language mappings (built-ins + plugin-registered languages).
@@ -787,6 +789,7 @@ pub const Server = struct {
             e.version.deinit(gpa);
         }
         s.plugin_watched.deinit(gpa);
+        s.plugin_watched_views.deinit(gpa);
         s.capture.deinit(gpa);
         s.lang_registry.deinit();
         for (s.plugin_commands.items) |*c| c.deinit(gpa);
@@ -1017,7 +1020,7 @@ pub const Server = struct {
     pub fn takeDocumentEvents(s: *Server, arena: Allocator) []const plugin_host.DocumentEvent {
         const gpa = s.gpa;
         const pm = s.formats orelse return &.{};
-        if (s.plugin_watched.count() == 0 and !pm.hasWatches()) return &.{};
+        if (s.plugin_watched.count() == 0 and s.plugin_watched_views.count() == 0 and !pm.hasWatches()) return &.{};
         var out: std.ArrayList(plugin_host.DocumentEvent) = .empty;
         var i: usize = 0;
         while (i < s.plugin_watched.count()) {
@@ -1049,6 +1052,45 @@ pub const Server = struct {
                 }) catch oom();
             }
             out.append(arena, .{ .document_id = id, .path = arena.dupe(u8, path) catch oom(), .kind = .changed }) catch oom();
+        }
+        var vi: usize = 0;
+        while (vi < s.plugin_watched_views.count()) {
+            const vid = s.plugin_watched_views.keys()[vi];
+            const keep = if (s.views.get(@fromBackingInt(vid))) |v|
+                if (s.documents.get(v.document_id)) |m|
+                    if (m.path) |p| pm.watchesPath(p) else false
+                else
+                    false
+            else
+                false;
+            if (keep) {
+                vi += 1;
+            } else {
+                s.plugin_watched_views.swapRemoveAt(vi);
+            }
+        }
+        for (s.views.values()) |v| {
+            const m = s.documents.get(v.document_id) orelse continue;
+            const path = m.path orelse continue;
+            if (!pm.watchesPath(path)) continue;
+            const vid = @backingInt(v.id);
+            const doc_id = @backingInt(v.document_id);
+            var sel = m.doc.selectionsFor(&v.ctx);
+            defer sel.deinit(gpa);
+            const line = m.doc.rope().offsetToPoint(sel.primary().cursor(m.doc.rope())).row;
+            if (s.plugin_watched_views.getPtr(vid)) |seen| {
+                if (seen.document_id == doc_id and seen.line == line) continue;
+                seen.* = .{ .document_id = doc_id, .line = line };
+            } else {
+                s.plugin_watched_views.put(gpa, vid, .{ .document_id = doc_id, .line = line }) catch oom();
+            }
+            out.append(arena, .{
+                .document_id = doc_id,
+                .path = arena.dupe(u8, path) catch oom(),
+                .kind = .cursor_moved,
+                .view_id = vid,
+                .line = line,
+            }) catch oom();
         }
         return out.items;
     }
@@ -5303,6 +5345,12 @@ pub const Server = struct {
             } else null;
             const r_ = m.doc.rope();
             const current_text = r_.toOwnedSlice(o.arena());
+            var changed = false;
+            if (title.len > 0 and !std.mem.eql(u8, m.title, title)) {
+                s.gpa.free(m.title);
+                m.title = s.gpa.dupe(u8, title) catch oom();
+                changed = true;
+            }
             if (!std.mem.eql(u8, current_text, text)) {
                 const end_pt = r_.maxPoint();
                 var tmp_ctx = m.doc.newViewContext();
@@ -5314,8 +5362,9 @@ pub const Server = struct {
                     .new_text = text,
                 }}) catch return .invalid_document;
                 m.doc.resetDiskSnapshotToBuffer();
-                s.buildDiffsForDocument(o, existing_id);
+                changed = true;
             }
+            if (changed) s.buildDiffsForDocument(o, existing_id);
             if (split_view) |v| {
                 s.openSplitSurface(o, v, existing_id, if (m.title.len > 0) m.title else title, opts.width_percent, opts.focus);
             }

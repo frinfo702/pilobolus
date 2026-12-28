@@ -53,12 +53,15 @@ const Preview = struct {
     path: []u8,
     /// Per-page block id and PNG hash (index 0 = page 1).
     slots: std.ArrayList(PageSlot) = .empty,
-    /// Current page for `:typst-preview-page` (1-based).
+    /// Source line -> compiled page mapping, updated on every render.
+    page_map: pages.PageMap = .{},
+    /// Current page for `:typst-preview-page` and cursor sync (1-based).
     page: u32 = 1,
 
     fn deinit(p: *Preview) void {
         gpa.free(p.path);
         p.slots.deinit(gpa);
+        p.page_map.deinit(gpa);
     }
 };
 
@@ -155,6 +158,29 @@ export fn pb_handle(ptr: u32, len: u32) u64 {
         const p = &(preview orelse return 0);
         if (number(event, "document_id") != p.source_doc_id) return 0;
         if (!render(p)) forget();
+    } else if (std.mem.eql(u8, kind, "cursor_moved")) {
+        const p = &(preview orelse return 0);
+        const doc_id = number(event, "document_id") orelse return 0;
+        if (p.preview_doc_id == doc_id) return 0;
+        const line: u32 = @intCast(number(event, "line") orelse 0);
+        if (doc_id == p.source_doc_id) {
+            syncPageToLine(p, line);
+        } else {
+            const path = text(event, "path");
+            if (!std.mem.endsWith(u8, path, ".typ")) return 0;
+            const view_id = number(event, "view_id") orelse p.view_id;
+            const owned = gpa.dupe(u8, path) catch return 0;
+            gpa.free(p.path);
+            p.path = owned;
+            p.view_id = view_id;
+            p.source_doc_id = doc_id;
+            p.page = 0;
+            if (!render(p)) {
+                forget();
+                return 0;
+            }
+            syncPageToLine(p, line);
+        }
     } else if (std.mem.eql(u8, kind, "document_closed")) {
         const p = preview orelse return 0;
         const closed_id = number(event, "document_id") orelse return 0;
@@ -183,9 +209,22 @@ fn openOrRefresh(view_id: u64) void {
         if (p.source_doc_id == doc_id) return forget();
         forget();
     }
+    const initial_line: u32 = @intCast(number(view, "line") orelse 0);
     const owned = gpa.dupe(u8, path) catch return;
     preview = .{ .view_id = view_id, .source_doc_id = doc_id, .path = owned };
-    if (!render(&preview.?)) forget();
+    if (!render(&preview.?)) return forget();
+    syncPageToLine(&preview.?, initial_line);
+}
+
+fn syncPageToLine(p: *Preview, line: u32) void {
+    const pid = p.preview_doc_id orelse return;
+    const total: u32 = @intCast(p.slots.items.len);
+    if (total == 0) return;
+    const want = p.page_map.pageForLine(line, total);
+    if (want == p.page) return;
+    if (host("editor.set_cursor", .{ .document_id = pid, .line = want - 1, .col = 0 }) != null) {
+        p.page = want;
+    }
 }
 
 fn forget() void {
@@ -222,6 +261,7 @@ fn render(p: *Preview) bool {
     const a = call_arena.allocator();
     const buffer = host("editor.get_buffer_text", .{ .document_id = p.source_doc_id }) orelse return false;
     const src_text = text(buffer, "text");
+    p.page_map.update(gpa, src_text);
     const dir = std.fs.path.dirname(p.path) orelse "/";
     const ppi = std.fmt.allocPrint(a, "{d}", .{settings.ppi}) catch return false;
     const page_range = std.fmt.allocPrint(a, "1-{d}", .{max_pages}) catch return false;
@@ -382,6 +422,10 @@ fn render(p: *Preview) bool {
     }
     setError(read_err);
 
+    if (page_files.items.len > 1 and p.page_map.headings.items.len > 0) {
+        queryHeadingPages(a, p, dir, src_text);
+    }
+
     p.page = @min(p.page, @as(u32, @intCast(page_files.items.len)));
     return true;
 }
@@ -390,6 +434,37 @@ fn parsePageNumber(name: []const u8) ?u32 {
     if (!std.mem.startsWith(u8, name, "page-") or !std.mem.endsWith(u8, name, ".png")) return null;
     const digits = name["page-".len .. name.len - ".png".len];
     return std.fmt.parseInt(u32, digits, 10) catch null;
+}
+
+/// Queries compiled heading page locations via `typst eval --in -` (similar to `typst-ide`'s
+/// `jump_from_cursor` layout lookup). Silently falls back to `#pagebreak()` + proportional
+/// mapping on older Typst versions or if evaluation fails.
+fn queryHeadingPages(a: std.mem.Allocator, p: *Preview, dir: []const u8, src_text: []const u8) void {
+    const expr = "query(heading).map(h => (level: h.level, page: h.location().page()))";
+    const with_fonts = [_][]const u8{ "eval", "--root", dir, "--in", "-", expr };
+    const without_fonts = [_][]const u8{ "eval", "--root", dir, "--ignore-system-fonts", "--in", "-", expr };
+    const eval_args: []const []const u8 = if (settings.system_fonts) &with_fonts else &without_fonts;
+    const res = call("backend.exec", .{
+        .command = "typst",
+        .args = eval_args,
+        .stdin = src_text,
+        .timeout_ms = 2_000,
+    }) orelse return;
+    if (field(res, "ok")) |ok| if (ok != .bool or !ok.bool) return;
+    if (number(res, "exit_code") != 0) return;
+    const stdout = text(res, "stdout");
+    const parsed = std.json.parseFromSliceLeaky(Value, a, stdout, .{}) catch return;
+    if (parsed != .array) return;
+    var compiled: std.ArrayList(pages.PageMap.HeadingPage) = .empty;
+    for (parsed.array.items) |item| {
+        const lvl = number(item, "level") orelse continue;
+        const pg = number(item, "page") orelse continue;
+        compiled.append(a, .{
+            .level = @intCast(@min(lvl, std.math.maxInt(u32))),
+            .page = @intCast(@min(pg, std.math.maxInt(u32))),
+        }) catch break;
+    }
+    p.page_map.applyHeadingPages(gpa, compiled.items);
 }
 
 /// Computes block image cell dimensions from the PNG IHDR header, keeping aspect ratio.

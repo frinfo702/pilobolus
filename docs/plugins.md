@@ -139,6 +139,7 @@ extern "pb" fn pb_host_take(out_ptr: u32, out_cap: u32) i32;
 | `picker_select` | `{"kind":"picker_select","callback_id":42,"item_id":"a","view_id":1}` | Selection in `ui.open_picker` |
 | `surface_open` | `{"kind":"surface_open","surface":"picker"\|"popup"\|"image"\|"split","title":"…","view_id":1,…}` | Claimed overlay or split opened (`ui.claim_surface`) |
 | `document_changed` | `{"kind":"document_changed","document_id":1,"path":"/…/a.typ"}` | Watched document opened or edited (`backend.watch_documents`) |
+| `cursor_moved` | `{"kind":"cursor_moved","view_id":1,"document_id":1,"path":"/…/a.typ","line":12}` | Cursor line or active watched document changed in a view (`backend.watch_documents`) |
 | `document_closed` | `{"kind":"document_closed","document_id":1,"path":"/…/a.typ"}` | Watched document closed or saved elsewhere |
 | `image_closed` | `{"kind":"image_closed","view_id":1}` | External image window closed (`ui.show_image`) |
 | `virtual_buffer_closed` | `{"kind":"virtual_buffer_closed","document_id":2}` | Plugin-owned virtual buffer closed (`:bd`, or last view detached or switched to another buffer) |

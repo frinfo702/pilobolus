@@ -26,7 +26,7 @@ fn diagnosticEql(a: ?view.LineDiagnostic, b: ?view.LineDiagnostic) bool {
 
 fn blocksEql(a: []const view.BlockLine, b: []const view.BlockLine) bool {
     if (a.len != b.len) return false;
-    for (a, b) |x, y| if (x.style != y.style or !std.mem.eql(u8, x.text, y.text)) return false;
+    for (a, b) |x, y| if (x.style != y.style or !std.mem.eql(u8, x.text, y.text) or !std.meta.eql(x.image, y.image)) return false;
     return true;
 }
 

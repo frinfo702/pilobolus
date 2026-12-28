@@ -1281,6 +1281,60 @@ test "Plugin E2E: typst-preview opens a scrollable preview buffer with block ima
     }
     try t.expect(saw_three_pages and saw_third_image);
 
+    // Moving the cursor in the source file syncs the preview buffer to the matching page.
+    try c_edit.sendKeys(v_edit, &edit_seq, "gg");
+    try c_edit.writer.interface.flush();
+    var synced_to_page_1 = false;
+    for (0..400) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .view_update) {
+            const sels = msg.value.view_update.selections;
+            if (sels.len > 0 and sels[0].cursor.line == 0) {
+                synced_to_page_1 = true;
+                break;
+            }
+        }
+    }
+    try t.expect(synced_to_page_1);
+
+    try c_edit.sendKeys(v_edit, &edit_seq, "G");
+    try c_edit.writer.interface.flush();
+    var synced_to_page_3 = false;
+    for (0..400) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .view_update) {
+            const sels = msg.value.view_update.selections;
+            if (sels.len > 0 and sels[0].cursor.line == 2) {
+                synced_to_page_3 = true;
+                break;
+            }
+        }
+    }
+    try t.expect(synced_to_page_3);
+
+    // Switching the source view to another `.typ` file updates the preview buffer in place.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "b.typ", .data = "= File B\n" });
+    const b_path = try std.fs.path.join(a, &.{ root, "b.typ" });
+    try c_edit.sendKeys(v_edit, &edit_seq, try std.fmt.allocPrint(a, ":e {s}", .{b_path}));
+    try c_edit.sendEnter(v_edit, &edit_seq);
+    try c_edit.writer.interface.flush();
+    var switched_to_b = false;
+    for (0..400) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .view_update) {
+            if (msg.value.view_update.title) |title| {
+                if (std.mem.eql(u8, title, "*typst-preview: b.typ*")) {
+                    switched_to_b = true;
+                    break;
+                }
+            }
+        }
+    }
+    try t.expect(switched_to_b);
+
     // Running `:typst-preview` again closes the preview buffer and returns `v` to `a.typ`.
     try c_edit.sendKeys(v_edit, &edit_seq, ":typst-preview");
     try c_edit.sendEnter(v_edit, &edit_seq);

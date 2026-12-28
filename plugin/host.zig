@@ -220,7 +220,9 @@ const format_timeout_ms = 5000;
 pub const DocumentEvent = struct {
     document_id: u64,
     path: []const u8,
-    kind: enum { changed, closed },
+    kind: enum { changed, closed, cursor_moved },
+    view_id: u64 = 0,
+    line: u32 = 0,
 };
 
 pub const default_watch_debounce_ms: u32 = 200;
@@ -262,7 +264,9 @@ const DocumentQueue = struct {
         document_id: u64,
         /// Owned.
         path: []u8,
-        closed: bool,
+        kind: enum { changed, closed, cursor_moved },
+        view_id: u64 = 0,
+        line: u32 = 0,
         /// When to send it (the awake clock, in ms).
         due_ms: i64,
     };
@@ -466,23 +470,47 @@ pub const Manager = struct {
         if (q.stop) return;
         for (list) |ev| for (m.watches.items) |w| {
             if (!w.matches(ev.path)) continue;
+            if (ev.kind == .cursor_moved) {
+                const due = now + @as(i64, w.debounce_ms);
+                const found: ?*DocumentQueue.Pending = for (q.pending.items) |*p| {
+                    if (p.kind == .cursor_moved and p.view_id == ev.view_id and std.mem.eql(u8, p.plugin_id, w.plugin_id)) break p;
+                } else null;
+                if (found) |p| {
+                    p.document_id = ev.document_id;
+                    if (!std.mem.eql(u8, p.path, ev.path)) {
+                        m.gpa.free(p.path);
+                        p.path = m.gpa.dupe(u8, ev.path) catch oom();
+                    }
+                    p.line = ev.line;
+                    p.due_ms = due;
+                } else q.pending.append(m.gpa, .{
+                    .plugin_id = w.plugin_id,
+                    .document_id = ev.document_id,
+                    .path = m.gpa.dupe(u8, ev.path) catch oom(),
+                    .kind = .cursor_moved,
+                    .view_id = ev.view_id,
+                    .line = ev.line,
+                    .due_ms = due,
+                }) catch oom();
+                continue;
+            }
             const closed = ev.kind == .closed;
             const due = now + if (closed) 0 else @as(i64, w.debounce_ms);
             // Keyed on the path too: a document saved as another file closes under its old
             // path and changes under the new one in the same batch, and both are sent, the
             // close first (it is due at once).
             const found: ?*DocumentQueue.Pending = for (q.pending.items) |*p| {
-                if (p.document_id == ev.document_id and std.mem.eql(u8, p.plugin_id, w.plugin_id) and
+                if (p.kind != .cursor_moved and p.document_id == ev.document_id and std.mem.eql(u8, p.plugin_id, w.plugin_id) and
                     std.mem.eql(u8, p.path, ev.path)) break p;
             } else null;
             if (found) |p| {
-                p.closed = p.closed or closed;
-                p.due_ms = if (p.closed) now else due;
+                if (closed) p.kind = .closed;
+                p.due_ms = if (p.kind == .closed) now else due;
             } else q.pending.append(m.gpa, .{
                 .plugin_id = w.plugin_id,
                 .document_id = ev.document_id,
                 .path = m.gpa.dupe(u8, ev.path) catch oom(),
-                .closed = closed,
+                .kind = if (closed) .closed else .changed,
                 .due_ms = due,
             }) catch oom();
         };
@@ -527,11 +555,20 @@ pub const Manager = struct {
             defer m.gpa.free(next.path);
             var arena_state: std.heap.ArenaAllocator = .init(m.gpa);
             defer arena_state.deinit();
-            const payload = std.json.Stringify.valueAlloc(arena_state.allocator(), .{
-                .kind = if (next.closed) "document_closed" else "document_changed",
-                .document_id = next.document_id,
-                .path = next.path,
-            }, .{}) catch oom();
+            const payload = if (next.kind == .cursor_moved)
+                std.json.Stringify.valueAlloc(arena_state.allocator(), .{
+                    .kind = "cursor_moved",
+                    .view_id = next.view_id,
+                    .document_id = next.document_id,
+                    .path = next.path,
+                    .line = next.line,
+                }, .{}) catch oom()
+            else
+                std.json.Stringify.valueAlloc(arena_state.allocator(), .{
+                    .kind = if (next.kind == .closed) "document_closed" else "document_changed",
+                    .document_id = next.document_id,
+                    .path = next.path,
+                }, .{}) catch oom();
             m.callPlugin(next.plugin_id, payload);
         }
     }

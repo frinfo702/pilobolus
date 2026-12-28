@@ -13,6 +13,10 @@ included.
   so the preview behaves like any other buffer: scroll interactively with `j`/`k`,
   `Ctrl-d`/`Ctrl-u`, or the mouse wheel, resize or move the pane, and close it with `:q`
   or `:typst-preview`.
+- Moving the cursor in the `.typ` file automatically jumps the preview to the corresponding
+  page (using compiled heading page locations from `typst eval`, `#pagebreak()` boundaries,
+  and proportional interpolation), and switching to another `.typ` file updates the preview
+  in place.
 - `:typst-preview-page next`, `prev` or a page number jumps the preview buffer's cursor to
   that page (works from either the source buffer or the preview buffer; `next`/`prev` step
   relative to the last page selected by `:typst-preview-page`, independent of manual
