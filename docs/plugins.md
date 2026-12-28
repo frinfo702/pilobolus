@@ -137,10 +137,12 @@ extern "pb" fn pb_host_take(out_ptr: u32, out_cap: u32) i32;
 | --- | --- | --- |
 | `command` | `{"kind":"command","name":"hello","args":"world","view_id":1,"document_id":1}` | Command registered via `ui.register_command` |
 | `picker_select` | `{"kind":"picker_select","callback_id":42,"item_id":"a","view_id":1}` | Selection in `ui.open_picker` |
-| `surface_open` | `{"kind":"surface_open","surface":"picker"\|"popup"\|"image","title":"…","view_id":1,…}` | Claimed overlay opened (`ui.claim_surface`) |
+| `surface_open` | `{"kind":"surface_open","surface":"picker"\|"popup"\|"image"\|"split","title":"…","view_id":1,…}` | Claimed overlay or split opened (`ui.claim_surface`) |
 | `document_changed` | `{"kind":"document_changed","document_id":1,"path":"/…/a.typ"}` | Watched document opened or edited (`backend.watch_documents`) |
+| `cursor_moved` | `{"kind":"cursor_moved","view_id":1,"document_id":1,"path":"/…/a.typ","line":12}` | Cursor line or active watched document changed in a view (`backend.watch_documents`) |
 | `document_closed` | `{"kind":"document_closed","document_id":1,"path":"/…/a.typ"}` | Watched document closed or saved elsewhere |
 | `image_closed` | `{"kind":"image_closed","view_id":1}` | External image window closed (`ui.show_image`) |
+| `virtual_buffer_closed` | `{"kind":"virtual_buffer_closed","document_id":2}` | Plugin-owned virtual buffer closed (`:bd`, or last view detached or switched to another buffer) |
 | `process_output` | `{"kind":"process_output","process_id":1,"data":"…"}` | Stdout line from `backend.spawn` |
 | `process_exit` | `{"kind":"process_exit","process_id":1}` | Spawned process exited |
 
@@ -162,7 +164,7 @@ When `"surface": "popup"` and the anchor is on screen, the event includes `place
 }
 ```
 
-Respond with `{"handled": true}` after launching `pb --float-of <view_id>` (or `pb --image-of <view_id>` for `"surface": "image"`). If no window attaches within 3 seconds, the editor falls back to drawing the overlay itself.
+Respond with `{"handled": true}` after launching `pb --float-of <view_id>` (for `"picker"` / `"popup"`), `pb --image-of <view_id>` (for `"image"`), or `pb --document <document_id>` (for `"split"`, which also includes `document_id`, `width`, and `focus`). If no window attaches within 3 seconds, the editor falls back to drawing the overlay or switching the originating view to the buffer itself.
 
 ## Backend host calls
 
@@ -173,8 +175,9 @@ Respond with `{"handled": true}` after launching `pb --float-of <view_id>` (or `
 | `backend.register_lsp_tool` | `pb_init`, `lsp`, `exec` | `{"id":"clangd","command":"clangd","args":[],"root_markers":[…],"init_options":null,"settings":null}` — registers a reusable tool selected via `lsp.servers.<lang>`. |
 | `backend.lsp_request` | `lsp` | `{"path":"…","method":"textDocument/…","params":{…}}` — sends a synchronous LSP request. |
 | `backend.set_diagnostics` | — | `{"source":"my-linter","path":"…","items":[{"line":0,"col":0,"end_line":0,"end_col":5,"severity":"error","message":"…"}]}` |
-| `backend.exec` | `exec` (`fs_read` if `cwd` outside root) | `{"command":"zig","args":["fmt","--stdin"],"cwd":"…","stdin":"…","stdout_encoding":"text"\|"base64"}` → `{"ok":true,"exit_code":0,"stdout":"…","stderr":"…"}`. 5 s timeout; stdout ≤ 2 MiB, stderr ≤ 512 KiB. |
-| `backend.watch_documents` | `pb_init` | `{"extensions":["typ"],"debounce_ms":200}` — subscribes to debounced `document_changed` and immediate `document_closed` events (`debounce_ms` ≤ 5000). |
+| `backend.exec` | `exec` (`fs_read` if `cwd` outside root) | `{"command":"zig","args":["fmt","--stdin"],"cwd":"…","stdin":"…","stdout_encoding":"text"\|"base64","output_dir":false,"timeout_ms":5000}` → `{"ok":true,"exit_code":0,"stdout":"…","stderr":"…"}` (plus `"files":["…"]` when `output_dir: true`, replacing `{output_dir}` in `args` with a private `0700` host-managed scratch directory). Timeout defaults to 5 s (max 12 s); stdout ≤ 2 MiB, stderr ≤ 512 KiB. |
+| `backend.read_output` | — | `{"name":"page-1.png","encoding":"text"\|"base64"}` → `{"ok":true,"data":"…"}` — reads a file (≤ 2 MiB, basename only) from this plugin's most recent `backend.exec` `output_dir`. |
+| `backend.watch_documents` | `pb_init` | `{"extensions":["typ"],"debounce_ms":200}` — subscribes to debounced `document_changed` and `cursor_moved` events and immediate `document_closed` events (`debounce_ms` ≤ 5000). |
 | `backend.register_format` | `pb_init` | `{"extensions":["ipynb"],"language":"python","cells":{…}}` — custom file codec (see [File formats](#file-formats)). |
 | `backend.spawn` | `exec` | `{"command":"python3","args":["-u","-c","…"],"cwd":null}` → `{"ok":true,"process_id":1}` — starts a long-running child process. |
 | `backend.process_write` | — | `{"process_id":1,"data":"…\n"}` — writes to a spawned process's stdin. |
@@ -200,7 +203,7 @@ When an operation accepts an optional `view_id`, always forward the `view_id` fr
 | `ui.show_popup` / `ui.close_popup` | `{"view_id":1,"anchor":{"line":0,"column_byte":0},"lines":["…"]}` |
 | `ui.open_picker` | `{"view_id":1,"title":"…","callback_id":1,"items":[{"id":"a","label":"Alpha","detail":"…"}]}` |
 | `ui.show_image` / `ui.close_image` | `{"view_id":1,"png":"<base64>","width":50}` — renders a PNG beside the editor using the [kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/) (or in a claimed `image` surface window). `width` is 10–90%; payload ≤ 4 MiB. |
-| `ui.claim_surface` | *(init only)* `{"surface":"picker"\|"popup"\|"image"}` — intercepts overlays so a multiplexer plugin can draw them in external windows. |
+| `ui.claim_surface` | *(init only)* `{"surface":"picker"\|"popup"\|"image"\|"split"}` — intercepts overlays or split virtual buffers so a multiplexer plugin can draw them in external windows. |
 
 ### Editor & buffers
 
@@ -210,8 +213,9 @@ When an operation accepts an optional `view_id`, always forward the `view_id` fr
 | `editor.get_buffer_text` | `{"document_id":1,"start_line":null,"end_line":null}` |
 | `editor.apply_edits` | `{"document_id":1,"edits":[{"start":{"line":0,"col":0},"end":{"line":0,"col":3},"new_text":"foo"}]}` — in-bounds, UTF-8 aligned, disjoint edits. |
 | `editor.open_file` | `{"view_id":1,"path":"…","line":0,"col":0}` — paths outside workspace require `fs_read`; max 4 MiB. |
-| `editor.open_virtual_buffer` | `{"view_id":1,"title":"*plugin*","text":"…","read_only":true}` |
-| `editor.set_cursor` | `{"view_id":1,"line":4,"col":0}` |
+| `editor.open_virtual_buffer` | `{"view_id":1,"title":"*plugin*","text":"…","read_only":true,"split":false,"width":50,"focus":true,"document_id":null}` — creates a virtual buffer (or replaces the text of one owned by this plugin when `document_id` is set). With `split: true`, opens it in a claimed `"split"` surface (falling back to `view_id` if unclaimed or declined). |
+| `editor.close_virtual_buffer` | `{"document_id":1}` — closes a virtual buffer owned by this plugin, detaching dedicated split views showing it and returning other views to their previous buffer. |
+| `editor.set_cursor` | `{"view_id":1,"document_id":null,"line":4,"col":0}` — moves the cursor in `view_id`, or in every view showing `document_id` when `document_id` is given. |
 | `editor.set_block` | Adds or updates virtual rows drawn under a line (see [Virtual blocks](#virtual-blocks)). |
 | `editor.remove_blocks` | `{"document_id":1,"id":null}` — removes one block or all blocks owned by this plugin. |
 | `editor.get_blocks` | `{"document_id":1,"from":0,"to":10,"data":true}` — lists this plugin's blocks (`to` exclusive; `data: false` omits opaque data). |
@@ -308,6 +312,7 @@ Pilobolus clients show one view each. A multiplexer plugin (such as [Rex panes](
 | Command | Behavior |
 | --- | --- |
 | `pb --socket <socket> --beside <view_id> [file]` | Opens a split on the same buffer/cursor, or on `file`. |
+| `pb --socket <socket> --document <document_id>` | Opens a split view attached to an existing virtual buffer. |
 | `pb --socket <socket> --float-of <view_id>` | Renders the view's open picker or popup in a dedicated window. |
 | `pb --socket <socket> --image-of <view_id>` | Renders the view's `ui.show_image` PNG, resized live (`q` or `Esc` closes). |
 

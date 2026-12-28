@@ -67,7 +67,7 @@ Version: v0.13.0
 
 ### Autocommands
 
-- [~] `nvim_create_autocmd` — backend.watch_documents (document_changed, document_closed) plus command, picker_select, surface_open and image_closed events
+- [~] `nvim_create_autocmd` — backend.watch_documents (document_changed, document_closed) plus command, picker_select, surface_open (picker, popup, image, split), image_closed and virtual_buffer_closed events
 - [ ] `nvim_del_autocmd`, `nvim_clear_autocmds`, `nvim_get_autocmds`
 - [ ] `nvim_exec_autocmds`
 - [ ] `nvim_create_augroup`, `nvim_del_augroup_by_id`, `nvim_del_augroup_by_name`
@@ -247,7 +247,7 @@ Version: steel-event-system @ 6be323a
 
 ### Hooks
 
-- [~] `register-hook!`, `register-hook` — backend.watch_documents (document_changed, document_closed) plus command, picker_select, surface_open and image_closed events
+- [~] `register-hook!`, `register-hook` — backend.watch_documents (document_changed, document_closed) plus command, picker_select, surface_open (picker, popup, image, split), image_closed and virtual_buffer_closed events
 - [ ] `on-mode-switch`, `mode-switch-old`, `mode-switch-new`
 - [ ] `post-insert-char`
 - [ ] `post-command`

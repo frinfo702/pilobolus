@@ -1474,6 +1474,394 @@ test "an image's window goes with the image, and with the view" {
     try t.expectEqual(0, s.image_windows.count());
 }
 
+test "a virtual buffer opened with split uses Surface.split when claimed and falls back on decline" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "source\n");
+    const src_doc = s.viewDocument(v).?;
+    s.claimSurface("rex", .split);
+
+    var o: Outcome = .init(t.allocator);
+    defer o.deinit();
+    const vdoc = switch (s.openVirtualBufferWith(&o, v, "*preview*", "Page 1", .{
+        .read_only = true,
+        .split = true,
+        .width_percent = 45,
+        .focus = false,
+        .owner_plugin = "typst-preview",
+    })) {
+        .ok => |id| id,
+        else => return error.TestUnexpectedResult,
+    };
+    // Original view stays on its source document; a split surface_open job is emitted for rex.
+    try t.expectEqual(src_doc, s.viewDocument(v).?);
+    try t.expectEqual(@as(usize, 1), o.jobs.items.len);
+    const ask = o.jobs.items[0].plugin.kind.surface_open;
+    try t.expectEqual(@import("server.zig").Surface.split, ask.surface);
+    try t.expectEqualStrings("rex", ask.plugin_id);
+    try t.expectEqual(vdoc, ask.document_id.?);
+    try t.expectEqual(@as(u8, 45), ask.width_percent);
+    try t.expect(!ask.focus);
+    try t.expect(s.surfaceWaiting(v, ask.token));
+
+    // When a split client attaches to `vdoc`, the pending split clears and both views coexist.
+    var o2 = s.handle(.{ .attach_view = .{ .document = null, .document_id = vdoc, .size = .{ .width = 40, .height = 10 } } });
+    defer o2.deinit();
+    const split_v = o2.attached_view.?;
+    try t.expectEqual(vdoc, s.viewDocument(split_v).?);
+    try t.expectEqual(src_doc, s.viewDocument(v).?);
+    try t.expect(!s.surfaceWaiting(v, ask.token));
+
+    // Only the owning plugin may update or close a virtual buffer; another plugin cannot
+    // overwrite or close it, nor can a plugin modify or close a user's scratch buffer.
+    var o_cur: Outcome = .init(t.allocator);
+    defer o_cur.deinit();
+    try t.expectEqual(Server.VirtualBufferResult.invalid_document, s.openVirtualBufferWith(&o_cur, null, "*preview*", "hijack", .{ .document_id = vdoc, .owner_plugin = "other-plugin" }));
+    try t.expectEqual(Server.VirtualBufferResult.invalid_document, s.openVirtualBufferWith(&o_cur, null, "*scratch*", "hijack", .{ .document_id = src_doc, .owner_plugin = "typst-preview" }));
+    try t.expect(!s.closeVirtualBuffer(&o_cur, vdoc, "other-plugin"));
+    try t.expect(!s.closeVirtualBuffer(&o_cur, src_doc, "typst-preview"));
+
+    // Updating the virtual buffer's text leaves it clean (not dirty) and moves cursor by
+    // document_id, positioning the target line at the top of the viewport.
+    try t.expectEqual(@as(Server.VirtualBufferResult, .{ .ok = vdoc }), s.openVirtualBufferWith(&o_cur, null, "*preview*", "Page 1\nPage 2", .{ .document_id = vdoc, .owner_plugin = "typst-preview" }));
+    try t.expect(!s.activeViewSnapshot(o_cur.arena(), split_v).?.dirty);
+    try t.expect(s.setCursorForView(&o_cur, null, vdoc, 1, 0));
+    try t.expectEqual(@as(u32, 1), s.activeViewSnapshot(o_cur.arena(), split_v).?.line);
+    try t.expectEqual(@as(u32, 1), s.views.get(split_v).?.scroll.top_line);
+    try t.expectEqual(@as(u32, 0), s.activeViewSnapshot(o_cur.arena(), v).?.line);
+
+    // Updating an existing unshown virtual buffer with `split = true` and an unknown
+    // `view_id` returns `.no_view` without mutating the document or emitting diffs.
+    var o_noview: Outcome = .init(t.allocator);
+    defer o_noview.deinit();
+    const vdoc_unshown = switch (s.openVirtualBufferWith(&o_noview, v, "*unshown*", "orig", .{
+        .read_only = true,
+        .split = true,
+        .owner_plugin = "typst-preview",
+    })) {
+        .ok => |id| id,
+        else => return error.TestUnexpectedResult,
+    };
+    o_noview.broadcasts.clearRetainingCapacity();
+    try t.expectEqual(Server.VirtualBufferResult.no_view, s.openVirtualBufferWith(&o_noview, @fromBackingInt(999999), "*unshown*", "changed", .{
+        .split = true,
+        .document_id = vdoc_unshown,
+        .owner_plugin = "typst-preview",
+    }));
+    try t.expectEqualStrings("orig", s.documentText(o_noview.arena(), vdoc_unshown, null, null).?);
+    try t.expectEqual(@as(usize, 0), o_noview.broadcasts.items.len);
+    try t.expect(s.closeVirtualBuffer(&o_noview, vdoc_unshown, "typst-preview"));
+
+    // Detaching the last view showing a plugin-owned virtual buffer removes it and notifies the plugin.
+    var o_det = s.handle(.{ .detach_view = .{ .view_id = split_v } });
+    defer o_det.deinit();
+    try t.expect(!s.documents.contains(vdoc));
+    try t.expectEqual(@as(usize, 1), o_det.jobs.items.len);
+    const closed_ev = o_det.jobs.items[0].plugin.kind.virtual_buffer_closed;
+    try t.expectEqualStrings("typst-preview", closed_ev.plugin_id);
+    try t.expectEqual(vdoc, closed_ev.document_id);
+
+    // Explicit closeVirtualBuffer detaches a dedicated split pane without emitting virtual_buffer_closed.
+    var o_reopen: Outcome = .init(t.allocator);
+    defer o_reopen.deinit();
+    const vdoc_ex = switch (s.openVirtualBufferWith(&o_reopen, v, "*preview*", "Page 1", .{
+        .read_only = true,
+        .split = true,
+        .owner_plugin = "typst-preview",
+    })) {
+        .ok => |id| id,
+        else => return error.TestUnexpectedResult,
+    };
+    var o_att = s.handle(.{ .attach_view = .{ .document = null, .document_id = vdoc_ex, .size = .{ .width = 40, .height = 10 } } });
+    defer o_att.deinit();
+    const split_v2 = o_att.attached_view.?;
+    // A non-dedicated extra view opened on the same virtual buffer (e.g. `pb --beside`)
+    // also has empty MRU history, so closing the virtual buffer must switch it to another
+    // buffer rather than detaching it.
+    var o_beside = s.handle(.{ .attach_view = .{ .document = null, .beside = split_v2, .size = .{ .width = 40, .height = 10 } } });
+    defer o_beside.deinit();
+    const beside_v = o_beside.attached_view.?;
+    try t.expectEqual(vdoc_ex, s.viewDocument(beside_v).?);
+
+    var o_close: Outcome = .init(t.allocator);
+    defer o_close.deinit();
+    try t.expect(!s.closeVirtualBuffer(&o_close, vdoc_ex, "other-plugin"));
+    try t.expect(s.closeVirtualBuffer(&o_close, vdoc_ex, "typst-preview"));
+    try t.expect(!s.documents.contains(vdoc_ex));
+    try t.expect(s.views.get(split_v2) == null);
+    try t.expect(s.views.get(beside_v) != null);
+    try t.expectEqual(src_doc, s.viewDocument(beside_v).?);
+    try t.expectEqual(@as(usize, 0), o_close.jobs.items.len);
+    var saw_detached = false;
+    var beside_detached = false;
+    for (o_close.broadcasts.items) |b| {
+        if (b.view_id == split_v2 and b.msg == .view_detached) saw_detached = true;
+        if (b.view_id == beside_v and b.msg == .view_detached) beside_detached = true;
+    }
+    try t.expect(saw_detached);
+    try t.expect(!beside_detached);
+    var o_det_beside = s.handle(.{ .detach_view = .{ .view_id = beside_v } });
+    defer o_det_beside.deinit();
+
+    // When a split request is declined, the original view falls back to showing the buffer,
+    // and closing it returns the view to its previous buffer.
+    var o3: Outcome = .init(t.allocator);
+    defer o3.deinit();
+    const vdoc2 = switch (s.openVirtualBufferWith(&o3, v, "*preview2*", "Page 1", .{
+        .read_only = true,
+        .split = true,
+    })) {
+        .ok => |id| id,
+        else => return error.TestUnexpectedResult,
+    };
+    const token2 = o3.jobs.items[0].plugin.kind.surface_open.token;
+    var o4: Outcome = .init(t.allocator);
+    defer o4.deinit();
+    s.declineSurface(&o4, v, token2);
+    try t.expectEqual(vdoc2, s.viewDocument(v).?);
+    try t.expect(!s.surfaceWaiting(v, token2));
+
+    var o5: Outcome = .init(t.allocator);
+    defer o5.deinit();
+    try t.expect(s.closeVirtualBuffer(&o5, vdoc2, null));
+    try t.expect(!s.documents.contains(vdoc2));
+    try t.expectEqual(src_doc, s.viewDocument(v).?);
+}
+
+test "pending split virtual buffer is cleaned up on view switch, detach, and buffer delete" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "source\n");
+    const other_doc = s.openScratchDocument("other\n");
+    s.claimSurface("rex", .split);
+
+    // 1. Switching buffers while a split is pending cancels the pending split, cleans up
+    //    the orphaned virtual buffer, and prevents a later declineSurface from clobbering `v`.
+    var o1: Outcome = .init(t.allocator);
+    defer o1.deinit();
+    const vdoc1 = switch (s.openVirtualBufferWith(&o1, v, "*p1*", "Page 1", .{
+        .read_only = true,
+        .split = true,
+        .owner_plugin = "typst-preview",
+    })) {
+        .ok => |id| id,
+        else => return error.TestUnexpectedResult,
+    };
+    const tok1 = o1.jobs.items[0].plugin.kind.surface_open.token;
+    try t.expect(s.surfaceWaiting(v, tok1));
+
+    var o_sw = try runCommand(&s, v, "bn");
+    defer o_sw.deinit();
+    try t.expectEqual(other_doc, s.viewDocument(v).?);
+    try t.expect(!s.surfaceWaiting(v, tok1));
+    try t.expect(!s.documents.contains(vdoc1));
+    try t.expectEqual(@as(usize, 1), o_sw.jobs.items.len);
+    try t.expectEqual(vdoc1, o_sw.jobs.items[0].plugin.kind.virtual_buffer_closed.document_id);
+
+    var o_dec: Outcome = .init(t.allocator);
+    defer o_dec.deinit();
+    s.declineSurface(&o_dec, v, tok1);
+    try t.expectEqual(other_doc, s.viewDocument(v).?);
+
+    // 2. Detaching a view while a split is pending cleans up the orphaned virtual buffer.
+    const v_det = try attachScratch(&s, "temp\n");
+    var o2: Outcome = .init(t.allocator);
+    defer o2.deinit();
+    const vdoc2 = switch (s.openVirtualBufferWith(&o2, v_det, "*p2*", "Page 1", .{
+        .read_only = true,
+        .split = true,
+        .owner_plugin = "typst-preview",
+    })) {
+        .ok => |id| id,
+        else => return error.TestUnexpectedResult,
+    };
+    var o_det = s.handle(.{ .detach_view = .{ .view_id = v_det } });
+    defer o_det.deinit();
+    try t.expect(!s.documents.contains(vdoc2));
+    try t.expectEqual(@as(usize, 1), o_det.jobs.items.len);
+    try t.expectEqual(vdoc2, o_det.jobs.items[0].plugin.kind.virtual_buffer_closed.document_id);
+
+    // 3. Deleting a virtual buffer via `:bd` clears any pending_split referencing it.
+    var o3: Outcome = .init(t.allocator);
+    defer o3.deinit();
+    const vdoc3 = switch (s.openVirtualBufferWith(&o3, v, "*p3*", "Page 1", .{
+        .read_only = true,
+        .split = true,
+        .owner_plugin = "typst-preview",
+    })) {
+        .ok => |id| id,
+        else => return error.TestUnexpectedResult,
+    };
+    const tok3 = o3.jobs.items[0].plugin.kind.surface_open.token;
+    const v_other = try attachScratch(&s, "extra\n");
+    s.views.get(v_other).?.pending_split = .{ .token = tok3 + 1, .doc_id = vdoc3 };
+    // Attach a dedicated split view to vdoc3 and run `:bd!` on it: it detaches the
+    // dedicated split pane, removes the virtual buffer, clears pending_split, and notifies
+    // the owning plugin once.
+    var o_att = s.handle(.{ .attach_view = .{ .document = null, .document_id = vdoc3, .size = .{ .width = 40, .height = 10 } } });
+    defer o_att.deinit();
+    const split_v = o_att.attached_view.?;
+    var o_bd = try runCommand(&s, split_v, "bd!");
+    defer o_bd.deinit();
+    try t.expect(!s.documents.contains(vdoc3));
+    try t.expect(s.views.get(split_v) == null);
+    try t.expect(!s.surfaceWaiting(v_other, tok3 + 1));
+    try t.expectEqual(@as(usize, 1), o_bd.jobs.items.len);
+    try t.expectEqual(vdoc3, o_bd.jobs.items[0].plugin.kind.virtual_buffer_closed.document_id);
+    var bd_detached = false;
+    for (o_bd.direct_replies.items) |msg| {
+        if (msg == .view_detached and msg.view_detached.view_id == split_v) bd_detached = true;
+    }
+    try t.expect(bd_detached);
+}
+
+test "switching away from a displayed plugin-owned virtual buffer cleans it up when unreferenced" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "source\n");
+    const src_doc = s.viewDocument(v).?;
+    s.claimSurface("rex", .split);
+
+    var o1: Outcome = .init(t.allocator);
+    defer o1.deinit();
+    const vdoc = switch (s.openVirtualBufferWith(&o1, v, "*preview*", "Page 1", .{
+        .read_only = true,
+        .split = true,
+        .owner_plugin = "typst-preview",
+    })) {
+        .ok => |id| id,
+        else => return error.TestUnexpectedResult,
+    };
+
+    var o_att = s.handle(.{ .attach_view = .{ .document = null, .document_id = vdoc, .size = .{ .width = 40, .height = 10 } } });
+    defer o_att.deinit();
+    const split_v = o_att.attached_view.?;
+
+    var o_beside = s.handle(.{ .attach_view = .{ .document = null, .beside = split_v, .size = .{ .width = 40, .height = 10 } } });
+    defer o_beside.deinit();
+    const beside_v = o_beside.attached_view.?;
+    try t.expectEqual(vdoc, s.viewDocument(split_v).?);
+    try t.expectEqual(vdoc, s.viewDocument(beside_v).?);
+
+    // Switching one of two views away keeps the virtual buffer alive.
+    var o_sw1 = try runCommand(&s, beside_v, "bn");
+    defer o_sw1.deinit();
+    try t.expectEqual(src_doc, s.viewDocument(beside_v).?);
+    try t.expect(s.documents.contains(vdoc));
+    try t.expectEqual(@as(usize, 0), o_sw1.jobs.items.len);
+
+    // Switching the last view away removes the virtual buffer and notifies the owning plugin.
+    var o_sw2 = try runCommand(&s, split_v, "bn");
+    defer o_sw2.deinit();
+    try t.expectEqual(src_doc, s.viewDocument(split_v).?);
+    try t.expect(!s.documents.contains(vdoc));
+    try t.expectEqual(@as(usize, 1), o_sw2.jobs.items.len);
+    const closed_ev = o_sw2.jobs.items[0].plugin.kind.virtual_buffer_closed;
+    try t.expectEqualStrings("typst-preview", closed_ev.plugin_id);
+    try t.expectEqual(vdoc, closed_ev.document_id);
+}
+
+test "switching away from a dirty editable plugin-owned virtual buffer keeps it alive" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "source\n");
+    const src_doc = s.viewDocument(v).?;
+
+    var o1: Outcome = .init(t.allocator);
+    defer o1.deinit();
+    const vdoc = switch (s.openVirtualBufferWith(&o1, v, "*notes*", "hello", .{
+        .read_only = false,
+        .split = false,
+        .owner_plugin = "notes",
+    })) {
+        .ok => |id| id,
+        else => return error.TestUnexpectedResult,
+    };
+    try t.expectEqual(vdoc, s.viewDocument(v).?);
+
+    // Edit the virtual buffer so it becomes dirty.
+    try sendKeys(&s, v, "i!");
+    var o_esc = s.handle(.{ .input = .{ .view_id = v, .seq = 3, .event = .{ .key = .{ .code = .escape, .modifiers = .{} } } } });
+    defer o_esc.deinit();
+    try t.expect(s.documents.get(vdoc).?.doc.isDirty());
+
+    // Switching the only view away does not discard unsaved edits or notify the plugin.
+    var o_sw = try runCommand(&s, v, "bn");
+    defer o_sw.deinit();
+    try t.expectEqual(src_doc, s.viewDocument(v).?);
+    try t.expect(s.documents.contains(vdoc));
+    try t.expectEqual(@as(usize, 0), o_sw.jobs.items.len);
+}
+
+test "claimed split virtual buffer preserves cursor set before the split view attaches" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    const v = try attachScratch(&s, "source\n");
+    s.claimSurface("rex", .split);
+
+    // 1. Dedicated split attach path.
+    var o1: Outcome = .init(t.allocator);
+    defer o1.deinit();
+    const vdoc = switch (s.openVirtualBufferWith(&o1, v, "*preview*", "Page 1\nPage 2\nPage 3", .{
+        .read_only = true,
+        .split = true,
+        .owner_plugin = "typst-preview",
+    })) {
+        .ok => |id| id,
+        else => return error.TestUnexpectedResult,
+    };
+    // Before `pb --document` attaches, `setCursorForView` records the target cursor on `pending_split`.
+    var o_cur: Outcome = .init(t.allocator);
+    defer o_cur.deinit();
+    try t.expect(s.setCursorForView(&o_cur, null, vdoc, 2, 0));
+
+    var o_att = s.handle(.{ .attach_view = .{ .document = null, .document_id = vdoc, .size = .{ .width = 40, .height = 10 } } });
+    defer o_att.deinit();
+    const split_v = o_att.attached_view.?;
+    try t.expectEqual(vdoc, s.viewDocument(split_v).?);
+    var saw_page_3 = false;
+    for (o_att.direct_replies.items) |msg| {
+        if (msg == .view_update) {
+            const sels = msg.view_update.selections;
+            if (sels.len > 0 and sels[0].cursor.line == 2 and msg.view_update.viewport.top_line == 2) {
+                saw_page_3 = true;
+            }
+        }
+    }
+    try t.expect(saw_page_3);
+
+    // 2. Declined split fallback path also preserves the pending cursor.
+    var o2: Outcome = .init(t.allocator);
+    defer o2.deinit();
+    const vdoc2 = switch (s.openVirtualBufferWith(&o2, v, "*preview2*", "Page 1\nPage 2\nPage 3", .{
+        .read_only = true,
+        .split = true,
+        .owner_plugin = "typst-preview",
+    })) {
+        .ok => |id| id,
+        else => return error.TestUnexpectedResult,
+    };
+    const tok2 = o2.jobs.items[0].plugin.kind.surface_open.token;
+    var o_cur2: Outcome = .init(t.allocator);
+    defer o_cur2.deinit();
+    try t.expect(s.setCursorForView(&o_cur2, null, vdoc2, 1, 0));
+
+    var o_dec: Outcome = .init(t.allocator);
+    defer o_dec.deinit();
+    s.declineSurface(&o_dec, v, tok2);
+    try t.expectEqual(vdoc2, s.viewDocument(v).?);
+    var saw_page_2 = false;
+    for (o_dec.broadcasts.items) |b| {
+        if (b.view_id == v and b.msg == .view_update) {
+            const sels = b.msg.view_update.selections;
+            if (sels.len > 0 and sels[0].cursor.line == 1 and b.msg.view_update.viewport.top_line == 1) {
+                saw_page_2 = true;
+            }
+        }
+    }
+    try t.expect(saw_page_2);
+}
+
 test "a popup replaced in a float starts from its top" {
     var s: Server = .init(t.allocator, t.io);
     defer s.deinit();

@@ -1546,6 +1546,8 @@ pub const TuiClient = struct {
     last_drag: ?TextPoint = null,
     /// A full sync was requested after a desync; incremental diffs wait for it.
     pending_full_sync: bool = false,
+    /// Attach to this existing open document id (`attach_view.document_id`).
+    document_id: ?view.DocumentId = null,
     /// Attach next to this view (`attach_view.beside`).
     beside: ?view.ViewId = null,
     /// Attach as the window of this view's picker or popup (`attach_view.float_of`).
@@ -1642,7 +1644,7 @@ pub const TuiClient = struct {
         c.exited = false;
         c.pending_full_sync = false;
         try c.send(.{ .hello = .{ .protocol_version = protocol.protocol_version, .client_name = client_name } });
-        try c.send(.{ .attach_view = .{ .document = document, .size = size, .beside = c.beside, .float_of = c.float_of, .image_of = c.image_of } });
+        try c.send(.{ .attach_view = .{ .document = document, .size = size, .document_id = c.document_id, .beside = c.beside, .float_of = c.float_of, .image_of = c.image_of } });
     }
 
     /// Decodes terminal input and handles each event.
@@ -1722,7 +1724,7 @@ pub const TuiClient = struct {
         }
         if (c.theme_dirty) {
             c.theme_dirty = false;
-            if (c.view_state != null) _ = try c.render(false, out);
+            if (c.view_state != null) _ = try c.render(true, out);
         }
         if (c.graphics_dirty) {
             c.graphics_dirty = false;
@@ -2040,6 +2042,23 @@ pub const TuiClient = struct {
         } else true;
         if (same and !force) return;
 
+        // Transmit image payloads before synchronized output (`?2026h`) so large PNGs
+        // cannot exceed a terminal's sync-update buffer limit (`a=t` does not draw).
+        // On a full redraw (`force`, e.g. resize / split startup / theme switch), re-transmit
+        // visible images in case the terminal reset its graphics state.
+        for (want.items, 0..) |p, i| {
+            const img = c.block_images.getPtr(p.id).?;
+            if (!img.transmitted or force) {
+                const seen = for (want.items[0..i]) |q| {
+                    if (q.id == p.id) break true;
+                } else false;
+                if (!seen) {
+                    try transmit(out, kittyId(p.id), img.png_base64);
+                    img.transmitted = true;
+                }
+            }
+        }
+
         try out.writeAll("\x1b[?2026h\x1b7");
         // Placements are replaced whole: those of every image placed before go first.
         for (c.placed.items, 0..) |p, i| {
@@ -2050,10 +2069,6 @@ pub const TuiClient = struct {
         }
         for (want.items, 0..) |p, i| {
             const img = c.block_images.getPtr(p.id).?;
-            if (!img.transmitted) {
-                try transmit(out, kittyId(p.id), img.png_base64);
-                img.transmitted = true;
-            }
             var n: u32 = 1;
             for (want.items[0..i]) |q| n += @intFromBool(q.id == p.id);
             // The rows' share of the picture, in its pixels.
@@ -3362,8 +3377,16 @@ test "a block's image is placed over its rows, cut where they scroll off, and ta
     const del = std.mem.indexOf(u8, out.written(), "a=d,d=i,i=10005").?;
     const place = std.mem.indexOf(u8, out.written(), "a=p,i=10005,p=1,x=0,y=16,w=80,h=48,c=10,r=3,").?;
     try testing.expect(del < place);
-    // Sent once.
+    // Sent once on incremental scroll.
     try testing.expect(std.mem.indexOf(u8, out.written(), "a=t") == null);
+
+    // Full redraw (e.g. resize or theme switch) re-transmits before `?2026h` and re-places.
+    out.clearRetainingCapacity();
+    _ = try c.render(true, &out.writer);
+    const tx = std.mem.indexOf(u8, out.written(), "a=t,f=100,i=10005").?;
+    const sync_start = std.mem.lastIndexOf(u8, out.written(), "\x1b[?2026h").?;
+    try testing.expect(tx < sync_start);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "a=p,i=10005,p=1,x=0,y=16,w=80,h=48,c=10,r=3,") != null);
 
     // Gone from the server: the terminal forgets it, and no frame places it again.
     out.clearRetainingCapacity();

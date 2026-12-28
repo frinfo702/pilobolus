@@ -1,6 +1,5 @@
-//! Which page the preview shows: the page a `typst-preview-page` argument asks for, and the
-//! search for the last page when it asks for one past the end. Kept apart from the plugin,
-//! which runs only as WebAssembly, so that the tests run it natively.
+//! Page navigation and cursor-to-page mapping for `typst-preview`. Kept apart from the
+//! plugin, which runs only as WebAssembly, so that the tests run it natively.
 
 const std = @import("std");
 
@@ -15,53 +14,183 @@ pub fn wanted(current: u32, how: []const u8) error{ NotAPage, PageZero }!u32 {
     return if (want == 0) error.PageZero else want;
 }
 
-/// Finds the page to show for a wanted one, which may be past the end: going back a page
-/// at a time a few times (the document got a little shorter), then halving the gap
-/// between the last page known to exist and the first known not to.
-pub const Search = struct {
-    /// The page to compile next.
-    want: u32,
-    /// The last page known to exist; 0: none yet.
-    found: u32 = 0,
-    /// The first page known not to exist.
-    missing: ?u32 = null,
-    tries: u32 = 0,
-
-    pub const Step = union(enum) {
-        /// Compile this page and pass whether it exists to `next`.
-        compile: u32,
-        /// Show this page, the last one that existed.
-        show: u32,
-        no_pages,
+/// Maps 0-based source lines to 1-based compiled pages using:
+/// 1. Exact `(line, page)` heading anchors from `typst eval` (inspired by `typst-ide`'s
+///    `jump_from_cursor`), when available.
+/// 2. Explicit `#pagebreak(...)` boundaries and proportional interpolation between anchors.
+pub const PageMap = struct {
+    pub const SourceHeading = struct {
+        line: u32,
+        level: u32,
     };
 
-    pub fn init(page: u32) Search {
-        return .{ .want = page };
+    pub const HeadingPage = struct {
+        level: u32,
+        page: u32,
+    };
+
+    pub const Anchor = struct {
+        line: u32,
+        page: u32,
+    };
+
+    /// 0-based starting line of each `#pagebreak(...)` section (always starts with 0 when populated).
+    starts: std.ArrayList(u32) = .empty,
+    /// Headings parsed from the source in document order.
+    headings: std.ArrayList(SourceHeading) = .empty,
+    /// Exact `(line, page)` anchors matched from compiled `query(heading)` output.
+    anchors: std.ArrayList(Anchor) = .empty,
+    /// Total number of lines in the source buffer (at least 1).
+    total_lines: u32 = 1,
+
+    pub fn deinit(m: *PageMap, gpa: std.mem.Allocator) void {
+        m.starts.deinit(gpa);
+        m.headings.deinit(gpa);
+        m.anchors.deinit(gpa);
     }
 
-    /// `exists`: whether page `want` compiled to an image.
-    pub fn next(s: *Search, exists: bool) Step {
-        if (exists) s.found = s.want else s.missing = s.want;
-        const end = s.missing orelse return .{ .show = s.found };
-        if (s.found + 1 >= end) return if (s.found == 0) .no_pages else .{ .show = s.found };
-        s.want = if (s.found == 0 and s.tries < 3) end - 1 else s.found + (end - s.found) / 2;
-        s.tries += 1;
-        return .{ .compile = s.want };
+    pub fn update(m: *PageMap, gpa: std.mem.Allocator, src: []const u8) void {
+        m.starts.clearRetainingCapacity();
+        m.headings.clearRetainingCapacity();
+        m.anchors.clearRetainingCapacity();
+        m.starts.append(gpa, 0) catch return;
+        var line: u32 = 0;
+        var in_fence = false;
+        var it = std.mem.splitScalar(u8, src, '\n');
+        while (it.next()) |raw| : (line += 1) {
+            const trimmed = std.mem.trim(u8, raw, " \t\r");
+            if (std.mem.startsWith(u8, trimmed, "```")) {
+                in_fence = !in_fence;
+                continue;
+            }
+            if (in_fence or std.mem.startsWith(u8, trimmed, "//")) continue;
+            if (hasPagebreak(trimmed)) {
+                m.starts.append(gpa, line + 1) catch break;
+            }
+            if (headingLevel(trimmed)) |lvl| {
+                m.headings.append(gpa, .{ .line = line, .level = lvl }) catch {};
+            }
+        }
+        m.total_lines = @max(line, 1);
+    }
+
+    /// Matches compiled `query(heading)` results against source headings in order by level
+    /// to establish exact `(line, page)` anchors.
+    pub fn applyHeadingPages(m: *PageMap, gpa: std.mem.Allocator, compiled: []const HeadingPage) void {
+        m.anchors.clearRetainingCapacity();
+        var ci: usize = 0;
+        var last_page: u32 = 1;
+        for (m.headings.items) |sh| {
+            var match: ?usize = null;
+            for (compiled[ci..], ci..) |ch, idx| {
+                if (ch.level == sh.level and ch.page >= last_page) {
+                    match = idx;
+                    break;
+                }
+            }
+            if (match) |idx| {
+                const page = @max(compiled[idx].page, 1);
+                m.anchors.append(gpa, .{ .line = sh.line, .page = page }) catch break;
+                last_page = page;
+                ci = idx + 1;
+            }
+        }
+    }
+
+    pub fn pageForLine(m: *const PageMap, line: u32, total_pages: u32) u32 {
+        if (total_pages <= 1) return 1;
+
+        var lo_line: u32 = 0;
+        var lo_page: u32 = 1;
+        var hi_line: u32 = m.total_lines;
+        var hi_page: u32 = total_pages;
+
+        for (m.anchors.items) |a| {
+            const clamped_page = std.math.clamp(a.page, 1, total_pages);
+            if (a.line <= line) {
+                lo_line = a.line;
+                lo_page = clamped_page;
+            } else {
+                hi_line = a.line;
+                hi_page = @max(clamped_page, lo_page);
+                break;
+            }
+        }
+        if (lo_page >= hi_page) return lo_page;
+        return m.interpolateRange(lo_line, hi_line, lo_page, hi_page, line);
+    }
+
+    fn interpolateRange(m: *const PageMap, lo_line: u32, hi_line: u32, lo_page: u32, hi_page: u32, line: u32) u32 {
+        const span_pages: u32 = hi_page - lo_page + 1;
+        if (span_pages <= 1) return lo_page;
+
+        // Collect `#pagebreak()` section starts inside `(lo_line, hi_line)`.
+        var sec_buf: [64]u32 = undefined;
+        var n_sec: usize = 1;
+        sec_buf[0] = lo_line;
+        for (m.starts.items) |s| {
+            if (s > lo_line and s < hi_line and n_sec < sec_buf.len) {
+                sec_buf[n_sec] = s;
+                n_sec += 1;
+            }
+        }
+        const starts = sec_buf[0..n_sec];
+
+        var sec_idx: u32 = 0;
+        for (starts, 0..) |s, i| {
+            if (line >= s) sec_idx = @intCast(i) else break;
+        }
+        const n_sec_u32: u32 = @intCast(n_sec);
+        if (n_sec_u32 >= span_pages) {
+            return @min(lo_page + sec_idx, hi_page);
+        }
+
+        const extra: u64 = span_pages - n_sec_u32;
+        const range_lines: u64 = @max(hi_line -| lo_line, 1);
+        var page_start: u32 = lo_page;
+        var assigned: u32 = 0;
+        for (0..n_sec) |i| {
+            const s = starts[i];
+            const e = if (i + 1 < n_sec) starts[i + 1] else hi_line;
+            const sec_len: u64 = @max(e -| s, 1);
+            const remaining_secs: u32 = n_sec_u32 - 1 - @as(u32, @intCast(i));
+            const sec_pages: u32 = if (i + 1 == n_sec)
+                span_pages - assigned
+            else
+                @min(
+                    span_pages - assigned - remaining_secs,
+                    1 + @as(u32, @intCast((extra * sec_len + range_lines / 2) / range_lines)),
+                );
+            if (i == sec_idx) {
+                const offset: u64 = line -| s;
+                const sub: u32 = @intCast((offset * sec_pages) / sec_len);
+                return @min(page_start + @min(sub, sec_pages - 1), hi_page);
+            }
+            page_start += sec_pages;
+            assigned += sec_pages;
+        }
+        return hi_page;
     }
 };
 
-const t = std.testing;
-
-/// What a search for `page` in a document of `pages` pages shows, and how many pages it
-/// compiled.
-fn search(page: u32, pages: u32) struct { Search.Step, u32 } {
-    var s: Search = .init(page);
-    var compiled: u32 = 1;
-    while (true) : (compiled += 1) switch (s.next(s.want <= pages)) {
-        .compile => {},
-        else => |step| return .{ step, compiled },
-    };
+fn hasPagebreak(trimmed: []const u8) bool {
+    return std.mem.indexOf(u8, trimmed, "#pagebreak(") != null or
+        std.mem.startsWith(u8, trimmed, "pagebreak(");
 }
+
+fn headingLevel(trimmed: []const u8) ?u32 {
+    if (trimmed.len >= 2 and trimmed[0] == '=') {
+        var lvl: u32 = 0;
+        while (lvl < trimmed.len and trimmed[lvl] == '=') : (lvl += 1) {}
+        if (lvl > 0 and lvl < trimmed.len and (trimmed[lvl] == ' ' or trimmed[lvl] == '\t')) {
+            return lvl;
+        }
+    }
+    if (std.mem.startsWith(u8, trimmed, "#heading(")) return 1;
+    return null;
+}
+
+const t = std.testing;
 
 test "typst-preview: a page argument" {
     try t.expectEqual(4, try wanted(3, "next"));
@@ -74,27 +203,76 @@ test "typst-preview: a page argument" {
     try t.expectError(error.NotAPage, wanted(3, "-1"));
 }
 
-test "typst-preview: a page that exists is shown after one compile" {
-    try t.expectEqual(.{ Search.Step{ .show = 3 }, 1 }, search(3, 5));
-    try t.expectEqual(.{ Search.Step{ .show = 5 }, 1 }, search(5, 5));
+test "typst-preview: pageForLine with explicit pagebreaks" {
+    var pm: PageMap = .{};
+    defer pm.deinit(t.allocator);
+    const src =
+        \\= Page 1
+        \\body
+        \\// #pagebreak() commented out
+        \\#pagebreak()
+        \\= Page 2
+        \\#pagebreak()
+        \\= Page 3
+    ;
+    pm.update(t.allocator, src);
+    try t.expectEqual(@as(u32, 1), pm.pageForLine(0, 3));
+    try t.expectEqual(@as(u32, 1), pm.pageForLine(3, 3));
+    try t.expectEqual(@as(u32, 2), pm.pageForLine(4, 3));
+    try t.expectEqual(@as(u32, 2), pm.pageForLine(5, 3));
+    try t.expectEqual(@as(u32, 3), pm.pageForLine(6, 3));
 }
 
-test "typst-preview: the page after the last shows the last" {
-    // `next` on the last page: one compile past it, one back.
-    try t.expectEqual(.{ Search.Step{ .show = 5 }, 2 }, search(6, 5));
-    // A document a few pages shorter: back a page at a time.
-    try t.expectEqual(.{ Search.Step{ .show = 5 }, 3 }, search(7, 5));
+test "typst-preview: pageForLine proportional without pagebreaks" {
+    var pm: PageMap = .{};
+    defer pm.deinit(t.allocator);
+    // 4 lines -> 4 pages => 1 line per page.
+    pm.update(t.allocator, "a\nb\nc\nd");
+    try t.expectEqual(@as(u32, 1), pm.pageForLine(0, 4));
+    try t.expectEqual(@as(u32, 2), pm.pageForLine(1, 4));
+    try t.expectEqual(@as(u32, 3), pm.pageForLine(2, 4));
+    try t.expectEqual(@as(u32, 4), pm.pageForLine(3, 4));
 }
 
-test "typst-preview: a page far past the end halves the gap" {
-    try t.expectEqual(Search.Step{ .show = 5 }, search(1000, 5)[0]);
-    try t.expectEqual(Search.Step{ .show = 1 }, search(1000, 1)[0]);
-    // Three steps back, then a bisection: about log2(1000) more, not a thousand.
-    try t.expect(search(1000, 5)[1] < 20);
-    try t.expectEqual(Search.Step{ .show = 996 }, search(1000, 996)[0]);
+test "typst-preview: pageForLine mixes pagebreaks and multi-page sections" {
+    var pm: PageMap = .{};
+    defer pm.deinit(t.allocator);
+    // Section 0: 6 lines (0..5), Section 1: 2 lines (6..7). With 4 pages => 3 pages + 1 page.
+    pm.update(t.allocator, "1\n2\n3\n4\n5\n#pagebreak()\n7\n8");
+    try t.expectEqual(@as(u32, 1), pm.pageForLine(0, 4));
+    try t.expectEqual(@as(u32, 2), pm.pageForLine(2, 4));
+    try t.expectEqual(@as(u32, 3), pm.pageForLine(4, 4));
+    try t.expectEqual(@as(u32, 4), pm.pageForLine(6, 4));
+    try t.expectEqual(@as(u32, 4), pm.pageForLine(7, 4));
 }
 
-test "typst-preview: a document without pages" {
-    try t.expectEqual(Search.Step.no_pages, search(1, 0)[0]);
-    try t.expectEqual(Search.Step.no_pages, search(10, 0)[0]);
+test "typst-preview: pageForLine uses exact heading anchors from typst eval" {
+    var pm: PageMap = .{};
+    defer pm.deinit(t.allocator);
+    // Natural page breaks (no `#pagebreak()`), 10-page document where headings land on pages 1, 4, 8.
+    const src =
+        \\= Intro
+        \\line 1
+        \\line 2
+        \\== Background
+        \\line 4
+        \\line 5
+        \\line 6
+        \\= Method
+        \\line 8
+        \\line 9
+    ;
+    pm.update(t.allocator, src);
+    pm.applyHeadingPages(t.allocator, &.{
+        .{ .level = 1, .page = 1 },
+        .{ .level = 2, .page = 4 },
+        .{ .level = 1, .page = 8 },
+    });
+    try t.expectEqual(@as(u32, 1), pm.pageForLine(0, 10));
+    try t.expectEqual(@as(u32, 4), pm.pageForLine(3, 10));
+    try t.expectEqual(@as(u32, 8), pm.pageForLine(7, 10));
+    // Interpolates between Background (line 3 -> p.4) and Method (line 7 -> p.8).
+    try t.expectEqual(@as(u32, 6), pm.pageForLine(5, 10));
+    // Interpolates after last heading (line 7 -> p.8 .. line 10 -> p.10).
+    try t.expectEqual(@as(u32, 10), pm.pageForLine(9, 10));
 }

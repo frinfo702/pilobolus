@@ -18,6 +18,7 @@ const cells = @import("../server/cells.zig");
 const plugin_keys = @import("../server/plugin_keys.zig");
 const rope_mod = @import("../rope/rope.zig");
 const oom = @import("../sum_tree/sum_tree.zig").oom;
+const paths = @import("../app/paths.zig");
 const Surface = @import("../server/server.zig").Surface;
 const SurfacePlacement = @import("../server/server.zig").SurfacePlacement;
 
@@ -219,7 +220,9 @@ const format_timeout_ms = 5000;
 pub const DocumentEvent = struct {
     document_id: u64,
     path: []const u8,
-    kind: enum { changed, closed },
+    kind: enum { changed, closed, cursor_moved },
+    view_id: u64 = 0,
+    line: u32 = 0,
 };
 
 pub const default_watch_debounce_ms: u32 = 200;
@@ -245,9 +248,11 @@ const Watch = struct {
     }
 };
 
-/// Document events waiting to reach a plugin, one per plugin and document: a burst of
-/// changes is one event, sent once the document has been left alone for the plugin's
-/// `debounce_ms`, and changes that land while the plugin handles one wait for the next.
+/// Document and cursor events waiting to reach a plugin: document change/close events
+/// coalesce per `(plugin, document, path)`, and `cursor_moved` events coalesce per
+/// `(plugin, view)`. A burst of changes or cursor moves is sent as one event after the
+/// plugin's `debounce_ms`; closes are sent immediately and drop pending `cursor_moved`
+/// events for the closed document.
 const DocumentQueue = struct {
     mutex: Io.Mutex = .init,
     cond: Io.Condition = .init,
@@ -261,10 +266,18 @@ const DocumentQueue = struct {
         document_id: u64,
         /// Owned.
         path: []u8,
-        closed: bool,
+        kind: enum { changed, closed, cursor_moved },
+        view_id: u64 = 0,
+        line: u32 = 0,
         /// When to send it (the awake clock, in ms).
         due_ms: i64,
     };
+};
+
+pub const OpenVirtualBufferResult = union(enum) {
+    ok: u64,
+    no_view,
+    invalid_document,
 };
 
 pub const ApplyEditsResult = union(enum) {
@@ -293,7 +306,8 @@ pub const HostCallbacks = struct {
     get_buffer_text: ?*const fn (ctx: ?*anyopaque, arena: Allocator, doc_id: u64, start_line: ?u32, end_line: ?u32) ?[]const u8 = null,
     apply_edits: ?*const fn (ctx: ?*anyopaque, doc_id: u64, edits: []const lsp_manager.TextEdit) ApplyEditsResult = null,
     open_file: ?*const fn (ctx: ?*anyopaque, view_id: ?u64, path: []const u8, line: ?u32, col: ?u32) bool = null,
-    open_virtual_buffer: ?*const fn (ctx: ?*anyopaque, view_id: ?u64, title: []const u8, text: []const u8, read_only: bool) ?u64 = null,
+    open_virtual_buffer: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, view_id: ?u64, title: []const u8, text: []const u8, read_only: bool, split: bool, width_percent: u8, focus: bool, document_id: ?u64) OpenVirtualBufferResult = null,
+    close_virtual_buffer: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, doc_id: u64) bool = null,
     claim_surface: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, surface: Surface) void = null,
     client_env: ?*const fn (ctx: ?*anyopaque, arena: Allocator, view_id: ?u64) ?[]const protocol.view.EnvVar = null,
     server_info: ?*const fn (ctx: ?*anyopaque, arena: Allocator) ServerInfo = null,
@@ -303,7 +317,7 @@ pub const HostCallbacks = struct {
     set_block: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, doc_id: u64, id: ?u64, spec: blocks.Spec) ?u64 = null,
     remove_blocks: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, doc_id: u64, id: ?u64) bool = null,
     get_blocks: ?*const fn (ctx: ?*anyopaque, arena: Allocator, plugin_id: []const u8, doc_id: u64) ?[]const blocks.Info = null,
-    set_cursor: ?*const fn (ctx: ?*anyopaque, view_id: ?u64, line: u32, col: u32) bool = null,
+    set_cursor: ?*const fn (ctx: ?*anyopaque, view_id: ?u64, doc_id: ?u64, line: u32, col: u32) bool = null,
     /// Why the mode or keymap was refused, or null.
     register_mode: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, spec: plugin_keys.ModeSpec) ?[]const u8 = null,
     register_keymap: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, spec: plugin_keys.KeymapSpec) ?[]const u8 = null,
@@ -323,8 +337,15 @@ const LoadedPlugin = struct {
     /// the server; in exchange they cannot make host calls.
     codec: ?*runtime.Instance = null,
     codec_mutex: Io.Mutex = .init,
+    /// Scratch directory created by the most recent `backend.exec` with `output_dir: true`.
+    exec_output_dir: ?[]u8 = null,
 
-    fn deinit(p: *LoadedPlugin, gpa: Allocator) void {
+    fn deinit(p: *LoadedPlugin, gpa: Allocator, io: Io) void {
+        if (p.exec_output_dir) |dir| {
+            Io.Dir.cwd().deleteTree(io, dir) catch {};
+            gpa.free(dir);
+            p.exec_output_dir = null;
+        }
         if (p.codec) |c| c.destroy();
         p.inst.destroy();
         p.manifest.deinit(gpa);
@@ -401,7 +422,7 @@ pub const Manager = struct {
         m.lock.lockUncancelable(m.io);
         defer m.lock.unlock(m.io);
         for (m.plugins.items) |p| {
-            p.deinit(m.gpa);
+            p.deinit(m.gpa, m.io);
             m.gpa.destroy(p);
         }
         m.plugins.clearRetainingCapacity();
@@ -451,23 +472,61 @@ pub const Manager = struct {
         if (q.stop) return;
         for (list) |ev| for (m.watches.items) |w| {
             if (!w.matches(ev.path)) continue;
+            if (ev.kind == .cursor_moved) {
+                const due = now + @as(i64, w.debounce_ms);
+                const found: ?*DocumentQueue.Pending = for (q.pending.items) |*p| {
+                    if (p.kind == .cursor_moved and p.view_id == ev.view_id and std.mem.eql(u8, p.plugin_id, w.plugin_id)) break p;
+                } else null;
+                if (found) |p| {
+                    p.document_id = ev.document_id;
+                    if (!std.mem.eql(u8, p.path, ev.path)) {
+                        m.gpa.free(p.path);
+                        p.path = m.gpa.dupe(u8, ev.path) catch oom();
+                    }
+                    p.line = ev.line;
+                    p.due_ms = due;
+                } else q.pending.append(m.gpa, .{
+                    .plugin_id = w.plugin_id,
+                    .document_id = ev.document_id,
+                    .path = m.gpa.dupe(u8, ev.path) catch oom(),
+                    .kind = .cursor_moved,
+                    .view_id = ev.view_id,
+                    .line = ev.line,
+                    .due_ms = due,
+                }) catch oom();
+                continue;
+            }
             const closed = ev.kind == .closed;
+            if (closed) {
+                // Drop any debounced `cursor_moved` for this document so a stale cursor
+                // event cannot arrive after `document_closed`.
+                var pi: usize = 0;
+                while (pi < q.pending.items.len) {
+                    const p = q.pending.items[pi];
+                    if (p.kind == .cursor_moved and p.document_id == ev.document_id and std.mem.eql(u8, p.plugin_id, w.plugin_id)) {
+                        m.gpa.free(p.path);
+                        _ = q.pending.orderedRemove(pi);
+                    } else {
+                        pi += 1;
+                    }
+                }
+            }
             const due = now + if (closed) 0 else @as(i64, w.debounce_ms);
             // Keyed on the path too: a document saved as another file closes under its old
             // path and changes under the new one in the same batch, and both are sent, the
             // close first (it is due at once).
             const found: ?*DocumentQueue.Pending = for (q.pending.items) |*p| {
-                if (p.document_id == ev.document_id and std.mem.eql(u8, p.plugin_id, w.plugin_id) and
+                if (p.kind != .cursor_moved and p.document_id == ev.document_id and std.mem.eql(u8, p.plugin_id, w.plugin_id) and
                     std.mem.eql(u8, p.path, ev.path)) break p;
             } else null;
             if (found) |p| {
-                p.closed = p.closed or closed;
-                p.due_ms = if (p.closed) now else due;
+                if (closed) p.kind = .closed;
+                p.due_ms = if (p.kind == .closed) now else due;
             } else q.pending.append(m.gpa, .{
                 .plugin_id = w.plugin_id,
                 .document_id = ev.document_id,
                 .path = m.gpa.dupe(u8, ev.path) catch oom(),
-                .closed = closed,
+                .kind = if (closed) .closed else .changed,
                 .due_ms = due,
             }) catch oom();
         };
@@ -512,11 +571,20 @@ pub const Manager = struct {
             defer m.gpa.free(next.path);
             var arena_state: std.heap.ArenaAllocator = .init(m.gpa);
             defer arena_state.deinit();
-            const payload = std.json.Stringify.valueAlloc(arena_state.allocator(), .{
-                .kind = if (next.closed) "document_closed" else "document_changed",
-                .document_id = next.document_id,
-                .path = next.path,
-            }, .{}) catch oom();
+            const payload = if (next.kind == .cursor_moved)
+                std.json.Stringify.valueAlloc(arena_state.allocator(), .{
+                    .kind = "cursor_moved",
+                    .view_id = next.view_id,
+                    .document_id = next.document_id,
+                    .path = next.path,
+                    .line = next.line,
+                }, .{}) catch oom()
+            else
+                std.json.Stringify.valueAlloc(arena_state.allocator(), .{
+                    .kind = if (next.kind == .closed) "document_closed" else "document_changed",
+                    .document_id = next.document_id,
+                    .path = next.path,
+                }, .{}) catch oom();
             m.callPlugin(next.plugin_id, payload);
         }
     }
@@ -758,10 +826,11 @@ pub const Manager = struct {
         m.callPlugin(plugin_id, payload);
     }
 
-    /// Asks the plugin to show an overlay in a window of its own; whether it said it will
-    /// (`{"handled": true}`). A popup comes with where the view would draw it, when on screen;
-    /// `width_percent` is the share of the terminal an image asked for (0 for an overlay).
-    pub fn dispatchSurfaceOpen(m: *Manager, plugin_id: []const u8, surface: Surface, title: []const u8, view_id: u64, width_percent: u8, placement: ?SurfacePlacement) bool {
+    /// Asks the plugin to open a claimed surface in a window of its own; whether it said it
+    /// will (`{"handled": true}`). A popup includes `placement` when its anchor is on screen;
+    /// an image includes `width_percent`; a split includes `width_percent`, `document_id`,
+    /// and `focus`.
+    pub fn dispatchSurfaceOpen(m: *Manager, plugin_id: []const u8, surface: Surface, title: []const u8, view_id: u64, width_percent: u8, placement: ?SurfacePlacement, document_id: ?u64, focus: bool) bool {
         var arena_state: std.heap.ArenaAllocator = .init(m.gpa);
         defer arena_state.deinit();
         const a = arena_state.allocator();
@@ -771,6 +840,14 @@ pub const Manager = struct {
             .title = title,
             .view_id = view_id,
             .width = width_percent,
+        }, .{}) else if (surface == .split) std.json.Stringify.valueAlloc(a, .{
+            .kind = "surface_open",
+            .surface = @tagName(surface),
+            .title = title,
+            .view_id = view_id,
+            .width = width_percent,
+            .document_id = document_id,
+            .focus = focus,
         }, .{}) else std.json.Stringify.valueAlloc(a, .{
             .kind = "surface_open",
             .surface = @tagName(surface),
@@ -782,6 +859,17 @@ pub const Manager = struct {
         defer m.gpa.free(res);
         const parsed = std.json.parseFromSliceLeaky(Value, a, res, .{}) catch return false;
         return boolField(parsed, "handled") orelse false;
+    }
+
+    /// Tells the plugin that a virtual buffer it created was closed.
+    pub fn dispatchVirtualBufferClosed(m: *Manager, plugin_id: []const u8, document_id: u64) void {
+        var arena_state: std.heap.ArenaAllocator = .init(m.gpa);
+        defer arena_state.deinit();
+        const payload = std.json.Stringify.valueAlloc(arena_state.allocator(), .{
+            .kind = "virtual_buffer_closed",
+            .document_id = document_id,
+        }, .{}) catch oom();
+        m.callPlugin(plugin_id, payload);
     }
 
     /// Tells the plugin that the window of the image it showed beside the view was closed.
@@ -899,7 +987,7 @@ pub const Manager = struct {
         if (std.mem.eql(u8, op, "backend.exec")) {
             const cmd = strField(parsed, "command") orelse return errJson(arena, "missing command");
             if (!p.manifest.permissions.allowsExec(cmd)) return errJson(arena, "permission denied: exec");
-            const args = strArrayField(arena, parsed, "args");
+            var args = strArrayField(arena, parsed, "args");
             const cwd = if (strField(parsed, "cwd")) |raw_cwd|
                 m.checkCwdAllowed(arena, p, raw_cwd) catch |e| switch (e) {
                     error.PermissionDenied => return errJson(arena, "permission denied: fs_read"),
@@ -910,7 +998,37 @@ pub const Manager = struct {
             const encoding = strField(parsed, "stdout_encoding") orelse "text";
             const base64 = std.mem.eql(u8, encoding, "base64");
             if (!base64 and !std.mem.eql(u8, encoding, "text")) return errJson(arena, "unknown stdout_encoding");
-            return m.runExec(arena, cmd, args, .{ .cwd = cwd, .stdin = strField(parsed, "stdin"), .stdout_base64 = base64 });
+            const want_output_dir = boolField(parsed, "output_dir") orelse false;
+            var out_dir: ?[]const u8 = null;
+            if (want_output_dir) {
+                const dir = m.prepareExecOutputDir(p) catch return errJson(arena, "failed to create output_dir");
+                out_dir = dir;
+                const replaced = arena.alloc([]const u8, args.len) catch return errJson(arena, "oom");
+                for (args, 0..) |arg, i| {
+                    replaced[i] = std.mem.replaceOwned(u8, arena, arg, "{output_dir}", dir) catch return errJson(arena, "oom");
+                }
+                args = replaced;
+            }
+            const timeout_ms = if (u64Field(parsed, "timeout_ms")) |t|
+                std.math.clamp(t, 1, max_exec_timeout_ms)
+            else
+                default_exec_timeout_ms;
+            return m.runExec(arena, cmd, args, .{
+                .cwd = cwd,
+                .stdin = strField(parsed, "stdin"),
+                .stdout_base64 = base64,
+                .output_dir = out_dir,
+                .timeout_ms = timeout_ms,
+            });
+        }
+        if (std.mem.eql(u8, op, "backend.read_output")) {
+            const name = strField(parsed, "name") orelse return errJson(arena, "missing name");
+            if (!isSafeOutputFilename(name)) return errJson(arena, "invalid filename");
+            const encoding = strField(parsed, "encoding") orelse "text";
+            const base64 = std.mem.eql(u8, encoding, "base64");
+            if (!base64 and !std.mem.eql(u8, encoding, "text")) return errJson(arena, "unknown encoding");
+            const dir_path = p.exec_output_dir orelse return errJson(arena, "no output_dir");
+            return m.readExecOutputFile(arena, dir_path, name, base64);
         }
         if (std.mem.eql(u8, op, "backend.watch_documents")) {
             if (!in_init) return errJson(arena, "backend.watch_documents is only allowed during pb_init");
@@ -1152,12 +1270,24 @@ pub const Manager = struct {
             const title = strField(parsed, "title") orelse "*plugin*";
             const text = strField(parsed, "text") orelse "";
             const read_only = boolField(parsed, "read_only") orelse true;
+            const split = boolField(parsed, "split") orelse false;
+            const width = std.math.clamp(u32Field(parsed, "width") orelse 50, 10, 90);
+            const focus = boolField(parsed, "focus") orelse true;
+            const doc_id_in = u64Field(parsed, "document_id");
             const vid = u64Field(parsed, "view_id");
             const cb = m.callbacks.open_virtual_buffer orelse return errJson(arena, "unavailable");
-            const doc_id = cb(m.callbacks.ctx, vid, title, text, read_only) orelse return errJson(arena, "no active view");
-            return std.json.Stringify.valueAlloc(arena, .{ .ok = true, .document_id = doc_id }, .{}) catch errJson(arena, "oom");
+            return switch (cb(m.callbacks.ctx, p.manifest.id, vid, title, text, read_only, split, @intCast(width), focus, doc_id_in)) {
+                .ok => |doc_id| std.json.Stringify.valueAlloc(arena, .{ .ok = true, .document_id = doc_id }, .{}) catch errJson(arena, "oom"),
+                .no_view => errJson(arena, "no active view"),
+                .invalid_document => errJson(arena, "unknown or non-virtual document"),
+            };
         }
 
+        if (std.mem.eql(u8, op, "editor.close_virtual_buffer")) {
+            const doc_id = u64Field(parsed, "document_id") orelse return errJson(arena, "missing document_id");
+            const cb = m.callbacks.close_virtual_buffer orelse return errJson(arena, "unavailable");
+            return if (cb(m.callbacks.ctx, p.manifest.id, doc_id)) "{\"ok\":true}" else errJson(arena, "unknown virtual buffer");
+        }
         if (std.mem.eql(u8, op, "editor.set_block")) {
             const doc_id = u64Field(parsed, "document_id") orelse return errJson(arena, "missing document_id");
             const spec = std.json.parseFromValueLeaky(blocks.Spec, arena, parsed, .{ .ignore_unknown_fields = true }) catch
@@ -1190,7 +1320,7 @@ pub const Manager = struct {
         if (std.mem.eql(u8, op, "editor.set_cursor")) {
             const line = u32Field(parsed, "line") orelse return errJson(arena, "missing line");
             const cb = m.callbacks.set_cursor orelse return errJson(arena, "unavailable");
-            const ok = cb(m.callbacks.ctx, u64Field(parsed, "view_id"), line, u32Field(parsed, "col") orelse 0);
+            const ok = cb(m.callbacks.ctx, u64Field(parsed, "view_id"), u64Field(parsed, "document_id"), line, u32Field(parsed, "col") orelse 0);
             return if (ok) "{\"ok\":true}" else errJson(arena, "no active view");
         }
 
@@ -1299,6 +1429,10 @@ pub const Manager = struct {
     /// Default timeout for `backend.exec` child processes (ms) so a hung child cannot
     /// block plugin worker threads or server shutdown indefinitely.
     pub const default_exec_timeout_ms: u64 = 5000;
+    /// Upper bound for caller-supplied `timeout_ms` on `backend.exec` (ms), kept below
+    /// `runtime.default_handle_timeout_ms` (15 s) so exec timeouts report cleanly before
+    /// the plugin watchdog trips.
+    pub const max_exec_timeout_ms: u64 = 12_000;
 
     fn checkCwdAllowed(m: *const Manager, arena: Allocator, p: *const LoadedPlugin, raw_cwd: []const u8) OpenFileCheckError![]const u8 {
         if (raw_cwd.len == 0) return error.InvalidPath;
@@ -1324,17 +1458,105 @@ pub const Manager = struct {
         stdin: ?[]const u8 = null,
         /// Answer the standard output base64-encoded, for output that is not text.
         stdout_base64: bool = false,
+        /// Host-managed scratch directory whose regular filenames are returned in `files`.
+        output_dir: ?[]const u8 = null,
+        /// Per-call timeout in milliseconds.
+        timeout_ms: u64 = default_exec_timeout_ms,
     };
 
     const exec_stdout_limit = 2 * 1024 * 1024;
     const exec_stderr_limit = 512 * 1024;
+
+    /// Exclusively creates `dir_path` with mode 0700 (failing if the path already exists)
+    /// and verifies ownership and permissions without following symlinks.
+    fn createPrivateOutputDir(gpa: Allocator, io: Io, dir_path: []const u8) !void {
+        try Io.Dir.createDirAbsolute(io, dir_path, .fromMode(0o700));
+        errdefer Io.Dir.deleteDirAbsolute(io, dir_path) catch {};
+        try paths.checkPrivateDir(gpa, dir_path, std.c.getuid());
+    }
+
+    fn prepareExecOutputDir(m: *Manager, p: *LoadedPlugin) ![]const u8 {
+        if (p.exec_output_dir) |old| {
+            Io.Dir.cwd().deleteTree(m.io, old) catch {};
+            m.gpa.free(old);
+            p.exec_output_dir = null;
+        }
+        const tmp_root = if (std.c.getenv("TMPDIR")) |v|
+            std.mem.trimEnd(u8, std.mem.span(v), "/")
+        else
+            "/tmp";
+        const base = if (tmp_root.len > 0 and std.fs.path.isAbsolute(tmp_root)) tmp_root else "/tmp";
+        var rand_bytes: [16]u8 = undefined;
+        m.io.random(&rand_bytes);
+        const hex = std.fmt.bytesToHex(rand_bytes, .lower);
+        const dir_path = try std.fmt.allocPrint(m.gpa, "{s}/pb-plugin-{s}", .{ base, hex });
+        errdefer m.gpa.free(dir_path);
+        try createPrivateOutputDir(m.gpa, m.io, dir_path);
+        p.exec_output_dir = dir_path;
+        return dir_path;
+    }
+
+    fn isSafeOutputFilename(name: []const u8) bool {
+        if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+        for (name) |c| {
+            if (c == '/' or c == '\\' or c == 0) return false;
+        }
+        return true;
+    }
+
+    fn readExecOutputFile(m: *Manager, arena: Allocator, dir_path: []const u8, name: []const u8, base64: bool) []const u8 {
+        var dir = Io.Dir.openDirAbsolute(m.io, dir_path, .{}) catch return errJson(arena, "output_dir unavailable");
+        defer dir.close(m.io);
+        var file = dir.openFile(m.io, name, .{ .follow_symlinks = false }) catch |e| switch (e) {
+            error.FileNotFound => return errJson(arena, "file not found"),
+            else => return errJson(arena, "read failed"),
+        };
+        defer file.close(m.io);
+        const st = file.stat(m.io) catch return errJson(arena, "read failed");
+        if (st.kind != .file) return errJson(arena, "read failed");
+        var reader = file.reader(m.io, &.{});
+        const raw = reader.interface.allocRemaining(arena, .limited(exec_stdout_limit)) catch |e| switch (e) {
+            error.StreamTooLong => return errJson(arena, "file too large"),
+            error.OutOfMemory => return errJson(arena, "oom"),
+            else => return errJson(arena, "read failed"),
+        };
+        const data = if (base64) blk: {
+            const enc = std.base64.standard.Encoder;
+            const out = arena.alloc(u8, enc.calcSize(raw.len)) catch return errJson(arena, "oom");
+            break :blk enc.encode(out, raw);
+        } else raw;
+        return std.json.Stringify.valueAlloc(arena, .{ .ok = true, .data = data }, .{}) catch errJson(arena, "oom");
+    }
+
+    fn listOutputDirFiles(m: *Manager, arena: Allocator, dir_path: []const u8) []const []const u8 {
+        var dir = Io.Dir.openDirAbsolute(m.io, dir_path, .{ .iterate = true }) catch return &.{};
+        defer dir.close(m.io);
+        var files: std.ArrayList([]const u8) = .empty;
+        var it = dir.iterate();
+        while (it.next(m.io) catch null) |entry| {
+            const is_file = switch (entry.kind) {
+                .file => true,
+                .unknown => if (dir.statFile(m.io, entry.name, .{ .follow_symlinks = false })) |st| st.kind == .file else |_| false,
+                else => false,
+            };
+            if (!is_file) continue;
+            const duped = arena.dupe(u8, entry.name) catch break;
+            files.append(arena, duped) catch break;
+        }
+        std.mem.sort([]const u8, files.items, {}, struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lt);
+        return files.items;
+    }
 
     fn runExec(m: *Manager, arena: Allocator, command: []const u8, args: []const []const u8, opts: ExecOptions) []const u8 {
         var argv = arena.alloc([]const u8, args.len + 1) catch return errJson(arena, "oom");
         argv[0] = command;
         @memcpy(argv[1..], args);
 
-        const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(@intCast(default_exec_timeout_ms)), .clock = .awake } };
+        const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(@intCast(opts.timeout_ms)), .clock = .awake } };
         const res = (if (opts.stdin) |data|
             runWithInput(arena, m.io, argv, opts.cwd, data, timeout)
         else
@@ -1357,6 +1579,16 @@ pub const Manager = struct {
             const out = arena.alloc(u8, enc.calcSize(res.stdout.len)) catch return errJson(arena, "oom");
             break :blk enc.encode(out, res.stdout);
         } else res.stdout;
+        if (opts.output_dir) |dir_path| {
+            const files = m.listOutputDirFiles(arena, dir_path);
+            return std.json.Stringify.valueAlloc(arena, .{
+                .ok = true,
+                .exit_code = code,
+                .stdout = stdout,
+                .stderr = res.stderr,
+                .files = files,
+            }, .{}) catch errJson(arena, "oom");
+        }
         return std.json.Stringify.valueAlloc(arena, .{
             .ok = true,
             .exit_code = code,
@@ -1786,4 +2018,67 @@ test "plugin.Manager: ui.show_image takes only a base64 PNG, and watch_documents
     try testing.expectEqualStrings("{\"ok\":true}", mgr.handleHostCall(loaded, true, a, "backend.watch_documents", watch));
     try testing.expect(mgr.watchesPath("/w/a.TYP"));
     try testing.expect(!mgr.watchesPath("/w/a.typst"));
+}
+
+test "Plugin host: backend.exec output_dir and backend.read_output" {
+    const build_options = @import("build_options");
+    if (!@hasDecl(build_options, "test_plugin_wasm")) return;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    var mgr = Manager.init(testing.allocator, testing.io, root, .{});
+    defer mgr.deinit();
+    const wasm_bytes = try Io.Dir.cwd().readFileAlloc(testing.io, build_options.test_plugin_wasm, testing.allocator, .limited(4 * 1024 * 1024));
+    defer testing.allocator.free(wasm_bytes);
+    var m = try Manifest.defaultForId(testing.allocator, "exec-out-test", "plugin.wasm");
+    defer m.deinit(testing.allocator);
+    const exec_list = try testing.allocator.alloc([]u8, 1);
+    exec_list[0] = try testing.allocator.dupe(u8, "sh");
+    m.permissions.exec = exec_list;
+    try mgr.loadPlugin(m, wasm_bytes, "{}");
+    const loaded = mgr.plugins.items[0];
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // Reading before any output_dir exec fails cleanly.
+    try testing.expect(std.mem.indexOf(u8, mgr.handleHostCall(loaded, false, a, "backend.read_output", "{\"name\":\"a.txt\"}"), "no output_dir") != null);
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "outside.txt", .data = "secret" });
+    const outside_path = try std.fs.path.join(a, &.{ root, "outside.txt" });
+    const exec_req = try std.json.Stringify.valueAlloc(a, .{
+        .command = "sh",
+        .args = &[_][]const u8{
+            "-c",
+            "printf hello > \"$1/p1.txt\" && printf png > \"$1/p2.bin\" && ln -s \"$2\" \"$1/link.txt\"",
+            "_",
+            "{output_dir}",
+            outside_path,
+        },
+        .output_dir = true,
+    }, .{});
+    const exec_resp = mgr.handleHostCall(loaded, false, a, "backend.exec", exec_req);
+    try testing.expect(std.mem.indexOf(u8, exec_resp, "\"ok\":true") != null);
+    try testing.expect(std.mem.indexOf(u8, exec_resp, "\"files\":[\"p1.txt\",\"p2.bin\"]") != null);
+
+    // Output directory is private (0700, owned by current uid) and uses a random name.
+    const out_dir = loaded.exec_output_dir.?;
+    try paths.checkPrivateDir(testing.allocator, out_dir, std.c.getuid());
+    // Exclusive creation refuses an existing directory without deleting its contents.
+    try testing.expectError(error.PathAlreadyExists, Manager.createPrivateOutputDir(testing.allocator, testing.io, out_dir));
+    try testing.expect(Io.Dir.accessAbsolute(testing.io, try std.fs.path.join(a, &.{ out_dir, "p1.txt" }), .{}) != error.FileNotFound);
+
+    const read_text = mgr.handleHostCall(loaded, false, a, "backend.read_output", "{\"name\":\"p1.txt\"}");
+    try testing.expectEqualStrings("{\"ok\":true,\"data\":\"hello\"}", read_text);
+
+    // "png" in base64 is "cG5n".
+    const read_b64 = mgr.handleHostCall(loaded, false, a, "backend.read_output", "{\"name\":\"p2.bin\",\"encoding\":\"base64\"}");
+    try testing.expectEqualStrings("{\"ok\":true,\"data\":\"cG5n\"}", read_b64);
+
+    // Path traversal, symlinks, and missing files are rejected.
+    try testing.expect(std.mem.indexOf(u8, mgr.handleHostCall(loaded, false, a, "backend.read_output", "{\"name\":\"../etc/passwd\"}"), "invalid filename") != null);
+    try testing.expect(std.mem.indexOf(u8, mgr.handleHostCall(loaded, false, a, "backend.read_output", "{\"name\":\"sub/p1.txt\"}"), "invalid filename") != null);
+    try testing.expect(std.mem.indexOf(u8, mgr.handleHostCall(loaded, false, a, "backend.read_output", "{\"name\":\"link.txt\"}"), "read failed") != null);
+    try testing.expect(std.mem.indexOf(u8, mgr.handleHostCall(loaded, false, a, "backend.read_output", "{\"name\":\"missing.bin\"}"), "file not found") != null);
 }

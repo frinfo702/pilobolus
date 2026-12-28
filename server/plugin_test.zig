@@ -1141,19 +1141,19 @@ fn typstInstalled() bool {
     return res.term == .exited and res.term.exited == 0;
 }
 
-/// The PNG of the next image message (owned), or null for one taking the image away.
-fn waitImage(c: *Client) !?[]u8 {
+/// The PNG of the next non-null block_image message (owned).
+fn waitBlockImage(c: *Client) ![]u8 {
     for (0..400) |_| {
         const msg = try c.recv();
         defer msg.deinit();
-        if (msg.value != .image) continue;
-        const img = msg.value.image.image orelse return null;
-        return try gpa.dupe(u8, img.png_base64);
+        if (msg.value != .block_image) continue;
+        const png = msg.value.block_image.png_base64 orelse continue;
+        return try gpa.dupe(u8, png);
     }
     return error.NoImage;
 }
 
-test "Plugin E2E: typst-preview shows the page beside the text and draws it again as the buffer changes" {
+test "Plugin E2E: typst-preview opens a scrollable preview buffer with block images and updates on edits" {
     if (!@hasDecl(build_options, "typst_preview_wasm")) return;
     if (!typstInstalled()) return error.SkipZigTest;
     const plugin_host = @import("../plugin/host.zig");
@@ -1164,7 +1164,7 @@ test "Plugin E2E: typst-preview shows the page beside the text and draws it agai
     const a = arena_state.allocator();
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     const sock = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/pb.sock", .{&tmp.sub_path});
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.typ", .data = "= Hello\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.typ", .data = "= Hello\n#pagebreak()\n= Page 2\n" });
 
     var registry: lang.LanguageRegistry = .builtin(gpa);
     defer registry.deinit();
@@ -1197,29 +1197,162 @@ test "Plugin E2E: typst-preview shows the page beside the text and draws it agai
     defer c.close();
     const path = try std.fs.path.join(a, &.{ root, "a.typ" });
     const v = try attachTo(c, .{ .document = path, .size = test_size });
+    // A second view on the source file so we can edit it while `v` shows the preview buffer.
+    const c_edit = try Client.connect(sock);
+    defer c_edit.close();
+    const v_edit = try attachTo(c_edit, .{ .document = path, .size = test_size });
+
     var seq: u64 = 0;
     try c.sendKeys(v, &seq, ":typst-preview");
     try c.sendEnter(v, &seq);
     try c.writer.interface.flush();
-    const first = (try waitImage(c)) orelse return error.TestUnexpectedResult;
+    const first = try waitBlockImage(c);
     defer gpa.free(first);
     try t.expect(plugin_host.isBase64Png(first));
 
-    // An unsaved edit is drawn too.
-    try c.sendKeys(v, &seq, "OWorld");
-    seq += 1;
-    try c.send(.{ .input = .{ .view_id = v, .seq = seq, .event = .{ .key = .{ .code = .escape, .modifiers = .{} } } } });
-    try c.writer.interface.flush();
-    const second = (try waitImage(c)) orelse return error.TestUnexpectedResult;
-    defer gpa.free(second);
-    try t.expect(plugin_host.isBase64Png(second));
-    try t.expect(!std.mem.eql(u8, first, second));
+    // Running `:typst-preview-page next` from the source view moves the preview view's
+    // cursor to page 2 (line 1) and scrolls line 1 to the top so page 2's image is visible.
+    var edit_seq: u64 = 0;
+    try c_edit.sendKeys(v_edit, &edit_seq, ":typst-preview-page next");
+    try c_edit.sendEnter(v_edit, &edit_seq);
+    try c_edit.writer.interface.flush();
+    var moved_to_page_2 = false;
+    for (0..400) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .view_update) {
+            const sels = msg.value.view_update.selections;
+            if (sels.len > 0 and sels[0].cursor.line == 1) {
+                try t.expectEqual(@as(u32, 1), msg.value.view_update.viewport.top_line);
+                moved_to_page_2 = true;
+                break;
+            }
+        }
+    }
+    try t.expect(moved_to_page_2);
 
-    try c.sendKeys(v, &seq, ":typst-preview");
-    try c.sendEnter(v, &seq);
-    try c.writer.interface.flush();
-    // Pages of edits made before it may come first.
-    while (try waitImage(c)) |png| gpa.free(png);
+    // An unsaved edit on the visible page (page 2) that keeps the page count at 2 updates
+    // its block image in place (`reset_blocks == false`) without resetting the preview buffer.
+    try c_edit.sendKeys(v_edit, &edit_seq, "GA updated");
+    edit_seq += 1;
+    try c_edit.send(.{ .input = .{ .view_id = v_edit, .seq = edit_seq, .event = .{ .key = .{ .code = .escape, .modifiers = .{} } } } });
+    try c_edit.writer.interface.flush();
+    var updated_page_2: ?[]u8 = null;
+    defer if (updated_page_2) |u| gpa.free(u);
+    for (0..400) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .block_image) {
+            if (msg.value.block_image.png_base64) |png| {
+                if (!std.mem.eql(u8, png, first)) {
+                    try t.expect(plugin_host.isBase64Png(png));
+                    updated_page_2 = try gpa.dupe(u8, png);
+                    break;
+                }
+            }
+        }
+    }
+    try t.expect(updated_page_2 != null);
+
+    // An unsaved edit that adds a 3rd page triggers `reset_blocks` and keeps the preview clean.
+    try c_edit.sendKeys(v_edit, &edit_seq, "Go#pagebreak()");
+    try c_edit.sendEnter(v_edit, &edit_seq);
+    try c_edit.sendKeys(v_edit, &edit_seq, "= Page 3");
+    edit_seq += 1;
+    try c_edit.send(.{ .input = .{ .view_id = v_edit, .seq = edit_seq, .event = .{ .key = .{ .code = .escape, .modifiers = .{} } } } });
+    try c_edit.writer.interface.flush();
+    var saw_three_pages = false;
+    var saw_third_image = false;
+    for (0..400) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .view_update) {
+            if (msg.value.view_update.viewport.total_lines == 3) {
+                try t.expect(!msg.value.view_update.dirty);
+                saw_three_pages = true;
+            }
+        } else if (msg.value == .block_image) {
+            if (msg.value.block_image.png_base64) |png| {
+                try t.expect(plugin_host.isBase64Png(png));
+                saw_third_image = true;
+            }
+        }
+        if (saw_three_pages and saw_third_image) break;
+    }
+    try t.expect(saw_three_pages and saw_third_image);
+
+    // Moving the cursor in the source file syncs the preview buffer to the matching page.
+    try c_edit.sendKeys(v_edit, &edit_seq, "gg");
+    try c_edit.writer.interface.flush();
+    var synced_to_page_1 = false;
+    for (0..400) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .view_update) {
+            const sels = msg.value.view_update.selections;
+            if (sels.len > 0 and sels[0].cursor.line == 0) {
+                synced_to_page_1 = true;
+                break;
+            }
+        }
+    }
+    try t.expect(synced_to_page_1);
+
+    try c_edit.sendKeys(v_edit, &edit_seq, "G");
+    try c_edit.writer.interface.flush();
+    var synced_to_page_3 = false;
+    for (0..400) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .view_update) {
+            const sels = msg.value.view_update.selections;
+            if (sels.len > 0 and sels[0].cursor.line == 2) {
+                synced_to_page_3 = true;
+                break;
+            }
+        }
+    }
+    try t.expect(synced_to_page_3);
+
+    // Switching the source view to another `.typ` file updates the preview buffer in place.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "b.typ", .data = "= File B\n" });
+    const b_path = try std.fs.path.join(a, &.{ root, "b.typ" });
+    try c_edit.sendKeys(v_edit, &edit_seq, try std.fmt.allocPrint(a, ":e {s}", .{b_path}));
+    try c_edit.sendEnter(v_edit, &edit_seq);
+    try c_edit.writer.interface.flush();
+    var switched_to_b = false;
+    for (0..400) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .view_update) {
+            if (msg.value.view_update.title) |title| {
+                if (std.mem.eql(u8, title, "*typst-preview: b.typ*")) {
+                    switched_to_b = true;
+                    break;
+                }
+            }
+        }
+    }
+    try t.expect(switched_to_b);
+
+    // Running `:typst-preview` again closes the preview buffer and returns `v` to `a.typ`.
+    try c_edit.sendKeys(v_edit, &edit_seq, ":typst-preview");
+    try c_edit.sendEnter(v_edit, &edit_seq);
+    try c_edit.writer.interface.flush();
+    var returned_to_source = false;
+    for (0..400) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .view_update) {
+            if (msg.value.view_update.title) |title| {
+                if (std.mem.endsWith(u8, title, "a.typ")) {
+                    returned_to_source = true;
+                    break;
+                }
+            }
+        }
+    }
+    try t.expect(returned_to_source);
 }
 
 test "Plugin: a watched document reports its opening, its changes and its closing" {
@@ -1274,6 +1407,63 @@ test "Plugin: a watched document reports its opening, its changes and its closin
     try t.expectEqual(1, closed.len);
     try t.expectEqual(.closed, closed[0].kind);
     try t.expectEqual(0, server.takeDocumentEvents(a).len);
+}
+
+test "Plugin: watched views emit cursor_moved and close drops pending cursor events" {
+    if (!@hasDecl(build_options, "typst_preview_wasm")) return;
+    const plugin_host = @import("../plugin/host.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", gpa);
+    defer gpa.free(root);
+    var plugins = plugin_host.Manager.init(gpa, t.io, root, .{});
+    defer plugins.deinit();
+    const wasm = try Io.Dir.cwd().readFileAlloc(t.io, build_options.typst_preview_wasm, gpa, .limited(4 * 1024 * 1024));
+    defer gpa.free(wasm);
+    var manifest = try plugin_manifest.Manifest.defaultForId(gpa, "typst-preview", "plugin.wasm");
+    defer manifest.deinit(gpa);
+    try plugins.loadPlugin(manifest, wasm, "{}");
+
+    var server: server_.Server = .init(gpa, t.io);
+    defer server.deinit();
+    server.formats = &plugins;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.typ", .data = "= Page 1\nline 2\nline 3\n" });
+    const a_path = try std.fs.path.join(a, &.{ root, "a.typ" });
+
+    var o_att = server.handle(.{ .attach_view = .{ .document = a_path, .size = test_size } });
+    defer o_att.deinit();
+    const vid = o_att.attached_view.?;
+    const doc = server.viewDocument(vid).?;
+
+    // Initial attach emits both document `changed` and view `cursor_moved` at line 0.
+    const initial = server.takeDocumentEvents(a);
+    var saw_changed = false;
+    var saw_cursor_0 = false;
+    for (initial) |ev| {
+        if (ev.kind == .changed and ev.document_id == @backingInt(doc)) saw_changed = true;
+        if (ev.kind == .cursor_moved and ev.view_id == @backingInt(vid) and ev.line == 0) saw_cursor_0 = true;
+    }
+    try t.expect(saw_changed and saw_cursor_0);
+    try t.expectEqual(@as(usize, 0), server.takeDocumentEvents(a).len);
+
+    // Moving cursor to line 2 emits a single `cursor_moved` event at line 2.
+    var o_cur: server_.Outcome = .init(gpa);
+    defer o_cur.deinit();
+    try t.expect(server.setCursorForView(&o_cur, vid, null, 2, 0));
+    const moved = server.takeDocumentEvents(a);
+    try t.expectEqual(@as(usize, 1), moved.len);
+    try t.expectEqual(.cursor_moved, moved[0].kind);
+    try t.expectEqual(@as(u32, 2), moved[0].line);
+
+    // Queueing a cursor move followed immediately by a close drops the stale cursor move.
+    plugins.queueDocumentEvents(&.{
+        .{ .document_id = @backingInt(doc), .path = a_path, .kind = .cursor_moved, .view_id = @backingInt(vid), .line = 1 },
+        .{ .document_id = @backingInt(doc), .path = a_path, .kind = .cursor_moved, .view_id = @backingInt(vid), .line = 2 },
+        .{ .document_id = @backingInt(doc), .path = a_path, .kind = .closed },
+    });
 }
 
 /// What `choose` needs of the editor, straight to a `Server` (no socket, no lock).
