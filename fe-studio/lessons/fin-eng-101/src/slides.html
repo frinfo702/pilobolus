@@ -1,0 +1,620 @@
+<section class="slide cover" data-title="金融工学の第一歩" data-sub="表紙">
+      <div class="cover-copy">
+        <div class="cover-kicker">FE STUDIO ・ 入門レッスン 01</div>
+        <h1>金融工学の<br><span id="coverFirst">第一歩</span></h1>
+        <p class="cover-sub"><span id="coverHands">手を動かして</span>つかむ、お金の「時間」と「リスク」。<br>全12枚・6つの道具・3問クイズ。</p>
+        <div class="cover-chips">
+          <span>スライダーで動かす</span>
+          <span>手書きメモをめくる</span>
+          <span>自分のペンで書く</span>
+        </div>
+        <div class="cover-start">→ キー、または下の「次のスライド」でスタート</div>
+      </div>
+      <div class="cover-art" aria-hidden="true">
+        <svg viewBox="0 0 430 470">
+          <path class="sketch thin" d="M54 404 L54 56 M54 404 L402 404"></path>
+          <path class="sketch" d="M54 404 L54 56 M54 404 L402 404"></path>
+          <path class="sketch thin" d="M54 330 L402 330 M54 250 L402 250 M54 170 L402 170 M140 404 L140 56 M230 404 L230 56 M320 404 L320 56"></path>
+          <path class="sketch blue" d="M64 372 C 100 356, 120 320, 160 322 S 220 268, 252 276 S 312 196, 348 168 S 380 120, 388 96"></path>
+          <circle class="sketch-dot" cx="169" cy="319" r="4.5"></circle>
+          <circle class="sketch-dot" cx="256" cy="275" r="4.5"></circle>
+          <circle class="sketch-dot" cx="347" cy="168" r="4.5"></circle>
+          <path class="sketch red" d="M143 304 C 144 282, 180 270, 200 288 C 216 304, 190 332, 168 328 C 150 324, 142 314, 143 304 Z"></path>
+          <path class="sketch red" d="M238 286 L236 270 M238 286 L254 284"></path>
+          <text class="sketch-label blue" x="336" y="88" transform="rotate(-6 336 88)">リターン</text>
+          <text class="sketch-label" x="338" y="432">時間</text>
+        </svg>
+        <div class="sticky" id="coverSticky">今日のゴール<b>式の意味を、<br>自分の言葉で<br>説明できる</b></div>
+      </div>
+      <div class="slide-foot"><span>FE Studio ・ 金融工学の第一歩</span><span class="pg">01 / 12</span></div>
+    </section>
+
+<section class="slide" data-title="今日の地図" data-sub="6つの道具">
+      <div class="shead">
+        <div class="kicker"><span class="knum">00</span> ロードマップ</div>
+        <h1>今日の地図</h1>
+        <p class="lead">6つの道具は、1本のストーリーでつながっている。カードを押すと、そのスライドへ飛べます。</p>
+      </div>
+      <div class="body">
+        <div class="map-grid">
+          <button class="map-node" data-go="2">
+            <span class="mn">01</span>
+            <span class="mh">時間価値</span>
+            <p>将来のお金を、今日の価値に直す。</p>
+            <span class="go">→</span>
+          </button>
+          <button class="map-node" data-go="4">
+            <span class="mn">02</span>
+            <span class="mh">リターンとリスク</span>
+            <p>平均だけでなく、ばらつきを見る。</p>
+            <span class="go">→</span>
+          </button>
+          <button class="map-node" data-go="5">
+            <span class="mn">03</span>
+            <span class="mh">分散投資</span>
+            <p>混ぜると、リスクは下がりやすい。</p>
+            <span class="go">→</span>
+          </button>
+          <button class="map-node" data-go="6">
+            <span class="mn">04</span>
+            <span class="mh">CAPM と β</span>
+            <p>市場への感応度から、必要リターンを測る。</p>
+            <span class="go">→</span>
+          </button>
+          <button class="map-node" data-go="7">
+            <span class="mn">05</span>
+            <span class="mh">債券と金利</span>
+            <p>金利と価格のシーソー、デュレーション。</p>
+            <span class="go">→</span>
+          </button>
+          <button class="map-node" data-go="9">
+            <span class="mn">06</span>
+            <span class="mh">オプション</span>
+            <p>権利のペイオフを、折れ線で読む。</p>
+            <span class="go">→</span>
+          </button>
+        </div>
+        <div class="roadmap-note">
+          <span class="wnote">進め方：</span>
+          <span class="pill-row">
+            <span class="pill">① スライダーを動かす</span>
+            <span class="pill">② 手書きメモを読む</span>
+            <span class="pill">③ 予想してから数字を見る</span>
+          </span>
+        </div>
+        <div class="map-foot">
+          <span class="lbl">最後に</span>
+          <button class="pill" data-go="10">3問クイズに挑戦</button>
+          <button class="pill" data-go="11">まとめを見る</button>
+        </div>
+      </div>
+      <div class="slide-foot"><span>FE Studio ・ 金融工学の第一歩</span><span class="pg">02 / 12</span></div>
+    </section>
+
+<section class="slide" data-title="お金の時間価値" data-sub="現在価値と割引">
+      <div class="shead">
+        <div class="kicker"><span class="knum">01</span> お金の時間価値</div>
+        <h1>将来の100万円は、今の100万円じゃない</h1>
+        <p class="lead">お金には「待つ時間」の分だけ価値の差がある。将来のお金を今日の価値に翻訳するのが<strong id="pvWord">割引</strong>。</p>
+      </div>
+      <div class="body">
+        <div class="grid2">
+          <div class="col">
+            <div class="card">
+              <div id="pvFormula" class="formula">PV = <span class="frac"><span class="num">FV</span><span class="den">(1 + r)<sup>n</sup></span></span></div>
+              <div class="fnote"><span class="sym">PV</span> 現在価値（万円）　<span class="sym">FV</span> 将来の金額　<span class="sym">r</span> 割引率（年）　<span class="sym">n</span> 年数</div>
+            </div>
+            <div class="card">
+              <div class="card-title">現在価値のカーブ <span style="float:right;font-weight:600;letter-spacing:0;text-transform:none">r = <span id="pvChartR">5.0</span>%</span></div>
+              <svg id="pvChart" class="chart" viewBox="0 0 560 170" role="img" aria-label="年数と現在価値の関係"><line class="grid" x1="46" x2="546" y1="144" y2="144"></line><text class="tick" x="38" y="148" text-anchor="end">0</text><line class="grid" x1="46" x2="546" y1="82" y2="82"></line><text class="tick" x="38" y="86" text-anchor="end">50</text><line class="grid" x1="46" x2="546" y1="20" y2="20"></line><text class="tick" x="38" y="24" text-anchor="end">100</text><text class="tick" x="46" y="162" text-anchor="middle">0</text><text class="tick" x="212.66666666666666" y="162" text-anchor="middle">10</text><text class="tick" x="379.3333333333333" y="162" text-anchor="middle">20</text><text class="tick" x="546" y="162" text-anchor="middle">30</text><path class="area" d="M46.0 20.0 L62.7 25.9 L79.3 31.5 L96.0 36.9 L112.7 42.0 L129.3 46.8 L146.0 51.5 L162.7 55.9 L179.3 60.1 L196.0 64.1 L212.7 67.9 L229.3 71.5 L246.0 75.0 L262.7 78.2 L279.3 81.4 L296.0 84.4 L312.7 87.2 L329.3 89.9 L346.0 92.5 L362.7 94.9 L379.3 97.3 L396.0 99.5 L412.7 101.6 L429.3 103.6 L446.0 105.6 L462.7 107.4 L479.3 109.1 L496.0 110.8 L512.7 112.4 L529.3 113.9 L546.0 115.3 L 546.0 144.0 L 46.0 144.0 Z"></path><path class="curve" d="M46.0 20.0 L62.7 25.9 L79.3 31.5 L96.0 36.9 L112.7 42.0 L129.3 46.8 L146.0 51.5 L162.7 55.9 L179.3 60.1 L196.0 64.1 L212.7 67.9 L229.3 71.5 L246.0 75.0 L262.7 78.2 L279.3 81.4 L296.0 84.4 L312.7 87.2 L329.3 89.9 L346.0 92.5 L362.7 94.9 L379.3 97.3 L396.0 99.5 L412.7 101.6 L429.3 103.6 L446.0 105.6 L462.7 107.4 L479.3 109.1 L496.0 110.8 L512.7 112.4 L529.3 113.9 L546.0 115.3"></path><line class="marker-line" x1="212.66666666666666" x2="212.66666666666666" y1="67.87475656094585" y2="144"></line><line class="marker-line" x1="46" x2="212.66666666666666" y1="67.87475656094585" y2="67.87475656094585"></line><circle class="marker" cx="212.66666666666666" cy="67.87475656094585" r="5.5"></circle><text class="axlabel" x="46" y="12">現在価値（万円）</text></svg>
+            </div>
+            <div class="card soft">
+              <p>「待つ」ほど、受け取るのは<b>将来</b>になる。だから、将来の100万円は今日の100万円より<b>小さい</b>価値で評価される。</p>
+            </div>
+          </div>
+          <div class="col">
+            <div class="card">
+              <div class="card-title">スライダーで動かす</div>
+              <div class="kpi accent">
+                <div class="kl">将来の100万円の現在価値</div>
+                <div class="kv"><span id="pvValue">61.4</span><span class="unit">万円</span></div>
+                <div class="ks" id="pvFuture">今の100万円 → 10年後 162.9万円</div>
+              </div>
+              <div class="control" style="margin-top:14px">
+                <label for="pvR">割引率 r <output id="pvRout" for="pvR">5.0%</output></label>
+                <input id="pvR" type="range" min="0" max="15" step="0.5" value="5">
+              </div>
+              <div class="control">
+                <label for="pvN">年数 n <output id="pvNout" for="pvN">10年</output></label>
+                <input id="pvN" type="range" min="1" max="30" step="1" value="10">
+              </div>
+              <div class="fnote" id="pvCalc">100 ÷ (1 + 5.0%)^10 = 61.4万円</div>
+            </div>
+            <div class="card soft">
+              <p>式の形を覚えるより、<b>「割る数が大きくなるほど、現在価値は小さくなる」</b>を体で覚えよう。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="slide-foot"><span>FE Studio ・ 金融工学の第一歩</span><span class="pg">03 / 12</span></div>
+    </section>
+
+<section class="slide" data-title="NPVで投資を比べる" data-sub="今日の視点で足し算">
+      <div class="shead">
+        <div class="kicker"><span class="knum">01</span> お金の時間価値</div>
+        <h1>NPV：今日の視点で、投資の損得をひとつに</h1>
+        <p class="lead">将来のキャッシュフローを全部「今日の円」に直して足す。<strong id="npvLead">プラスなら、ハードル・レートを上回る</strong>。</p>
+      </div>
+      <div class="body">
+        <div class="grid2">
+          <div class="col">
+            <div class="card">
+              <div class="card-title">投資案：今 −100万円、その後 3年 +40万円ずつ</div>
+              <svg id="npvTimeline" class="npv-timeline" viewBox="0 0 560 160" role="img" aria-label="投資案のキャッシュフローと割引後の価値"><text x="36" y="20" font-size="12" fill="#7d8490">キャッシュフロー（万円）</text><text x="36" y="114" font-size="11" fill="#8a8a8a">割引後</text><line class="axis" x1="36" y1="82" x2="544" y2="82"></line><circle cx="96" cy="82" r="6" fill="#d24a3d"></circle><text x="96" y="66" text-anchor="middle" font-size="16" font-weight="700" fill="#d24a3d">-100</text><text x="96" y="114" text-anchor="middle" font-size="14" font-family="var(--hand)" fill="#4f5968">-100.0</text><text x="96" y="136" text-anchor="middle" font-size="11" fill="#8b8b8b">t = 0（今）</text><circle cx="226" cy="82" r="6" fill="#1c7a5c"></circle><text x="226" y="66" text-anchor="middle" font-size="16" font-weight="700" fill="#1c7a5c">+40</text><text x="226" y="114" text-anchor="middle" font-size="14" font-family="var(--hand)" fill="#4f5968">+37.7</text><text x="226" y="136" text-anchor="middle" font-size="11" fill="#8b8b8b">t = 1（1年後）</text><circle cx="356" cy="82" r="6" fill="#1c7a5c"></circle><text x="356" y="66" text-anchor="middle" font-size="16" font-weight="700" fill="#1c7a5c">+40</text><text x="356" y="114" text-anchor="middle" font-size="14" font-family="var(--hand)" fill="#4f5968">+35.6</text><text x="356" y="136" text-anchor="middle" font-size="11" fill="#8b8b8b">t = 2（2年後）</text><circle cx="486" cy="82" r="6" fill="#1c7a5c"></circle><text x="486" y="66" text-anchor="middle" font-size="16" font-weight="700" fill="#1c7a5c">+40</text><text x="486" y="114" text-anchor="middle" font-size="14" font-family="var(--hand)" fill="#4f5968">+33.6</text><text x="486" y="136" text-anchor="middle" font-size="11" fill="#8b8b8b">t = 3（3年後）</text></svg>
+              <div class="formula tinyf" id="npvFormula">NPV = −100 + 40/(1+r) + 40/(1+r)<sup>2</sup> + 40/(1+r)<sup>3</sup></div>
+            </div>
+            <div class="card soft">
+              <p>上の <span class="hand" style="font-size:17px;color:var(--navy)">NPV</span> は、<b>割引後の価値の合計</b>。r が上がると、将来の +40 が目減りして NPV は下がる。</p>
+            </div>
+          </div>
+          <div class="col">
+            <div class="card">
+              <div class="card-title">割引率を動かす</div>
+              <div class="npv-toprow">
+                <div>
+                  <div class="small muted">NPV（万円）</div>
+                  <div class="readout-big"><span id="npvValue" data-sign="pos">+6.9</span><span class="unit">万円</span></div>
+                </div>
+                <div id="npvVerdict" class="verdict">NPV &gt; 0：割引率 r を上回る</div>
+              </div>
+              <div class="control" style="margin-top:12px">
+                <label for="npvR">割引率（ハードル・レート） r <output id="npvRout" for="npvR">6.0%</output></label>
+                <input id="npvR" type="range" min="0" max="20" step="0.5" value="6">
+              </div>
+              <div class="npv-irr">NPV = 0 になる割引率（IRR） <b id="npvIrr">9.7%</b></div>
+              <div class="fnote" id="npvCalcLine">r = 6.0% のとき：−100 + 37.7 + 35.6 + 33.6 = +6.9</div>
+            </div>
+            <div class="card soft">
+              <p>判断の物差しは <b>0</b>。NPV が 0 より大きければ「この割引率で割に合う」。<b>IRR</b> は NPV がちょうど 0 になる割引率。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="slide-foot"><span>FE Studio ・ 金融工学の第一歩</span><span class="pg">04 / 12</span></div>
+    </section>
+
+<section class="slide" data-title="リターンとリスク" data-sub="平均とばらつき">
+      <div class="shead">
+        <div class="kicker"><span class="knum">02</span> リターンとリスク</div>
+        <h1>リターンは「平均」、リスクは「<span id="riskWord">ばらつき</span>」</h1>
+        <p class="lead">同じ期待リターンでも、結果の散らばりが大きいほどハラハラする。その散らばりを数字にしたのが<strong>標準偏差 σ</strong>。</p>
+      </div>
+      <div class="body">
+        <div class="grid2">
+          <div class="col">
+            <div class="card">
+              <div class="card-title">3つのシナリオ（1年後のリターン）</div>
+              <table class="tbl">
+                <thead><tr><th>シナリオ</th><th class="num">確率</th><th class="num">リターン</th></tr></thead>
+                <tbody>
+                  <tr><td>好況</td><td class="num">30%</td><td class="num pos">+30%</td></tr>
+                  <tr><td>普通</td><td class="num">50%</td><td class="num pos">+10%</td></tr>
+                  <tr><td>不況</td><td class="num">20%</td><td class="num neg" id="badRetCell">−20%</td></tr>
+                </tbody>
+              </table>
+              <div class="control" style="margin-top:10px">
+                <label for="riskBad">不況のリターンを変えてみる <output id="riskBadOut" for="riskBad">−20%</output></label>
+                <input id="riskBad" type="range" min="-40" max="10" step="1" value="-20">
+              </div>
+            </div>
+            <div class="card soft">
+              <div class="formula smallf">E[R] = Σ p<sub>i</sub> r<sub>i</sub>　　σ = √Σ p<sub>i</sub>(r<sub>i</sub> − E[R])<sup>2</sup></div>
+              <div class="fnote">確率は合計 100%。σ は平均からのぶれ幅の目安で、大きいほど結果が散らばる。</div>
+            </div>
+          </div>
+          <div class="col">
+            <div class="kpis">
+              <div class="kpi">
+                <div class="kl">期待リターン E[R]</div>
+                <div class="kv"><span id="riskER">10.0</span><span class="unit">%</span></div>
+              </div>
+              <div class="kpi red" id="riskSdCard">
+                <div class="kl">リスク σ（標準偏差）</div>
+                <div class="kv"><span id="riskSD">17.3</span><span class="unit">%</span></div>
+              </div>
+              <div class="kpi blue">
+                <div class="kl">シャープ・レシオ</div>
+                <div class="kv"><span id="riskSharpe">0.46</span></div>
+                <div class="ks">(E[R] − 2%) / σ</div>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-title">3つの結果と平均（点線）</div>
+              <svg id="riskChart" class="chart" viewBox="0 0 560 280" role="img" aria-label="シナリオごとのリターンと期待リターン"><line class="grid" x1="42" x2="542" y1="231.77777777777777" y2="231.77777777777777"></line><text class="tick" x="34" y="235.77777777777777" text-anchor="end">−40%</text><line class="grid" x1="42" x2="542" y1="182.88888888888889" y2="182.88888888888889"></line><text class="tick" x="34" y="186.88888888888889" text-anchor="end">−20%</text><line class="zero" x1="42" x2="542" y1="134" y2="134"></line><text class="tick" x="34" y="138" text-anchor="end">0%</text><line class="grid" x1="42" x2="542" y1="85.11111111111111" y2="85.11111111111111"></line><text class="tick" x="34" y="89.11111111111111" text-anchor="end">+20%</text><line class="grid" x1="42" x2="542" y1="36.22222222222222" y2="36.22222222222222"></line><text class="tick" x="34" y="40.22222222222222" text-anchor="end">+40%</text><line class="axis" x1="42" x2="42" y1="24" y2="244"></line><rect x="108" y="60.666666666666664" width="64" height="73.33333333333334" rx="7" fill="rgba(28,122,92,.82)"></rect><text x="140" y="52.666666666666664" text-anchor="middle" font-size="16" font-weight="800" fill="#176247">+30%</text><text x="140" y="268" text-anchor="middle" font-size="12.5" fill="#5a6472" font-weight="700">好況（30%）</text><rect x="248" y="109.55555555555556" width="64" height="24.444444444444443" rx="7" fill="rgba(28,122,92,.82)"></rect><text x="280" y="101.55555555555556" text-anchor="middle" font-size="16" font-weight="800" fill="#176247">+10%</text><text x="280" y="268" text-anchor="middle" font-size="12.5" fill="#5a6472" font-weight="700">普通（50%）</text><rect x="388" y="134" width="64" height="48.888888888888886" rx="7" fill="rgba(210,74,61,.86)"></rect><text x="420" y="200.88888888888889" text-anchor="middle" font-size="16" font-weight="800" fill="#a4372b">−20%</text><text x="420" y="268" text-anchor="middle" font-size="12.5" fill="#5a6472" font-weight="700">不況（20%）</text><line x1="42" x2="542" y1="109.55555555555556" y2="109.55555555555556" stroke="#b77900" stroke-width="2" stroke-dasharray="6 5"></line><text x="542" y="102.55555555555556" text-anchor="end" font-size="13" font-weight="800" fill="#9a6500">E[R] = 10.0%</text><text class="axlabel" x="42" y="14">リターン（年率）</text></svg>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="slide-foot"><span>FE Studio ・ 金融工学の第一歩</span><span class="pg">05 / 12</span></div>
+    </section>
+
+<section class="slide" data-title="分散投資" data-sub="混ぜるとなぜ下がる？">
+      <div class="shead">
+        <div class="kicker"><span class="knum">03</span> 分散投資</div>
+        <h1>混ぜると、なぜリスクが下がる？</h1>
+        <p class="lead">値動きが同じ方向にそろわない2資産を混ぜると、ポートフォリオのばらつきは小さくなりやすい。</p>
+      </div>
+      <div class="body">
+        <div class="grid2">
+          <div class="col">
+            <div class="card">
+              <div class="card-title">2資産のポートフォリオ</div>
+              <div class="legend-row">
+                <span><i class="swatchA"></i>A：期待 8% / σ 20%</span>
+                <span><i class="swatchB"></i>B：期待 4% / σ 10%</span>
+              </div>
+              <div class="control" style="margin-top:12px">
+                <label for="divW">A の比率 w <output id="divWout" for="divW">50%</output></label>
+                <input id="divW" type="range" min="0" max="100" step="1" value="50">
+              </div>
+              <div class="control">
+                <label for="divRho">相関 ρ（A と B の動きやすさ） <output id="divRhoout" for="divRho">0.2</output></label>
+                <input id="divRho" type="range" min="-1" max="1" step="0.1" value="0.2">
+              </div>
+              <div class="fnote">ρ = +1：完全に同じ方向、ρ = 0：無関係、ρ = −1：完全に逆方向。</div>
+            </div>
+            <div class="kpis">
+              <div class="kpi">
+                <div class="kl">期待リターン E[R<sub>p</sub>]</div>
+                <div class="kv"><span id="divER">6.0</span><span class="unit">%</span></div>
+              </div>
+              <div class="kpi red">
+                <div class="kl">リスク σ<sub>p</sub></div>
+                <div class="kv"><span id="divSD">12.0</span><span class="unit">%</span></div>
+              </div>
+            </div>
+            <div class="card soft">
+              <p>期待リターンは加重平均のまま。<em>リスクだけ</em>が相関と比率で変わる。相関が低いほど、<span id="divKey">曲線が左にふくらむ</span>。</p>
+            </div>
+          </div>
+          <div class="col">
+            <div class="card">
+              <div class="card-title">リスク・リターン地図（w を 0→100% に動かした軌跡）</div>
+              <svg id="divChart" class="chart" viewBox="0 0 560 340" role="img" aria-label="ポートフォリオのリスクと期待リターン"><line class="grid" x1="52" x2="542" y1="298" y2="298"></line><text class="tick" x="44" y="302" text-anchor="end">2%</text><line class="grid" x1="52" x2="542" y1="229" y2="229"></line><text class="tick" x="44" y="233" text-anchor="end">4%</text><line class="grid" x1="52" x2="542" y1="160" y2="160"></line><text class="tick" x="44" y="164" text-anchor="end">6%</text><line class="grid" x1="52" x2="542" y1="91" y2="91"></line><text class="tick" x="44" y="95" text-anchor="end">8%</text><line class="grid" x1="52" x2="542" y1="22" y2="22"></line><text class="tick" x="44" y="26" text-anchor="end">10%</text><line class="grid" x1="52" x2="52" y1="22" y2="298"></line><text class="tick" x="52" y="316" text-anchor="middle">0%</text><line class="grid" x1="154.08333333333331" x2="154.08333333333331" y1="22" y2="298"></line><text class="tick" x="154.08333333333331" y="316" text-anchor="middle">5%</text><line class="grid" x1="256.16666666666663" x2="256.16666666666663" y1="22" y2="298"></line><text class="tick" x="256.16666666666663" y="316" text-anchor="middle">10%</text><line class="grid" x1="358.25" x2="358.25" y1="22" y2="298"></line><text class="tick" x="358.25" y="316" text-anchor="middle">15%</text><line class="grid" x1="460.3333333333333" x2="460.3333333333333" y1="22" y2="298"></line><text class="tick" x="460.3333333333333" y="316" text-anchor="middle">20%</text><line class="axis" x1="52" x2="52" y1="22" y2="298"></line><line class="axis" x1="52" x2="542" y1="298" y2="298"></line><path class="curve" d="M256.2 229.0 L255.0 227.6 L253.9 226.2 L252.9 224.9 L251.9 223.5 L251.0 222.1 L250.3 220.7 L249.6 219.3 L249.0 218.0 L248.5 216.6 L248.0 215.2 L247.7 213.8 L247.5 212.4 L247.3 211.1 L247.2 209.7 L247.2 208.3 L247.4 206.9 L247.6 205.5 L247.8 204.2 L248.2 202.8 L248.7 201.4 L249.2 200.0 L249.9 198.6 L250.6 197.3 L251.4 195.9 L252.3 194.5 L253.3 193.1 L254.3 191.7 L255.5 190.4 L256.7 189.0 L258.0 187.6 L259.4 186.2 L260.8 184.8 L262.3 183.5 L263.9 182.1 L265.6 180.7 L267.3 179.3 L269.1 177.9 L271.0 176.6 L272.9 175.2 L274.9 173.8 L277.0 172.4 L279.1 171.0 L281.2 169.7 L283.4 168.3 L285.7 166.9 L288.1 165.5 L290.4 164.1 L292.9 162.8 L295.3 161.4 L297.8 160.0 L300.4 158.6 L303.0 157.2 L305.7 155.9 L308.4 154.5 L311.1 153.1 L313.9 151.7 L316.7 150.3 L319.5 149.0 L322.4 147.6 L325.3 146.2 L328.3 144.8 L331.2 143.4 L334.2 142.1 L337.3 140.7 L340.3 139.3 L343.4 137.9 L346.6 136.5 L349.7 135.2 L352.9 133.8 L356.1 132.4 L359.3 131.0 L362.5 129.6 L365.8 128.3 L369.1 126.9 L372.4 125.5 L375.7 124.1 L379.1 122.7 L382.4 121.4 L385.8 120.0 L389.2 118.6 L392.6 117.2 L396.1 115.8 L399.5 114.5 L403.0 113.1 L406.5 111.7 L410.0 110.3 L413.5 108.9 L417.0 107.6 L420.6 106.2 L424.1 104.8 L427.7 103.4 L431.3 102.0 L434.9 100.7 L438.5 99.3 L442.1 97.9 L445.7 96.5 L449.4 95.1 L453.0 93.8 L456.7 92.4 L460.3 91.0"></path><circle class="marker blue" cx="460.3333333333333" cy="91" r="6.5"></circle><circle class="marker green" cx="256.16666666666663" cy="229" r="6.5"></circle><text x="469.3333333333333" y="83" font-size="14" font-weight="800" fill="#2f66b0">A</text><text x="265.16666666666663" y="245" font-size="14" font-weight="800" fill="#1c7a5c">B</text><line class="marker-line" x1="297.84922265034265" x2="297.84922265034265" y1="160" y2="298"></line><line class="marker-line" x1="52" x2="297.84922265034265" y1="160" y2="160"></line><circle class="marker" cx="297.84922265034265" cy="160" r="7"></circle><text class="axlabel" x="52" y="14">期待リターン（年率）</text><text class="axlabel" x="542" y="332" text-anchor="end">リスク σ（年率）</text></svg>
+              <div class="legend-row">
+                <span><i class="swatchA"></i>A</span>
+                <span><i class="swatchB"></i>B</span>
+                <span><i class="swatchP"></i>今の組み合わせ</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="slide-foot"><span>FE Studio ・ 金融工学の第一歩</span><span class="pg">06 / 12</span></div>
+    </section>
+
+<section class="slide" data-title="CAPMとβ" data-sub="市場への感応度">
+      <div class="shead">
+        <div class="kicker"><span class="knum">04</span> CAPM</div>
+        <h1>β（ベータ）は、市場への感応度</h1>
+        <p class="lead">市場全体が動いたとき、その資産は平均してどれくらい動くか。CAPM はそれを「必要なリターン」に変える。</p>
+      </div>
+      <div class="body">
+        <div class="grid2">
+          <div class="col">
+            <div class="card">
+              <div class="formula" id="capmFormula">E[R] = r<sub>f</sub> + <span id="betaSym"><var>β</var></span> × (E[R<sub>m</sub>] − r<sub>f</sub>)</div>
+              <div class="fnote">r<sub>f</sub> = 2%（無リスク金利）、市場リスクプレミアム = 6%（E[R<sub>m</sub>] − r<sub>f</sub>）と仮定。</div>
+              <div class="control" style="margin-top:10px">
+                <label for="betaSlider">ベータ β <output id="betaOut" for="betaSlider">1.00</output></label>
+                <input id="betaSlider" type="range" min="0" max="2" step="0.01" value="1">
+              </div>
+              <div class="kpi accent" style="margin-top:8px">
+                <div class="kl">CAPM が示す必要リターン</div>
+                <div class="kv"><span id="capmER">8.0</span><span class="unit">%</span></div>
+                <div class="ks" id="capmCalc">2% + 1.00 × 6% = 8.0%</div>
+              </div>
+            </div>
+            <div class="card soft">
+              <div class="card-title">合成データで推定した β</div>
+              <div class="beta-chips">
+                <button class="beta-chip" data-beta="0.15"><span class="nm">CORE_BOND</span><b>β 0.15</b><span>R² 0.54</span></button>
+                <button class="beta-chip" data-beta="0.86"><span class="nm">BALANCED</span><b>β 0.86</b><span>R² 0.92</span></button>
+                <button class="beta-chip" data-beta="1.26"><span class="nm">GROWTH</span><b>β 1.26</b><span>R² 0.86</span></button>
+              </div>
+              <div class="tiny" style="margin-top:12px">週次 2022-01-14〜2024-12-27・MKT・r<sub>f</sub> 2%。過去の推定値で、将来の β ではない。</div>
+            </div>
+          </div>
+          <div class="col">
+            <div class="card">
+              <div class="card-title">証券市場線（SML）：β と必要リターン</div>
+              <svg id="capmChart" class="chart" viewBox="0 0 560 330" role="img" aria-label="ベータと必要リターンの関係"><line class="axis" x1="50" x2="544" y1="288" y2="288"></line><text class="tick" x="42" y="292" text-anchor="end">0%</text><line class="grid" x1="50" x2="544" y1="222" y2="222"></line><text class="tick" x="42" y="226" text-anchor="end">4%</text><line class="grid" x1="50" x2="544" y1="156" y2="156"></line><text class="tick" x="42" y="160" text-anchor="end">8%</text><line class="grid" x1="50" x2="544" y1="90" y2="90"></line><text class="tick" x="42" y="94" text-anchor="end">12%</text><line class="grid" x1="50" x2="544" y1="24" y2="24"></line><text class="tick" x="42" y="28" text-anchor="end">16%</text><line class="grid" x1="50" x2="50" y1="24" y2="288"></line><text class="tick" x="50" y="306" text-anchor="middle">0.0</text><line class="grid" x1="173.5" x2="173.5" y1="24" y2="288"></line><text class="tick" x="173.5" y="306" text-anchor="middle">0.5</text><line class="grid" x1="297" x2="297" y1="24" y2="288"></line><text class="tick" x="297" y="306" text-anchor="middle">1.0</text><line class="grid" x1="420.5" x2="420.5" y1="24" y2="288"></line><text class="tick" x="420.5" y="306" text-anchor="middle">1.5</text><line class="grid" x1="544" x2="544" y1="24" y2="288"></line><text class="tick" x="544" y="306" text-anchor="middle">2.0</text><line class="axis" x1="50" x2="50" y1="24" y2="288"></line><line class="curve" x1="50" y1="255" x2="544" y2="57"></line><line class="marker-line" x1="297" x2="297" y1="156" y2="288"></line><line class="marker-line" x1="50" x2="297" y1="156" y2="156"></line><circle class="marker" cx="297" cy="156" r="6.5"></circle><text class="axlabel" x="538" y="276" text-anchor="end" font-size="12" fill="#7d8490">切片 = r_f = 2%</text><text class="axlabel" x="50" y="14">必要リターン（年率）</text><text class="axlabel" x="544" y="322" text-anchor="end">ベータ β</text></svg>
+            </div>
+            <div class="card soft">
+              <p>β が大きい資産は、市場と同じ方向に<b>大きく</b>動きやすい。投資家はその分のリターンを要求する。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="slide-foot"><span>FE Studio ・ 金融工学の第一歩</span><span class="pg">07 / 12</span></div>
+    </section>
+
+<section class="slide" data-title="債券の価格と利回り" data-sub="金利と価格のシーソー">
+      <div class="shead">
+        <div class="kicker"><span class="knum">05</span> 債券</div>
+        <h1>金利が上がると、債券価格は<span id="bondWord">下がる</span></h1>
+        <p class="lead">債券は「将来の固定キャッシュフローの束」。割引率（利回り）が上がると、その束の現在価値は下がる。</p>
+      </div>
+      <div class="body">
+        <div class="grid2">
+          <div class="col">
+            <div class="card">
+              <div class="card-title">債券の条件（例）</div>
+              <div class="pill-row">
+                <span class="pill">額面 $1,000</span>
+                <span class="pill">クーポン 5.00%</span>
+                <span class="pill">残存 10年</span>
+                <span class="pill">半年払い</span>
+              </div>
+              <div class="control" style="margin-top:12px">
+                <label for="bondY">利回り（年率） <output id="bondYout" for="bondY">5.00%</output></label>
+                <input id="bondY" type="range" min="1" max="10" step="0.25" value="5">
+              </div>
+              <div class="kpis" style="margin-top:10px">
+                <div class="kpi accent" id="bondPriceCard">
+                  <div class="kl">債券価格</div>
+                  <div class="kv">$<span id="bondPrice">1,000.00</span></div>
+                </div>
+                <div class="kpi">
+                  <div class="kl">額面との差</div>
+                  <div class="kv"><span id="bondDelta">+0.00</span><span class="unit">%</span></div>
+                  <div class="ks">額面 $1,000 との比較</div>
+                </div>
+              </div>
+            </div>
+            <div class="card soft">
+              <div class="formula smallf">P = Σ<span style="font-size:.62em;vertical-align:.6em">t=1..20</span> <span class="frac"><span class="num">25</span><span class="den">(1 + y/2)<sup>t</sup></span></span> + <span class="frac"><span class="num">1,000</span><span class="den">(1 + y/2)<sup>20</sup></span></span></div>
+              <div class="fnote">クーポンは半年ごとに $25。将来の受け取りを「利回り y」で今日の価値に直す。</div>
+            </div>
+          </div>
+          <div class="col">
+            <div class="card">
+              <div class="card-title">価格と利回りの関係（シーソー）</div>
+              <svg id="bondChart" class="chart" viewBox="0 0 560 360" role="img" aria-label="利回りと債券価格の関係"><line class="grid" x1="54" x2="544" y1="316" y2="316"></line><text class="tick" x="46" y="320" text-anchor="end">$600</text><line class="grid" x1="54" x2="544" y1="247.2941176470588" y2="247.2941176470588"></line><text class="tick" x="46" y="251.2941176470588" text-anchor="end">$800</text><line class="grid" x1="54" x2="544" y1="178.58823529411765" y2="178.58823529411765"></line><text class="tick" x="46" y="182.58823529411765" text-anchor="end">$1000</text><line class="grid" x1="54" x2="544" y1="109.88235294117646" y2="109.88235294117646"></line><text class="tick" x="46" y="113.88235294117646" text-anchor="end">$1200</text><line class="grid" x1="54" x2="544" y1="41.17647058823529" y2="41.17647058823529"></line><text class="tick" x="46" y="45.17647058823529" text-anchor="end">$1400</text><line class="grid" x1="108.44444444444446" x2="108.44444444444446" y1="24" y2="316"></line><text class="tick" x="108.44444444444446" y="334" text-anchor="middle">2%</text><line class="grid" x1="217.33333333333334" x2="217.33333333333334" y1="24" y2="316"></line><text class="tick" x="217.33333333333334" y="334" text-anchor="middle">4%</text><line class="grid" x1="326.2222222222222" x2="326.2222222222222" y1="24" y2="316"></line><text class="tick" x="326.2222222222222" y="334" text-anchor="middle">6%</text><line class="grid" x1="435.1111111111112" x2="435.1111111111112" y1="24" y2="316"></line><text class="tick" x="435.1111111111112" y="334" text-anchor="middle">8%</text><line class="grid" x1="544.0000000000001" x2="544.0000000000001" y1="24" y2="316"></line><text class="tick" x="544.0000000000001" y="334" text-anchor="middle">10%</text><line class="axis" x1="54" x2="54" y1="24" y2="316"></line><line class="axis" x1="54" x2="544" y1="316" y2="316"></line><line class="marker-line" x1="54" x2="544" y1="178.58823529411765" y2="178.58823529411765" stroke="#b79d6b"></line><text x="544" y="172.58823529411765" text-anchor="end" font-size="11.5" fill="#9b8863">額面 $1,000</text><path class="area" d="M54.0 48.1 L59.4 52.0 L64.9 55.9 L70.3 59.8 L75.8 63.6 L81.2 67.3 L86.7 71.0 L92.1 74.7 L97.6 78.4 L103.0 82.0 L108.4 85.6 L113.9 89.2 L119.3 92.7 L124.8 96.1 L130.2 99.6 L135.7 103.0 L141.1 106.4 L146.6 109.7 L152.0 113.1 L157.4 116.4 L162.9 119.6 L168.3 122.8 L173.8 126.0 L179.2 129.2 L184.7 132.3 L190.1 135.4 L195.6 138.5 L201.0 141.5 L206.4 144.6 L211.9 147.5 L217.3 150.5 L222.8 153.4 L228.2 156.3 L233.7 159.2 L239.1 162.1 L244.6 164.9 L250.0 167.7 L255.4 170.4 L260.9 173.2 L266.3 175.9 L271.8 178.6 L277.2 181.3 L282.7 183.9 L288.1 186.5 L293.6 189.1 L299.0 191.7 L304.4 194.2 L309.9 196.7 L315.3 199.2 L320.8 201.7 L326.2 204.1 L331.7 206.6 L337.1 209.0 L342.6 211.4 L348.0 213.7 L353.4 216.0 L358.9 218.4 L364.3 220.7 L369.8 222.9 L375.2 225.2 L380.7 227.4 L386.1 229.6 L391.6 231.8 L397.0 234.0 L402.4 236.1 L407.9 238.3 L413.3 240.4 L418.8 242.5 L424.2 244.5 L429.7 246.6 L435.1 248.6 L440.6 250.6 L446.0 252.6 L451.4 254.6 L456.9 256.6 L462.3 258.5 L467.8 260.4 L473.2 262.3 L478.7 264.2 L484.1 266.1 L489.6 268.0 L495.0 269.8 L500.4 271.6 L505.9 273.4 L511.3 275.2 L516.8 277.0 L522.2 278.7 L527.7 280.5 L533.1 282.2 L538.6 283.9 L544.0 285.6 L 544.0 316 L 54.0 316 Z"></path><path class="curve" d="M54.0 48.1 L59.4 52.0 L64.9 55.9 L70.3 59.8 L75.8 63.6 L81.2 67.3 L86.7 71.0 L92.1 74.7 L97.6 78.4 L103.0 82.0 L108.4 85.6 L113.9 89.2 L119.3 92.7 L124.8 96.1 L130.2 99.6 L135.7 103.0 L141.1 106.4 L146.6 109.7 L152.0 113.1 L157.4 116.4 L162.9 119.6 L168.3 122.8 L173.8 126.0 L179.2 129.2 L184.7 132.3 L190.1 135.4 L195.6 138.5 L201.0 141.5 L206.4 144.6 L211.9 147.5 L217.3 150.5 L222.8 153.4 L228.2 156.3 L233.7 159.2 L239.1 162.1 L244.6 164.9 L250.0 167.7 L255.4 170.4 L260.9 173.2 L266.3 175.9 L271.8 178.6 L277.2 181.3 L282.7 183.9 L288.1 186.5 L293.6 189.1 L299.0 191.7 L304.4 194.2 L309.9 196.7 L315.3 199.2 L320.8 201.7 L326.2 204.1 L331.7 206.6 L337.1 209.0 L342.6 211.4 L348.0 213.7 L353.4 216.0 L358.9 218.4 L364.3 220.7 L369.8 222.9 L375.2 225.2 L380.7 227.4 L386.1 229.6 L391.6 231.8 L397.0 234.0 L402.4 236.1 L407.9 238.3 L413.3 240.4 L418.8 242.5 L424.2 244.5 L429.7 246.6 L435.1 248.6 L440.6 250.6 L446.0 252.6 L451.4 254.6 L456.9 256.6 L462.3 258.5 L467.8 260.4 L473.2 262.3 L478.7 264.2 L484.1 266.1 L489.6 268.0 L495.0 269.8 L500.4 271.6 L505.9 273.4 L511.3 275.2 L516.8 277.0 L522.2 278.7 L527.7 280.5 L533.1 282.2 L538.6 283.9 L544.0 285.6"></path><line class="marker-line" x1="271.7777777777778" x2="271.7777777777778" y1="178.58823529411717" y2="316"></line><circle class="marker" cx="271.7777777777778" cy="178.58823529411717" r="6.5"></circle><text class="axlabel" x="54" y="14">価格（$）</text><text class="axlabel" x="544" y="352" text-anchor="end">利回り（年率）</text></svg>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="slide-foot"><span>FE Studio ・ 金融工学の第一歩</span><span class="pg">08 / 12</span></div>
+    </section>
+
+<section class="slide" data-title="デュレーション" data-sub="金利の物差し">
+      <div class="shead">
+        <div class="kicker"><span class="knum">05</span> 債券</div>
+        <h1>デュレーションは「金利の物差し」</h1>
+        <p class="lead">金利が1%動いたとき、価格が何%動くか。1次近似がデュレーション、曲がりを補うのが凸性。</p>
+      </div>
+      <div class="body">
+        <div class="grid2" style="grid-template-columns: 480px minmax(0, 1fr);">
+          <div class="col">
+            <div class="kpis">
+              <div class="kpi">
+                <div class="kl">マコーレー</div>
+                <div class="kv"><span>7.99</span><span class="unit">年</span></div>
+                <div class="ks">平均回収期間</div>
+              </div>
+              <div class="kpi blue">
+                <div class="kl">修正デュレーション</div>
+                <div class="kv"><span>7.79</span></div>
+                <div class="ks">金利 +1% で約 −7.79%</div>
+              </div>
+              <div class="kpi">
+                <div class="kl">凸性</div>
+                <div class="kv"><span>73.63</span></div>
+                <div class="ks">曲がりの補正</div>
+              </div>
+            </div>
+            <div class="card soft">
+              <div class="formula smallf">ΔP / P ≈ −D<sub>mod</sub>·Δy + ½·凸性·(Δy)<sup>2</sup></div>
+              <div class="fnote">5%・10年・半年払い・額面 $1,000 の債券（FE Studio の計算）。デュレーションは 1 次近似、凸性は 2 次近似。</div>
+            </div>
+            <div class="card">
+              <p>デュレーションは<b>平均回収期間</b>でもあり、<b>金利変化への価格感応度</b>でもある。長いほど、金利の影響を受けやすい。</p>
+            </div>
+          </div>
+          <div class="col">
+            <div class="card">
+              <div class="card-title">金利を動かして、3つの推定をくらべる</div>
+              <div class="control">
+                <label for="durDy">利回りの変化 Δy <output id="durDyOut" for="durDy">+100bp</output></label>
+                <input id="durDy" type="range" min="-200" max="200" step="10" value="100">
+              </div>
+              <div class="small muted" style="margin-top:2px">元の利回り 5.00% → <span id="durNewYield">6.00%</span></div>
+              <div class="dur-bars">
+                <div class="dur-row">
+                  <div class="dl">実際の価格<small>正確に再計算</small></div>
+                  <div class="dur-track"><div class="dur-fill exact" id="durBarExact" style="width: 58.7276%;"></div></div>
+                  <div class="dur-value" id="durExact">$925.61</div>
+                </div>
+                <div class="dur-row">
+                  <div class="dl">デュレーションのみ<small>1次近似</small></div>
+                  <div class="dur-track"><div class="dur-fill" id="durBarOnly" style="width: 40.6474%;"></div></div>
+                  <div class="dur-value" id="durOnly">$922.05</div>
+                </div>
+                <div class="dur-err" id="durErrOnly">誤差 −$3.56（過小評価）</div>
+                <div class="dur-row">
+                  <div class="dl">+ 凸性<small>2次近似</small></div>
+                  <div class="dur-track"><div class="dur-fill conv" id="durBarConv" style="width: 59.3526%;"></div></div>
+                  <div class="dur-value" id="durConv">$925.74</div>
+                </div>
+                <div class="dur-err" id="durErrConv">誤差 +$0.12</div>
+              </div>
+              <div class="fnote" style="margin-top:12px">デュレーションは直線の近似。金利の変化が大きいと曲がりが効いてくるので、凸性で補正する。</div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="slide-foot"><span>FE Studio ・ 金融工学の第一歩</span><span class="pg">09 / 12</span></div>
+    </section>
+
+<section class="slide" data-title="オプションのペイオフ" data-sub="権利を折れ線で読む">
+      <div class="shead">
+        <div class="kicker"><span class="knum">06</span> オプション</div>
+        <h1>オプションは「権利」。ペイオフは折れ線で考える</h1>
+        <p class="lead">買う人はプレミアムを払い、満期に「権利を行使するか」を選べる。買い手の損失はプレミアムに限定される。</p>
+      </div>
+      <div class="body">
+        <div class="grid2" style="grid-template-columns: 380px minmax(0, 1fr);">
+          <div class="col">
+            <div class="card">
+              <div class="card-title">言葉の整理</div>
+              <p><strong>コール</strong>：買う権利　　<strong>プット</strong>：売る権利</p>
+              <p><strong>プレミアム</strong>：権利の値段（買い手が払う）</p>
+              <p style="margin-top:6px"><strong>損益 = ペイオフ − プレミアム</strong></p>
+            </div>
+            <div class="card soft">
+              <div class="formula tinyf" id="optFormula">コール買い：損益 = max(S − 100, 0) − 8</div>
+              <div class="fnote" id="optPremNote">K = 行使価格 100、プレミアム 8。1株あたり・満期時点。</div>
+            </div>
+            <div class="card">
+              <p class="small">ここでは満期の損益だけを見る。満期前の価格は原資産・時間・ボラティリティで変わる。税金・手数料・早期行使は考えない。</p>
+            </div>
+          </div>
+          <div class="col">
+            <div class="card">
+              <div class="pill-row opt-tabs">
+                <button class="pill active" data-opt="call" aria-pressed="true">コール買い</button>
+                <button class="pill" data-opt="put" aria-pressed="false">プット買い</button>
+                <button class="pill" data-opt="shortcall" aria-pressed="false">コール売り</button>
+              </div>
+              <div class="opt-chart-wrap">
+                <svg id="optChart" class="chart" viewBox="0 0 700 250" role="img" aria-label="満期の損益グラフ"><line class="grid" x1="52" x2="682" y1="201.06666666666666" y2="201.06666666666666"></line><text class="tick" x="44" y="205.06666666666666" text-anchor="end">−10</text><line class="zero" x1="52" x2="682" y1="168.73333333333332" y2="168.73333333333332"></line><text class="tick" x="44" y="172.73333333333332" text-anchor="end">0</text><line class="grid" x1="52" x2="682" y1="136.4" y2="136.4"></line><text class="tick" x="44" y="140.4" text-anchor="end">+10</text><line class="grid" x1="52" x2="682" y1="104.06666666666666" y2="104.06666666666666"></line><text class="tick" x="44" y="108.06666666666666" text-anchor="end">+20</text><line class="grid" x1="52" x2="682" y1="71.73333333333333" y2="71.73333333333333"></line><text class="tick" x="44" y="75.73333333333333" text-anchor="end">+30</text><line class="grid" x1="52" x2="682" y1="39.4" y2="39.4"></line><text class="tick" x="44" y="43.4" text-anchor="end">+40</text><line class="grid" x1="52" x2="52" y1="20" y2="214"></line><text class="tick" x="52" y="232" text-anchor="middle">$50</text><line class="grid" x1="209.5" x2="209.5" y1="20" y2="214"></line><text class="tick" x="209.5" y="232" text-anchor="middle">$75</text><line class="grid" x1="367" x2="367" y1="20" y2="214"></line><text class="tick" x="367" y="232" text-anchor="middle">$100</text><line class="grid" x1="524.5" x2="524.5" y1="20" y2="214"></line><text class="tick" x="524.5" y="232" text-anchor="middle">$125</text><line class="grid" x1="682" x2="682" y1="20" y2="214"></line><text class="tick" x="682" y="232" text-anchor="middle">$150</text><line class="axis" x1="52" x2="52" y1="20" y2="214"></line><line class="axis" x1="52" x2="682" y1="214" y2="214"></line><line class="marker-line" x1="367" x2="367" y1="20" y2="214"></line><text x="362" y="32" text-anchor="end" font-size="11.5" fill="#8f8672">K = $100</text><path class="curve" d="M52.0 194.6 L58.3 194.6 L64.6 194.6 L70.9 194.6 L77.2 194.6 L83.5 194.6 L89.8 194.6 L96.1 194.6 L102.4 194.6 L108.7 194.6 L115.0 194.6 L121.3 194.6 L127.6 194.6 L133.9 194.6 L140.2 194.6 L146.5 194.6 L152.8 194.6 L159.1 194.6 L165.4 194.6 L171.7 194.6 L178.0 194.6 L184.3 194.6 L190.6 194.6 L196.9 194.6 L203.2 194.6 L209.5 194.6 L215.8 194.6 L222.1 194.6 L228.4 194.6 L234.7 194.6 L241.0 194.6 L247.3 194.6 L253.6 194.6 L259.9 194.6 L266.2 194.6 L272.5 194.6 L278.8 194.6 L285.1 194.6 L291.4 194.6 L297.7 194.6 L304.0 194.6 L310.3 194.6 L316.6 194.6 L322.9 194.6 L329.2 194.6 L335.5 194.6 L341.8 194.6 L348.1 194.6 L354.4 194.6 L360.7 194.6 L367.0 194.6 L373.3 191.4 L379.6 188.1 L385.9 184.9 L392.2 181.7 L398.5 178.4 L404.8 175.2 L411.1 172.0 L417.4 168.7 L423.7 165.5 L430.0 162.3 L436.3 159.0 L442.6 155.8 L448.9 152.6 L455.2 149.3 L461.5 146.1 L467.8 142.9 L474.1 139.6 L480.4 136.4 L486.7 133.2 L493.0 129.9 L499.3 126.7 L505.6 123.5 L511.9 120.2 L518.2 117.0 L524.5 113.8 L530.8 110.5 L537.1 107.3 L543.4 104.1 L549.7 100.8 L556.0 97.6 L562.3 94.4 L568.6 91.1 L574.9 87.9 L581.2 84.7 L587.5 81.4 L593.8 78.2 L600.1 75.0 L606.4 71.7 L612.7 68.5 L619.0 65.3 L625.3 62.0 L631.6 58.8 L637.9 55.6 L644.2 52.3 L650.5 49.1 L656.8 45.9 L663.1 42.6 L669.4 39.4 L675.7 36.2 L682.0 32.9"></path><line class="marker-line" x1="417.4" x2="417.4" y1="168.73333333333332" y2="214"></line><text x="423.4" y="159.73333333333332" font-size="12" font-weight="700" fill="#d24a3d">損益分岐点 $108</text><line class="marker-line" x1="367" x2="367" y1="194.6" y2="214"></line><circle class="marker" cx="367" cy="194.6" r="6.5"></circle><text class="axlabel" x="52" y="13">満期の損益（$ / 株）</text><text class="axlabel" x="682" y="242" text-anchor="end">満期の株価 S（$）</text></svg>
+              </div>
+              <div class="control" style="margin-top:4px">
+                <label for="optS">満期の株価 S <output id="optSout" for="optS">$100</output></label>
+                <input id="optS" type="range" min="50" max="150" step="1" value="100">
+              </div>
+              <div class="opt-kpis">
+                <div class="kpi accent">
+                  <div class="kl">この S での損益（1株）</div>
+                  <div class="kv"><span id="optPL" data-sign="neg">−$8</span></div>
+                </div>
+                <div class="kpi">
+                  <div class="kl">損益分岐点</div>
+                  <div class="kv"><span id="optBE">$108</span></div>
+                </div>
+                <div class="kpi" id="optMaxLossBox">
+                  <div class="kl">最大損失</div>
+                  <div class="kv"><span id="optMaxLoss">$8</span></div>
+                  <div class="ks" id="optMaxLossNote">プレミアムが上限</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="slide-foot"><span>FE Studio ・ 金融工学の第一歩</span><span class="pg">10 / 12</span></div>
+    </section>
+
+<section class="slide" data-title="ミニクイズ" data-sub="3問で確認">
+      <div class="shead">
+        <div class="kicker"><span class="knum">CHECK</span> ミニクイズ</div>
+        <h1>ミニクイズ：3問</h1>
+        <p class="lead">答えを押すと、その場でフィードバックが出ます。間違えたら、その問題のスライドに戻ってOK。</p>
+      </div>
+      <div class="body">
+        <div class="quiz-grid">
+          <div class="q-card" data-q="0">
+            <div class="qnum">Q1 ・ 時間価値</div>
+            <div class="qtext">割引率 r が上がると、将来の100万円の現在価値は？</div>
+            <div class="q-options">
+              <button class="q-opt" type="button" data-q="0" data-a="0">大きくなる</button>
+              <button class="q-opt" type="button" data-q="0" data-a="1">小さくなる</button>
+              <button class="q-opt" type="button" data-q="0" data-a="2">変わらない</button>
+            </div>
+            <div class="q-feedback" id="qf0"></div>
+          </div>
+          <div class="q-card" data-q="1">
+            <div class="qnum">Q2 ・ 分散投資</div>
+            <div class="qtext">A と B の相関が +1 に近いとき、分散投資のリスク低減効果は？</div>
+            <div class="q-options">
+              <button class="q-opt" type="button" data-q="1" data-a="0">ほとんど期待できない</button>
+              <button class="q-opt" type="button" data-q="1" data-a="1">とても大きくなる</button>
+              <button class="q-opt" type="button" data-q="1" data-a="2">必ず損になる</button>
+            </div>
+            <div class="q-feedback" id="qf1"></div>
+          </div>
+          <div class="q-card" data-q="2">
+            <div class="qnum">Q3 ・ CAPM</div>
+            <div class="qtext">β = 1.5 の資産。市場が −2% 動くとき、CAPM 上の期待変化は？</div>
+            <div class="q-options">
+              <button class="q-opt" type="button" data-q="2" data-a="0">−3%</button>
+              <button class="q-opt" type="button" data-q="2" data-a="1">−2%</button>
+              <button class="q-opt" type="button" data-q="2" data-a="2">+3%</button>
+            </div>
+            <div class="q-feedback" id="qf2"></div>
+          </div>
+        </div>
+        <div class="quiz-bar">
+          <span class="quiz-score" id="quizScore">0 / 3 正解</span>
+          <span class="quiz-msg" id="quizMsg">まずは1問目から。迷ったら、前のスライドに戻ってOK。</span>
+          <button class="pill" id="quizReset" type="button">リセット</button>
+        </div>
+      </div>
+      <div class="slide-foot"><span>FE Studio ・ 金融工学の第一歩</span><span class="pg">11 / 12</span></div>
+    </section>
+
+<section class="slide" data-title="まとめと次の一歩" data-sub="6つの言葉を自分の言葉で">
+      <div class="shead">
+        <div class="kicker"><span class="knum">まとめ</span> 今日の6つ</div>
+        <h1>6つの言葉を、<span id="summaryKey">自分の言葉で</span></h1>
+        <p class="lead">式を暗記しなくて大丈夫。まずは「何を測っている道具か」を、それぞれ一言で説明できるようになろう。</p>
+      </div>
+      <div class="body">
+        <div class="sum-grid">
+          <div class="sum-card">
+            <div class="sn">01 ・ 現在価値</div>
+            <h3>時間をまたいで比べる</h3>
+            <p>将来のお金を割引いて、今日の価値に直す。<b>r が上がると PV は下がる</b>。</p>
+          </div>
+          <div class="sum-card">
+            <div class="sn">02 ・ リターンとリスク</div>
+            <h3>平均とばらつき</h3>
+            <p>リターンは平均、リスクは標準偏差 σ。平均だけを見ると、痛い目にあった後に気づく。</p>
+          </div>
+          <div class="sum-card">
+            <div class="sn">03 ・ 分散投資</div>
+            <h3>相関が低いと効く</h3>
+            <p>同じ方向に動かない資産を混ぜると、同じ期待リターンでリスクを下げやすい。</p>
+          </div>
+          <div class="sum-card">
+            <div class="sn">04 ・ CAPM と β</div>
+            <h3>市場への感応度</h3>
+            <p>E[R] = r<sub>f</sub> + β × 市場リスクプレミアム。β は過去の推定値で、将来を保証しない。</p>
+          </div>
+          <div class="sum-card">
+            <div class="sn">05 ・ 債券とデュレーション</div>
+            <h3>金利と価格はシーソー</h3>
+            <p>金利↑ で価格↓。デュレーションは金利変化に対する価格の感応度で、平均回収期間でもある。</p>
+          </div>
+          <div class="sum-card">
+            <div class="sn">06 ・ オプションのペイオフ</div>
+            <h3>権利は折れ線で表す</h3>
+            <p>コール買いの最大損失はプレミアム。損益分岐点 = 行使価格 + プレミアム。</p>
+          </div>
+        </div>
+        <div class="next-step">
+          <div>
+            <div class="ns-label">次の一歩</div>
+            <h3>45分ラボ：合成データで「リターンとリスク」を測る</h3>
+            <p>FE Studio の fe_lab で作ったガイド付き演習。保存レポートと図も開けます。数値はすべて合成データで、投資助言ではありません。</p>
+          </div>
+          <div class="next-links">
+            <a href="artifacts/labs/risk_return-lab.md" target="_blank" rel="noopener">ラボのブリーフ</a>
+            <a href="artifacts/returns/lesson-risk-return/report.html" target="_blank" rel="noopener">リターンのレポート</a>
+            <a href="artifacts/bond/lesson-bond-5pct-10y/report.html" target="_blank" rel="noopener">債券レポート</a>
+          </div>
+        </div>
+      </div>
+      <div class="slide-foot"><span>FE Studio ・ 金融工学の第一歩 ・ 教育目的の試算</span><span class="pg">12 / 12</span></div>
+    </section>

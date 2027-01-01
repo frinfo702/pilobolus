@@ -1,0 +1,55 @@
+{
+  "kind": "bond",
+  "label": "lesson-bond-5pct-10y",
+  "currency": "USD",
+  "faceValue": 1000.0,
+  "couponRate": 0.05,
+  "yearsToMaturity": 10.0,
+  "paymentsPerYear": 2,
+  "yieldToMaturity": 0.05,
+  "periods": 20,
+  "price": 1000.0000000000014,
+  "currentYield": 0.04999999999999993,
+  "macaulayDuration": 7.989445671393993,
+  "modifiedDuration": 7.794581142823408,
+  "convexity": 73.62873142656363,
+  "sensitivity": [
+    {
+      "yieldChange": -0.01,
+      "newYield": 0.04,
+      "exactPrice": 1081.7571667229854,
+      "durationOnly": 1077.9458114282356,
+      "durationConvexity": 1081.627247999564
+    },
+    {
+      "yieldChange": -0.005,
+      "newYield": 0.045000000000000005,
+      "exactPrice": 1039.9092809249403,
+      "durationOnly": 1038.9729057141185,
+      "durationConvexity": 1039.8932648569505
+    },
+    {
+      "yieldChange": 0.0,
+      "newYield": 0.05,
+      "exactPrice": 1000.0000000000014,
+      "durationOnly": 1000.0000000000014,
+      "durationConvexity": 1000.0000000000014
+    },
+    {
+      "yieldChange": 0.005,
+      "newYield": 0.055,
+      "exactPrice": 961.9318696655598,
+      "durationOnly": 961.0270942858842,
+      "durationConvexity": 961.9474534287164
+    },
+    {
+      "yieldChange": 0.01,
+      "newYield": 0.060000000000000005,
+      "exactPrice": 925.6126256977221,
+      "durationOnly": 922.0541885717672,
+      "durationConvexity": 925.7356251430953
+    }
+  ],
+  "warnings": [],
+  "generatedAt": "2026-12-31 03:30 UTC"
+}

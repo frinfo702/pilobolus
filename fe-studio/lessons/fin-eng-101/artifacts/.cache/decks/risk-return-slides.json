@@ -1,0 +1,111 @@
+{
+  "deckId": "risk-return-slides",
+  "title": "risk return slides",
+  "source": "/Users/ken702/src/github.com/frinfo702/pilobolus/fe-studio/examples/risk-return-slides.pptx",
+  "sourceName": "risk-return-slides.pptx",
+  "format": "pptx",
+  "extractedAt": "2026-12-31T03:30:28+00:00",
+  "slideCount": 9,
+  "slides": [
+    {
+      "number": 1,
+      "title": "Risk and Return",
+      "text": "Risk and Return\n\nFrom prices to decisions\nFIN 301 · bachelor financial engineering lab · synthetic teaching deck\n\nFE Studio teaching deck · synthetic data · slide 1",
+      "notes": "Welcome. The goal is not to memorise ratios. The goal is to read a return series, challenge a comparison, and write a memo a decision-maker can use.",
+      "figures": [],
+      "formulas": []
+    },
+    {
+      "number": 2,
+      "title": "Why returns, not prices?",
+      "text": "Why returns, not prices?\n\n• A price of 100 tells you little without the starting price and the time elapsed.\n• Returns put different assets on a comparable percentage basis.\n• Simple return: the percentage change you actually earned in one period.\n• Return frequency matters: daily, weekly, and monthly are not interchangeable.\n• Before comparing two funds, check the sample window, currency, and whether prices include dividends.\n\nFE Studio teaching deck · synthetic data · slide 2",
+      "notes": "Ask the class why a 100-dollar stock is not automatically more expensive than a 10-dollar stock. The answer is scale. Returns remove scale but not risk.",
+      "figures": [],
+      "formulas": []
+    },
+    {
+      "number": 3,
+      "title": "Simple returns: the basic unit",
+      "text": "Simple returns: the basic unit\n\n• Formula: r_t = P_t / P_(t-1) - 1\n• If a price rises from 100 to 105, the simple return is 5%.\n• If it then falls to 99, the next return is -5.71%, not -5%.\n• Compounding means a 5% gain and a 5% loss do not cancel out.\n• Use log returns only when the question calls for them. This lab uses simple returns.\n\nPeriod | Price | Simple return\nStart | 100.00 | —\nWeek 1 | 105.00 | 5.00%\nWeek 2 | 99.75 | -5.00%\n\nFE Studio teaching deck · synthetic data · slide 3",
+      "notes": "The second return is measured from 105, so the denominator changes. That is why gains and losses are asymmetric.",
+      "figures": [],
+      "formulas": [
+        "Formula: r_t = P_t / P_(t-1) - 1"
+      ]
+    },
+    {
+      "number": 4,
+      "title": "Risk: volatility and drawdown",
+      "text": "Risk: volatility and drawdown\n\n• Volatility measures how far returns move around their average. It treats upside and downside alike.\n• Annualized volatility = stdev(period returns) × square root(periods per year).\n• Maximum drawdown measures the worst peak-to-trough fall in the value path.\n• Two funds can have the same volatility and very different drawdowns.\n• Drawdown is about the path an investor actually had to sit through.\n\nFE Studio teaching deck · synthetic data · slide 4",
+      "notes": "Volatility is not the same as loss. A fund can be volatile and still end higher. Drawdown tells you how painful the ride was.",
+      "figures": [],
+      "formulas": [
+        "Annualized volatility = stdev(period returns) × square root(periods per year)."
+      ]
+    },
+    {
+      "number": 5,
+      "title": "Risk-adjusted performance",
+      "text": "Risk-adjusted performance\n\n• Sharpe ratio = (annualized return - risk-free rate) / annualized volatility.\n• Sortino ratio uses downside deviation instead of total volatility.\n• Report the risk-free rate, frequency, and sample window. A ratio without inputs is not reproducible.\n• A high past Sharpe is a sample estimate, not a forecast. Check leverage, costs, and stability.\n\nMeasure | Question it answers | What it ignores\nSharpe | Return per unit of total risk | Upside/downside asymmetry, path\nSortino | Return per unit of downside risk | Magnitude of rare tail events\nMax drawdown | Worst peak-to-trough loss | How long recovery took\n\nFE Studio teaching deck · synthetic data · slide 5",
+      "notes": "A ratio is a summary, not a verdict. Ask which risk measure fits the decision and whether the sample supports a stable comparison.",
+      "figures": [],
+      "formulas": [
+        "Sharpe ratio = (annualized return - risk-free rate) / annualized volatility."
+      ]
+    },
+    {
+      "number": 6,
+      "title": "Same ending value, different experience",
+      "text": "Same ending value, different experience\n\nFE Studio teaching deck · synthetic data · slide 6",
+      "notes": "Both funds end at 118. The bumpy fund had a much deeper interim fall. If an investor needed to sell during the dip, the ending value would not have saved them.",
+      "figures": [
+        {
+          "name": "slide-06-fig-00.png",
+          "relPath": "figures/slide-06-fig-00.png",
+          "absPath": "/Users/ken702/src/github.com/frinfo702/pilobolus/fe-studio/lessons/fin-eng-101/artifacts/slides/risk-return-slides/figures/slide-06-fig-00.png",
+          "bytes": 32217,
+          "slide": 6
+        }
+      ],
+      "formulas": []
+    },
+    {
+      "number": 7,
+      "title": "Diversification and correlation",
+      "text": "Diversification and correlation\n\n• Portfolio risk depends on individual volatilities and on how the assets move together.\n• Correlation near +1 gives little diversification benefit.\n• Correlation near 0 or below 0 can reduce portfolio volatility without lowering expected return.\n• Correlations are estimated from a sample and can rise in a crisis.\n• Do not confuse a low historical correlation with a guarantee of future protection.\n\nFE Studio teaching deck · synthetic data · slide 7",
+      "notes": "The key insight is the covariance term. Adding an asset with the same expected return and volatility can still reduce risk if its correlation is low.",
+      "figures": [],
+      "formulas": []
+    },
+    {
+      "number": 8,
+      "title": "CAPM and beta",
+      "text": "CAPM and beta\n\n• CAPM: expected excess return = beta × expected market excess return.\n• Beta is the slope of asset excess returns on market excess returns.\n• Alpha is the intercept. In a sample, it is an estimate, not proof of skill.\n• R-squared tells you how much of the asset's movement the market explains.\n• Beta depends on the market proxy, sample window, frequency, and risk-free rate.\n\nFE Studio teaching deck · synthetic data · slide 8",
+      "notes": "A low R-squared means the market explains little of the asset's movement, so the beta is less precise. Two analysts can defend different betas without either being dishonest.",
+      "figures": [],
+      "formulas": [
+        "CAPM: expected excess return = beta × expected market excess return."
+      ]
+    },
+    {
+      "number": 9,
+      "title": "Your assignment",
+      "text": "Your assignment\n\n• Use the synthetic weekly dataset with BALANCED, CORE_BOND, GROWTH, and MKT.\n• Run the return and risk checks. State the frequency, risk-free rate, and sample window.\n• Compare total return, volatility, drawdown, and Sharpe. Estimate one ranking before you compute it.\n• Draw the risk-return map and write one paragraph on what it does and does not prove.\n• Deliverable: a one-page memo with assumptions, evidence, limitations, and one follow-up question.\n\nFE Studio teaching deck · synthetic data · slide 9",
+      "notes": "The memo is the deliverable, not the chart. Ask students to lead with the answer and label assumptions clearly.",
+      "figures": [],
+      "formulas": []
+    }
+  ],
+  "figures": [
+    {
+      "name": "slide-06-fig-00.png",
+      "relPath": "figures/slide-06-fig-00.png",
+      "absPath": "/Users/ken702/src/github.com/frinfo702/pilobolus/fe-studio/lessons/fin-eng-101/artifacts/slides/risk-return-slides/figures/slide-06-fig-00.png",
+      "bytes": 32217,
+      "slide": 6
+    }
+  ],
+  "warnings": [],
+  "outDir": "/Users/ken702/src/github.com/frinfo702/pilobolus/fe-studio/lessons/fin-eng-101/artifacts",
+  "deckDir": "/Users/ken702/src/github.com/frinfo702/pilobolus/fe-studio/lessons/fin-eng-101/artifacts/slides/risk-return-slides"
+}

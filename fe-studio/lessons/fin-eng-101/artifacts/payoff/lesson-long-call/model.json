@@ -1,0 +1,30 @@
+{
+  "kind": "payoff",
+  "label": "lesson-long-call",
+  "currency": "USD",
+  "legs": [
+    {
+      "type": "call",
+      "side": "long",
+      "quantity": 1.0,
+      "entryPrice": null,
+      "strike": 100.0,
+      "premium": 8.0,
+      "label": ""
+    }
+  ],
+  "underlyingPrice": 100.0,
+  "initialCashFlow": 8.0,
+  "breakEvens": [
+    108.0
+  ],
+  "maxProfitUnlimited": true,
+  "maxLossUnlimited": false,
+  "maxProfitFinite": null,
+  "maxLossFinite": -8.0,
+  "warnings": [
+    "Equity options usually cover 100 shares per contract. The figures here are per share unless you set quantity to 100 or more. Commissions, bid-ask spreads, dividends, and early exercise are ignored.",
+    "No stock entry price was included. If this is a covered call or protective put, add the stock leg so the diagram reflects the full position."
+  ],
+  "generatedAt": "2026-12-31 03:30 UTC"
+}

@@ -1,0 +1,154 @@
+{
+  "source": "/Users/ken702/src/github.com/frinfo702/pilobolus/fe-studio/examples/synthetic_market_data.csv",
+  "provenance": "Synthetic data built by fe-studio/examples/build_examples.py, seed 20261231, as of 2024-12-27. Not real market data.",
+  "label": "lesson-risk-return",
+  "frequency": "weekly",
+  "periodsPerYear": 52,
+  "riskFreeRate": 0.02,
+  "varConfidence": 0.95,
+  "rollingWindow": 12,
+  "columnTypes": {
+    "BALANCED": "price",
+    "CORE_BOND": "price",
+    "GROWTH": "price",
+    "MKT": "price"
+  },
+  "assets": [
+    "BALANCED",
+    "CORE_BOND",
+    "GROWTH"
+  ],
+  "benchmark": "MKT",
+  "columns": [
+    "Date",
+    "MKT",
+    "BALANCED",
+    "CORE_BOND",
+    "GROWTH"
+  ],
+  "checks": [
+    {
+      "check": "Rows read",
+      "result": "156"
+    },
+    {
+      "check": "Rows used after cleaning",
+      "result": "155 returns from 156 complete rows"
+    },
+    {
+      "check": "Date parsing",
+      "result": "OK"
+    },
+    {
+      "check": "Duplicate dates",
+      "result": "None"
+    },
+    {
+      "check": "Missing selected values",
+      "result": "0 row(s) contained missing values"
+    },
+    {
+      "check": "Column type",
+      "result": "BALANCED: price, CORE_BOND: price, GROWTH: price, MKT: price"
+    },
+    {
+      "check": "Rows dropped for returns",
+      "result": "1 missing or edge row(s) dropped"
+    },
+    {
+      "check": "Sample period",
+      "result": "2022-01-14 to 2024-12-27"
+    },
+    {
+      "check": "Frequency",
+      "result": "weekly (52 periods per year)"
+    },
+    {
+      "check": "Risk-free rate",
+      "result": "2.00% annual"
+    },
+    {
+      "check": "Benchmark",
+      "result": "MKT (aligned and excluded from assets)"
+    }
+  ],
+  "warnings": [],
+  "assumptions": [
+    {
+      "input": "Provenance",
+      "value": "Synthetic data built by fe-studio/examples/build_examples.py, seed 20261231, as of 2024-12-27. Not real market data.",
+      "why": "Record source, retrieval date, as-of date, and whether prices are adjusted. A reproducible report needs more than a file name."
+    },
+    {
+      "input": "Return frequency",
+      "value": "weekly (52 periods per year)",
+      "why": "Sets annualization. It must match the spacing of the data."
+    },
+    {
+      "input": "Frequency source",
+      "value": "auto-detected from date spacing",
+      "why": "Shows whether the frequency came from the dates, an explicit setting, or a manual annualization override."
+    },
+    {
+      "input": "Return definition",
+      "value": "Simple returns",
+      "why": "Prices are converted with percentage changes. Log returns are not used."
+    },
+    {
+      "input": "Risk-free rate",
+      "value": "2.00% annual",
+      "why": "Used in Sharpe, Sortino, and CAPM excess returns."
+    },
+    {
+      "input": "Annualized return in ratios",
+      "value": "Arithmetic mean x periods",
+      "why": "This is the convention used here. CAGR is reported separately."
+    },
+    {
+      "input": "Volatility",
+      "value": "Sample standard deviation x sqrt(periods)",
+      "why": "Uses ddof=1 and treats upside and downside movement alike."
+    },
+    {
+      "input": "VaR confidence",
+      "value": "95%",
+      "why": "Historical one-period threshold; the holding period is one return interval."
+    },
+    {
+      "input": "Missing data",
+      "value": "Rows with any selected missing value dropped",
+      "why": "Keeps assets and benchmark aligned. No imputation or forward filling."
+    },
+    {
+      "input": "Benchmark",
+      "value": "MKT",
+      "why": "A benchmark is required for beta and CAPM."
+    },
+    {
+      "input": "Rolling window",
+      "value": "12 periods",
+      "why": "Trailing window used in the volatility chart."
+    },
+    {
+      "input": "Column type: BALANCED",
+      "value": "price",
+      "why": "Price columns are converted to returns; return columns are used directly."
+    },
+    {
+      "input": "Column type: CORE_BOND",
+      "value": "price",
+      "why": "Price columns are converted to returns; return columns are used directly."
+    },
+    {
+      "input": "Column type: GROWTH",
+      "value": "price",
+      "why": "Price columns are converted to returns; return columns are used directly."
+    },
+    {
+      "input": "Column type: MKT",
+      "value": "price",
+      "why": "Price columns are converted to returns; return columns are used directly."
+    }
+  ],
+  "generatedAt": "2026-12-31 03:30 UTC"
+}

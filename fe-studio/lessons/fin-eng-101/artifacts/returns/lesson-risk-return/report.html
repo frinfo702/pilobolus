@@ -1,0 +1,430 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Risk and return lab: lesson-risk-return</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f5f3ee;
+  --paper: #fffdf8;
+  --ink: #1b2430;
+  --muted: #647080;
+  --line: #e4dfd4;
+  --accent: #1d4ed8;
+  --accent-soft: #e8eefc;
+  --warm: #b45309;
+  --code-bg: #f1efe9;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #11161d;
+    --paper: #18202a;
+    --ink: #eef2f7;
+    --muted: #a5b0bf;
+    --line: #2c3644;
+    --accent: #8ab4ff;
+    --accent-soft: #1f2d45;
+    --warm: #f2b66d;
+    --code-bg: #111820;
+  }
+}
+* { box-sizing: border-box; }
+html { background: var(--bg); }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+}
+.page { max-width: 1040px; margin: 0 auto; padding: 36px 22px 64px; }
+.masthead {
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 22px;
+  padding: 34px 38px 30px;
+  box-shadow: 0 18px 50px rgba(23, 31, 43, 0.06);
+  position: relative;
+  overflow: hidden;
+}
+.masthead:before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 5px;
+  background: linear-gradient(90deg, #1d4ed8, #0f766e, #d97706);
+}
+.eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 750;
+  letter-spacing: 0.13em;
+  text-transform: uppercase;
+}
+.eyebrow .mark {
+  width: 19px; height: 19px;
+  border-radius: 6px;
+  background: linear-gradient(145deg, #1d4ed8, #0f766e);
+  display: inline-block;
+}
+h1 {
+  font-size: clamp(28px, 4vw, 40px);
+  line-height: 1.15;
+  letter-spacing: -0.025em;
+  margin: 14px 0 12px;
+  max-width: 820px;
+}
+.subtitle { color: var(--muted); font-size: 15px; margin: 0; max-width: 760px; }
+.meta-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 22px; }
+.pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  border: 1px solid var(--line); border-radius: 999px;
+  padding: 5px 11px; font-size: 12px; color: var(--muted);
+  background: color-mix(in srgb, var(--paper) 82%, var(--bg));
+}
+.content {
+  margin-top: 28px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 22px;
+  padding: 10px 38px 36px;
+  box-shadow: 0 18px 50px rgba(23, 31, 43, 0.04);
+}
+.content h2 {
+  font-size: 23px;
+  letter-spacing: -0.015em;
+  margin: 38px 0 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.content h2:first-child { border-top: 0; margin-top: 22px; }
+.content h3 { font-size: 17px; margin: 26px 0 8px; }
+.content p { margin: 10px 0; }
+.content ul, .content ol { padding-left: 22px; margin: 10px 0 16px; }
+.content li { margin: 5px 0; }
+.content a { color: var(--accent); text-underline-offset: 3px; }
+.content code {
+  background: var(--code-bg);
+  border-radius: 5px;
+  padding: 1px 5px;
+  font-size: 0.88em;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.content pre.code {
+  background: var(--code-bg);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 14px 16px;
+  overflow-x: auto;
+}
+.content pre.code code { background: none; padding: 0; }
+.content blockquote {
+  margin: 18px 0;
+  padding: 12px 18px;
+  border-left: 4px solid var(--accent);
+  background: var(--accent-soft);
+  border-radius: 0 12px 12px 0;
+}
+.content blockquote p { margin: 0; }
+.table-wrap { overflow-x: auto; margin: 16px 0 22px; border: 1px solid var(--line); border-radius: 12px; }
+table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+th {
+  text-align: left; font-weight: 700; color: var(--ink);
+  background: var(--accent-soft);
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+td { padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+tr:last-child td { border-bottom: 0; }
+tbody tr:nth-child(even) td { background: color-mix(in srgb, var(--paper) 94%, var(--bg)); }
+.figure {
+  margin: 24px 0 28px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: #ffffff;
+  overflow: hidden;
+}
+.figure img { display: block; width: 100%; height: auto; border-radius: 10px; }
+.figure figcaption { color: var(--muted); font-size: 12.5px; padding: 9px 8px 3px; }
+.foot {
+  color: var(--muted); font-size: 12px; line-height: 1.6;
+  margin: 22px 10px 0;
+}
+.foot strong { color: var(--ink); }
+@media (max-width: 640px) {
+  .page { padding: 18px 10px 40px; }
+  .masthead { padding: 26px 22px 22px; border-radius: 16px; }
+  .content { padding: 6px 20px 24px; border-radius: 16px; }
+  .content h2 { font-size: 20px; }
+  .figure { margin: 18px -8px 22px; border-radius: 12px; }
+}
+@media print {
+  :root { --bg: #fff; --paper: #fff; --ink: #111; --muted: #555; --line: #ddd; }
+  body { background: #fff; }
+  .page { max-width: none; padding: 0; }
+  .masthead, .content { box-shadow: none; border: 0; padding: 0; }
+  .masthead { margin-bottom: 18px; }
+  .masthead:before { display: none; }
+  .figure { break-inside: avoid; }
+}
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="masthead">
+    <div class="eyebrow"><span class="mark"></span>FE Studio · study artifact</div>
+    <h1>Risk and return lab: lesson-risk-return</h1>
+    <p class="subtitle">A worked example you can question, reproduce, and explain. Read the assumptions before the answer.</p>
+    <div class="meta-row"><span class="pill">Generated 2026-12-31 03:30 UTC</span><span class="pill">Source: synthetic_market_data.csv</span><span class="pill">Bachelor level</span></div>
+  </header>
+  <main class="content">
+    <p><strong>Prepared:</strong> 2026-12-31 03:30 UTC<br><strong>Source:</strong> <code>synthetic_market_data.csv</code><br><strong>Provenance:</strong> Synthetic data built by fe-studio/examples/build_examples.py, seed 20261231, as of 2024-12-27. Not real market data.<br><strong>Sample:</strong> 2022-01-14 to 2024-12-27<br><strong>Frequency:</strong> weekly (52 periods per year; auto-detected from date spacing)<br><strong>Method:</strong> simple returns, arithmetic annualization, historical risk measures</p>
+<blockquote><p>Educational analysis, not investment advice. Historical risk and return are sample estimates and do not predict future results. Read the data checks and assumptions before quoting a number.</p></blockquote>
+<h2>1. The question</h2>
+<p>How did BALANCED, CORE_BOND, GROWTH behave over this sample after adjusting for risk, and how much confidence should a reader place in the comparison?</p>
+<h2>2. Short answer</h2>
+<ul><li>In this sample, GROWTH had the highest total return (99.7%) and CORE_BOND the lowest (6.8%).</li><li>Using arithmetic annualized returns and a 2.0% risk-free rate, GROWTH had the highest Sharpe ratio (1.10). This is a historical estimate, not a forecast.</li><li>CORE_BOND was the least volatile asset (3.3% annualized) and GROWTH the most volatile (21.4%).</li><li>The deepest peak-to-trough fall was in GROWTH: 22.1% from 2024-05-10 to 2024-08-02.</li><li>The highest pairwise correlation was BALANCED and GROWTH at 0.88; the lowest was CORE_BOND and GROWTH at 0.66. Correlation measures co-movement, not causation.</li><li>For BALANCED, the estimated beta against MKT is 0.86 with R-squared 0.92. The market proxy explains 92% of its return variation in this sample.</li></ul>
+<h2>3. Data checks</h2>
+<div class="table-wrap"><table><thead><tr>
+<th>Check</th>
+<th>Result</th>
+</tr></thead><tbody>
+<tr>
+<td>Rows read</td>
+<td>156</td>
+</tr>
+<tr>
+<td>Rows used after cleaning</td>
+<td>155 returns from 156 complete rows</td>
+</tr>
+<tr>
+<td>Date parsing</td>
+<td>OK</td>
+</tr>
+<tr>
+<td>Duplicate dates</td>
+<td>None</td>
+</tr>
+<tr>
+<td>Missing selected values</td>
+<td>0 row(s) contained missing values</td>
+</tr>
+<tr>
+<td>Column type</td>
+<td>BALANCED: price, CORE_BOND: price, GROWTH: price, MKT: price</td>
+</tr>
+<tr>
+<td>Rows dropped for returns</td>
+<td>1 missing or edge row(s) dropped</td>
+</tr>
+<tr>
+<td>Sample period</td>
+<td>2022-01-14 to 2024-12-27</td>
+</tr>
+<tr>
+<td>Frequency</td>
+<td>weekly (52 periods per year)</td>
+</tr>
+<tr>
+<td>Risk-free rate</td>
+<td>2.00% annual</td>
+</tr>
+<tr>
+<td>Benchmark</td>
+<td>MKT (aligned and excluded from assets)</td>
+</tr>
+</tbody></table></div>
+<h2>4. Assumptions</h2>
+<div class="table-wrap"><table><thead><tr>
+<th>Input</th>
+<th>Value</th>
+<th>Why it matters</th>
+</tr></thead><tbody>
+<tr>
+<td>Provenance</td>
+<td>Synthetic data built by fe-studio/examples/build_examples.py, seed 20261231, as of 2024-12-27. Not real market data.</td>
+<td>Record source, retrieval date, as-of date, and whether prices are adjusted. A reproducible report needs more than a file name.</td>
+</tr>
+<tr>
+<td>Return frequency</td>
+<td>weekly (52 periods per year)</td>
+<td>Sets annualization. It must match the spacing of the data.</td>
+</tr>
+<tr>
+<td>Frequency source</td>
+<td>auto-detected from date spacing</td>
+<td>Shows whether the frequency came from the dates, an explicit setting, or a manual annualization override.</td>
+</tr>
+<tr>
+<td>Return definition</td>
+<td>Simple returns</td>
+<td>Prices are converted with percentage changes. Log returns are not used.</td>
+</tr>
+<tr>
+<td>Risk-free rate</td>
+<td>2.00% annual</td>
+<td>Used in Sharpe, Sortino, and CAPM excess returns.</td>
+</tr>
+<tr>
+<td>Annualized return in ratios</td>
+<td>Arithmetic mean x periods</td>
+<td>This is the convention used here. CAGR is reported separately.</td>
+</tr>
+<tr>
+<td>Volatility</td>
+<td>Sample standard deviation x sqrt(periods)</td>
+<td>Uses ddof=1 and treats upside and downside movement alike.</td>
+</tr>
+<tr>
+<td>VaR confidence</td>
+<td>95%</td>
+<td>Historical one-period threshold; the holding period is one return interval.</td>
+</tr>
+<tr>
+<td>Missing data</td>
+<td>Rows with any selected missing value dropped</td>
+<td>Keeps assets and benchmark aligned. No imputation or forward filling.</td>
+</tr>
+<tr>
+<td>Benchmark</td>
+<td>MKT</td>
+<td>A benchmark is required for beta and CAPM.</td>
+</tr>
+<tr>
+<td>Rolling window</td>
+<td>12 periods</td>
+<td>Trailing window used in the volatility chart.</td>
+</tr>
+<tr>
+<td>Column type: BALANCED</td>
+<td>price</td>
+<td>Price columns are converted to returns; return columns are used directly.</td>
+</tr>
+<tr>
+<td>Column type: CORE_BOND</td>
+<td>price</td>
+<td>Price columns are converted to returns; return columns are used directly.</td>
+</tr>
+<tr>
+<td>Column type: GROWTH</td>
+<td>price</td>
+<td>Price columns are converted to returns; return columns are used directly.</td>
+</tr>
+<tr>
+<td>Column type: MKT</td>
+<td>price</td>
+<td>Price columns are converted to returns; return columns are used directly.</td>
+</tr>
+</tbody></table></div>
+<h2>5. Method</h2>
+<ul><li><strong>Simple return:</strong> <code>r_t = P_t / P_(t-1) - 1</code>. The analysis does not use log returns.</li><li><strong>Annualization:</strong> <code>periods_per_year = 52</code>. Annualized return is <code>mean(r) x periods_per_year</code>. Annualized volatility is <code>std(r) x sqrt(periods_per_year)</code>.</li><li><strong>Sharpe ratio:</strong> <code>(annualized arithmetic return - risk-free rate) / annualized volatility</code>.</li><li><strong>Sortino ratio:</strong> excess return divided by annualized downside deviation, using the risk-free rate as the target.</li><li><strong>Maximum drawdown:</strong> largest peak-to-trough fall in the growth of 1 unit of currency, including the starting value.</li><li><strong>Historical VaR:</strong> the 5th percentile of one-period returns, reported as a positive loss. CVaR is the average loss beyond that threshold.</li><li><strong>CAPM:</strong> excess returns are regressed on benchmark excess returns. Beta is the slope. Alpha is the annualized intercept. R-squared is the squared correlation.</li></ul>
+<p><strong>Important convention:</strong> CAGR is the return actually compounded over the sample. The arithmetic annualized return is used in Sharpe and Sortino because those ratios scale average period returns. They answer different questions.</p>
+<h2>6. Results</h2>
+<div class="table-wrap"><table><thead><tr>
+<th>Asset</th>
+<th>Total return</th>
+<th>CAGR</th>
+<th>Ann. return (arith.)</th>
+<th>Ann. vol.</th>
+<th>Sharpe</th>
+<th>Sortino</th>
+<th>Max drawdown</th>
+<th>VaR 95% (1-period loss)</th>
+</tr></thead><tbody>
+<tr>
+<td>BALANCED</td>
+<td>30.59%</td>
+<td>9.40%</td>
+<td>9.95%</td>
+<td>14.13%</td>
+<td>0.56</td>
+<td>0.87</td>
+<td>19.03%</td>
+<td>2.90%</td>
+</tr>
+<tr>
+<td>CORE_BOND</td>
+<td>6.79%</td>
+<td>2.24%</td>
+<td>2.26%</td>
+<td>3.26%</td>
+<td>0.08</td>
+<td>0.11</td>
+<td>3.98%</td>
+<td>0.71%</td>
+</tr>
+<tr>
+<td>GROWTH</td>
+<td>99.70%</td>
+<td>26.22%</td>
+<td>25.52%</td>
+<td>21.42%</td>
+<td>1.10</td>
+<td>1.85</td>
+<td>22.14%</td>
+<td>3.94%</td>
+</tr>
+</tbody></table></div>
+<p>A positive VaR loss number means the threshold was below zero. If it is 0.00%, the 5th percentile of this sample was positive.</p>
+<h3>CAPM estimate</h3>
+<div class="table-wrap"><table><thead><tr>
+<th>Asset</th>
+<th>Beta</th>
+<th>Alpha (annualized)</th>
+<th>R-squared</th>
+<th>Observations</th>
+</tr></thead><tbody>
+<tr>
+<td>BALANCED</td>
+<td>0.86</td>
+<td>1.27%</td>
+<td>0.92</td>
+<td>155</td>
+</tr>
+<tr>
+<td>CORE_BOND</td>
+<td>0.15</td>
+<td>-0.93%</td>
+<td>0.54</td>
+<td>155</td>
+</tr>
+<tr>
+<td>GROWTH</td>
+<td>1.26</td>
+<td>13.74%</td>
+<td>0.86</td>
+<td>155</td>
+</tr>
+</tbody></table></div>
+<p>A beta of 1.2 means the asset historically moved about 1.2% with a 1% move in the market proxy, before fees and firm-specific news. A low R-squared means the market explains little of the asset's movement, so the one beta is imprecise. Alpha is a sample estimate, not proof of skill.</p>
+<h2>7. Figures</h2>
+<figure class="figure"><img src="figures/01_growth_of_1.svg" alt="Growth of 1 unit of currency. A rising line with a deep dip is a different experience from a smooth line with the same ending value." loading="lazy"/><figcaption>Growth of 1 unit of currency. A rising line with a deep dip is a different experience from a smooth line with the same ending value.</figcaption></figure>
+<figure class="figure"><img src="figures/02_drawdowns.svg" alt="Drawdown from each asset&#x27;s previous peak. The worst point is the largest peak-to-trough loss, not the same as volatility." loading="lazy"/><figcaption>Drawdown from each asset's previous peak. The worst point is the largest peak-to-trough loss, not the same as volatility.</figcaption></figure>
+<figure class="figure"><img src="figures/03_risk_return.svg" alt="Risk-return map. The vertical axis is arithmetic annualized return and the horizontal axis is annualized volatility." loading="lazy"/><figcaption>Risk-return map. The vertical axis is arithmetic annualized return and the horizontal axis is annualized volatility.</figcaption></figure>
+<figure class="figure"><img src="figures/04_correlation.svg" alt="Correlation matrix. Low or negative correlation is what makes diversification possible; it is not a causal claim." loading="lazy"/><figcaption>Correlation matrix. Low or negative correlation is what makes diversification possible; it is not a causal claim.</figcaption></figure>
+<figure class="figure"><img src="figures/05_return_distribution.svg" alt="Histogram of BALANCED period returns with the mean and the 5th percentile marked. The 5th percentile is the threshold used for historical VaR." loading="lazy"/><figcaption>Histogram of BALANCED period returns with the mean and the 5th percentile marked. The 5th percentile is the threshold used for historical VaR.</figcaption></figure>
+<figure class="figure"><img src="figures/06_rolling_volatility.svg" alt="Rolling 12-period annualized volatility. The estimator itself moves through time." loading="lazy"/><figcaption>Rolling 12-period annualized volatility. The estimator itself moves through time.</figcaption></figure>
+<figure class="figure"><img src="figures/07_capm.svg" alt="CAPM scatter for BALANCED against MKT. The slope is beta. A wide cloud means the market explains little of the asset&#x27;s movement." loading="lazy"/><figcaption>CAPM scatter for BALANCED against MKT. The slope is beta. A wide cloud means the market explains little of the asset's movement.</figcaption></figure>
+<h2>8. How to read this</h2>
+<ul><li>Start with the question and sample window, not the Sharpe ranking.</li><li>Compare return and risk on the same sample. A higher return with much higher volatility is not automatically better.</li><li>Look at the drawdown chart for the path. Two assets can have the same volatility and very different painful periods.</li><li>Correlation describes co-movement in this sample. It is not a causal claim and it can change in a crisis.</li><li>A ratio is only as good as its inputs. Read the risk-free rate and frequency assumption before comparing this table with another report.</li></ul>
+<h2>9. What could change the conclusion</h2>
+<ul><li>A different sample window or frequency. Short windows make annualized returns and Sharpe ratios unstable.</li><li>A different risk-free rate. This matters most when returns are low or the sample is short.</li><li>Dividends, fees, taxes, or survivorship. If prices are not total-return series, the ranking can change.</li><li>A data error such as an unadjusted split, a missing period, or a duplicated date.</li><li>A structural change in the assets or the market. Past co-movement is not a guarantee.</li></ul>
+<h2>10. Your turn</h2>
+<ol><li>Which asset had the best risk-adjusted result, and what would you check before believing it?</li><li>What is the difference between the CAGR and the arithmetic annualized return in this table?</li><li>Drop the best and worst period. Does the ranking change? Use the cleaned data to test it.</li><li>What would you ask for before making a decision with real money?</li></ol>
+<p>---</p>
+<p><em>Generated by FE Studio. The report is reproducible from the saved cleaned data, assumptions, and figures.</em></p>
+  </main>
+  <footer class="foot">
+    <strong>How to use this artifact.</strong> Change one assumption and rerun the analysis. If the conclusion does not survive, say so. This is an educational lab, not investment, legal, or tax advice.
+  </footer>
+</div>
+</body>
+</html>

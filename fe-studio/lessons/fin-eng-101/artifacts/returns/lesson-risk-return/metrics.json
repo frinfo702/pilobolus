@@ -1,0 +1,179 @@
+{
+  "metrics": [
+    {
+      "name": "BALANCED",
+      "observations": 155,
+      "total_return": 0.3059356033329881,
+      "cagr": 0.09401539109669277,
+      "annualized_return_arithmetic": 0.09950911994263503,
+      "annualized_volatility": 0.14128101767210827,
+      "sharpe": 0.5627728427548816,
+      "sortino": 0.8708694127316964,
+      "max_drawdown": 0.19030431705590944,
+      "drawdown_peak_date": "2024-03-29",
+      "drawdown_trough_date": "2024-08-02",
+      "var_return": -0.02895106626971131,
+      "var_loss": 0.02895106626971131,
+      "cvar_return": -0.03510530759974563,
+      "cvar_loss": 0.03510530759974563,
+      "best_period": 0.04987088444157517,
+      "worst_period": -0.038577003902732,
+      "best_period_date": "2023-08-25",
+      "worst_period_date": "2024-06-21",
+      "skew": 0.12485776317994544,
+      "excess_kurtosis": -0.45681361291698863
+    },
+    {
+      "name": "CORE_BOND",
+      "observations": 155,
+      "total_return": 0.06794652728917705,
+      "cagr": 0.022376340308858822,
+      "annualized_return_arithmetic": 0.022587388335680848,
+      "annualized_volatility": 0.03263580405183761,
+      "sharpe": 0.07928066768543919,
+      "sortino": 0.11318987004781447,
+      "max_drawdown": 0.03981264637002335,
+      "drawdown_peak_date": "2024-05-10",
+      "drawdown_trough_date": "2024-08-09",
+      "var_return": -0.007091703786054734,
+      "var_loss": 0.007091703786054734,
+      "cvar_return": -0.008783233266286772,
+      "cvar_loss": 0.008783233266286772,
+      "best_period": 0.016046891515326234,
+      "worst_period": -0.010877790389708708,
+      "best_period_date": "2024-09-20",
+      "worst_period_date": "2024-10-25",
+      "skew": 0.07295206501046145,
+      "excess_kurtosis": 0.3688184489440953
+    },
+    {
+      "name": "GROWTH",
+      "observations": 155,
+      "total_return": 0.9970170746759928,
+      "cagr": 0.2621742148358779,
+      "annualized_return_arithmetic": 0.2551814104825289,
+      "annualized_volatility": 0.21417536655505404,
+      "sharpe": 1.098078711223194,
+      "sortino": 1.8477422285355969,
+      "max_drawdown": 0.22137067059690496,
+      "drawdown_peak_date": "2024-05-10",
+      "drawdown_trough_date": "2024-08-02",
+      "var_return": -0.03940178817836061,
+      "var_loss": 0.03940178817836061,
+      "cvar_return": -0.053137166066325695,
+      "cvar_loss": 0.053137166066325695,
+      "best_period": 0.08751443603233655,
+      "worst_period": -0.0723735408560312,
+      "best_period_date": "2023-08-25",
+      "worst_period_date": "2024-01-05",
+      "skew": 0.16954409020961217,
+      "excess_kurtosis": -0.1751588399802979
+    }
+  ],
+  "benchmark": {
+    "name": "MKT",
+    "observations": 155,
+    "total_return": 0.2901417065959817,
+    "cagr": 0.08954339106539577,
+    "annualized_return_arithmetic": 0.09788854869788137,
+    "annualized_volatility": 0.1579215555826878,
+    "sharpe": 0.4932103689739738,
+    "sortino": 0.7519865268143282,
+    "max_drawdown": 0.20098003891331007,
+    "drawdown_peak_date": "2024-03-29",
+    "drawdown_trough_date": "2024-08-02",
+    "var_return": -0.03469536838894068,
+    "var_loss": 0.03469536838894068,
+    "cvar_return": -0.04058335933643219,
+    "cvar_loss": 0.04058335933643219,
+    "best_period": 0.059855948340094445,
+    "worst_period": -0.05119950946577756,
+    "best_period_date": "2023-08-25",
+    "worst_period_date": "2024-01-05",
+    "skew": 0.10849026019919761,
+    "excess_kurtosis": -0.24817215108797308
+  },
+  "capm": [
+    {
+      "name": "BALANCED",
+      "beta": 0.8581144344257526,
+      "alpha_annual": 0.012671832028509869,
+      "r_squared": 0.9200376758103981,
+      "observations": 155
+    },
+    {
+      "name": "CORE_BOND",
+      "beta": 0.15210102015078544,
+      "alpha_annual": -0.009259539379331026,
+      "r_squared": 0.5416995147571106,
+      "observations": 155
+    },
+    {
+      "name": "GROWTH",
+      "beta": 1.255664657159152,
+      "alpha_annual": 0.13737951268517984,
+      "r_squared": 0.8572176998916117,
+      "observations": 155
+    }
+  ],
+  "frequency": "weekly",
+  "frequencySource": "auto-detected from date spacing",
+  "periodsPerYear": 52,
+  "riskFreeRate": 0.02,
+  "sample": "2022-01-14 to 2024-12-27",
+  "observations": [
+    "In this sample, GROWTH had the highest total return (99.7%) and CORE_BOND the lowest (6.8%).",
+    "Using arithmetic annualized returns and a 2.0% risk-free rate, GROWTH had the highest Sharpe ratio (1.10). This is a historical estimate, not a forecast.",
+    "CORE_BOND was the least volatile asset (3.3% annualized) and GROWTH the most volatile (21.4%).",
+    "The deepest peak-to-trough fall was in GROWTH: 22.1% from 2024-05-10 to 2024-08-02.",
+    "The highest pairwise correlation was BALANCED and GROWTH at 0.88; the lowest was CORE_BOND and GROWTH at 0.66. Correlation measures co-movement, not causation.",
+    "For BALANCED, the estimated beta against MKT is 0.86 with R-squared 0.92. The market proxy explains 92% of its return variation in this sample."
+  ],
+  "checks": [
+    {
+      "check": "Rows read",
+      "result": "156"
+    },
+    {
+      "check": "Rows used after cleaning",
+      "result": "155 returns from 156 complete rows"
+    },
+    {
+      "check": "Date parsing",
+      "result": "OK"
+    },
+    {
+      "check": "Duplicate dates",
+      "result": "None"
+    },
+    {
+      "check": "Missing selected values",
+      "result": "0 row(s) contained missing values"
+    },
+    {
+      "check": "Column type",
+      "result": "BALANCED: price, CORE_BOND: price, GROWTH: price, MKT: price"
+    },
+    {
+      "check": "Rows dropped for returns",
+      "result": "1 missing or edge row(s) dropped"
+    },
+    {
+      "check": "Sample period",
+      "result": "2022-01-14 to 2024-12-27"
+    },
+    {
+      "check": "Frequency",
+      "result": "weekly (52 periods per year)"
+    },
+    {
+      "check": "Risk-free rate",
+      "result": "2.00% annual"
+    },
+    {
+      "check": "Benchmark",
+      "result": "MKT (aligned and excluded from assets)"
+    }
+  ],
+  "warnings": []
+}

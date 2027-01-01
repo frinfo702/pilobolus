@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="520" viewBox="0 0 920 520" role="img" aria-label="Price-yield curve: lesson-bond-5pct-10y"><rect width="920" height="520" rx="18" fill="#ffffff"/>
+<text x="32" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#0f172a">Price-yield curve: lesson-bond-5pct-10y</text>
+<text x="32" y="56" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#64748b">The bond price at different annual yields. The curve is downward sloping and bowed. Duration is the slope at the current point.</text>
+<line x1="76" y1="393.80" x2="886" y2="393.80" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66.00" y="397.80" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b">$800.00</text>
+<line x1="76" y1="300.03" x2="886" y2="300.03" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66.00" y="304.03" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b">$1.00K</text>
+<line x1="76" y1="206.27" x2="886" y2="206.27" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66.00" y="210.27" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b">$1.20K</text>
+<line x1="76" y1="112.51" x2="886" y2="112.51" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66.00" y="116.51" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b">$1.40K</text>
+<line x1="76" y1="446" x2="886" y2="446" stroke="#cbd5e1" stroke-width="1"/>
+<line x1="76" y1="98" x2="76" y2="446" stroke="#cbd5e1" stroke-width="1"/>
+<line x1="177.25" y1="446" x2="177.25" y2="451" stroke="#cbd5e1" stroke-width="1"/>
+<text x="177.25" y="468.00" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b">2.0%</text>
+<line x1="379.75" y1="446" x2="379.75" y2="451" stroke="#cbd5e1" stroke-width="1"/>
+<text x="379.75" y="468.00" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b">4.0%</text>
+<line x1="582.25" y1="446" x2="582.25" y2="451" stroke="#cbd5e1" stroke-width="1"/>
+<text x="582.25" y="468.00" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b">6.0%</text>
+<line x1="784.75" y1="446" x2="784.75" y2="451" stroke="#cbd5e1" stroke-width="1"/>
+<text x="784.75" y="468.00" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b">8.0%</text>
+<text x="481.00" y="494.00" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b">Annual yield to maturity</text>
+<text x="22.00" y="272.00" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" transform="rotate(-90 22 272.0)">Price (USD)</text>
+<clipPath id="plotclip"><rect x="76" y="98" width="810" height="348"/></clipPath>
+<g clip-path="url(#plotclip)">
+<polyline points="76.00,122.00 82.75,125.57 89.50,129.11 96.25,132.63 103.00,136.13 109.75,139.60 116.50,143.05 123.25,146.48 130.00,149.89 136.75,153.27 143.50,156.64 150.25,159.98 157.00,163.30 163.75,166.60 170.50,169.88 177.25,173.13 184.00,176.37 190.75,179.58 197.50,182.78 204.25,185.95 211.00,189.10 217.75,192.24 224.50,195.35 231.25,198.44 238.00,201.51 244.75,204.57 251.50,207.60 258.25,210.62 265.00,213.61 271.75,216.59 278.50,219.54 285.25,222.48 292.00,225.40 298.75,228.30 305.50,231.18 312.25,234.05 319.00,236.89 325.75,239.72 332.50,242.53 339.25,245.32 346.00,248.10 352.75,250.85 359.50,253.59 366.25,256.31 373.00,259.02 379.75,261.70 386.50,264.37 393.25,267.03 400.00,269.66 406.75,272.28 413.50,274.89 420.25,277.47 427.00,280.04 433.75,282.60 440.50,285.14 447.25,287.66 454.00,290.16 460.75,292.65 467.50,295.13 474.25,297.59 481.00,300.03 487.75,302.46 494.50,304.87 501.25,307.27 508.00,309.66 514.75,312.02 521.50,314.38 528.25,316.72 535.00,319.04 541.75,321.35 548.50,323.64 555.25,325.93 562.00,328.19 568.75,330.44 575.50,332.68 582.25,334.91 589.00,337.12 595.75,339.31 602.50,341.50 609.25,343.67 616.00,345.82 622.75,347.97 629.50,350.10 636.25,352.21 643.00,354.31 649.75,356.40 656.50,358.48 663.25,360.55 670.00,362.60 676.75,364.64 683.50,366.66 690.25,368.68 697.00,370.68 703.75,372.67 710.50,374.64 717.25,376.61 724.00,378.56 730.75,380.50 737.50,382.43 744.25,384.35 751.00,386.25 757.75,388.15 764.50,390.03 771.25,391.90 778.00,393.76 784.75,395.60 791.50,397.44 798.25,399.26 805.00,401.08 811.75,402.88 818.50,404.67 825.25,406.45 832.00,408.22 838.75,409.98 845.50,411.73 852.25,413.47 859.00,415.20 865.75,416.91 872.50,418.62 879.25,420.31 886.00,422.00" fill="none" stroke="#2563eb" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
+</g>
+<circle cx="481.00" cy="300.03" r="5" fill="#d97706" stroke="#ffffff" stroke-width="2"/>
+<text x="491.00" y="290.03" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0f172a">Current 5.00%</text>
+<text x="32.00" y="506.00" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#64748b">Source: user inputs | USD | 2 payment(s) per year | FE Studio</text></svg>

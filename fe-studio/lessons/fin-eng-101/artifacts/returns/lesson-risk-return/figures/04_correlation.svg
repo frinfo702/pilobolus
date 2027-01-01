@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="520" viewBox="0 0 920 520" role="img" aria-label="Correlation of period returns"><rect width="920" height="520" rx="18" fill="#ffffff"/>
+<text x="32" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#0f172a">Correlation of period returns</text>
+<text x="32" y="56" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12.5" fill="#64748b">Values near +1 move together. Values near -1 tend to move in opposite directions. The diagonal is always 1.00.</text>
+<text x="310.00" y="86.00" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0f172a">BALANCED</text>
+<text x="534.00" y="86.00" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0f172a">CORE_BOND</text>
+<text x="758.00" y="86.00" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0f172a">GROWTH</text>
+<text x="188.00" y="161.00" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0f172a">BALANCED</text>
+<rect x="199.00" y="103.00" width="222.00" height="108.00" rx="4" fill="#b91c1c"/>
+<text x="310.00" y="161.00" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#ffffff">1.00</text>
+<rect x="423.00" y="103.00" width="222.00" height="108.00" rx="4" fill="#cb5c5d"/>
+<text x="534.00" y="161.00" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#ffffff">0.71</text>
+<rect x="647.00" y="103.00" width="222.00" height="108.00" rx="4" fill="#c03637"/>
+<text x="758.00" y="161.00" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#ffffff">0.88</text>
+<text x="188.00" y="271.00" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0f172a">CORE_BOND</text>
+<rect x="199.00" y="213.00" width="222.00" height="108.00" rx="4" fill="#cb5c5d"/>
+<text x="310.00" y="271.00" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#ffffff">0.71</text>
+<rect x="423.00" y="213.00" width="222.00" height="108.00" rx="4" fill="#b91c1c"/>
+<text x="534.00" y="271.00" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#ffffff">1.00</text>
+<rect x="647.00" y="213.00" width="222.00" height="108.00" rx="4" fill="#ce6767"/>
+<text x="758.00" y="271.00" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#ffffff">0.66</text>
+<text x="188.00" y="381.00" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#0f172a">GROWTH</text>
+<rect x="199.00" y="323.00" width="222.00" height="108.00" rx="4" fill="#c03637"/>
+<text x="310.00" y="381.00" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#ffffff">0.88</text>
+<rect x="423.00" y="323.00" width="222.00" height="108.00" rx="4" fill="#ce6767"/>
+<text x="534.00" y="381.00" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#ffffff">0.66</text>
+<rect x="647.00" y="323.00" width="222.00" height="108.00" rx="4" fill="#b91c1c"/>
+<text x="758.00" y="381.00" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#ffffff">1.00</text>
+<text x="534.00" y="468.00" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b">Asset</text>
+<text x="22.00" y="267.00" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" transform="rotate(-90 22 267.0)">Asset</text>
+<text x="32.00" y="496.00" text-anchor="start" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#64748b">Source: synthetic_market_data.csv | 2022-01-14 to 2024-12-27 | weekly returns | FE Studio</text></svg>
