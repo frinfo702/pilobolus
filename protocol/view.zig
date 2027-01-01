@@ -303,9 +303,22 @@ pub const DiagnosticCounts = struct {
     hints: u32 = 0,
 };
 
+/// The icon drawn before a picker item's label. A theme supplies its glyph (one or two
+/// terminal cells) and foreground color; an icon without a color takes the row's.
+pub const PickerIcon = struct {
+    glyph: []const u8,
+    color: ?WireColor = null,
+
+    pub const serde: wire.Options = .{ .skip_if_empty = &.{"color"} };
+};
+
 pub const PickerItem = struct {
     label: []const u8,
     detail: []const u8,
+    /// Null when the item has no icon or no icon theme is active.
+    icon: ?PickerIcon = null,
+
+    pub const serde: wire.Options = .{ .skip_if_empty = &.{"icon"} };
 };
 
 pub const PickerView = struct {
@@ -470,9 +483,12 @@ pub const ViewDiff = struct {
     mode_label: ?[]const u8 = null,
     /// The lines that mode acts on, highlighted like the cursor's.
     section: ?LineRange = null,
+    /// Set when the view's keys give `Ctrl+S` a meaning of their own (Emacs search), so the
+    /// client sends it as a key instead of saving.
+    ctrl_s_is_key: ?bool = null,
 
     pub const serde: wire.Options = .{
-        .skip_if_empty = &.{ "mode_label", "section", "prompt", "status_message", "picker", "popup", "completion", "key_hints", "tabs", "breadcrumb", "indicators", "diagnostics" },
+        .skip_if_empty = &.{ "ctrl_s_is_key", "mode_label", "section", "prompt", "status_message", "picker", "popup", "completion", "key_hints", "tabs", "breadcrumb", "indicators", "diagnostics" },
     };
 };
 

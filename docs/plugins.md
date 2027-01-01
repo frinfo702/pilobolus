@@ -1,6 +1,6 @@
 # Pilobolus Wasm Plugins
 
-Pilobolus runs WebAssembly (Wasm) plugins inside the headless workspace server via **WAMR** (WebAssembly Micro Runtime). Because the server owns all views, documents, and language servers, plugins can extend both the **UI** (commands, pickers, popups, images, virtual buffers, modes) and the **backend** (languages, LSP servers, diagnostics, custom file formats, background processes).
+Pilobolus runs WebAssembly (Wasm) plugins inside the headless workspace server via **WAMR** (WebAssembly Micro Runtime). Because the server owns all views, documents, and language servers, plugins can extend both the **UI** (commands, pickers, icons, popups, images, virtual buffers, modes) and the **backend** (languages, LSP servers, diagnostics, custom file formats, background processes).
 
 ![Pilobolus plugin sandbox and host call architecture](images/plugin-architecture.svg)
 
@@ -196,6 +196,7 @@ When an operation accepts an optional `view_id`, always forward the `view_id` fr
 | `ui.register_command` | `{"name":"hello","detail":"say hello","files":{"extensions":["typ"]}}` — adds an Ex command to `:` completion and `keymap`. Optional `files` is a filter object `{extensions, line_prefix}` or an array of them (matching when any filter matches, or on the plugin's own virtual buffers): `extensions` matches case-insensitively with or without a leading `.`, and `line_prefix` requires a line starting with that string. |
 | `ui.register_mode` | *(init only)* `{"name":"cell","label":"CELL","section":"# %%"}` — registers a custom mode (see [Keys and modes](#keys-and-modes)). |
 | `ui.register_keymap` | *(init only)* Binds keys in a mode or file filter (see [Keys and modes](#keys-and-modes)). |
+| `ui.register_icon_theme` | *(init only)* Registers a Zed-style icon theme family (see [Icon themes](#icon-themes)). |
 | `ui.set_mode` | `{"view_id":1,"mode":"cell"}` — switches the view's mode. |
 | `ui.set_status` | `{"view_id":1,"text":"…"}` — sets a transient statusline message. |
 | `ui.post_message` | `{"level":"info","text":"…","show":true}` — appends to server messages. |
@@ -304,6 +305,41 @@ Plugins can register custom modes and file-scoped keymaps during `pb_init`:
 - Each binding can enter a `mode`, run an Ex `command`, or `send` keys into normal mode.
 - Bindings under `<space>` appear in the space menu for matching files. User `keymap` entries always take precedence over plugin bindings.
 - In a custom mode, unbound keys do nothing except `:`, `/`, `<space>`, and Ctrl/Alt chords. Clicking text exits the custom mode.
+- The Emacs dialect is always in insert mode, so only `"insert"` and custom-mode bindings apply. There `<space>` does nothing in a custom mode, and `send` keys are read as Helix normal-mode keys.
+
+## Icon themes
+
+Plugins can register Zed-style icon theme families during `pb_init` with `ui.register_icon_theme`. A theme maps files to terminal glyphs and colors, which the client draws before file names in pickers:
+
+```json
+{
+  "name": "My Icons",
+  "author": "you",
+  "themes": [
+    {
+      "name": "My Icons (Dark)",
+      "appearance": "dark",
+      "file_stems": { "Makefile": "make" },
+      "file_suffixes": { "rs": "rust", "js": "javascript" },
+      "file_icons": {
+        "rust": { "glyph": "", "color": "#c4632a" },
+        "javascript": { "glyph": "", "color": "#a8a72a" },
+        "make": { "glyph": "", "color": "#7d8590" },
+        "default": { "glyph": "", "color": "#7d8590" }
+      }
+    }
+  ]
+}
+```
+
+- `themes` holds one or more themes. Each has a unique `name`, an optional `appearance` (`"dark"` or `"light"`, shown in the `:icons` picker), `file_stems` and `file_suffixes` mapping a file name or suffix to an icon key, and `file_icons` mapping each key to an icon.
+- `glyph` is one or two terminal cells of printable UTF-8, such as a Nerd Font glyph. `color` is optional: `#rrggbb`, a named ANSI color, `ansi:N`, `ansi256:N`, or `default` for the picker row's own color.
+- A path resolves to the first match from: the whole file name, each suffix after a dot (`auth.module.js` tries `module.js`, then `js`), the extension, and finally the `default` icon. `default` is used when nothing else matches.
+- Only file icons are drawn. The `directory_icons`, `named_directory_icons` and `chevron_icons` fields from Zed's schema are currently unused.
+
+Every registered theme appears in the `:icons` picker. Pin one in `init.lua` with `icon_theme = "My Icons (Dark)"`, or switch at runtime with `:icons <name>`. With neither set, the first registered theme is active. Icons are drawn in the file and buffer pickers, and beside file paths in symbol and grep results. The official [icons](../official-plugins/icons/) plugin provides a Zed-style Nerd Font theme.
+
+Registration is only allowed during `pb_init`; a malformed family is refused with an `{"ok":false,"error":"…"}` response, and a plugin's themes are removed when its initialization fails or it is unloaded.
 
 ## Windows and multiplexers
 

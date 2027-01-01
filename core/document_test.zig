@@ -936,3 +936,100 @@ test "visual gj extends the selection by rows" {
     try runKeys(&doc, &vim, "vgj");
     try expectPrimary(&doc, "abcde");
 }
+
+fn expectKeys(kind: command.DialectKind, before: []const u8, keys: []const u8, after: []const u8) !void {
+    errdefer std.debug.print("{t} {s}\n", .{ kind, keys });
+    var doc = Document.init(t.allocator, before);
+    defer doc.deinit();
+    var dialect: Dialect = .init(kind);
+    defer dialect.deinit(t.allocator);
+    if (kind == .emacs) doc.executeAll(&.{ .{ .set_mode = .insert }, .{ .select = .place_point_at_start } });
+    try runKeys(&doc, &dialect, keys);
+    try expectText(&doc, after);
+}
+
+test "kakoune keys select, extend and edit" {
+    const cases = [_][3][]const u8{
+        .{ "one two three", "wd", "two three" },
+        .{ "one two three", "wWd", "three" },
+        .{ "a.b c d", "<A-w>d", "c d" },
+        .{ "abcdef", "LLd", "def" },
+        .{ "abcdef", "fcd", "def" },
+        .{ "abcdef", "tcd", "cdef" },
+        .{ "a,b,c", "f,F,d", "c" },
+        .{ "abcdef", "gl<A-f>cd", "ab" },
+        .{ "abcdef", "lll<A-h>d", "ef" },
+        .{ "abcdef", "ll<A-l>d", "ab" },
+        .{ "a\nb\nc", "xd", "b\nc" },
+        .{ "a\nb\nc", "Jxd", "c" },
+        .{ "a\nb\nc", "3gd", "a\nb\n" },
+        .{ "a\nb\nc", "gjd", "a\nb\n" },
+        .{ "f(a, b)", "ll<A-i>bd", "f()" },
+        .{ "f(a, b)", "ll<A-a>bd", "f" },
+        .{ "f(a, b)", "lmd", "f" },
+        .{ "a.b c", "<A-i><A-w>d", " c" },
+        .{ "ab", "ryiX<esc>", "Xyb" },
+        .{ "ab", "ylR", "aa" },
+        .{ "Ab", "%<A-`>", "aB" },
+        .{ "Ab", "%~", "AB" },
+        .{ "a\nb", "<A-j>", "a b" },
+        .{ "a\nb", "Cd", "\n" },
+        .{ "abc", "cxy<esc>u", "abc" },
+        .{ "a\n\nb\n", "jaX<esc>", "a\nX\nb\n" },
+        .{ "a\n\nb\n", "jAX<esc>", "a\nX\nb\n" },
+        .{ "a\nb\n", "xaX<esc>", "a\nXb\n" },
+        .{ "abc", "cxy<esc>uU", "xybc" },
+    };
+    for (cases) |c| try expectKeys(.kakoune, c[0], c[1], c[2]);
+}
+
+test "emacs keys move, kill and yank around the point" {
+    const cases = [_][3][]const u8{
+        .{ "one two", "<A-f>X", "oneX two" },
+        .{ "one two", "<C-e><A-b>X", "one Xtwo" },
+        .{ "abc\nde", "<C-e><C-n><C-n>X", "abc\ndeX" },
+        .{ "abc\nde\nfgh", "<C-e><C-n><C-n>X", "abc\nde\nfghX" },
+        .{ "  ab", "<C-e><A-m>X", "  Xab" },
+        .{ "ab\ncd", "<A-gt>X<A-lt>Y", "Yab\ncdX" },
+        // The region ends before the point.
+        .{ "ab\ncd\nef", "<C-space><C-n><C-w>", "cd\nef" },
+        .{ "abcd", "<C-f><C-f><C-space><C-b><C-w>", "acd" },
+        .{ "abcd", "<C-space><C-f><C-f><C-x><C-x>X", "Xabcd" },
+        // Typing leaves the region's text alone, and an edit ends the region.
+        .{ "abcd", "<C-space><C-f>X<C-f><C-w>", "aXbcd" },
+        .{ "abcd", "<C-space><C-f><C-g><C-f><C-w>", "abcd" },
+        .{ "ab cd", "<C-space><A-f><A-w><C-e><C-y>", "ab cdab" },
+        .{ "abc", "<C-x>h<C-w>", "" },
+        .{ "ab\ncd", "<C-f><C-k>", "a\ncd" },
+        // Kills in a row are yanked back as one, in the order of the text.
+        .{ "ab\ncd", "<C-k><C-k><C-e><C-y>", "cdab\n" },
+        .{ "a b c", "<C-e><A-bs><A-bs><C-a><C-y>", "b ca " },
+        .{ "a b", "<C-k><C-y><C-y>", "a ba b" },
+        .{ "a b", "<A-d><C-f><A-d><C-y>", " b" },
+        // A kill that deletes nothing starts over: what was copied before is not added to.
+        .{ "ab cd", "<C-space><A-f><A-w><C-a><C-w><C-k><C-y>", "ab cd" },
+        .{ "ab cd", "<C-space><A-f><A-w><C-e><C-k><A-bs><C-y>", "ab cd" },
+        .{ "abc", "<C-d><right><bs>", "c" },
+        .{ "ab", "<C-f><C-o>X", "aX\nb" },
+        .{ "ab cd", "<A-u><A-l>", "AB cd" },
+        // A run of typing is one undo step, apart from what follows it.
+        .{ "x", "abc<C-/>", "x" },
+        .{ "x", "abc<C-d><C-/>", "abcx" },
+        .{ "x", "abc<C-/><A-_>", "abcx" },
+        .{ "ab", "<C-k><C-/>X", "Xab" },
+    };
+    for (cases) |c| try expectKeys(.emacs, c[0], c[1], c[2]);
+}
+
+test "appending on an empty line stays on it, in every modal dialect" {
+    for ([_]command.DialectKind{ .helix, .vim, .kakoune }) |kind| {
+        try expectKeys(kind, "a\n\nb\n", "jaX<esc>", "a\nX\nb\n");
+        try expectKeys(kind, "a\n\nb\n", "jAX<esc>", "a\nX\nb\n");
+        try expectKeys(kind, "\n", "aX<esc>", "X\n");
+        try expectKeys(kind, "ab", "aX<esc>", "aXb");
+    }
+}
+
+test "emacs yanks a line break past it" {
+    try expectKeys(.emacs, "a\nb", "<C-e><C-k><C-y>X", "a\nXb");
+}

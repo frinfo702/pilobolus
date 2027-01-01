@@ -1,0 +1,5 @@
+id = "icons"
+name = "File Icons"
+version = "0.1.0"
+abi_version = 1
+entry = "plugin.wasm"

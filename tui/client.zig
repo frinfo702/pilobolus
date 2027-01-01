@@ -162,6 +162,7 @@ pub const ClientViewState = struct {
     status_error: ?[]const u8 = null,
     read_only: bool = false,
     diagnostics: ?view.DiagnosticCounts = null,
+    ctrl_s_is_key: bool = false,
 
     pub fn initEmpty(gpa: Allocator, view_id: view.ViewId, document_id: view.DocumentId, size: view.ViewportSize) ClientViewState {
         return .{
@@ -267,6 +268,7 @@ pub const ClientViewState = struct {
         s.setStatusError(null) catch unreachable;
         s.read_only = diff.read_only;
         s.diagnostics = diff.diagnostics;
+        s.ctrl_s_is_key = diff.ctrl_s_is_key orelse false;
     }
 
     fn primarySelection(s: *const ClientViewState) ?ViewSelection {
@@ -1283,6 +1285,15 @@ fn renderPicker(grid: *ScreenGrid, picker: view.PickerView, ed_rows: u16, theme:
     const border = over(fill, theme.picker_border);
     try drawBox(grid, top, left, box_w, height, fill, border);
 
+    // A file icon takes one or two cells, then a space, before the label. The column stays
+    // blank on rows without one so labels line up.
+    var icon_w: u16 = 0;
+    for (picker.items) |item| if (item.icon) |icon| {
+        icon_w = @max(icon_w, @as(u16, @truncate(width.strWidth(icon.glyph, width.tab_width))));
+    };
+    var icon_col_w: u16 = if (icon_w > 0) @min(icon_w, 2) + 1 else 0;
+    if (icon_col_w > 0 and (inner -| 4) < icon_col_w + 8) icon_col_w = 0;
+
     var buf: Writer.Allocating = .init(scratch);
     defer buf.deinit();
 
@@ -1362,8 +1373,13 @@ fn renderPicker(grid: *ScreenGrid, picker: view.PickerView, ed_rows: u16, theme:
         const st = if (selected) over(fill, theme.picker_selected) else fill;
         grid.fillRect(row, left + 1, inner, 1, st);
         if (selected) _ = try writeClippedText(grid, row, left + 2, 1, "›", over(st, theme.picker_match));
-        const text_left = left + 4;
-        const text_w = inner -| 4;
+        const icon_left = left + 4;
+        const text_left = icon_left + icon_col_w;
+        const text_w = (inner -| 4) -| icon_col_w;
+        if (icon_col_w > 0) if (item.icon) |icon| {
+            const icon_style: CellStyle = if (icon.color) |color| over(st, .{ .fg = style_mod.Color.fromWire(color) }) else st;
+            _ = try writeClippedText(grid, row, icon_left, icon_col_w -| 1, icon.glyph, icon_style);
+        };
         const detail_w = @min(@as(u16, @truncate(width.strWidth(item.detail, width.tab_width))), text_w / 2);
         const label_w = (text_w -| detail_w) -| @intFromBool(detail_w > 0);
 
@@ -1762,7 +1778,7 @@ pub const TuiClient = struct {
         if (c.view_state != null) _ = try c.render(false, out);
     }
 
-    /// `Ctrl+Q` quits and `Ctrl+S` saves; everything else goes to the server.
+    /// `Ctrl+Q` quits and `Ctrl+S` saves, unless the view wants it; everything else goes to the server.
     pub fn onInputEvent(c: *TuiClient, event: InputEvent) !Action {
         c.notice = null;
         if (event == .key and event.key.modifiers.ctrl and event.key.code == .char) {
@@ -1772,7 +1788,7 @@ pub const TuiClient = struct {
                     c.sendDetach() catch {};
                     return .quit;
                 },
-                's' => {
+                's' => if (c.view_state == null or !c.view_state.?.ctrl_s_is_key) {
                     if (c.viewId() != null and c.float_of == null) try c.sendSave();
                     return .@"continue";
                 },
@@ -2488,6 +2504,52 @@ test "the picker preview colors syntax spans unless colors are off" {
     grid.clear();
     try renderPreview(&grid, pv, 0, 0, 30, 2, &theme, false);
     try testing.expectEqual(theme.text.fg, grid.cell(0, 3).?.style.fg);
+}
+
+test "picker icons draw before the label in their theme color" {
+    const theme: Theme = .{};
+    const picker: view.PickerView = .{
+        .title = "files",
+        .query = "",
+        .cursor_byte = 0,
+        .items = &.{
+            .{
+                .label = "src/zed.rs",
+                .detail = "",
+                .icon = .{ .glyph = "R", .color = .{ .rgb = .{ 0xc4, 0x63, 0x2a } } },
+            },
+            .{ .label = "page-toc.js", .detail = "", .icon = .{ .glyph = "J", .color = .{ .ansi = 3 } } },
+        },
+        .offset = 0,
+        .selected = 0,
+        .total = 2,
+        .rows = 2,
+        .loading = false,
+    };
+    var grid = try ScreenGrid.init(testing.allocator, 40, 8);
+    defer grid.deinit();
+    try renderPicker(&grid, picker, 8, &theme, true, 0, testing.allocator, false);
+    // The box starts at column 2; icons begin at its text column (6), then one space, then
+    // the label at column 8.
+    try testing.expectEqualStrings("R", grid.cell(3, 6).?.text().?);
+    try testing.expectEqual(style_mod.Color{ .rgb = .{ 0xc4, 0x63, 0x2a } }, grid.cell(3, 6).?.style.fg);
+    try testing.expectEqualStrings("s", grid.cell(3, 8).?.text().?);
+    try testing.expectEqual(theme.picker_dir.fg, grid.cell(3, 8).?.style.fg);
+    try testing.expectEqualStrings("J", grid.cell(4, 6).?.text().?);
+    try testing.expectEqual(style_mod.Color{ .ansi = 3 }, grid.cell(4, 6).?.style.fg);
+    try testing.expectEqualStrings("p", grid.cell(4, 8).?.text().?);
+    try testing.expectEqual(theme.picker.fg, grid.cell(4, 8).?.style.fg);
+
+    // Without icons the label keeps the original column, as before icon themes existed.
+    var plain = picker;
+    plain.items = &.{
+        .{ .label = "src/zed.rs", .detail = "" },
+        .{ .label = "page-toc.js", .detail = "" },
+    };
+    var plain_grid = try ScreenGrid.init(testing.allocator, 40, 8);
+    defer plain_grid.deinit();
+    try renderPicker(&plain_grid, plain, 8, &theme, true, 0, testing.allocator, false);
+    try testing.expectEqualStrings("s", plain_grid.cell(3, 6).?.text().?);
 }
 
 test "a hover popup never covers the anchor's line" {

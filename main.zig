@@ -504,7 +504,7 @@ fn runServer(gpa: Allocator, io: Io, socket: []const u8, root: []const u8, confi
     defer gpa.free(languages);
     for (languages, c.languages.keys(), c.languages.values()) |*l, name, o| l.* = .{ .language = name, .override = o };
     server.config = .{
-        .dialect = if (c.dialect == .vim) .vim else .helix,
+        .dialect = c.dialect,
         .editor = c.editorSettings(),
         .languages = languages,
         .editorconfig = c.editorconfig,
@@ -524,6 +524,7 @@ fn runServer(gpa: Allocator, io: Io, socket: []const u8, root: []const u8, confi
         .statusline = c.statusline,
         .tab_bar = c.tab_bar,
         .breadcrumb = c.breadcrumb,
+        .icon_theme = c.icon_theme,
         .syntax_colors = c.theme.syntax_colors,
         .theme = c.theme.styles,
         .theme_mode = c.theme.mode,

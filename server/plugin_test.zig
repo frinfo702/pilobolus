@@ -372,6 +372,110 @@ test "Plugin E2E: UI API command completion, status, popup, and lsp permission d
     try t.expect(saw_popup);
 }
 
+test "Plugin E2E: the official icons plugin puts icons in the file picker" {
+    if (!@hasDecl(build_options, "icons_wasm")) return;
+    const h = try Harness.create(false);
+    defer h.destroy();
+
+    // The official theme is embedded in the plugin and registered during `pb_init`.
+    const wasm = try Io.Dir.cwd().readFileAlloc(t.io, build_options.icons_wasm, gpa, .limited(4 * 1024 * 1024));
+    defer gpa.free(wasm);
+    var manifest = try plugin_manifest.Manifest.defaultForId(gpa, "icons", "plugin.wasm");
+    defer manifest.deinit(gpa);
+    try h.socket.loadPlugin(manifest, wasm, "{}");
+    try t.expectEqualStrings("Zed (Default)", h.socket.server.activeIconTheme().?.name);
+
+    try h.tmp.dir.writeFile(t.io, .{ .sub_path = "zed.rs", .data = "fn main() {}\n" });
+    try h.tmp.dir.writeFile(t.io, .{ .sub_path = "page-toc.js", .data = "console.log(1);\n" });
+    try h.tmp.dir.writeFile(t.io, .{ .sub_path = "general.css", .data = "body {}\n" });
+    try h.tmp.dir.writeFile(t.io, .{ .sub_path = "docs.yml", .data = "name: docs\n" });
+
+    const c = try Client.connect(h.sock_path);
+    defer c.close();
+    try c.send(.{ .hello = .{ .protocol_version = view_.protocol_version, .client_name = "test" } });
+    try c.send(.{ .attach_view = .{
+        .document = h.samplePath(),
+        .size = .{ .width = 80, .height = 24 },
+    } });
+
+    var view_id: view_.ViewId = undefined;
+    for (0..10) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .view_attached) {
+            view_id = msg.value.view_attached.view_id;
+            break;
+        }
+    }
+
+    var seq: u64 = 0;
+    try c.sendKeys(view_id, &seq, ":files");
+    try c.sendEnter(view_id, &seq);
+    var held: ?protocol.serde.Parsed(view_.ServerMessage) = null;
+    for (0..60) |_| {
+        const msg = try c.recv();
+        if (msg.value == .view_update) {
+            if (msg.value.view_update.picker) |picker| {
+                if (!picker.loading and picker.items.len >= 4) {
+                    held = msg;
+                    break;
+                }
+            }
+        }
+        msg.deinit();
+    }
+    try t.expect(held != null);
+    defer held.?.deinit();
+    const picker = held.?.value.view_update.picker.?;
+    var saw_rs = false;
+    var saw_js = false;
+    var saw_css = false;
+    var saw_yml = false;
+    var saw_default = false;
+    var glyphs: std.StringHashMapUnmanaged(void) = .empty;
+    defer glyphs.deinit(gpa);
+    for (picker.items) |item| {
+        try t.expect(item.icon != null);
+        try t.expect(item.icon.?.glyph.len > 0);
+        try t.expect(item.icon.?.color != null);
+        try glyphs.put(gpa, item.icon.?.glyph, {});
+        if (std.mem.eql(u8, item.label, "zed.rs")) saw_rs = true;
+        if (std.mem.eql(u8, item.label, "page-toc.js")) saw_js = true;
+        if (std.mem.eql(u8, item.label, "general.css")) saw_css = true;
+        if (std.mem.eql(u8, item.label, "docs.yml")) saw_yml = true;
+        if (std.mem.eql(u8, item.label, "sample.fake")) saw_default = true;
+    }
+    try t.expect(saw_rs and saw_js and saw_css and saw_yml and saw_default);
+    // Rust, JavaScript, and the fallback each get their own icon.
+    try t.expect(glyphs.count() >= 4);
+
+    // Close the file picker before typing a command.
+    seq += 1;
+    try c.send(.{ .input = .{
+        .view_id = view_id,
+        .seq = seq,
+        .event = .{ .key = .{ .code = .escape, .modifiers = .{} } },
+    } });
+    // `:icons` lists the theme the plugin registered.
+    try c.sendKeys(view_id, &seq, ":icons");
+    try c.sendEnter(view_id, &seq);
+    var saw_theme_picker = false;
+    for (0..40) |_| {
+        const msg = try c.recv();
+        defer msg.deinit();
+        if (msg.value == .view_update) {
+            const p = msg.value.view_update.picker orelse continue;
+            if (std.mem.eql(u8, p.title, "icon themes")) {
+                try t.expectEqual(@as(usize, 1), p.items.len);
+                try t.expectEqualStrings("Zed (Default)", p.items[0].label);
+                saw_theme_picker = true;
+                break;
+            }
+        }
+    }
+    try t.expect(saw_theme_picker);
+}
+
 test "Plugin E2E: picker open -> Enter -> picker_select callback and cleanup" {
     if (!@hasDecl(build_options, "test_plugin_wasm")) return;
     const h = try Harness.create(false);
@@ -977,6 +1081,34 @@ test "Plugin: the notebook plugin reads and writes .ipynb through its format" {
             return e;
         };
     }
+    // Emacs kills keep to the cell too, unless they take a region.
+    try sendKeys(&server, v, "gg:dialect emacs<ret>");
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "<C-k>", emptied },
+        .{ "<C-k><C-k><C-d>", emptied },
+        .{ "xy", "# %%\nxy\n\n# %% [markdown]\nit's (\nb\n" },
+        .{ "<C-a><C-k>", emptied },
+        .{ "<C-/>", "# %%\nxy\n\n# %% [markdown]\nit's (\nb\n" },
+        .{ "<C-/>", emptied },
+        .{ "1<C-a><C-space><C-n><C-n><C-n><C-w>", "# %%\nit's (\nb\n" },
+        .{ "<C-/>", original },
+        // With a region too: only `C-w` takes it. The point goes to the second marker.
+        .{ "<C-x>h<C-x><C-x><C-p><C-p><C-p><C-k>", original },
+        .{ "<C-x>h<C-x><C-x><C-p><C-p><C-p><C-d>", original },
+        .{ "<C-x>h<C-x><C-x><C-p><C-p><C-p><A-d>", original },
+        .{ "<C-x>h<C-x><C-x><C-p><C-p><C-p><A-u>", original },
+        .{ "<C-x>h<C-x><C-x><C-p><C-p><C-p><C-w>", "# %% [markdown]\nit's (\nb\n" },
+        .{ "<C-/>", original },
+    }) |case| {
+        try sendKeys(&server, v, case[0]);
+        const now = server.document(id).?.text(gpa);
+        defer gpa.free(now);
+        t.expectEqualStrings(case[1], now) catch |e| {
+            std.debug.print("after {s}\n", .{case[0]});
+            return e;
+        };
+    }
+    try sendKeys(&server, v, "<A-x>dialect vim<ret>");
     // Saved as Python, the markdown is a comment; as a notebook, text again. Undo does not
     // take the comments back.
     try sendKeys(&server, v, "ggA2<esc>");

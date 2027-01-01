@@ -55,6 +55,7 @@ const lsp_sync = @import("lsp_sync.zig");
 const server_config = @import("config.zig");
 const capture = @import("capture.zig");
 const lang_registry = @import("lang_registry.zig");
+const icon_themes = @import("icon_themes.zig");
 const editor_settings = @import("editor_settings.zig");
 const editorconfig = @import("editorconfig.zig");
 const width_ = @import("../protocol/width.zig");
@@ -97,6 +98,8 @@ pub const Config = struct {
     breadcrumb: bool = false,
     /// Pickers show what the selected item points at (`ui.picker_preview`).
     picker_preview: bool = true,
+    /// The icon theme pickers use (`icon_theme`); null picks the first registered one.
+    icon_theme: ?[]const u8 = null,
     /// Rows of picker items shown at most (`ui.picker_rows`).
     picker_rows: u16 = nav.default_picker_rows,
     /// While a key sequence waits (after space), list what the next key can do
@@ -265,7 +268,7 @@ const Prompt = struct {
     kind: PromptKind,
     input: std.ArrayList(u8) = .empty,
     cursor_byte: usize = 0,
-    /// While `Tab` cycles the `:` completions: the word they complete (owned) and the one
+    /// While `Tab` or an arrow cycles the `:` completions: the word they complete (owned) and the one
     /// in the input.
     cycle: ?struct { stem: []u8, index: u32 } = null,
 
@@ -291,7 +294,7 @@ const Prompt = struct {
         return cmdline.completeWithExtra(arena, word, extra);
     }
 
-    /// `Tab` (`back`: with Shift): puts the next (previous) completion in the input.
+    /// `Tab` or Down (`back`: `Shift-Tab` or Up): puts the next (previous) completion in the input.
     fn cycleCompletion(p: *Prompt, gpa: Allocator, arena: Allocator, back: bool, extra: []const cmdline.Command) void {
         const items = p.completions(arena, extra);
         if (items.len == 0) return;
@@ -845,6 +848,11 @@ pub const Server = struct {
     theme_mode_override: ?view_.ThemeMode = null,
     /// The preset chosen with `:theme` at runtime, overriding the preset of `config.theme` and its variants.
     theme_preset_override: ?view_.ThemePreset = null,
+    /// The icon theme chosen with `:icons` at runtime (owned); null uses `config.icon_theme`
+    /// or the first registered theme.
+    icon_theme_override: ?[]u8 = null,
+    /// Icon themes registered by plugins.
+    icon_themes: icon_themes.Registry,
 
     pub fn init(gpa: Allocator, io: Io) Server {
         return .{
@@ -853,6 +861,7 @@ pub const Server = struct {
             .lsp = .init(gpa),
             .lang_registry = .init(gpa, io),
             .plugin_keys = .init(gpa),
+            .icon_themes = .init(gpa),
         };
     }
 
@@ -890,6 +899,8 @@ pub const Server = struct {
         for (s.client_env.items) |n| gpa.free(n);
         s.client_env.deinit(gpa);
         s.config.keymap.deinit(gpa);
+        if (s.icon_theme_override) |name| gpa.free(name);
+        s.icon_themes.deinit();
         if (s.workspace_root) |r| gpa.free(r);
         s.* = undefined;
     }
@@ -1462,14 +1473,20 @@ pub const Server = struct {
     /// Runs `cmds`, which edit `m`, as one undo step with the refill of its cells. A command
     /// typed in normal mode (`from`) that breaks a marker, which is not on screen, is taken
     /// back; in insert mode `breaksCell` has looked at the key, and a selection is the user's
-    /// to delete.
+    /// to delete. Emacs, always in insert mode, is checked but for a kill of its region.
     fn editCells(s: *Server, arena: Allocator, v: *ViewSession, m: *ManagedDocument, spec: *const cells_.Spec, cmds: []const Command, from: command.Mode) void {
-        const check = from == .normal;
+        const kills_region = for (cmds) |c| {
+            if (c == .edit and c.edit == .kill and c.edit.kill.region) break true;
+        } else false;
+        const check = from == .normal or (v.dialect_kind == .emacs and !kills_region);
+        // Emacs ends its run of typing with the command after it, which is a step of its own.
+        const ends_typing = cmds.len > 0 and cmds[0] == .history and cmds[0].history == .commit_transaction;
+        if (ends_typing) m.doc.executeFor(&v.ctx, &s.registers, cmds[0]);
         const before = cells_.marks(arena, m.doc.rope(), cells_.find(arena, m.doc.rope(), spec));
         var version = m.doc.snapshot().version.clone(s.gpa) catch oom();
         defer version.deinit(s.gpa);
         m.doc.executeFor(&v.ctx, &s.registers, .{ .history = .begin_transaction });
-        m.doc.executeAllFor(&v.ctx, &s.registers, cmds);
+        m.doc.executeAllFor(&v.ctx, &s.registers, if (ends_typing) cmds[1..] else cmds);
         if (check) {
             var edits: std.ArrayList(cells_.Edit) = .empty;
             var it = m.doc.snapshot().editsSince(rope_mod.dim.Offset, arena, &version);
@@ -1509,7 +1526,8 @@ pub const Server = struct {
     fn breaksCell(s: *const Server, arena: Allocator, v: *ViewSession, m: *ManagedDocument, key: ?input.KeyEvent) bool {
         if (key) |k| switch (k.code) {
             .escape, .up, .down, .left, .right, .home, .end, .page_up, .page_down => return false,
-            else => if (v.dialect.mode() != .insert) return false,
+            // Emacs chords, and the keys after a prefix, are commands, not typing.
+            else => if (v.dialect.mode() != .insert or (v.dialect_kind == .emacs and (k.modifiers.ctrl or k.modifiers.alt or v.dialect.hasPendingInput()))) return false,
         };
         const cells = s.cellsOf(arena, m);
         if (cells.len == 0) return false;
@@ -1519,7 +1537,7 @@ pub const Server = struct {
         const back = if (key) |k| k.code == .backspace else false;
         const delete = if (key) |k| k.code == .delete else false;
         for (sel.items()) |range| {
-            const at = r_.offsetToPoint(range.cursor(r_));
+            const at = r_.offsetToPoint(if (v.ctx.mode == .insert) range.head else range.cursor(r_));
             const cell = cells_.at(cells, at.row) orelse continue;
             if (cell.head == at.row or
                 (back and cell.head != null and at.row == cell.first and at.column == 0) or
@@ -2054,8 +2072,12 @@ pub const Server = struct {
         } else if (if (beside) |b| s.views.get(b) else null) |other| if (other.document_id == doc_id) {
             // `setSelectionsFor` takes the copy over.
             m.doc.setSelectionsFor(&v.ctx, m.doc.selectionsFor(&other.ctx));
+            // `enterRest` would put the point at the start of the region, not where it is.
+            if (v.dialect_kind == .emacs and other.dialect_kind == .emacs)
+                m.doc.setCursorFor(&v.ctx, s.primaryRange(other, m).head);
             v.scroll = other.scroll;
         };
+        s.enterRest(v, m);
         s.views.put(gpa, id, v) catch oom();
         s.noteWriteProtected(v, m);
         const diff = s.buildViewDiff(o, id) orelse return o.fail(id, "unknown view {f}", .{vfmt(id)});
@@ -2292,7 +2314,7 @@ pub const Server = struct {
     }
 
     /// The whole of what a float shows; its updates are never incremental.
-    fn floatDiff(arena: Allocator, id: ViewId, f: *Float, v: *const ViewSession) ViewDiff {
+    fn floatDiff(arena: Allocator, id: ViewId, f: *Float, v: *const ViewSession, theme: ?*const icon_themes.Theme) ViewDiff {
         f.revision += 1;
         return .{
             .view_id = id,
@@ -2306,7 +2328,7 @@ pub const Server = struct {
             .title = "",
             .line_ops = &.{},
             .selections = &.{},
-            .picker = if (v.nav.picker) |*p| clone.clone(view_.PickerView, arena, p.toView(arena)) catch oom() else null,
+            .picker = if (v.nav.picker) |*p| clone.clone(view_.PickerView, arena, p.toView(arena, theme)) catch oom() else null,
             .popup = if (v.nav.popup) |pop| .{
                 .anchor = pop.anchor,
                 .lines = clone.clone([]const []const u8, arena, pop.lines) catch oom(),
@@ -2394,6 +2416,64 @@ pub const Server = struct {
         v.nav.picker = picker;
     }
 
+    /// The icon theme pickers use: the `:icons` choice, then `icon_theme`, then the first
+    /// registered theme.
+    pub fn activeIconTheme(s: *const Server) ?*const icon_themes.Theme {
+        if (s.icon_theme_override) |name| if (s.icon_themes.find(name)) |theme| return theme;
+        if (s.config.icon_theme) |name| return s.icon_themes.find(name);
+        return s.icon_themes.first();
+    }
+
+    /// Registers the themes in a plugin's `ui.register_icon_theme` family.
+    pub fn registerIconTheme(s: *Server, plugin_id: []const u8, value: std.json.Value, err_arena: Allocator) ?[]const u8 {
+        return s.icon_themes.addFamily(plugin_id, value, err_arena);
+    }
+
+    /// Applies `name` as the runtime icon theme, refreshing pickers in the other views.
+    fn setIconThemeChoice(s: *Server, o: *Outcome, view_id: ViewId, name: []const u8) bool {
+        const theme = s.icon_themes.find(name) orelse return false;
+        const owned = s.gpa.dupe(u8, theme.name) catch oom();
+        if (s.icon_theme_override) |old| s.gpa.free(old);
+        s.icon_theme_override = owned;
+        if (s.views.get(view_id)) |v| s.setStatus(v, "icon theme: {s}", .{theme.name});
+        for (s.views.values()) |v| {
+            if (v.id == view_id or v.nav.picker == null) continue;
+            if (s.buildViewDiff(o, v.id)) |diff| o.broadcast(v.id, .{ .view_update = diff });
+        }
+        return true;
+    }
+
+    /// The `:icons` picker: every registered theme, starting on the active one.
+    fn openIconThemePicker(s: *Server, v: *ViewSession) void {
+        var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const themes = s.icon_themes.all(a);
+        if (themes.len == 0) return s.setStatus(v, "no icon themes registered", .{});
+        const entries = a.alloc(nav.PickerEntry, themes.len) catch oom();
+        for (entries, themes) |*entry, theme| {
+            var detail: []const u8 = if (theme.appearance) |appearance| @tagName(appearance) else "icons";
+            if (theme.author.len > 0) {
+                detail = std.fmt.allocPrint(a, "{s} · by {s}", .{ detail, theme.author }) catch oom();
+            }
+            entry.* = .{
+                .label = theme.name,
+                .detail = detail,
+                .loc = .{ .path = "", .line = 0, .col = 0 },
+                .icon_theme = theme.name,
+            };
+        }
+        if (v.nav.picker) |*old| old.deinit();
+        var picker = nav.Picker.init(s.gpa, "icon themes", null, entries);
+        if (s.activeIconTheme()) |current| for (entries, 0..) |entry, i| {
+            if (std.mem.eql(u8, entry.label, current.name)) {
+                picker.moveSelection(@intCast(i));
+                break;
+            }
+        };
+        v.nav.picker = picker;
+    }
+
     fn handleInput(s: *Server, o: *Outcome, view_id: ViewId, seq: u64, event: input.InputEvent) void {
         if (s.floats.getPtr(view_id)) |f| return s.handleFloatInput(o, f, seq, event);
         // An image's window takes no input; its client leaves on `q`.
@@ -2410,9 +2490,33 @@ pub const Server = struct {
         sent,
     };
 
-    fn handleInputWith(s: *Server, o: *Outcome, view_id: ViewId, seq: u64, event: input.InputEvent, source: KeySource) void {
+    /// The key that does in a prompt, picker, menu or popup what `key` does in Emacs.
+    fn emacsListKey(v: *const ViewSession, key: input.KeyEvent) ?input.KeyCode {
+        if (v.dialect_kind != .emacs or key.code != .char or !key.modifiers.ctrl or key.modifiers.alt) return null;
+        const line = v.prompt != null or v.nav.picker != null;
+        if (!line and v.completion == null and v.nav.popup == null) return null;
+        return switch (key.code.char.cp) {
+            'g' => .escape,
+            'n' => .down,
+            'p' => .up,
+            else => |c| if (!line) null else switch (c) {
+                'a' => .home,
+                'e' => .end,
+                'b' => .left,
+                'f' => .right,
+                'd' => .delete,
+                else => null,
+            },
+        };
+    }
+
+    fn handleInputWith(s: *Server, o: *Outcome, view_id: ViewId, seq: u64, typed: input.InputEvent, source: KeySource) void {
         const gpa = s.gpa;
         const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+        var event = typed;
+        if (typed == .key) if (emacsListKey(v, typed.key)) |code| {
+            event = .{ .key = .key(code) };
+        };
         v.ack_seq = seq;
         if (v.status_message) |m| gpa.free(m);
         v.status_message = null;
@@ -2463,15 +2567,16 @@ pub const Server = struct {
                 .command => |line| {
                     v.keys_pending.clearRetainingCapacity();
                     s.clearCompletion(v);
-                    return s.executeCommandPrompt(o, view_id, line);
+                    return s.runBoundCommand(o, v, line);
                 },
                 .plugin => |found| {
                     const b, const plugin_id = found;
                     v.keys_pending.clearRetainingCapacity();
                     s.clearCompletion(v);
                     if (b.mode) |name| _ = s.enterMode(v, plugin_id, name);
-                    if (b.command) |line| return s.executeCommandPrompt(o, view_id, line);
-                    for (b.send) |k| s.handleInputWith(o, view_id, seq, .{ .key = k }, .sent);
+                    if (b.command) |line| return s.runBoundCommand(o, v, line);
+                    s.sendNormalKeys(o, v, seq, b.send);
+                    if (!s.views.contains(view_id)) return;
                     return s.replyViewDiff(o, view_id);
                 },
                 .prefix => return s.replyViewDiff(o, view_id),
@@ -2490,7 +2595,9 @@ pub const Server = struct {
         // A plugin's mode takes plain keys, so it does not type; keys with Ctrl or Alt
         // still reach normal mode, and a click into the text leaves the mode.
         if (source != .sent and !v.dialect.hasPendingInput()) if (pluginMode(v)) |mode| switch (event) {
-            .key => |key| if (!plugin_keys.passes(key)) return s.replyViewDiff(o, view_id),
+            // Emacs has no space menu under the mode: the key would be typed.
+            .key => |key| if (!plugin_keys.passes(key) or (v.dialect_kind == .emacs and std.meta.eql(key, input.KeyEvent.char(' '))))
+                return s.replyViewDiff(o, view_id),
             .paste => {
                 s.setStatus(v, "cannot paste in {s} mode", .{mode.label});
                 return s.replyViewDiff(o, view_id);
@@ -2499,7 +2606,7 @@ pub const Server = struct {
                 v.plugin_mode = null;
             },
         };
-        if (v.dialect.mode() == .normal and !v.dialect.hasPendingInput() and event == .key) {
+        if ((v.dialect.mode() == .normal or pluginMode(v) != null) and !v.dialect.hasPendingInput() and event == .key) {
             const key = event.key;
             if (!key.modifiers.ctrl and !key.modifiers.alt and key.code == .char) {
                 const kind: ?PromptKind = switch (key.code.char.cp) {
@@ -2508,6 +2615,7 @@ pub const Server = struct {
                     else => null,
                 };
                 if (kind) |k| {
+                    s.interruptKeys(v, null);
                     s.clearCompletion(v);
                     v.prompt = .{ .kind = k };
                     return s.replyViewDiff(o, view_id);
@@ -2526,6 +2634,8 @@ pub const Server = struct {
         var navs: std.ArrayList(command.NavCommand) = .empty;
         defer navs.deinit(gpa);
         var prompt_request: ?command.PromptRequest = null;
+        var ex_line: ?[]const u8 = null;
+        if (event != .key) s.interruptKeys(v, event);
         switch (event) {
             .key => |key| {
                 if (s.breaksCell(o.arena(), v, m, key)) return s.replyViewDiff(o, view_id);
@@ -2558,6 +2668,7 @@ pub const Server = struct {
                 for (cmds.items) |c| switch (c) {
                     .navigate => |n| navs.append(gpa, n) catch oom(),
                     .prompt => |r| prompt_request = r,
+                    .ex => |line| ex_line = line,
                     else => {
                         cmds.items[kept] = c;
                         kept += 1;
@@ -2571,7 +2682,7 @@ pub const Server = struct {
                 s.fillClipboardRegisters(v, run);
                 // Only a search reports where it went from.
                 const primary_before: ?SelectionRange = for (run) |c| {
-                    if (c == .select and c.select == .search_next) break s.primaryRange(v, m);
+                    if (c == .select and (c.select == .search_next or c.select == .search_toward)) break s.primaryRange(v, m);
                 } else null;
                 defer s.reportKeyOutcome(v, m, run, primary_before, &before_version);
                 const clip_seq = s.registers.clipboard_seq;
@@ -2601,6 +2712,10 @@ pub const Server = struct {
             },
             .mouse => |me| s.handleMouse(v, m, me),
         }
+        if (ex_line) |line| {
+            s.clearCompletion(v);
+            return s.executeCommandPrompt(o, view_id, line);
+        }
         const doc_changed = !m.doc.snapshot().version.eql(&before_version) or m.isDirty() != before_dirty;
         s.warnFirstChangeWriteProtected(v, m, before_dirty);
         for (navs.items) |n| s.runNav(o, v, m, n);
@@ -2616,10 +2731,60 @@ pub const Server = struct {
         if (doc_changed) s.broadcastsForOtherViews(o, doc_id, view_id);
     }
 
+    /// Ends what the dialect keeps open between keys, before something other than a key of its
+    /// own (`event`, or null for the server's doing) acts on the view: see `Dialect.interrupt`.
+    fn interruptKeys(s: *Server, v: *ViewSession, event: ?input.InputEvent) void {
+        const m = s.documents.get(v.document_id) orelse return;
+        var cmds: std.ArrayList(Command) = .empty;
+        defer cmds.deinit(s.gpa);
+        v.dialect.interrupt(s.gpa, event, &cmds);
+        m.doc.executeAllFor(&v.ctx, &s.registers, cmds.items);
+    }
+
+    /// Runs the command line a key is bound to. It may close the view.
+    fn runBoundCommand(s: *Server, o: *Outcome, v: *ViewSession, line: []const u8) void {
+        const view_id = v.id;
+        s.interruptKeys(v, null);
+        s.executeCommandPrompt(o, view_id, line);
+        // A command that moved the cursor left no region for an Emacs mark to go on with.
+        const now = s.views.get(view_id) orelse return;
+        const m = s.documents.get(now.document_id) orelse return;
+        if (now.dialect == .emacs and s.primaryRange(now, m).isEmpty()) now.dialect.emacs.mark = false;
+    }
+
+    /// Types a binding's `send`, which is written for normal mode. Emacs has none and would
+    /// type the keys, so the view is a Helix one, in normal mode, until the last of them.
+    fn sendNormalKeys(s: *Server, o: *Outcome, v: *ViewSession, seq: u64, keys: []const input.KeyEvent) void {
+        const view_id = v.id;
+        const emacs = v.dialect_kind == .emacs and keys.len > 0;
+        if (emacs) {
+            s.interruptKeys(v, null);
+            v.dialect_kind = .helix;
+            v.dialect = .init(.helix);
+            if (s.documents.get(v.document_id)) |m| m.doc.executeFor(&v.ctx, &s.registers, .{ .set_mode = .normal });
+        }
+        for (keys) |k| {
+            s.handleInputWith(o, view_id, seq, .{ .key = k }, .sent);
+            // The key may have closed the view.
+            if (!s.views.contains(view_id)) return;
+        }
+        if (!emacs) return;
+        const now = s.views.get(view_id).?;
+        // The keys may have switched the dialect.
+        if (now.dialect_kind != .helix) return;
+        if (s.documents.get(now.document_id)) |m| {
+            if (now.dialect.mode() == .insert) m.doc.executeFor(&now.ctx, &s.registers, .{ .history = .commit_transaction });
+            m.doc.executeFor(&now.ctx, &s.registers, .{ .select = .collapse_to_cursor });
+            now.dialect_kind = .emacs;
+            now.dialect = .init(.emacs);
+            s.enterRest(now, m);
+        }
+    }
+
     /// The plugin mode `v` is in. Another buffer, or insert or select mode, hides it.
     fn pluginMode(v: *const ViewSession) ?*const plugin_keys.Mode {
         const pm = v.plugin_mode orelse return null;
-        return if (pm.document_id == v.document_id and v.dialect.mode() == .normal) pm.mode else null;
+        return if (pm.document_id == v.document_id and v.dialect.atRest()) pm.mode else null;
     }
 
     const KeyMatch = union(enum) {
@@ -2648,7 +2813,7 @@ pub const Server = struct {
                 .none => if (!plugin_keys.passes(keys[0])) return .none,
             }
         }
-        const user = s.config.keymap.lookup(keymapDialect(v), keymapMode(v), keys);
+        const user = s.config.keymap.lookup(v.dialect_kind, keymapMode(v), keys);
         if (user == .command) return .{ .command = user.command };
         const match, const id = s.plugin_keys.lookup(null, @tagName(keymapMode(v)), buffer, keys);
         // The user's longer binding waits for the rest of its keys.
@@ -2666,18 +2831,26 @@ pub const Server = struct {
         if (insert and m.read_only) return false;
         v.keys_pending.clearRetainingCapacity();
         s.clearCompletion(v);
+        s.interruptKeys(v, null);
         s.toNormal(v, m);
         v.plugin_mode = if (mode) |x| .{ .mode = x, .document_id = v.document_id } else null;
-        if (insert) s.feedDialect(v, m, .char('i'));
+        if (insert and v.dialect.mode() != .insert) s.feedDialect(v, m, .char('i'));
         return true;
     }
 
     fn toNormal(s: *Server, v: *ViewSession, m: *ManagedDocument) void {
         // One Escape ends a sequence, the next the mode.
         for (0..3) |_| {
-            if (v.dialect.mode() == .normal and !v.dialect.hasPendingInput()) break;
+            if (v.dialect.atRest() and !v.dialect.hasPendingInput()) break;
             s.feedDialect(v, m, .key(.escape));
         }
+    }
+
+    /// Puts a view just given `m` or its dialect in the state the dialect starts from. Views
+    /// start in normal mode; Emacs has none, and its point is where the block cursor starts.
+    fn enterRest(s: *Server, v: *ViewSession, m: *ManagedDocument) void {
+        if (v.dialect_kind != .emacs) return;
+        m.doc.executeAllFor(&v.ctx, &s.registers, &.{ .{ .set_mode = .insert }, .{ .select = .place_point_at_start } });
     }
 
     /// Has the dialect take `key` as typed, for a key that only changes the mode.
@@ -2712,7 +2885,11 @@ pub const Server = struct {
                 if (me.kind == .press) return m.doc.setCursorFor(&v.ctx, offset);
                 var set = m.doc.selectionsFor(&v.ctx);
                 defer set.deinit(s.gpa);
-                const extended = set.primary().putCursor(r_, offset, true);
+                // The Emacs point is between characters: no block cursor to take in.
+                const extended: SelectionRange = if (v.dialect_kind == .emacs)
+                    .init(set.primary().anchor, offset)
+                else
+                    set.primary().putCursor(r_, offset, true);
                 m.doc.setSelectionsFor(&v.ctx, .single(s.gpa, extended));
             },
             .scroll_up, .scroll_down => {
@@ -2833,6 +3010,7 @@ pub const Server = struct {
             s.clearCompletion(v);
             return s.replyViewDiff(o, v.id);
         }
+        s.interruptKeys(v, null);
         const item = completion.items[@min(completion.selected, completion.items.len - 1)];
         var sel = m.doc.selectionsFor(&v.ctx);
         defer sel.deinit(gpa);
@@ -3184,7 +3362,7 @@ pub const Server = struct {
                     if (m.read_only or m.write_protected) " [RO]" else "",
                     if (id == v.document_id) " (current)" else "",
                 }) catch oom(),
-                .loc = .{ .path = "", .line = 0, .col = 0 },
+                .loc = .{ .path = m.path orelse "", .line = 0, .col = 0 },
                 .doc = id,
             };
         }
@@ -3404,9 +3582,10 @@ pub const Server = struct {
             .edit => |e| if (e == .paste and !changed and s.registers.values(e.paste.register) == null) {
                 return s.setStatus(v, "nothing in register {u}", .{e.paste.register});
             },
-            .select => |sel| if (sel == .search_next) {
-                const n = sel.search_next;
-                return s.reportSearch(v, m, primary_before.?, s.registers.search_backward != (n.dir == .backward), n.behavior == .extend);
+            .select => |sel| switch (sel) {
+                .search_next => |n| return s.reportSearch(v, m, primary_before.?, s.registers.search_backward != (n.dir == .backward), n.behavior == .extend),
+                .search_toward => |n| return s.reportSearch(v, m, primary_before.?, n.dir == .backward, n.behavior == .extend),
+                else => {},
             },
             else => {},
         };
@@ -3469,6 +3648,7 @@ pub const Server = struct {
             v.ctx = new_m.doc.newViewContext();
             v.document_id = doc;
             v.dialect.reset();
+            s.enterRest(v, new_m);
             v.scroll = .{};
             if (v.sent) |sent| freeSent(s.gpa, sent);
             v.sent = null;
@@ -3766,6 +3946,8 @@ pub const Server = struct {
                 .enter => if (p.current()) |e| {
                     if (e.theme) |choice| {
                         action = .{ .theme = choice };
+                    } else if (e.icon_theme) |name| {
+                        action = .{ .icon_theme = gpa.dupe(u8, name) catch oom() };
                     } else if (p.plugin_callback) |cb| {
                         action = .{ .plugin_select = .{
                             .plugin_id = gpa.dupe(u8, cb.plugin_id) catch oom(),
@@ -3858,6 +4040,14 @@ pub const Server = struct {
             v.nav.picker = null;
             picker.deinit();
             s.setThemeChoice(o, v.id, choice);
+        }
+        if (action == .icon_theme) {
+            const name = action.icon_theme;
+            defer gpa.free(name);
+            var picker = v.nav.picker.?;
+            v.nav.picker = null;
+            picker.deinit();
+            _ = s.setIconThemeChoice(o, v.id, name);
         }
         if (action == .requery) {
             if (s.requeryPicker(o, v)) |job| o.jobs.append(o.arena(), .{ .view = job }) catch oom();
@@ -4123,6 +4313,7 @@ pub const Server = struct {
         for (places.items) |place| {
             place.v.ctx.deinit(gpa);
             place.v.ctx = m.doc.newViewContext();
+            s.enterRest(place.v, m);
             m.doc.setCursorFor(&place.v.ctx, @min(place.at, limit));
             place.v.scroll = .{};
             if (place.v.sent) |sent| freeSent(gpa, sent);
@@ -4230,9 +4421,10 @@ pub const Server = struct {
         const gpa = s.gpa;
         const p = &(v.prompt.?);
         var submit = false;
-        if (event == .key and event.key.code == .tab) {
+        if (event == .key and (event.key.code == .tab or event.key.code == .up or event.key.code == .down)) {
             if (p.completionWord()) |word| {
-                p.cycleCompletion(gpa, o.arena(), event.key.modifiers.shift, s.extraCommands(o.arena(), v.document_id, word));
+                const back = event.key.code == .up or (event.key.code == .tab and event.key.modifiers.shift);
+                p.cycleCompletion(gpa, o.arena(), back, s.extraCommands(o.arena(), v.document_id, word));
             }
             return s.replyViewDiff(o, v.id);
         }
@@ -4310,7 +4502,31 @@ pub const Server = struct {
         return true;
     }
 
+    /// Emacs `C-s` and `C-r`: puts the point at the end of the match it finds going forward
+    /// and at its start going backward, extending an active region. An empty `query` searches for the last one again.
+    fn searchFromPoint(s: *Server, v: *ViewSession, m: *ManagedDocument, query: []const u8, backward: bool) void {
+        if (query.len > 0) {
+            if (!s.checkPattern(v, query)) return;
+            s.registers.setSearchPattern(s.gpa, query);
+        }
+        s.registers.search_backward = backward;
+        const pattern = s.registers.searchPattern() orelse return s.setStatus(v, "no previous search pattern", .{});
+        const range = s.primaryRange(v, m);
+        const point = range.head;
+        const found = core_search.fromPoint(s.gpa, m.doc.rope(), point, pattern, if (backward) .backward else .forward) orelse
+            return s.setStatus(v, "pattern not found: {s}", .{pattern});
+        const to = if (backward) found.start else found.end;
+        // An active mark stays where it is.
+        m.doc.setSelectionsFor(&v.ctx, .single(s.gpa, .init(if (v.dialect.emacs.mark) range.anchor else to, to)));
+        if (!backward and found.start < point) s.setStatus(v, "search hit BOTTOM, continuing at TOP", .{});
+        if (backward and found.start >= point) s.setStatus(v, "search hit TOP, continuing at BOTTOM", .{});
+    }
+
     fn executeSearchPrompt(s: *Server, o: *Outcome, view_id: ViewId, query: []const u8, backward: bool) void {
+        if (s.views.get(view_id)) |v| if (v.dialect_kind == .emacs) {
+            if (s.documents.get(v.document_id)) |m| s.searchFromPoint(v, m, query, backward);
+            return s.replyViewDiff(o, view_id);
+        };
         if (query.len > 0) if (s.views.get(view_id)) |v| if (s.checkPattern(v, query)) {
             s.registers.setSearchPattern(s.gpa, query);
             s.registers.search_backward = backward;
@@ -4474,17 +4690,14 @@ pub const Server = struct {
                 },
                 .bdelete => return s.deleteBuffer(o, view_id, bang),
                 .dialect => {
-                    const kind: DialectKind = if (arg != null and std.mem.eql(u8, arg.?, "helix"))
-                        .helix
-                    else if (arg != null and std.mem.eql(u8, arg.?, "vim"))
-                        .vim
-                    else
-                        return o.fail(view_id, "usage: :dialect <helix|vim>", .{});
+                    const kind = std.meta.stringToEnum(DialectKind, arg orelse "") orelse
+                        return o.fail(view_id, "usage: :dialect <helix|vim|kakoune|emacs>", .{});
                     if (s.views.get(view_id)) |v| {
                         if (s.documents.get(v.document_id)) |m| m.doc.closeViewContext(&v.ctx);
                         v.dialect.deinit(s.gpa);
                         v.dialect_kind = kind;
                         v.dialect = .init(kind);
+                        if (s.documents.get(v.document_id)) |m| s.enterRest(v, m);
                         s.setStatus(v, "dialect: {t}", .{kind});
                     }
                     return s.replyViewDiff(o, view_id);
@@ -4503,6 +4716,16 @@ pub const Server = struct {
                         }
                     } else {
                         s.openThemePicker(v);
+                    }
+                    return s.replyViewDiff(o, view_id);
+                },
+                .icons => {
+                    const v = s.views.get(view_id) orelse return o.fail(view_id, "unknown view {f}", .{vfmt(view_id)});
+                    if (arg) |name| {
+                        if (!s.setIconThemeChoice(o, view_id, name))
+                            return o.fail(view_id, "no icon theme named \"{s}\"", .{name});
+                    } else {
+                        s.openIconThemePicker(v);
                     }
                     return s.replyViewDiff(o, view_id);
                 },
@@ -4577,7 +4800,7 @@ pub const Server = struct {
         m.doc.executeFor(&v.ctx, &s.registers, .{ .select = .{ .move_visual_line = .{ .dir = dir, .count = count, .behavior = if (extend) .extend else .move } } });
         const linewise = switch (v.dialect) {
             .vim => |d| d.visual_line,
-            .helix => false,
+            else => false,
         };
         if (extend and linewise) m.doc.executeFor(&v.ctx, &s.registers, .{ .select = .ensure_linewise_selection });
         s.replyViewDiff(o, view_id);
@@ -4771,7 +4994,7 @@ pub const Server = struct {
             // As many lines as the box beside the list has rows (the client's `renderPicker`).
             s.refreshPickerPreview(p, v.size.height, @max(@as(u32, layout.picker_preview_rows), @as(u32, @intCast(p.listRows())) + 2));
         };
-        if (float) |f| o.broadcast(f.id, .{ .view_update = floatDiff(arena, f.id, f.float, v) });
+        if (float) |f| o.broadcast(f.id, .{ .view_update = floatDiff(arena, f.id, f.float, v, s.activeIconTheme()) });
 
         v.revision += 1;
         var is_full = false;
@@ -4945,7 +5168,7 @@ pub const Server = struct {
                 return .{ .title = keysLabel(arena, typed), .hints = hints.items };
             }
             const first_user = hints.items.len;
-            for (s.config.keymap.bindingsFor(keymapDialect(v), keymapMode(v))) |b| {
+            for (s.config.keymap.bindingsFor(v.dialect_kind, keymapMode(v))) |b| {
                 if (b.keys.len <= typed.len or !server_config.keysEql(b.keys[0..typed.len], typed)) continue;
                 addHint(arena, &hints, &next_keys, b.keys[typed.len..], std.mem.trim(u8, b.command, " \t\r\n"));
             }
@@ -4996,10 +5219,6 @@ pub const Server = struct {
         const text = std.fmt.allocPrint(arena, "{f}", .{key}) catch oom();
         if (key.modifiers.isEmpty() and text.len > 2 and text[0] == '<') return text[1 .. text.len - 1];
         return text;
-    }
-
-    fn keymapDialect(v: *const ViewSession) server_config.Dialect {
-        return if (v.dialect_kind == .vim) .vim else .helix;
     }
 
     fn keymapMode(v: *const ViewSession) server_config.Keymap.Mode {
@@ -5053,7 +5272,7 @@ pub const Server = struct {
                 .completion_selected = if (p.cycle) |c| c.index else null,
             } else null,
             .status_message = if (v.status_message) |msg| arena.dupe(u8, msg) catch oom() else null,
-            .picker = if (v.surface_state != .in_view) null else if (v.nav.picker) |*p| p.toView(arena) else null,
+            .picker = if (v.surface_state != .in_view) null else if (v.nav.picker) |*p| p.toView(arena, s.activeIconTheme()) else null,
             .popup = if (v.surface_state != .in_view) null else if (v.nav.popup) |pop| .{
                 .anchor = pop.anchor,
                 .lines = clone.clone([]const []const u8, arena, pop.lines) catch oom(),
@@ -5070,6 +5289,7 @@ pub const Server = struct {
             // `[RO]` on the status line, also for a file that cannot be saved.
             .read_only = m.read_only or m.write_protected,
             .diagnostics = diagnosticCounts(m),
+            .ctrl_s_is_key = if (v.dialect_kind == .emacs) true else null,
             .mode_label = if (pluginMode(v)) |mode| arena.dupe(u8, mode.label) catch oom() else null,
             .section = if (pluginMode(v)) |mode| if (mode.section) |prefix| blk: {
                 const row = for (snap.selections) |sel| {
@@ -5178,6 +5398,11 @@ pub const Server = struct {
                 removed.deinit(s.gpa);
             }
         }
+        s.icon_themes.unregister(plugin_id);
+        if (s.icon_theme_override) |name| if (s.icon_themes.find(name) == null) {
+            s.gpa.free(name);
+            s.icon_theme_override = null;
+        };
     }
 
     pub fn registerPluginCommand(s: *Server, plugin_id: []const u8, name: []const u8, detail: []const u8, files: []const plugin_keys.Files) bool {

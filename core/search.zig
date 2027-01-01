@@ -85,6 +85,15 @@ pub const Searcher = struct {
     }
 };
 
+/// The match an Emacs search from `point`, which is between characters, stops at: starting
+/// at or after it going forward, before it going backward, else around the end of the text.
+pub fn fromPoint(gpa: Allocator, rope: *const Rope, point: usize, pattern: []const u8, dir: Direction) ?ByteRange {
+    var s = Searcher.init(gpa, rope, pattern) orelse return null;
+    defer s.deinit();
+    if (dir == .backward) return s.next(point, .backward, 1);
+    return firstFrom(&s.re, &s.scratch, s.text, point) orelse firstFrom(&s.re, &s.scratch, s.text, 0);
+}
+
 /// `Searcher.next` for one cursor. Null when nothing matches or the pattern does not compile.
 pub fn next(gpa: Allocator, rope: *const Rope, cursor: usize, pattern: []const u8, dir: Direction, count_: usize) ?ByteRange {
     var s = Searcher.init(gpa, rope, pattern) orelse return null;

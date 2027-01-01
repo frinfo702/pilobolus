@@ -17,6 +17,7 @@ const command = @import("../core/command.zig");
 const syntax = @import("../core/syntax/syntax.zig");
 const names = @import("../index/names.zig");
 const clock = @import("../clock/root.zig");
+const icon_themes = @import("icon_themes.zig");
 
 const Rope = rope_mod.Rope;
 const Point = rope_mod.Point;
@@ -123,6 +124,8 @@ pub const PickerEntry = struct {
     item_id: ?[]const u8 = null,
     /// A theme the picker applies (the `:theme` picker) instead of jumping to `loc`.
     theme: ?ThemeChoice = null,
+    /// An icon theme the picker applies (the `:icons` picker) instead of jumping to `loc`.
+    icon_theme: ?[]const u8 = null,
 };
 
 /// What a goto command is called in a picker's title and the "no … found" status.
@@ -220,6 +223,7 @@ pub const Picker = struct {
             p.gpa.free(e.detail);
             p.gpa.free(e.loc.path);
             if (e.item_id) |id| p.gpa.free(id);
+            if (e.icon_theme) |name| p.gpa.free(name);
         }
         p.entries.clearRetainingCapacity();
     }
@@ -236,6 +240,7 @@ pub const Picker = struct {
                 .doc = e.doc,
                 .item_id = if (e.item_id) |id| p.gpa.dupe(u8, id) catch oom() else null,
                 .theme = e.theme,
+                .icon_theme = if (e.icon_theme) |name| p.gpa.dupe(u8, name) catch oom() else null,
             }) catch oom();
         }
         p.loading = false;
@@ -329,14 +334,19 @@ pub const Picker = struct {
         return &p.entries.items[p.visible.items[p.selected]];
     }
 
-    /// The picker the client is sent, allocated in `arena`.
-    pub fn toView(p: *const Picker, arena: Allocator) view.PickerView {
+    /// The picker the client is sent, allocated in `arena`. When `theme` is set, entries
+    /// whose location is a file get the icon the theme gives that path.
+    pub fn toView(p: *const Picker, arena: Allocator, theme: ?*const icon_themes.Theme) view.PickerView {
         const first = @min(p.scroll, p.visible.items.len);
         const last = @min(first + p.rows, p.visible.items.len);
         const items = arena.alloc(view.PickerItem, last - first) catch oom();
         for (items, p.visible.items[first..last]) |*o, i| {
             const e = p.entries.items[i];
-            o.* = .{ .label = e.label, .detail = e.detail };
+            o.* = .{
+                .label = e.label,
+                .detail = e.detail,
+                .icon = if (theme) |th| icon_themes.iconForPath(th, e.loc.path) else null,
+            };
         }
         return .{
             .title = p.title,
@@ -558,6 +568,8 @@ pub const PickerAction = union(enum) {
     requery,
     /// The `:theme` picker's choice.
     theme: ThemeChoice,
+    /// The `:icons` picker's choice (caller frees the name).
+    icon_theme: []u8,
 };
 
 const t = std.testing;
@@ -615,7 +627,7 @@ test "the picker filters and moves" {
     try t.expectEqual(@as(usize, 0), p.selected);
     var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena_state.deinit();
-    const view_ = p.toView(arena_state.allocator());
+    const view_ = p.toView(arena_state.allocator(), null);
     try t.expectEqualStrings("main", view_.query);
     try t.expectEqual(@as(u32, 2), view_.total);
 }

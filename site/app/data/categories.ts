@@ -22,6 +22,7 @@ export type Category = (typeof CATEGORIES)[number]
 // Other for anything else. plugin.toml can't carry this: the editor rejects unknown keys.
 export const CATEGORY_OVERRIDES: Record<string, Category[]> = {
   ruff: ['Linters', 'Formatters'],
+  icons: ['Themes'],
 }
 
 export function pluginCategories(manifest: PluginManifest): Category[] {

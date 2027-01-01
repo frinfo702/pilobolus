@@ -357,25 +357,10 @@ pub const HelixDialect = struct {
     }
 
     fn onKeyInsert(d: *HelixDialect, key: KeyEvent, e: *common.Emitter) void {
-        switch (key.code) {
-            .escape => {
-                d.mode = .normal;
-                d.clearPrefixes();
-                e.pushAll(&.{ .{ .set_mode = .normal }, .{ .history = .commit_transaction } });
-            },
-            .enter => e.push(.{ .edit = .insert_newline }),
-            .backspace => e.push(.{ .edit = .{ .delete_backward = .{ .count = 1 } } }),
-            .delete => e.push(.{ .edit = .{ .delete_forward = .{ .count = 1 } } }),
-            .tab => e.push(.{ .edit = .insert_tab }),
-            .left => e.push(.{ .select = .{ .move_grapheme = .{ .dir = .backward, .count = 1, .behavior = .move } } }),
-            .right => e.push(.{ .select = .{ .move_grapheme = .{ .dir = .forward, .count = 1, .behavior = .move } } }),
-            .up => e.push(.{ .select = .{ .move_line = .{ .dir = .backward, .count = 1, .behavior = .move } } }),
-            .down => e.push(.{ .select = .{ .move_line = .{ .dir = .forward, .count = 1, .behavior = .move } } }),
-            .home => e.push(.{ .select = .{ .goto_line_start = .{ .behavior = .move } } }),
-            .end => e.push(.{ .select = .{ .goto_line_end = .{ .behavior = .move } } }),
-            .char => |c| if (!key.modifiers.ctrl and !key.modifiers.alt) e.push(.{ .edit = .{ .insert_char = c.cp } }),
-            else => {},
-        }
+        if (key.code != .escape) return common.insertKey(key, e);
+        d.mode = .normal;
+        d.clearPrefixes();
+        e.pushAll(&.{ .{ .set_mode = .normal }, .{ .history = .commit_transaction } });
     }
 
     fn onKeyPending(d: *HelixDialect, pending: PendingState, key: KeyEvent, e: *common.Emitter) void {

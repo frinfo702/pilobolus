@@ -19,10 +19,12 @@ pub const Mode = @import("../protocol/input.zig").Mode;
 /// Who edits the shared CRDT buffer.
 pub const Actor = enum { human, external };
 
-/// The modal keybinding dialects.
+/// The keybinding dialects, by the names `init.lua` and `:dialect` take.
 pub const DialectKind = enum {
     helix,
     vim,
+    kakoune,
+    emacs,
 
     pub const default: DialectKind = .helix;
 };
@@ -40,6 +42,20 @@ pub const MoveBehavior = enum { move, extend };
 
 /// Words for `w`/`e`/`b` (`word`) and `W`/`E`/`B` (`long_word`).
 pub const WordKind = enum { word, long_word };
+
+/// Where `move_point` goes. The edges are the start (`backward`) or the end (`forward`).
+pub const PointTarget = enum {
+    char,
+    word,
+    line,
+    paragraph,
+    line_edge,
+    buffer_edge,
+    /// The line's first non-blank, whatever the direction.
+    indentation,
+    /// The end of the line, or past its line break from there (Emacs `C-k`).
+    line_rest,
+};
 
 /// Inner (`i`) or around (`a`) a text object.
 pub const TextObjectScope = enum { inside, around };
@@ -126,7 +142,13 @@ pub const SelectionTransform = union(enum) {
     select_line_range: struct { dir: Direction, count: u32 },
     ensure_linewise_selection,
     move_paragraph: struct { dir: Direction, count: u32, behavior: MoveBehavior },
+    /// Emacs motions: the point is `head`, between characters, and extending keeps `anchor`,
+    /// so the selection never takes in the character after the point. For insert mode.
+    move_point: struct { to: PointTarget, dir: Direction, count: u32, behavior: MoveBehavior },
     search_next: struct { dir: Direction, count: u32, behavior: MoveBehavior },
+    /// Kakoune `n` and `<a-n>`: `search_next` that always goes in `dir`, even when the last
+    /// search went backward.
+    search_toward: struct { dir: Direction, count: u32, behavior: MoveBehavior },
     /// Helix `s`: the matches of a regex inside the selections become the selections.
     /// Borrowed, as `EditCommand.insert_text`.
     select_regex: []const u8,
@@ -147,6 +169,11 @@ pub const EditCommand = union(enum) {
     delete_backward: struct { count: u32 },
     delete_forward: struct { count: u32 },
     delete_selection: struct { register: ?u21 },
+    /// Emacs kills: deletes the selection into `register`, or with `append` adds it to the
+    /// view's kill before it, if that deleted anything and is still what the register holds;
+    /// in front of it when killing `backward`.
+    /// `region`: what it deletes is what the user selected (`C-w`).
+    kill: struct { register: u21, dir: Direction, append: bool, region: bool = false },
     delete_selection_linewise: struct { register: ?u21 },
     /// Vim linewise change (`cc`, `cj`, `Vc`): yanks the selected lines linewise and deletes
     /// them except for the final line break, leaving one empty line to type into.
@@ -226,6 +253,8 @@ pub const Command = union(enum) {
     navigate: NavCommand,
     /// Opens a prompt; the server handles it, as `navigate`.
     prompt: PromptRequest,
+    /// Runs a command line, as typed after `:`; the server handles it. Static text.
+    ex: []const u8,
     /// Helix `*`, Vim `*` / `#`: the search register becomes the primary selection's text
     /// (`word`: the word under the cursor, matched as a whole word), searched in `dir`.
     search_from_selection: struct { word: bool, dir: Direction },

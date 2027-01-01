@@ -37,6 +37,24 @@ pub fn countDigit(key: KeyEvent, has_count: bool) ?u32 {
     return @intCast(ch - '0');
 }
 
+/// What Helix and Kakoune do with a key in insert mode, other than Escape.
+pub fn insertKey(key: KeyEvent, e: *Emitter) void {
+    switch (key.code) {
+        .enter => e.push(.{ .edit = .insert_newline }),
+        .backspace => e.push(.{ .edit = .{ .delete_backward = .{ .count = 1 } } }),
+        .delete => e.push(.{ .edit = .{ .delete_forward = .{ .count = 1 } } }),
+        .tab => e.push(.{ .edit = .insert_tab }),
+        .left => e.push(.{ .select = .{ .move_grapheme = .{ .dir = .backward, .count = 1, .behavior = .move } } }),
+        .right => e.push(.{ .select = .{ .move_grapheme = .{ .dir = .forward, .count = 1, .behavior = .move } } }),
+        .up => e.push(.{ .select = .{ .move_line = .{ .dir = .backward, .count = 1, .behavior = .move } } }),
+        .down => e.push(.{ .select = .{ .move_line = .{ .dir = .forward, .count = 1, .behavior = .move } } }),
+        .home => e.push(.{ .select = .{ .goto_line_start = .{ .behavior = .move } } }),
+        .end => e.push(.{ .select = .{ .goto_line_end = .{ .behavior = .move } } }),
+        .char => |c| if (!key.modifiers.ctrl and !key.modifiers.alt) e.push(.{ .edit = .{ .insert_char = c.cp } }),
+        else => {},
+    }
+}
+
 pub const LastFindChar = struct { ch: u21, dir: command.Direction, inclusive: bool };
 
 pub fn pair(open: u21, close: u21) command.TextObject {

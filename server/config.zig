@@ -24,7 +24,7 @@ const width = @import("../protocol/width.zig");
 pub const memory_limit_bytes: usize = 16 * 1024 * 1024;
 pub const instruction_limit: u64 = 1_000_000;
 
-pub const Dialect = enum { helix, vim };
+pub const Dialect = @import("../core/command.zig").DialectKind;
 
 /// One language server under `lsp.servers.<language>`.
 pub const Server = struct {
@@ -83,6 +83,8 @@ pub const ResolvedLsp = struct {
 pub const Keymap = struct {
     helix: Modes = .{},
     vim: Modes = .{},
+    kakoune: Modes = .{},
+    emacs: Modes = .{},
 
     pub const Mode = enum { normal, select, insert };
 
@@ -126,22 +128,19 @@ pub const Keymap = struct {
     };
 
     pub fn deinit(k: *Keymap, gpa: Allocator) void {
-        k.helix.deinit(gpa);
-        k.vim.deinit(gpa);
+        for (std.enums.values(Dialect)) |d| k.modes(d).deinit(gpa);
     }
 
     pub fn modes(k: *Keymap, dialect: Dialect) *Modes {
         return switch (dialect) {
-            .helix => &k.helix,
-            .vim => &k.vim,
+            inline else => |d| &@field(k, @tagName(d)),
         };
     }
 
     /// `dialect`'s bindings for `mode`.
     pub fn bindingsFor(k: *const Keymap, dialect: Dialect, mode: Mode) []const Binding {
         const m: *const Modes = switch (dialect) {
-            .helix => &k.helix,
-            .vim => &k.vim,
+            inline else => |d| &@field(k, @tagName(d)),
         };
         return switch (mode) {
             .normal => m.normal.items,
@@ -162,8 +161,14 @@ pub const Keymap = struct {
 };
 
 /// Reads one dialect's `keymap` table (the modes) into `modes`.
-fn readKeymap(p: *Parser, modes: *Keymap.Modes, idx: c_int, dialect: []const u8) error{Config}!void {
-    try p.checkKeys(idx, &.{ "normal", "select", "insert" });
+fn readKeymap(p: *Parser, modes: *Keymap.Modes, idx: c_int, kind: Dialect) error{Config}!void {
+    const dialect = @tagName(kind);
+    // Kakoune has no select mode, and Emacs is always in insert mode.
+    switch (kind) {
+        .helix, .vim => try p.checkKeys(idx, &.{ "normal", "select", "insert" }),
+        .kakoune => try p.checkKeys(idx, &.{ "normal", "insert" }),
+        .emacs => try p.checkKeys(idx, &.{"insert"}),
+    }
     inline for ([_][]const u8{ "normal", "select", "insert" }) |mode_name| {
         if (try p.table(idx, mode_name)) {
             defer p.vm.pop(1);
@@ -200,8 +205,10 @@ fn readKeymap(p: *Parser, modes: *Keymap.Modes, idx: c_int, dialect: []const u8)
                         return p.fail("{s}: write the shifted character (`X`, not `<S-x>`)", .{where});
                 }
                 if (mode == .insert) {
-                    const one = keys.len == 1 and (keys[0].modifiers.ctrl or keys[0].modifiers.alt);
-                    if (!one) return p.fail("{s}: an insert-mode binding must be one key with Ctrl or Alt", .{where});
+                    const chord = keys[0].modifiers.ctrl or keys[0].modifiers.alt;
+                    if (kind == .emacs) {
+                        if (!chord) return p.fail("{s}: an Emacs binding must start with a key with Ctrl or Alt", .{where});
+                    } else if (!chord or keys.len != 1) return p.fail("{s}: an insert-mode binding must be one key with Ctrl or Alt", .{where});
                 }
                 list.append(p.gpa(), .{
                     .keys = keys,
@@ -335,6 +342,8 @@ pub const Config = struct {
     capture_max_records: u32 = 1000,
     capture_max_bytes: u64 = 64 << 20,
     theme: Theme = .{ .styles = .{ .preset = .zed } },
+    /// The icon theme pickers use (`icon_theme`); null uses the first registered theme.
+    icon_theme: ?[]u8 = null,
     keymap: Keymap = .{},
     plugins_enabled: bool = true,
     plugins: std.StringArrayHashMapUnmanaged(PluginSpec) = .empty,
@@ -398,6 +407,7 @@ pub const Config = struct {
         c.plugins.deinit(c.gpa);
         for (c.warnings.items) |w| c.gpa.free(w);
         c.warnings.deinit(c.gpa);
+        if (c.icon_theme) |name| c.gpa.free(name);
         c.keymap.deinit(c.gpa);
         c.json.deinit();
         c.* = undefined;
@@ -1104,14 +1114,29 @@ fn glyphField(p: *Parser, idx: c_int, name: []const u8, where: []const u8, min_w
     return .of(s);
 }
 
+const dialect_names = "\"helix\", \"vim\", \"kakoune\" or \"emacs\"";
+
+fn hasControl(s: []const u8) bool {
+    for (s) |c| if (c < 0x20 or c == 0x7f) return true;
+    return false;
+}
+
 fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
     var p: Parser = .{ .c = c, .vm = vm, .why = why };
     const root = lua.lua_absindex(vm.L, -1);
     try p.checkKeys(root, &.{
-        "dialect",   "editor",  "syntax", "ui",     "external", "index",
-        "lsp",       "capture", "theme",  "keymap", "plugins",  "project_config",
-        "languages",
+        "dialect",        "editor",    "syntax", "ui",         "external", "index",
+        "lsp",            "capture",   "theme",  "icon_theme", "keymap",   "plugins",
+        "project_config", "languages",
     });
+    if (try p.string(root, "icon_theme")) |name| {
+        if (name.len == 0 or name.len > 128 or hasControl(name)) {
+            p.gpa().free(name);
+            return p.fail("`icon_theme` must name an icon theme in 1 to 128 bytes without control characters", .{});
+        }
+        if (c.icon_theme) |old| p.gpa().free(old);
+        c.icon_theme = name;
+    }
     if (try p.table(root, "languages")) {
         defer vm.pop(1);
         const abs = lua.lua_absindex(vm.L, -1);
@@ -1140,12 +1165,9 @@ fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
     if (!vm.isNil(-1)) {
         var len: usize = 0;
         const d = vm.string(-1, &len) orelse
-            return p.fail("`dialect` must be \"helix\" or \"vim\", got {s}", .{p.typeNameAt(-1)});
-        if (std.mem.eql(u8, d, "helix")) {
-            c.dialect = .helix;
-        } else if (std.mem.eql(u8, d, "vim")) {
-            c.dialect = .vim;
-        } else return p.fail("`dialect` must be \"helix\" or \"vim\", got \"{s}\"", .{d});
+            return p.fail("`dialect` must be " ++ dialect_names ++ ", got {s}", .{p.typeNameAt(-1)});
+        c.dialect = std.meta.stringToEnum(Dialect, d) orelse
+            return p.fail("`dialect` must be " ++ dialect_names ++ ", got \"{s}\"", .{d});
     }
     vm.pop(1);
 
@@ -1333,14 +1355,12 @@ fn parse(c: *Config, vm: *lua.Vm, why: *[]const u8) error{Config}!void {
     }
     if (try p.table(root, "keymap")) {
         defer vm.pop(1);
-        try p.checkKeys(-1, &.{ "helix", "vim" });
-        if (try p.table(-1, "helix")) {
-            defer vm.pop(1);
-            try readKeymap(&p, &c.keymap.helix, -1, "helix");
-        }
-        if (try p.table(-1, "vim")) {
-            defer vm.pop(1);
-            try readKeymap(&p, &c.keymap.vim, -1, "vim");
+        try p.checkKeys(-1, std.meta.fieldNames(Dialect));
+        inline for (comptime std.enums.values(Dialect)) |d| {
+            if (try p.table(-1, @tagName(d))) {
+                defer vm.pop(1);
+                try readKeymap(&p, c.keymap.modes(d), -1, d);
+            }
         }
     }
     if (try p.table(root, "plugins")) {
@@ -1773,7 +1793,12 @@ test "defaults, a dialect, and the editor, syntax and ui sections" {
     try expectRejected("return { editor = { tab_width = 99 } }", "1..=16");
     try expectRejected("return { editor = { tab_width = 0 } }", "1..=16");
     try expectRejected("return { editor = { clipboard = 'x11' } }", "`editor.clipboard` must be");
-    try expectRejected("return { dialect = 'kakoune' }", "helix");
+    try expectRejected("return { dialect = 'nano' }", "helix");
+    inline for (.{ "kakoune", "emacs" }) |name| {
+        var c = try evalOk("return { dialect = '" ++ name ++ "' }");
+        defer c.deinit();
+        try t.expectEqualStrings(name, @tagName(c.dialect));
+    }
     try expectRejected("return { ui = { color = true } }", "unknown field");
 }
 
@@ -2130,6 +2155,10 @@ test "keymap bindings reject what Rust rejects" {
     try expectRejected("return { keymap = { helix = { normal = { ['<bogus>'] = 'x' } } } }", "not a key sequence");
     try expectRejected("return { keymap = { helix = { normal = { ['x'] = '  ' } } } }", "must not be empty");
     try expectRejected("return { keymap = { helix = { visual = {} } } }", "unknown field");
+    // Kakoune has no select mode; Emacs has one mode, whose sequences start with a chord.
+    try expectRejected("return { keymap = { kakoune = { select = {} } } }", "unknown field");
+    try expectRejected("return { keymap = { emacs = { normal = {} } } }", "unknown field");
+    try expectRejected("return { keymap = { emacs = { insert = { ['ab'] = 'x' } } } }", "start with a key with Ctrl or Alt");
 }
 
 test "the built-in servers, the user's choices and lsp.enabled" {
@@ -2466,6 +2495,17 @@ test "docs/themes/quiet.lua spells out the quiet preset and bare.lua the bare pr
         defer c.deinit();
         try t.expectEqualDeep(case.want, ClientTheme.fromWire(c.theme.styles));
     }
+}
+
+test "icon_theme names a registered icon theme" {
+    var c = try evalOk("return { icon_theme = 'Zed (Default)' }");
+    defer c.deinit();
+    try t.expectEqualStrings("Zed (Default)", c.icon_theme.?);
+    var d = try evalOk("");
+    defer d.deinit();
+    try t.expectEqual(null, d.icon_theme);
+    try expectRejected("return { icon_theme = '' }", "must name an icon theme");
+    try expectRejected("return { icon_theme = 3 }", "must be a string");
 }
 
 test "ui.picker_rows sets how many picker items show" {

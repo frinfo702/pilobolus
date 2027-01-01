@@ -329,6 +329,103 @@ test "the file picker lists the workspace and returns to an open file where it w
     try t.expectEqual(@as(u32, 2), cursorOf(ws, v).line);
 }
 
+test "the file picker draws the active icon theme and :icons switches it" {
+    const ws = try Ws.create();
+    defer ws.destroy();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const demo = std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"name":"Demo","author":"Pilobolus","themes":[{
+        \\  "name":"Demo","appearance":"dark",
+        \\  "file_suffixes":{"rs":"rust"},
+        \\  "file_icons":{"rust":{"glyph":"R","color":"#c4632a"},"default":{"glyph":"F","color":"#8a8f98"}}
+        \\}]}
+    , .{}) catch unreachable;
+    try t.expectEqual(null, ws.server.registerIconTheme("demo", demo, a));
+    const other = std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"name":"Other","themes":[{
+        \\  "name":"Other",
+        \\  "file_suffixes":{"rs":"rust"},
+        \\  "file_icons":{"rust":{"glyph":"X","color":"#519aba"}}
+        \\}]}
+    , .{}) catch unreachable;
+    try t.expectEqual(null, ws.server.registerIconTheme("other", other, a));
+    // With no `icon_theme` set, the first registered theme is active.
+    try t.expectEqualStrings("Demo", ws.server.activeIconTheme().?.name);
+    const v = try attach(ws, "src/lib.rs");
+
+    var o = try sendKeys(ws, v, "<space>f");
+    defer o.deinit();
+    var done = try answer(ws, o.jobs.items[0]);
+    defer done.deinit();
+    const items = viewOf(&done).picker.?.items;
+    try t.expect(items.len > 0);
+    for (items) |item| {
+        try t.expectEqualStrings("R", item.icon.?.glyph);
+        try t.expectEqual(protocol.view.WireColor{ .rgb = .{ 0xc4, 0x63, 0x2a } }, item.icon.?.color.?);
+    }
+    var esc = try sendKeys(ws, v, "<esc>");
+    esc.deinit();
+
+    // `:icons Other` switches the active theme; the next picker draws its glyph.
+    var choose = try sendKeys(ws, v, ":icons Other<ret>");
+    defer choose.deinit();
+    try t.expectEqualStrings("icon theme: Other", ws.server.views.get(v).?.status_message.?);
+    var again = try sendKeys(ws, v, "<space>f");
+    defer again.deinit();
+    var done2 = try answer(ws, again.jobs.items[0]);
+    defer done2.deinit();
+    const other_items = viewOf(&done2).picker.?.items;
+    try t.expect(other_items.len > 0);
+    try t.expectEqualStrings("X", other_items[0].icon.?.glyph);
+    try t.expectEqual(protocol.view.WireColor{ .rgb = .{ 0x51, 0x9a, 0xba } }, other_items[0].icon.?.color.?);
+    var esc2 = try sendKeys(ws, v, "<esc>");
+    esc2.deinit();
+
+    // `:icons` lists the themes, starts on the active one, and applies the choice.
+    var list = try sendKeys(ws, v, ":icons<ret>");
+    defer list.deinit();
+    const picker = &ws.server.views.get(v).?.nav.picker.?;
+    try t.expectEqualStrings("icon themes", picker.title);
+    try t.expectEqual(@as(usize, 2), picker.entries.items.len);
+    try t.expectEqual(@as(usize, 1), picker.selected);
+    try t.expectEqualStrings("Other", picker.entries.items[picker.selected].label);
+    try t.expectEqualStrings("dark · by Pilobolus", picker.entries.items[0].detail);
+    var back = try sendKeys(ws, v, "Demo<ret>");
+    back.deinit();
+    try t.expectEqualStrings("Demo", ws.server.activeIconTheme().?.name);
+    try t.expectEqualStrings("icon theme: Demo", ws.server.views.get(v).?.status_message.?);
+
+    // A name that no plugin registered is refused.
+    var bad = try sendKeys(ws, v, ":icons nope<ret>");
+    defer bad.deinit();
+    try t.expect(std.mem.indexOf(u8, bad.direct_replies.items[0].@"error".message, "no icon theme named") != null);
+}
+
+test "icon_theme in the config selects a registered icon theme" {
+    const ws = try Ws.create();
+    defer ws.destroy();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try t.expectEqual(null, ws.server.registerIconTheme("demo", std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"name":"Demo","themes":[{"name":"Demo","file_icons":{"default":{"glyph":"D"}}}]}
+    , .{}) catch unreachable, a));
+    try t.expectEqual(null, ws.server.registerIconTheme("other", std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"name":"Other","themes":[{"name":"Other","file_icons":{"default":{"glyph":"O"}}}]}
+    , .{}) catch unreachable, a));
+    ws.server.config.icon_theme = "Other";
+    const v = try attach(ws, "src/lib.rs");
+    var o = try sendKeys(ws, v, "<space>f");
+    defer o.deinit();
+    var done = try answer(ws, o.jobs.items[0]);
+    defer done.deinit();
+    const items = viewOf(&done).picker.?.items;
+    try t.expect(items.len > 0);
+    for (items) |item| try t.expectEqualStrings("O", item.icon.?.glyph);
+}
+
 test "a file picker query ending in :line opens the file at that line" {
     const ws = try Ws.create();
     defer ws.destroy();

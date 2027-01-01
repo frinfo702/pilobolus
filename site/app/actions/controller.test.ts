@@ -166,7 +166,7 @@ describe('site routes', () => {
     let html = await (await get('/extensions')).text()
     assert.match(html, /<section id="programming-languages"[^>]*>[\s\S]*?basedpyright Language Server/)
     assert.match(html, /<section id="linters"[^>]*><h2[^>]*>Linters<\/h2><div class="plugin-grid"><a href="\/extensions\/ruff"/)
-    assert.doesNotMatch(html, /id="themes"/)
+    assert.match(html, /<section id="themes"[^>]*>[\s\S]*?<a href="\/extensions\/icons"/)
     assert.match(html, /href="#programming-languages"/)
 
     // A search on the URL still renders every card, hiding the misses, so site.js can clear it.

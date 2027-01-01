@@ -1147,12 +1147,12 @@ test "vim: space opens the same menu as Helix" {
     try expectText(&s, v, "XXone twoXX\nthree");
 }
 
-test "key hints list the space menu in both dialects, unless turned off" {
+test "key hints list the space menu in the modal dialects, unless turned off" {
     var s: Server = .init(t.allocator, t.io);
     defer s.deinit();
     const v = try attachScratch(&s, "x");
     try t.expectEqual(null, viewOf(&s, v).key_hints);
-    for ([_][]const u8{ ":dialect helix<ret>", ":dialect vim<ret>" }) |switch_dialect| {
+    for ([_][]const u8{ ":dialect helix<ret>", ":dialect vim<ret>", ":dialect kakoune<ret>" }) |switch_dialect| {
         try sendKeys(&s, v, switch_dialect);
         try sendKeys(&s, v, "<space>");
         var o: Outcome = .init(t.allocator);
@@ -1262,6 +1262,28 @@ test "a plugin mode sits on normal mode, takes the editing keys and marks its se
     // A buffer without cells has none of this.
     try sendKeys(&s, v, ":%s/# %%/x/<ret><esc>");
     try t.expectEqual(null, viewOf(&s, v).mode_label);
+}
+
+test "a plugin mode under emacs takes the plain keys, and leaving it types again" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.dialect = .emacs;
+    try t.expectEqual(null, s.plugin_keys.addMode("nb", .{ .name = "cell", .label = "CELL" }));
+    try t.expectEqual(null, s.plugin_keys.addKeymap("nb", .{ .mode = "insert", .bindings = &.{.{ .keys = "<S-ret>", .mode = "cell" }} }));
+    try t.expectEqual(null, s.plugin_keys.addKeymap("nb", .{ .mode = "cell", .bindings = &.{
+        .{ .keys = "e", .mode = "insert" },
+        .{ .keys = "z", .send = "u" },
+    } }));
+    const v = try attachScratch(&s, "x");
+    try sendKeys(&s, v, "ab<S-ret>q w");
+    try t.expectEqual(true, viewOf(&s, v).mode_label != null);
+    try expectText(&s, v, "abx");
+    try sendKeys(&s, v, "z");
+    try expectText(&s, v, "x");
+    try sendKeys(&s, v, ":");
+    try t.expect(s.views.get(v).?.prompt != null);
+    try sendKeys(&s, v, "<C-g>eq w");
+    try expectText(&s, v, "q wx");
 }
 
 test "key hints see the menu through a multi-key prefix ending in space" {
@@ -2397,4 +2419,321 @@ test "file-scoped plugin commands hide from completion and reject mismatched buf
         defer o.deinit();
         try t.expectEqual(@as(usize, 1), o.jobs.items.len);
     }
+}
+
+test "emacs: prefixes save, switch buffers and open prompts" {
+    var d: Tmp = try .init();
+    defer d.deinit();
+    const a = try d.path("a.txt");
+    defer t.allocator.free(a);
+    const b = try d.path("b.txt");
+    defer t.allocator.free(b);
+    try writeFile(a, "alpha\n");
+    try writeFile(b, "beta\n");
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.dialect = .emacs;
+    const v = try attach(&s, a);
+    try t.expectEqual(.insert, mode(&s, v));
+    try t.expectEqual(true, viewOf(&s, v).ctrl_s_is_key);
+    try sendKeys(&s, v, "X<C-x><C-s>");
+    try expectFile(a, "Xalpha\n");
+
+    // `M-x` is the command line, and another buffer is typed in at once.
+    const open = try std.fmt.allocPrint(t.allocator, "<A-x>edit {s}<ret>Y", .{b});
+    defer t.allocator.free(open);
+    try sendKeys(&s, v, open);
+    try expectText(&s, v, "Ybeta\n");
+    try sendKeys(&s, v, "<C-x>b");
+    try t.expect(s.views.get(v).?.nav.picker != null);
+    try sendKeys(&s, v, "<C-g>");
+    try t.expect(s.views.get(v).?.nav.picker == null);
+    try sendKeys(&s, v, "<C-x><left>Z");
+    try expectText(&s, v, "XZalpha\n");
+
+    // Another dialect and back.
+    try sendKeys(&s, v, "<A-x>dialect vim<ret>");
+    try t.expectEqual(.normal, mode(&s, v));
+    try t.expectEqual(null, viewOf(&s, v).ctrl_s_is_key);
+    try sendKeys(&s, v, "0:dialect emacs<ret>W");
+    try expectText(&s, v, "WXZalpha\n");
+}
+
+test "emacs: searching puts the point around the match" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.dialect = .emacs;
+    const v = try attachScratch(&s, "foo bar foo");
+    const at = struct {
+        fn f(srv: *Server, id: protocol.view.ViewId, want: usize) !void {
+            try t.expectEqual([2]usize{ want, want }, primaryRange(srv, id));
+        }
+    }.f;
+    try sendKeys(&s, v, "<C-s>foo<ret>");
+    try at(&s, v, 3);
+    try sendKeys(&s, v, "<C-s><ret>");
+    try at(&s, v, 11);
+    try sendKeys(&s, v, "<C-s><ret>");
+    try at(&s, v, 3);
+    try statusIs(&s, v, "search hit BOTTOM, continuing at TOP");
+    try sendKeys(&s, v, "<C-r>bar<C-g>");
+    try at(&s, v, 3);
+    try sendKeys(&s, v, "<C-e><C-r>bar<ret>");
+    try at(&s, v, 4);
+    try sendKeys(&s, v, "<C-s>nope<ret>");
+    try at(&s, v, 4);
+    try statusIs(&s, v, "pattern not found: nope");
+}
+
+test "emacs: the cursor is shown at the point, and a click ends the mark" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.dialect = .emacs;
+    const v = try attachScratch(&s, "abcdef");
+    try sendKeys(&s, v, "<C-space><C-f><C-f>");
+    var o: Outcome = .init(t.allocator);
+    defer o.deinit();
+    try t.expectEqual(2, s.fullViewDiff(o.arena(), v).?.selections[0].cursor.column_byte);
+    var click = s.handle(.{ .input = .{ .view_id = v, .seq = 9, .event = .{ .mouse = .{ .kind = .press, .point = .{ .line = 0, .column_byte = 4 } } } } });
+    click.deinit();
+    try sendKeys(&s, v, "<C-f><C-w>");
+    try expectText(&s, v, "abcdef");
+}
+
+test "emacs: a keymap sequence shares its prefix with the built-in keys" {
+    const config = @import("config.zig");
+    var why: []const u8 = "";
+    var cfg = try config.eval(t.allocator, "return { keymap = { emacs = { insert = { ['<C-x>v'] = 'dialect vim' } } } }", &why);
+    defer cfg.deinit();
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.dialect = .emacs;
+    s.config.keymap = cfg.keymap;
+    cfg.keymap = .{};
+    const v = try attachScratch(&s, "ab");
+    try sendKeys(&s, v, "<C-x>h<C-w>");
+    try expectText(&s, v, "");
+    try sendKeys(&s, v, "<C-x>v");
+    try t.expectEqual(.vim, s.views.get(v).?.dialect_kind);
+}
+
+fn mouse(s: *Server, view_id: protocol.view.ViewId, kind: input.MouseKind, col: u32) void {
+    var o = s.handle(.{ .input = .{ .view_id = view_id, .seq = 1, .event = .{ .mouse = .{ .kind = kind, .point = .{ .line = 0, .column_byte = col } } } } });
+    o.deinit();
+}
+
+test "emacs: a paste leaves the region's text alone and is an undo step of its own" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.dialect = .emacs;
+    const v = try attachScratch(&s, "abcdef");
+    try sendKeys(&s, v, "<C-space><C-f><C-f>");
+    var o = s.handle(.{ .input = .{ .view_id = v, .seq = 1, .event = .{ .paste = "X" } } });
+    o.deinit();
+    try expectText(&s, v, "abXcdef");
+    // The mark ended with it.
+    try sendKeys(&s, v, "<C-f><C-w>yz<C-/>");
+    try expectText(&s, v, "abXcdef");
+    try sendKeys(&s, v, "<C-/>");
+    try expectText(&s, v, "abcdef");
+}
+
+test "emacs: a click ends a run of typing and of kills" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.dialect = .emacs;
+    const v = try attachScratch(&s, "ab cd ef");
+    try sendKeys(&s, v, "xy");
+    mouse(&s, v, .press, 10);
+    try sendKeys(&s, v, "zw<C-/>");
+    try expectText(&s, v, "xyab cd ef");
+    try sendKeys(&s, v, "<C-/>");
+    try expectText(&s, v, "ab cd ef");
+
+    mouse(&s, v, .press, 0);
+    try sendKeys(&s, v, "<A-d>");
+    mouse(&s, v, .press, 3);
+    try sendKeys(&s, v, "<A-d><C-y>");
+    try expectText(&s, v, " cd ef");
+}
+
+test "emacs: a drag selects up to the pointer, either way" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.dialect = .emacs;
+    const v = try attachScratch(&s, "abcdef");
+    mouse(&s, v, .press, 0);
+    mouse(&s, v, .drag, 1);
+    mouse(&s, v, .drag, 2);
+    try t.expectEqual([2]usize{ 0, 2 }, primaryRange(&s, v));
+    try sendKeys(&s, v, "<C-w>");
+    try expectText(&s, v, "cdef");
+    mouse(&s, v, .press, 3);
+    mouse(&s, v, .drag, 1);
+    try sendKeys(&s, v, "<C-w>");
+    try expectText(&s, v, "cf");
+}
+
+test "emacs: a search extends the region from the mark" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.dialect = .emacs;
+    const v = try attachScratch(&s, "one two three");
+    try sendKeys(&s, v, "<C-space><C-s>two<ret>");
+    try t.expectEqual([2]usize{ 0, 7 }, primaryRange(&s, v));
+    try sendKeys(&s, v, "<C-s>x<C-g><C-w>");
+    try expectText(&s, v, " three");
+    try sendKeys(&s, v, "<C-e><C-space><C-r>r<ret><C-w>");
+    try expectText(&s, v, " th");
+}
+
+test "kakoune: n goes forward and alt-n backward after a search either way" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.dialect = .kakoune;
+    const v = try attachScratch(&s, "foo1 foo2 foo3 foo4");
+    const cases = [_]struct { []const u8, usize }{
+        .{ "/foo<ret>", 5 },
+        .{ "n", 10 },
+        .{ "<A-n>", 5 },
+        .{ "gg<A-/>foo<ret>", 15 },
+        .{ "n", 0 },
+        .{ "<A-n>", 15 },
+        .{ "<A-n>", 10 },
+        .{ "2n", 0 },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("after {s}\n", .{c[0]});
+        try sendKeys(&s, v, c[0]);
+        try t.expectEqual(c[1], primaryRange(&s, v)[0]);
+    }
+    try statusIs(&s, v, "search hit BOTTOM, continuing at TOP");
+}
+
+test "emacs: the keys a binding sends are one normal-mode sequence" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.dialect = .emacs;
+    try t.expectEqual(null, s.plugin_keys.addKeymap("p", .{ .mode = "insert", .bindings = &.{
+        .{ .keys = "<A-1>", .send = "gg" },
+        .{ .keys = "<A-2>", .send = "2wd" },
+        .{ .keys = "<A-3>", .send = "fcd" },
+        .{ .keys = "<A-4>", .send = "iZ" },
+        .{ .keys = "<A-5>", .send = "<esc>" },
+        .{ .keys = "<A-6>", .send = ":dialect vim<ret>" },
+        .{ .keys = "<A-7>", .send = ":q!<ret>x" },
+    } }));
+    const v = try attachScratch(&s, "one\nab cd");
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "<C-n><C-e><A-1>X", "Xone\nab cd" },
+        .{ "<C-n><C-a><A-3>Y", "Xone\nab Yd" },
+        .{ "<C-/>", "Xone\nab d" },
+        .{ "<C-/>", "Xone\nab cd" },
+        // What was sent is a step of its own, and typing goes on after it.
+        .{ "<C-a><A-4>ab<C-/>", "Xone\nZab cd" },
+        .{ "<C-/>", "Xone\nab cd" },
+        .{ "<C-e><A-5>12<C-/>", "Xone\nab cd" },
+        .{ "<C-a><A-2>", "Xone\nab " },
+        .{ "<C-/>", "Xone\nab cd" },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("after {s}\n", .{c[0]});
+        try sendKeys(&s, v, c[0]);
+        try expectText(&s, v, c[1]);
+        try t.expectEqual(.insert, mode(&s, v));
+        try t.expectEqual(.emacs, s.views.get(v).?.dialect_kind);
+    }
+    try sendKeys(&s, v, "<A-6>");
+    try t.expectEqual(.vim, s.views.get(v).?.dialect_kind);
+    try sendKeys(&s, v, ":dialect emacs<ret>");
+    // The key after the one that closes the view goes nowhere, not to a view that is gone.
+    const quit = try input.parseKeyNotation(t.allocator, "<A-7>");
+    defer t.allocator.free(quit);
+    var o = s.handle(.{ .input = .{ .view_id = v, .seq = 1, .event = .{ .key = quit[0] } } });
+    defer o.deinit();
+    try t.expectEqual(null, s.views.get(v));
+    for (o.direct_replies.items) |r| try t.expect(r != .@"error");
+}
+
+test "emacs: a view attached beside a region starts at its point" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.dialect = .emacs;
+    const v = try attachScratch(&s, "abcdef");
+    try sendKeys(&s, v, "<C-space><C-e><C-b>");
+    try t.expectEqual([2]usize{ 0, 5 }, primaryRange(&s, v));
+    var o = s.handle(.{ .attach_view = .{ .document = null, .size = .{ .width = 30, .height = 8 }, .beside = v } });
+    defer o.deinit();
+    try t.expectEqual([2]usize{ 5, 5 }, primaryRange(&s, o.attached_view.?));
+}
+
+test "emacs: C-n and C-p cycle through the prompt's completions" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.dialect = .emacs;
+    const v = try attachScratch(&s, "x");
+    try sendKeys(&s, v, "<A-x>b<C-n><C-n>");
+    try t.expectEqualStrings("buffers", s.views.get(v).?.prompt.?.input.items);
+    try sendKeys(&s, v, "<C-p><C-p>");
+    try t.expectEqualStrings("bdelete", s.views.get(v).?.prompt.?.input.items);
+}
+
+test "emacs: a bound command is an undo step apart from the typing around it" {
+    const config = @import("config.zig");
+    var why: []const u8 = "";
+    var cfg = try config.eval(t.allocator, "return { keymap = { emacs = { insert = { ['<C-x>g'] = 's/a/b/' } } } }", &why);
+    defer cfg.deinit();
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.dialect = .emacs;
+    s.config.keymap = cfg.keymap;
+    cfg.keymap = .{};
+    const v = try attachScratch(&s, "-a");
+    try sendKeys(&s, v, "xy<C-x>gzw");
+    try expectText(&s, v, "xyzw-b");
+    for ([_][]const u8{ "xy-b", "xy-a", "-a" }) |want| {
+        try sendKeys(&s, v, "<C-/>");
+        try expectText(&s, v, want);
+    }
+}
+
+test "emacs: a command line opened from a plugin mode does not join the typing before it" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.dialect = .emacs;
+    try t.expectEqual(null, s.plugin_keys.addMode("nb", .{ .name = "cell", .label = "CELL" }));
+    try t.expectEqual(null, s.plugin_keys.addKeymap("nb", .{ .mode = "insert", .bindings = &.{.{ .keys = "<S-ret>", .mode = "cell" }} }));
+    const v = try attachScratch(&s, "a");
+    try sendKeys(&s, v, "xy<S-ret>:s/a/b/<ret>");
+    try expectText(&s, v, "xyb");
+    try sendKeys(&s, v, "<C-/>");
+    try expectText(&s, v, "xya");
+}
+
+test "emacs: a drag sets the mark" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.dialect = .emacs;
+    const v = try attachScratch(&s, "abcdef");
+    mouse(&s, v, .press, 1);
+    mouse(&s, v, .drag, 3);
+    try sendKeys(&s, v, "<C-f>");
+    try t.expectEqual([2]usize{ 1, 4 }, primaryRange(&s, v));
+    try sendKeys(&s, v, "<C-x><C-x><C-b><C-w>");
+    try expectText(&s, v, "ef");
+}
+
+test "emacs: a chord after a prefix is not the plain key" {
+    var s: Server = .init(t.allocator, t.io);
+    defer s.deinit();
+    s.config.dialect = .emacs;
+    const v = try attachScratch(&s, "ab");
+    for ([_][]const u8{ "<C-x>p<C-b>", "<C-x>p<A-b>", "<C-x><A-b>", "<C-x><C-A-b>", "<A-g><C-g>" }) |keys| {
+        errdefer std.debug.print("after {s}\n", .{keys});
+        try sendKeys(&s, v, keys);
+        try t.expect(s.views.get(v).?.nav.picker == null and s.views.get(v).?.prompt == null);
+        try t.expect(!s.views.get(v).?.dialect.hasPendingInput());
+    }
+    try sendKeys(&s, v, "<C-x>pb");
+    try t.expect(s.views.get(v).?.nav.picker != null);
 }

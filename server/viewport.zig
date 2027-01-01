@@ -73,7 +73,7 @@ pub fn compute(
     const selections = arena.alloc(view.ViewSelection, sel.items().len) catch oom();
     var primary_cursor: view.TextPoint = .{ .line = 0, .column_byte = 0 };
     for (sel.items(), selections, 0..) |r, *out, ix| {
-        const cursor = textPoint(rope.offsetToPoint(r.cursor(rope)));
+        const cursor = textPoint(rope.offsetToPoint(if (ctx.mode == .insert) r.head else r.cursor(rope)));
         const is_primary = ix == sel.primary_index;
         if (is_primary) primary_cursor = cursor;
         out.* = .{

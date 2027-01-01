@@ -108,6 +108,7 @@ const PluginBridge = struct {
             .set_cursor = setCursor,
             .register_mode = registerMode,
             .register_keymap = registerKeymap,
+            .register_icon_theme = registerIconTheme,
             .set_mode = setMode,
             .show_image = showImage,
         };
@@ -176,6 +177,13 @@ const PluginBridge = struct {
         s.server_mutex.lockUncancelable(s.io);
         defer s.server_mutex.unlock(s.io);
         return s.server.plugin_keys.addKeymap(plugin_id, spec);
+    }
+
+    fn registerIconTheme(ctx: ?*anyopaque, arena: Allocator, plugin_id: []const u8, value: std.json.Value) ?[]const u8 {
+        const s = selfOf(ctx);
+        s.server_mutex.lockUncancelable(s.io);
+        defer s.server_mutex.unlock(s.io);
+        return s.server.registerIconTheme(plugin_id, value, arena);
     }
 
     fn setMode(ctx: ?*anyopaque, plugin_id: []const u8, view_id: ?u64, name: []const u8) bool {

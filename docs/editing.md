@@ -1,10 +1,70 @@
 # Editing
 
-Pilobolus supports both **Helix** and **Vim** editing dialects. Ex commands (`:`) work in both dialects, with tab completion above the prompt (`Tab` / `Shift-Tab`), typo suggestions for unknown commands, and custom bindings via `keymap` in `init.lua`.
+Pilobolus has four editing dialects: **Helix** (the default), **Vim**, **Kakoune** and **Emacs**. Choose one in `init.lua`, or switch the current view with `:dialect <name>`:
+
+```lua
+return { dialect = "kakoune" } -- "helix" | "vim" | "kakoune" | "emacs"
+```
+
+Ex commands (`:`, or `M-x` in Emacs) work in every dialect, with tab completion above the prompt (`Tab` / `Shift-Tab` or `Down` / `Up`), typo suggestions for unknown commands, and custom bindings via `keymap` in `init.lua`.
+
+## Kakoune keys
+
+Selections come first, as in Helix, but there is no select mode: shifted motions extend.
+
+| Keys | Action |
+| --- | --- |
+| `h` `j` `k` `l`, `w` `b` `e`, `Alt-w` `Alt-b` `Alt-e` | Move or select by character, word, WORD; with Shift, extend |
+| `f` `t`, `Alt-f` `Alt-t` | Select to a character, forward or backward; with Shift, extend; `Alt-.` repeats |
+| `g` / `G` + `g` `k` `j` `e` `h` `l` `i` | Go or extend to the first line, last line, end, line start, line end, first non-blank |
+| `g` + `d` `y` `r` `I` `f` | Definition, type definition, references, implementation, file under the cursor |
+| `Alt-h` `Alt-l`, `m` / `M` | Select to the line start or end; to the matching bracket |
+| `x`, `%`, `;`, `Alt-;`, `,` | Whole lines, everything, cursor only, flip, primary only |
+| `s`, `S`, `Alt-s`, `C`, `Alt-C` | Select matches, split at matches, split lines, copy the selection down or up |
+| `Alt-i` / `Alt-a` + object | Inside or around `w` `Alt-w` `p` `b` `B` `r` `a` `Q` `q` `g` `u` (argument) `f` (function) `t` (type) |
+| `d` `c` `y` `p` `P` `R` `r`, `Alt-d` `Alt-c` | Edit; the `Alt` forms do not yank |
+| `>` `<` `Alt-j`, `` ` `` `~` `` Alt-` `` | Indent, outdent, join; lower, upper, swap case |
+| `/`, `Alt-/`, `n`, `Alt-n`, `*` | Search |
+| `u` `U`, `Ctrl-o` `Ctrl-i` | Undo, redo; jump back, forward |
+
+Macros, marks, `.`, `N`, `?` and the `|` pipes are not supported.
+
+## Emacs keys
+
+There are no modes: keys type, and chords are commands. The status line always shows `INS`.
+
+| Keys | Action |
+| --- | --- |
+| `C-f` `C-b` `C-n` `C-p`, `M-f` `M-b`, `C-a` `C-e` `M-m` | Character, line, word, line edges, first non-blank |
+| `C-v` `M-v`, `M-{` `M-}`, `M-<` `M->`, `M-g g` | Page, paragraph, buffer edges, go to a line (`:<n>`) |
+| `C-Space`, `C-x C-x`, `C-x h`, `C-g` | Set the mark, swap it with the point, select all, cancel |
+| `C-k` `M-d` `M-Backspace` `C-w`, `M-w`, `C-y` | Kill, copy, yank |
+| `C-d`, `C-o`, `M-u` `M-l` | Delete, open a line, upcase or downcase a word |
+| `C-/` or `C-_` or `C-x u`, `M-_` | Undo, redo |
+| `C-s` / `C-r` | Search forward / backward, extending the region if the mark is set; an empty search repeats the last one |
+| `C-x C-s`, `C-x s`, `C-x C-c` | Save, save all, quit (refused with unsaved changes) |
+| `C-x C-f`, `C-x b`, `C-x k`, `C-x ←` `C-x →` | File picker, buffer picker, close buffer, previous or next buffer |
+| `C-x p f`, `C-x p g`, `M-g i` | Workspace files, text search, document symbols |
+| `M-.` `M-,` `M-?`, `C-h .` | Definition, back, references, hover |
+| `M-x` | Command line |
+
+- Kills go to the system clipboard. Kills in a row are yanked back together; there is no kill ring (`M-y`) and no `C-u` argument.
+- `C-g` also closes prompts, pickers and the completion menu. `C-n` and `C-p` move through pickers and the completion menu.
+- `C-s` searches after `Enter`, not while you type. `C-q` still quits the client.
+- A terminal that sends `Ctrl-h` as Backspace cannot type `C-h .`.
+- Plugin bindings for normal mode do not apply; run the plugin's commands with `M-x` or bind them.
+
+Kakoune bindings in `keymap` go in `normal` and `insert`. Emacs bindings go in `insert`, and may be sequences that start with a chord:
+
+```lua
+keymap = {
+  emacs = { insert = { ["<C-x>g"] = "format" } },
+}
+```
 
 ## Space menu
 
-Press `space` in normal or visual mode to open the workspace menu:
+In every dialect but Emacs, press `space` in normal or visual mode to open the workspace menu:
 
 | Key | Action |
 | --- | --- |
@@ -62,6 +122,7 @@ Buffers live in the workspace server and keep their unsaved state when you switc
 - **`path:line[:col]` opening**: appending `:line` or `:line:col` (1-based) to a file picker query or `:e` path opens directly at that position (e.g. `server.py:34`). Disable with `editor = { path_line = false }`.
 - **Read-only files**: files without write permission open with `[RO]` on the statusline and warn on the first edit. `:w` refuses with the reason; use `:w <path>` to save elsewhere, or `:e!` to re-check permissions.
 - **File picker**: reads from the workspace index (or walks the workspace respecting `.gitignore` and `.ignore` when `index.enabled = false`).
+- **File icons**: install the official [icons](../official-plugins/icons/) plugin to draw Nerd Font icons before file names in the pickers. Choose a theme with `:icons`, or pin one with `icon_theme = "Zed (Default)"` in `init.lua`.
 - **Picker preview**: shown beside the list on terminals at least 70 columns wide, with syntax highlighting for known languages. Configure with `ui.picker_preview` (`true`) and `ui.picker_rows` (`20`).
 - **Tab bar & breadcrumb**: shown on terminals at least 40×12. Hide with `ui = { tab_bar = false, breadcrumb = false }`.
 
@@ -97,14 +158,15 @@ Tree-sitter highlighting is built in for 36 languages, including Zig, Rust, Go, 
 
 Search uses regular expressions with smart case (case-insensitive unless the pattern contains an uppercase letter). `^` and `$` match line boundaries. Status messages report `pattern not found`, wrap-around (`search hit BOTTOM, continuing at TOP`), undo/redo limits, and empty registers.
 
-| Action | Helix | Vim |
-| --- | --- | --- |
-| Search forward / backward | `/`, `?` | `/`, `?` |
-| Next / previous match | `n`, `N` | `n`, `N` |
-| Search selection or word under cursor | `*` | `*`, `#` |
-| Select matches inside selections | `s` | — |
-| Split selections at matches | `S` | — |
-| Substitute | — | `:[range]s/pattern/replacement/[flags]` |
+| Action | Helix | Vim | Kakoune | Emacs |
+| --- | --- | --- | --- | --- |
+| Search forward / backward | `/`, `?` | `/`, `?` | `/`, `Alt-/` | `C-s`, `C-r` |
+| Next / previous match | `n`, `N` | `n`, `N` | `n`, `Alt-n` | `C-s`, `C-r`, then `Enter` |
+| Search selection or word under cursor | `*` | `*`, `#` | `*` | — |
+| Select matches inside selections | `s` | — | `s` | — |
+| Split selections at matches | `S` | — | `S` | — |
+
+Substitute with `:[range]s/pattern/replacement/[flags]` (`M-x` in Emacs, without the `:`).
 
 ### Substitute syntax
 

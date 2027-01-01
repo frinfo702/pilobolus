@@ -161,6 +161,9 @@ pub const ViewContext = struct {
     active_tx_id: ?TransactionId = null,
     pending_tx_pre_selections: ?Checkpoint = null,
     syntax_expansion_stack: std.ArrayList(SelectionSet) = .empty,
+    /// `RegisterBank.clipboard_seq` after the view's last `kill`, which the next may add to;
+    /// null when that deleted nothing.
+    kill_seq: ?u64 = null,
 
     fn fromSnapshot(gpa: Allocator, snapshot: *const BufferSnapshot) ViewContext {
         var initial: SelectionSet = .point(gpa, 0);
@@ -492,8 +495,8 @@ pub const Document = struct {
             .select => |t| d.applySelectionTransformFor(ctx, registers, t),
             .edit => |e| d.applyEditCommandFor(ctx, registers, e),
             .history => |h| d.applyHistoryCommandFor(ctx, h),
-            // The server handles navigation and prompts before commands reach the document.
-            .navigate, .prompt => {},
+            // The server handles navigation, prompts and command lines before commands reach the document.
+            .navigate, .prompt, .ex => {},
             .search_from_selection => |m| d.searchFromSelectionFor(ctx, registers, m.word, m.dir),
         }
     }
@@ -765,7 +768,12 @@ pub const Document = struct {
                 next.normalize();
             },
             .place_point_at_end => {
-                for (rs) |*r| r.* = .point(r.to());
+                for (rs) |*r| {
+                    // The block cursor on an empty line covers its line break: stay before it.
+                    const line = g.lineContentRange(r_, r_.offsetToPoint(r.from()).row);
+                    const on_empty = line.start == line.end and r.from() == line.start and r.to() == g.nextGraphemeBoundary(r_, line.end);
+                    r.* = .point(if (on_empty) line.end else r.to());
+                }
                 next.normalize();
             },
             .flip_direction => {
@@ -867,13 +875,17 @@ pub const Document = struct {
                 }
                 next.normalize();
             },
-            .search_next => |m| {
+            .move_point => |m| {
+                for (rs) |*r| r.* = movedPoint(r_, r.*, m, tab_size);
+                next.normalize();
+            },
+            inline .search_next, .search_toward => |m, tag| {
                 const query = registers.searchPattern() orelse {
                     next.deinit(gpa);
                     return;
                 };
                 const extend = m.behavior == .extend;
-                const dir: Direction = if (!registers.search_backward) m.dir else if (m.dir == .forward) .backward else .forward;
+                const dir: Direction = if (tag == .search_toward or !registers.search_backward) m.dir else if (m.dir == .forward) .backward else .forward;
                 var searcher = search.Searcher.init(gpa, r_, query) orelse {
                     next.deinit(gpa);
                     return;
@@ -1045,6 +1057,24 @@ pub const Document = struct {
             },
             .delete_selection => |m| {
                 if (m.register) |reg| if (anyNonEmpty(ranges)) registers.set(gpa, reg, yank(gpa, r_, ranges), false);
+                const deletions = arena.alloc(ByteRange, ranges.len) catch oom();
+                for (ranges, deletions) |r, *del| del.* = .{ .start = r.from(), .end = r.to() };
+                d.commitDeletionsFor(ctx, deletions, current.primary_index);
+            },
+            .kill => |m| {
+                const last_kill = ctx.kill_seq;
+                ctx.kill_seq = null;
+                if (!anyNonEmpty(ranges)) return;
+                const killed = yank(gpa, r_, ranges);
+                if (m.append and last_kill == registers.clipboard_seq) if (registers.values(m.register)) |old| if (old.len == killed.len) {
+                    for (killed, old) |*k, o| {
+                        const both = std.mem.concat(gpa, u8, if (m.dir == .forward) &.{ o, k.* } else &.{ k.*, o }) catch oom();
+                        gpa.free(k.*);
+                        k.* = both;
+                    }
+                };
+                registers.set(gpa, m.register, killed, false);
+                ctx.kill_seq = registers.clipboard_seq;
                 const deletions = arena.alloc(ByteRange, ranges.len) catch oom();
                 for (ranges, deletions) |r, *del| del.* = .{ .start = r.from(), .end = r.to() };
                 d.commitDeletionsFor(ctx, deletions, current.primary_index);
@@ -1677,6 +1707,7 @@ pub const Document = struct {
 
     /// Takes back the view's last human transaction for good: undone, and not left to redo.
     pub fn retractFor(d: *Document, ctx: *ViewContext) void {
+        ctx.kill_seq = null;
         if (!d.undoActorFor(ctx, .human)) return;
         if (d.buffer.peekRedoStack()) |top| d.forgetHuman(top.transactionId());
     }
@@ -2280,6 +2311,61 @@ fn movedVisualRow(gpa: Allocator, r_: *const Rope, r: SelectionRange, m: anytype
     var moved = r.putCursor(r_, target, m.behavior == .extend);
     moved.goal_column = line.lineCol(vrow, goal);
     return moved;
+}
+
+/// `r` with its head (the point) moved as `move_point` says.
+fn movedPoint(r_: *const Rope, r: SelectionRange, m: anytype, tab_size: u32) SelectionRange {
+    var to = r.head;
+    var goal_column: ?u32 = null;
+    const row = r_.offsetToPoint(to).row;
+    const line = g.lineContentRange(r_, row);
+    const forward = m.dir == .forward;
+    switch (m.to) {
+        .char => to = if (forward) g.nthNextGraphemeBoundary(r_, to, m.count) else g.nthPrevGraphemeBoundary(r_, to, m.count),
+        .word => for (0..m.count) |_| {
+            to = wordEdge(r_, to, m.dir);
+        },
+        .line => {
+            const goal = r.goal_column orelse g.displayColumnWithTab(r_, to, tab_size);
+            const target = if (forward) @min(row +| m.count, r_.maxPoint().row) else row -| m.count;
+            to = g.offsetAtDisplayColumnCoveringWithTab(r_, target, goal, tab_size) orelse g.lineContentRange(r_, target).end;
+            goal_column = goal;
+        },
+        .paragraph => to = g.moveParagraphOffset(r_, to, m.dir, m.count),
+        .line_edge => to = if (forward) line.end else line.start,
+        .buffer_edge => to = if (forward) r_.len() else 0,
+        .indentation => to = skipBlanks(r_, line.start, line.end),
+        .line_rest => to = if (to < line.end) line.end else g.nextGraphemeBoundary(r_, to),
+    }
+    return .{ .anchor = if (m.behavior == .extend) r.anchor else to, .head = to, .goal_column = goal_column };
+}
+
+/// Past the next word from `from`, or at the start of the one before it, over anything that
+/// is not a word on the way.
+fn wordEdge(r_: *const Rope, from: usize, dir: Direction) usize {
+    var pos = from;
+    var in_word = false;
+    switch (dir) {
+        .forward => {
+            var it = r_.charsAt(from);
+            while (it.next()) |c| {
+                const word = g.categorizeChar(c) == .word;
+                if (in_word and !word) break;
+                in_word = word;
+                pos += cpLen(c);
+            }
+        },
+        .backward => {
+            var it = r_.reversedCharsAt(from);
+            while (it.next()) |c| {
+                const word = g.categorizeChar(c) == .word;
+                if (in_word and !word) break;
+                in_word = word;
+                pos -= cpLen(c);
+            }
+        },
+    }
+    return pos;
 }
 
 fn anyNonEmpty(ranges: []const SelectionRange) bool {

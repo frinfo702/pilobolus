@@ -370,6 +370,9 @@ fn decodeSingleByte(b: u8) ?KeyEvent {
         '\t' => .key(.tab),
         0x7F, 0x08 => .key(.backspace),
         0x01...0x07, 0x0B, 0x0C, 0x0E...0x1A => withMods(.char('a' + (b - 1)), .{ .ctrl = true }),
+        // Ctrl+Space and Ctrl+/ (or Ctrl+_), which Emacs keys use.
+        0x00 => withMods(.char(' '), .{ .ctrl = true }),
+        0x1F => withMods(.char('_'), .{ .ctrl = true }),
         0x20...0x7E => .char(b),
         else => null,
     };
@@ -632,4 +635,14 @@ test "terminal color: an idle flush resolves an ambiguous OSC prefix" {
     try testing.expectEqual(0, (try d.feedComplete("\x1b[")).len);
     try testing.expectEqual(0, (try d.flushPendingEscape()).len);
     try expectDecodedItems(try d.feedComplete("A"), "<up>");
+}
+
+test "ctrl-space and ctrl-slash arrive without the kitty protocol" {
+    var d: InputDecoder = .init(std.testing.allocator);
+    defer d.deinit();
+    const got = try d.feed("\x00\x1f\x1b<");
+    const ctrl: Modifiers = .{ .ctrl = true };
+    try std.testing.expectEqual(withMods(.char(' '), ctrl), got[0].event.key);
+    try std.testing.expectEqual(withMods(.char('_'), ctrl), got[1].event.key);
+    try std.testing.expectEqual(withMods(.char('<'), .{ .alt = true }), got[2].event.key);
 }

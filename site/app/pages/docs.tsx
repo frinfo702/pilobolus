@@ -111,7 +111,7 @@ export function DocsIndexPage(handle: Handle<{ query?: string }>) {
                   </figure>
                   <ul>
                     <li>
-                      <strong><code>pb</code></strong> — terminal editor client with Helix and Vim
+                      <strong><code>pb</code></strong> — terminal editor client with Helix, Vim, Kakoune and Emacs
                       dialects, pickers, and splits.
                     </li>
                     <li>

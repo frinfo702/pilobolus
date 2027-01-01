@@ -321,6 +321,8 @@ pub const HostCallbacks = struct {
     /// Why the mode or keymap was refused, or null.
     register_mode: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, spec: plugin_keys.ModeSpec) ?[]const u8 = null,
     register_keymap: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, spec: plugin_keys.KeymapSpec) ?[]const u8 = null,
+    /// Registers the themes in a Zed-style icon theme family; returns why it was refused.
+    register_icon_theme: ?*const fn (ctx: ?*anyopaque, arena: Allocator, plugin_id: []const u8, value: Value) ?[]const u8 = null,
     set_mode: ?*const fn (ctx: ?*anyopaque, plugin_id: []const u8, view_id: ?u64, name: []const u8) bool = null,
     /// Shows a PNG (checked base64) beside the view's text, taking `width_percent` of the
     /// terminal, or takes the one shown away when `png_base64` is null. False: no such view.
@@ -1114,6 +1116,11 @@ pub const Manager = struct {
                 return errJson(arena, "invalid keymap");
             const cb = m.callbacks.register_keymap orelse return errJson(arena, "unavailable");
             return m.registered(arena, p, op, cb(m.callbacks.ctx, p.manifest.id, spec));
+        }
+        if (std.mem.eql(u8, op, "ui.register_icon_theme")) {
+            if (!in_init) return errJson(arena, "ui.register_icon_theme is only allowed during pb_init");
+            const cb = m.callbacks.register_icon_theme orelse return errJson(arena, "unavailable");
+            return m.registered(arena, p, op, cb(m.callbacks.ctx, arena, p.manifest.id, parsed));
         }
         if (std.mem.eql(u8, op, "ui.set_mode")) {
             const mode = strField(parsed, "mode") orelse return errJson(arena, "missing mode");

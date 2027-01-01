@@ -16,6 +16,7 @@ Official Wasm plugins. LSP tool plugins are per tool rather than per language, s
 | [`elixir-ls`](elixir-ls/) | `elixir-ls` | `elixir-ls` | `elixir` |
 | [`gopls`](gopls/) | `gopls` | `gopls` | `go` |
 | [`haskell-language-server`](haskell-language-server/) | `haskell-language-server` | `haskell-language-server-wrapper --lsp` | `haskell` |
+| [`icons`](icons/) | — | — | Shows Zed-style Nerd Font file icons in pickers from an icon theme |
 | [`intelephense`](intelephense/) | `intelephense` | `intelephense --stdio` | `php` |
 | [`jdtls`](jdtls/) | `jdtls` | `jdtls` | `java` |
 | [`kotlin-language-server`](kotlin-language-server/) | `kotlin-language-server` | `kotlin-language-server` | `kotlin` |
